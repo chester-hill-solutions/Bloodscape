@@ -33,7 +33,7 @@ pub(super) fn page_key(item: &SidebarItemID) -> String {
 /// device pixel; its rectangle bookkeeping is identical to the windowed path.
 pub(super) fn pane_slot(state: &State, item: SidebarItemID, active: bool) -> El {
     let layout_item = item.clone();
-    let slot = el()
+    let mut slot = el()
         .w_full()
         .h(0.0)
         .grow(1.0)
@@ -68,6 +68,11 @@ pub(super) fn pane_slot(state: &State, item: SidebarItemID, active: bool) -> El 
     let wheel_item = item.clone();
     let key_item = item.clone();
     let key_up_item = item.clone();
+    if state.ui.osr_focus.as_ref() == Some(&item) {
+        // The page owns the keyboard: draw the input method's caret where CEF
+        // reported the composition, so Rune places the candidate window there.
+        slot = slot.child(osr_ime::caret_element(state));
+    }
     slot.key(page_key(&item))
         .focusable(true)
         .no_focus_ring()
@@ -178,6 +183,9 @@ fn pointer_phase(state: &mut State, item: &SidebarItemID, drag: &rune::Drag, tx:
             // A press on the page is the person asking to use this pane: it
             // becomes active and takes keyboard focus from the omnibox.
             focus_page(state, item, browser, tx);
+            // Before CEF reports a composition range, the input method's caret
+            // sits where the person pressed and started typing.
+            state.ui.osr_ime.anchor(drag.x, drag.y);
             click(state, browser, drag, false);
         }
         rune::Phase::Up => click(state, browser, drag, true),
@@ -272,6 +280,7 @@ pub(super) fn focus_page(state: &mut State, item: &SidebarItemID, browser: Brows
             if let Some(previous_browser) = state.ui.browsers.get(&previous).copied() {
                 if let Some(runtime) = state.engine.borrow_mut().as_mut() {
                     let _ = runtime.osr_focus(previous_browser, false);
+                    osr_ime::release(runtime, &mut state.ui.osr_ime, previous_browser);
                 }
             }
         }

@@ -31,6 +31,14 @@
 //! The probe sets `CRAB_CEF_OSR=1` itself; other callers of
 //! [`CefRuntime::initialize`] must set it to enable the same capability.
 //! Unhandled `--switch` arguments are passed through to CEF unchanged.
+//!
+//! `--ime TEXT` runs the OSR-4 composition proof instead of a plain paint: the
+//! probe opens a page with `<input id="i">`, focuses it with a view-DIP click,
+//! sends the text through `ImeCommitText` (a single UTF-16 commit, so astral
+//! scalars survive), waits for the page to repaint and writes that PNG.
+//! `--ime-width N` first composes the first `N` characters as a preedit with
+//! `ImeSetComposition`, which is the call that makes CEF report a composition
+//! range for a candidate window.
 
 #[cfg(not(target_os = "macos"))]
 fn main() {
@@ -52,7 +60,7 @@ mod probe {
     use crab_cef::runtime::{
         AxTreeChange, BrowserId, CefError, CefPaths, CefRuntime, ProfileSpec, SafeStoragePolicy,
     };
-    use crab_cef::{OsrFrame, OsrViewport};
+    use crab_cef::{OsrFrame, OsrMouseButton, OsrViewport};
     use std::io::{BufWriter, Write};
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
@@ -63,8 +71,15 @@ mod probe {
     const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(10);
     /// Wait after enabling accessibility for the first tree payloads.
     const AX_DEADLINE: Duration = Duration::from_secs(5);
+    /// Wait for the repaint a commit or a composition causes.
+    const IME_PAINT_DEADLINE: Duration = Duration::from_secs(10);
+    /// Wait for CEF's first composition-range report after a preedit.
+    const IME_RANGE_DEADLINE: Duration = Duration::from_secs(3);
     /// Summaries printed by `--ax`.
     const AX_MAX_CHANGES: usize = 3;
+    /// Where the probe's input sits in the page, in view DIP.
+    const IME_INPUT: (i32, i32) = (40, 40);
+    const IME_INPUT_SIZE: (i32, i32) = (420, 56);
 
     pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         // Application-level capability switch read by `CefRuntime::initialize`.
@@ -83,6 +98,11 @@ mod probe {
             .unwrap_or_else(|| options.framework.join("Resources"));
         let viewport = OsrViewport::new(options.width, options.height, options.scale)?;
         let expected_bytes = frame_size(viewport)?;
+        let url = match options.url.clone() {
+            Some(url) => url,
+            // `--ime` supplies the page it focuses, so `--url` is optional there.
+            None => ime_page(),
+        };
         let cache = std::env::temp_dir().join(format!(
             "crab-cef-osr-probe-{}-{}",
             std::process::id(),
@@ -98,7 +118,7 @@ mod probe {
         println!("osr_probe: cache={}", cache.display());
         println!(
             "osr_probe: viewport={}x{}@{} expected_bytes={expected_bytes} url={}",
-            viewport.width, viewport.height, viewport.device_scale, options.url
+            viewport.width, viewport.height, viewport.device_scale, url
         );
 
         let started = Instant::now();
@@ -110,8 +130,16 @@ mod probe {
             safe_storage: SafeStoragePolicy::DisposableMockKeychain,
         })?;
         let deadline = started + FRAME_DEADLINE;
-        let captured = drive(&mut runtime, viewport, &options.url, deadline);
+        let captured = drive(&mut runtime, viewport, &url, deadline);
         let frame_elapsed = started.elapsed();
+        // The composition proof runs on the browser the first paint came from,
+        // and is kept even when it fails so CEF can still shut down cleanly.
+        let ime_report = match captured.as_ref() {
+            Ok((browser, first)) => options.ime.as_ref().map_or(Ok(None), |text| {
+                ime_round(&mut runtime, *browser, text, options.ime_width, first).map(Some)
+            }),
+            Err(_) => Ok(None),
+        };
         // Accessibility is opt-in and only started once the page has painted,
         // so the capture reflects the loaded document rather than startup.
         let ax = match captured.as_ref() {
@@ -121,7 +149,11 @@ mod probe {
         let shutdown = shutdown(&mut runtime);
         // Keep the evidence: a captured frame is written even if CEF's shutdown
         // is slow, so a teardown failure never hides a successful paint.
-        let (_browser, frame) = captured?;
+        let (_browser, first) = captured?;
+        let (frame, ime_report) = match ime_report? {
+            Some(report) => (report.frame.clone(), Some(report)),
+            None => (first, None),
+        };
         if frame.byte_len() != expected_bytes {
             eprintln!(
                 "osr_probe: warning: paint is {} bytes, frame_size predicted {expected_bytes}",
@@ -143,6 +175,17 @@ mod probe {
         );
         if let Some(changes) = ax {
             print_ax(&changes?);
+        }
+        if let Some(report) = ime_report {
+            println!(
+                "osr_probe: ime committed_units={} preedit={:?} changed_pixels={}",
+                report.committed_units, report.preedit, report.changed_pixels
+            );
+            if let Some(range) = &report.range {
+                print_range(range);
+            } else {
+                println!("osr_probe: ime range=none (no preedit was requested)");
+            }
         }
         shutdown?;
         let _ = std::fs::remove_dir_all(&cache);
@@ -201,6 +244,204 @@ mod probe {
                 return Err(message.into());
             }
         }
+    }
+
+    /// The evidence one `--ime` round produced.
+    struct ImeReport {
+        frame: OsrFrame,
+        committed_units: u32,
+        preedit: Option<String>,
+        range: Option<crab_cef::OsrImeRange>,
+        changed_pixels: usize,
+    }
+
+    /// Focus the page's input, optionally compose a preedit, commit `text`, and
+    /// wait for the repaint that shows it.
+    ///
+    /// This is the OSR-4 CEF proof without Rune: one `ImeCommitText` call
+    /// carries the whole string, astral scalars included. The frame is the
+    /// settled paint after the commit, and `changed_pixels` compares it with
+    /// the frame the focused input painted before the commit, so a commit CEF
+    /// silently dropped fails the probe instead of writing a pretty PNG.
+    fn ime_round(
+        runtime: &mut CefRuntime,
+        browser: BrowserId,
+        text: &str,
+        preedit_chars: usize,
+        first: &OsrFrame,
+    ) -> Result<ImeReport, Box<dyn std::error::Error>> {
+        runtime.osr_focus(browser, true)?;
+        // Let the focus land before the click, as a person's would.
+        settle_pumps(runtime, 120)?;
+        let point = (IME_INPUT.0 + 24, IME_INPUT.1 + IME_INPUT_SIZE.1 / 2);
+        runtime.osr_mouse_move(
+            browser,
+            crab_cef::OsrMouseEvent::new(point.0, point.1),
+            false,
+        )?;
+        let press = crab_cef::OsrMouseEvent::new(point.0, point.1)
+            .with_modifiers(crab_cef::osr::modifiers::LEFT_BUTTON);
+        runtime.osr_mouse_click(browser, press, OsrMouseButton::Left, false, 1)?;
+        runtime.osr_mouse_click(
+            browser,
+            crab_cef::OsrMouseEvent::new(point.0, point.1),
+            OsrMouseButton::Left,
+            true,
+            1,
+        )?;
+        println!("osr_probe: ime click at {point:?} (view DIP)");
+        let before = settled_frame(
+            runtime,
+            browser,
+            Instant::now() + Duration::from_secs(3),
+            Duration::from_millis(60),
+        )?
+        .unwrap_or_else(|| first.clone());
+
+        let mut preedit = None;
+        let mut range = None;
+        if preedit_chars > 0 {
+            let partial: String = text.chars().take(preedit_chars).collect();
+            let units = crab_cef::osr::utf16_units(&partial);
+            runtime.osr_ime_set_composition(browser, &partial, units, units)?;
+            println!(
+                "osr_probe: ime preedit chars={} units={units}",
+                partial.chars().count()
+            );
+            let range_deadline = Instant::now() + IME_RANGE_DEADLINE;
+            while Instant::now() < range_deadline {
+                pump(runtime)?;
+                if let Some(found) = runtime.osr_ime_range(browser) {
+                    range = Some(found);
+                    break;
+                }
+            }
+            // The preedit's own paint is not the capture; the commit follows.
+            let _ = settled_frame(
+                runtime,
+                browser,
+                Instant::now() + Duration::from_secs(2),
+                Duration::from_millis(60),
+            )?;
+            preedit = Some(partial);
+        }
+
+        // Drain anything painted before the commit so the capture is the
+        // commit's paint, then take the newest frame after it.
+        while runtime.take_frame(browser).is_some() {}
+        runtime.osr_ime_commit_text(browser, text)?;
+        let after = settled_frame(
+            runtime,
+            browser,
+            Instant::now() + IME_PAINT_DEADLINE,
+            Duration::from_millis(150),
+        )?
+        .ok_or("CEF did not repaint after ImeCommitText within 10s")?;
+        let changed_pixels = changed_pixels(&before, &after);
+        if changed_pixels == 0 {
+            return Err(
+                "ImeCommitText produced no visible change: the page did not take the text".into(),
+            );
+        }
+        Ok(ImeReport {
+            frame: after,
+            committed_units: crab_cef::osr::utf16_units(text),
+            preedit,
+            range,
+            changed_pixels,
+        })
+    }
+
+    /// Pump for a fixed time without looking at frames.
+    fn settle_pumps(
+        runtime: &mut CefRuntime,
+        millis: u64,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let until = Instant::now() + Duration::from_millis(millis);
+        while Instant::now() < until {
+            pump(runtime)?;
+        }
+        Ok(())
+    }
+
+    /// The newest frame that arrives before `deadline`, then `settle` of quiet
+    /// after the last one, so a newer paint can replace an earlier one.
+    fn settled_frame(
+        runtime: &mut CefRuntime,
+        browser: BrowserId,
+        deadline: Instant,
+        settle: Duration,
+    ) -> Result<Option<OsrFrame>, Box<dyn std::error::Error>> {
+        let mut latest: Option<OsrFrame> = None;
+        let mut quiet_until: Option<Instant> = None;
+        loop {
+            pump(runtime)?;
+            if let Some(frame) = runtime.take_frame(browser) {
+                latest = Some(frame);
+                quiet_until = Some(Instant::now() + settle);
+                continue;
+            }
+            match quiet_until {
+                Some(until) if Instant::now() >= until => return Ok(latest),
+                Some(_) => {}
+                None if Instant::now() >= deadline => return Ok(None),
+                None => {}
+            }
+        }
+    }
+
+    /// Pixels (BGRA groups) that differ between two same-sized frames.
+    fn changed_pixels(before: &OsrFrame, after: &OsrFrame) -> usize {
+        if before.width != after.width || before.height != after.height {
+            return usize::MAX;
+        }
+        before
+            .bgra
+            .chunks_exact(4)
+            .zip(after.bgra.chunks_exact(4))
+            .filter(|(before, after)| before != after)
+            .count()
+    }
+
+    fn print_range(range: &crab_cef::OsrImeRange) {
+        println!(
+            "osr_probe: ime range selected={:?} bounds={}",
+            range.selected,
+            range.character_bounds.len()
+        );
+        if let Some(caret) = range.caret_rect() {
+            println!(
+                "osr_probe: ime caret=({}, {}) {}x{} (view DIP)",
+                caret.x, caret.y, caret.width, caret.height
+            );
+        }
+        for (index, rect) in range.character_bounds.iter().take(8).enumerate() {
+            println!(
+                "osr_probe: ime bound {index}=({}, {}) {}x{}",
+                rect.x, rect.y, rect.width, rect.height
+            );
+        }
+    }
+
+    /// The page `--ime` focuses: one large text input at a known view point.
+    fn ime_page() -> String {
+        let html = concat!(
+            "<!doctype html><meta charset=utf-8>",
+            "<body style=\"margin:0;background:#fff\">",
+            "<input id=i style=\"position:absolute;",
+            "left:40px;top:40px;width:420px;height:56px;",
+            "font:32px -apple-system,Helvetica;padding:8px;border:2px solid #333\">"
+        );
+        let mut url = String::from("data:text/html;charset=utf-8,");
+        for byte in html.bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+                url.push(byte as char);
+            } else {
+                use std::fmt::Write;
+                let _ = write!(url, "%{byte:02X}");
+            }
+        }
+        url
     }
 
     /// Startup errors that mean "pump and try again", not a hard failure.
@@ -324,12 +565,14 @@ mod probe {
         framework: PathBuf,
         helper: PathBuf,
         resources: Option<PathBuf>,
-        url: String,
+        url: Option<String>,
         out: PathBuf,
         width: i32,
         height: i32,
         scale: f64,
         ax: bool,
+        ime: Option<String>,
+        ime_width: usize,
     }
 
     impl Options {
@@ -346,6 +589,8 @@ mod probe {
             let mut height = 800;
             let mut scale = 1.0;
             let mut ax = false;
+            let mut ime = None;
+            let mut ime_width = 0;
             let mut index = 0;
             while index < args.len() {
                 let flag = args[index].to_string_lossy().into_owned();
@@ -369,6 +614,8 @@ mod probe {
                         | "--width"
                         | "--height"
                         | "--scale"
+                        | "--ime"
+                        | "--ime-width"
                 ) {
                     if flag.starts_with("--") {
                         println!("osr_probe: passing Chromium switch {flag} through to CEF");
@@ -391,32 +638,49 @@ mod probe {
                     "--width" => width = value.parse()?,
                     "--height" => height = value.parse()?,
                     "--scale" => scale = value.parse()?,
+                    "--ime" => ime = Some(value),
+                    "--ime-width" => ime_width = value.parse()?,
                     _ => unreachable!("known flags are matched above"),
                 }
+            }
+            if url.is_none() && ime.is_none() {
+                return Err("--url is required unless --ime supplies the page".into());
+            }
+            if ime.as_deref() == Some("") {
+                return Err("--ime requires non-empty text".into());
             }
             Ok(Some(Self {
                 framework: framework.ok_or("--framework is required")?,
                 helper: helper.ok_or("--helper is required")?,
                 resources,
-                url: url.ok_or("--url is required")?,
+                url,
                 out: out.ok_or("--out is required")?,
                 width,
                 height,
                 scale,
                 ax,
+                ime,
+                ime_width,
             }))
         }
     }
 
     fn print_usage() {
         println!(
-            "usage: osr_probe --framework PATH --helper PATH --url URL --out PNG \
-             [--resources PATH] [--width N] [--height N] [--scale N]"
+            "usage: osr_probe --framework PATH --helper PATH --out PNG \
+             [--url URL] [--resources PATH] [--width N] [--height N] [--scale N] \
+             [--ime TEXT] [--ime-width N]"
         );
         println!("  defaults: --width 1280 --height 800 --scale 1.0");
         println!("  --resources defaults to <framework>/Resources");
+        println!("  --url is required unless --ime supplies the input page");
         println!("  sets CRAB_CEF_OSR=1 for this process");
         println!("  --ax enables accessibility after paint and prints tree summaries");
+        println!(
+            "  --ime TEXT focuses <input id=i>, commits TEXT with ImeCommitText \
+             (one UTF-16 call) and writes the repaint"
+        );
+        println!("  --ime-width N composes the first N characters as a preedit first");
         println!("  other --switch arguments are passed through to CEF");
     }
 }

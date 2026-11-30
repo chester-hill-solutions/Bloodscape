@@ -1041,6 +1041,8 @@ struct RuntimeShared {
     osr_pending_viewport: Mutex<Option<crate::osr::OsrViewport>>,
     osr_browsers: Mutex<std::collections::HashSet<BrowserId>>,
     osr_frames: Mutex<HashMap<BrowserId, crate::osr::OsrFrame>>,
+    /// The newest `OnImeCompositionRangeChanged` per windowless browser.
+    osr_ime_ranges: Mutex<HashMap<BrowserId, crate::osr::OsrImeRange>>,
     /// Opt-in accessibility capture. Off by default so CEF keeps its default
     /// platform accessibility implementation unless a caller asks for payloads.
     ax_capture: AtomicBool,
@@ -1082,6 +1084,7 @@ impl RuntimeShared {
             osr_pending_viewport: Mutex::new(None),
             osr_browsers: Mutex::new(std::collections::HashSet::new()),
             osr_frames: Mutex::new(HashMap::new()),
+            osr_ime_ranges: Mutex::new(HashMap::new()),
             ax_capture: AtomicBool::new(false),
             ax_changes: Mutex::new(std::collections::VecDeque::new()),
         }
@@ -1185,6 +1188,26 @@ impl RuntimeShared {
             .remove(&id)
     }
 
+    /// Latest-wins: CEF reports a composition range each time it changes, and
+    /// only the newest one can describe where the candidate window goes.
+    fn store_osr_ime_range(&self, id: BrowserId, range: crate::osr::OsrImeRange) {
+        if !self.is_osr_browser(id) {
+            return;
+        }
+        self.osr_ime_ranges
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(id, range);
+    }
+
+    fn osr_ime_range(&self, id: BrowserId) -> Option<crate::osr::OsrImeRange> {
+        self.osr_ime_ranges
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&id)
+            .cloned()
+    }
+
     fn clear_osr_browser(&self, id: BrowserId) {
         self.osr_viewports
             .lock()
@@ -1195,6 +1218,10 @@ impl RuntimeShared {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&id);
         self.osr_frames
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&id);
+        self.osr_ime_ranges
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&id);
@@ -2070,6 +2097,7 @@ fn new_client(shared: Arc<RuntimeShared>) -> *mut cef150::cef_client_t {
     render.interface.get_view_rect = Some(on_get_view_rect);
     render.interface.get_screen_info = Some(on_get_screen_info);
     render.interface.on_paint = Some(on_paint);
+    render.interface.on_ime_composition_range_changed = Some(on_ime_composition_range_changed);
     render.interface.get_accessibility_handler = Some(get_accessibility_handler);
 
     let mut download = Box::new(DownloadObject {
@@ -2483,6 +2511,50 @@ unsafe extern "C" fn on_paint(
     // width*height*4 bytes of BGRA for the duration of this callback.
     let source = unsafe { std::slice::from_raw_parts(buffer.cast::<u8>(), byte_len) };
     owner.shared.store_osr_frame(id, width, height, source);
+}
+
+/// Record the newest IME composition range for a windowless browser.
+///
+/// `cef_render_handler.h` documents `selected_range` and each character bound
+/// as UTF-16 and view DIP respectively; both are copied here so the caller can
+/// place a candidate window without holding a CEF pointer. A windowed browser
+/// is ignored: it has no OSR IME path, and its range belongs to the native view.
+unsafe extern "C" fn on_ime_composition_range_changed(
+    self_: *mut cef150::_cef_render_handler_t,
+    browser_ptr: *mut cef150::_cef_browser_t,
+    selected_range: *const cef150::cef_range_t,
+    character_bounds_count: usize,
+    character_bounds: *const cef150::cef_rect_t,
+) {
+    let Some(owner) = (unsafe { self_.cast::<RenderObject>().as_ref() }) else {
+        return;
+    };
+    let Some(browser) = OwnedCef::new(browser_ptr) else {
+        return;
+    };
+    let Some(id) = browser_id(browser.as_ptr()) else {
+        return;
+    };
+    let selected = unsafe { selected_range.as_ref() }
+        .map(|range| (range.from, range.to))
+        .unwrap_or((0, 0));
+    // A null array, or one longer than the bound, is copied defensively: the
+    // range is only used to place a candidate window, so no report is worth
+    // trusting beyond `MAX_IME_BOUNDS` rects.
+    let bounds = if character_bounds.is_null() {
+        Vec::new()
+    } else {
+        let count = character_bounds_count.min(crate::osr::MAX_IME_BOUNDS);
+        // SAFETY: CEF passes `character_boundsCount` rects for the duration of
+        // this callback, and the slice is bounded by both that count and the cap.
+        unsafe { std::slice::from_raw_parts(character_bounds, count) }
+            .iter()
+            .map(|rect| crate::osr::OsrRect::new(rect.x, rect.y, rect.width, rect.height))
+            .collect()
+    };
+    owner
+        .shared
+        .store_osr_ime_range(id, crate::osr::OsrImeRange::new(selected, bounds));
 }
 
 /// Expose the accessibility handler only to callers that opted into capture.
@@ -6275,6 +6347,149 @@ impl CefRuntime {
         Ok(())
     }
 
+    /// Set the IME composition (`ImeSetComposition`) on a windowless page.
+    ///
+    /// `text` and both selection offsets are UTF-16 code units, the unit
+    /// `cef_string_t` and `cef_range_t` use: an astral scalar is two units, so
+    /// `"😀"` with the caret after it is `(2, 2)`. The selection must lie
+    /// inside the text and may not run backwards, or the call is refused before
+    /// CEF sees it. No underlines are sent: they restyle marked text, which is
+    /// not needed to prove or use the composition.
+    ///
+    /// The browser must be off-screen; a windowed browser has a native view and
+    /// its own input method, so it is rejected rather than half-driven. CEF
+    /// answers the next composition report with
+    /// [`Self::osr_ime_range`], which is where the candidate window goes.
+    pub fn osr_ime_set_composition(
+        &mut self,
+        browser: BrowserId,
+        text: &str,
+        selection_start: u32,
+        selection_end: u32,
+    ) -> Result<(), CefError> {
+        let _mtm = main_thread()?;
+        let composition =
+            crate::osr::OsrComposition::with_selection(text, selection_start, selection_end);
+        composition
+            .validate()
+            .map_err(|error| CefError::Native(error.to_string()))?;
+        let core = self.core.as_ref().ok_or(CefError::NotInitialized)?;
+        let host = osr_browser_host(core, browser)?;
+        let Some(set_composition) = host.as_ref().ime_set_composition else {
+            return Err(CefError::Native(
+                "CEF windowless IME API is unavailable".into(),
+            ));
+        };
+        let mut text = Utf16::new(&composition.text);
+        let mut text_raw = text.raw();
+        let selection = cef150::cef_range_t {
+            from: composition.selection.0,
+            to: composition.selection.1,
+        };
+        // `UINT32_MAX..UINT32_MAX` is the "no replacement" sentinel CEF's own
+        // OSR clients pass: a null pointer becomes `{0, 0}`, which is a valid
+        // empty range and makes Blink treat the composition as replacing the
+        // text at offset 0.
+        let replacement = cef150::cef_range_t {
+            from: u32::MAX,
+            to: u32::MAX,
+        };
+        unsafe {
+            set_composition(
+                host.as_ptr(),
+                &mut text_raw,
+                0,
+                std::ptr::null(),
+                &replacement,
+                &selection,
+            )
+        };
+        Ok(())
+    }
+
+    /// Commit `text` to the focused editable element in one measured call.
+    ///
+    /// This is `ImeCommitText`, not a pair of `KEYEVENT_CHAR`s: `text` is UTF-16
+    /// and may contain astral scalars, which one commit delivers intact while
+    /// two surrogate CHAR events would not be a character at all. The
+    /// replacement range is the `UINT32_MAX..UINT32_MAX` "no replacement"
+    /// sentinel (a null pointer arrives as `{0, 0}`, a valid range at offset 0),
+    /// and the cursor lands after the committed text, as an input method's
+    /// commit does.
+    ///
+    /// The browser must be off-screen; see [`Self::osr_ime_set_composition`].
+    pub fn osr_ime_commit_text(&mut self, browser: BrowserId, text: &str) -> Result<(), CefError> {
+        let _mtm = main_thread()?;
+        let composition = crate::osr::OsrComposition::new(text);
+        composition
+            .validate()
+            .map_err(|error| CefError::Native(error.to_string()))?;
+        let core = self.core.as_ref().ok_or(CefError::NotInitialized)?;
+        let host = osr_browser_host(core, browser)?;
+        let Some(commit) = host.as_ref().ime_commit_text else {
+            return Err(CefError::Native(
+                "CEF windowless IME API is unavailable".into(),
+            ));
+        };
+        let mut text = Utf16::new(&composition.text);
+        let mut text_raw = text.raw();
+        let replacement = cef150::cef_range_t {
+            from: u32::MAX,
+            to: u32::MAX,
+        };
+        unsafe { commit(host.as_ptr(), &mut text_raw, &replacement, -1) };
+        Ok(())
+    }
+
+    /// End the composition, keeping (`true`) or dropping its selection.
+    ///
+    /// `ImeFinishComposingText` leaves the composed text in the field; a commit
+    /// is what usually precedes it. The browser must be off-screen.
+    pub fn osr_ime_finish_composing(
+        &mut self,
+        browser: BrowserId,
+        keep_selection: bool,
+    ) -> Result<(), CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_ref().ok_or(CefError::NotInitialized)?;
+        let host = osr_browser_host(core, browser)?;
+        let Some(finish) = host.as_ref().ime_finish_composing_text else {
+            return Err(CefError::Native(
+                "CEF windowless IME API is unavailable".into(),
+            ));
+        };
+        unsafe { finish(host.as_ptr(), i32::from(keep_selection)) };
+        Ok(())
+    }
+
+    /// Discard the composition (`ImeCancelComposition`).
+    ///
+    /// Used when focus leaves the page mid-composition, so marked text cannot
+    /// linger in the renderer and be committed by a later keystroke. The
+    /// browser must be off-screen.
+    pub fn osr_ime_cancel_composition(&mut self, browser: BrowserId) -> Result<(), CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_ref().ok_or(CefError::NotInitialized)?;
+        let host = osr_browser_host(core, browser)?;
+        let Some(cancel) = host.as_ref().ime_cancel_composition else {
+            return Err(CefError::Native(
+                "CEF windowless IME API is unavailable".into(),
+            ));
+        };
+        unsafe { cancel(host.as_ptr()) };
+        Ok(())
+    }
+
+    /// The newest composition range CEF reported for a windowless browser.
+    ///
+    /// `None` before the first report, for a windowed browser, and after the
+    /// browser was closed. Bounds are view DIP; the selection counts UTF-16
+    /// code units of the composition. This is a read of the last callback, not
+    /// a CEF call, so it needs no message pump of its own.
+    pub fn osr_ime_range(&self, browser: BrowserId) -> Option<crate::osr::OsrImeRange> {
+        self.core.as_ref()?.shared.osr_ime_range(browser)
+    }
+
     /// Give a windowless browser the page's keyboard focus, or take it away.
     ///
     /// This is `CefBrowserHost::SetFocus` alone: there is no native view and no
@@ -9184,6 +9399,32 @@ mod tests {
         assert!(shared.take_osr_frame(browser).is_none());
         assert_eq!(shared.osr_viewport(browser), None);
         assert!(!shared.is_osr_browser(browser));
+    }
+
+    #[test]
+    fn osr_ime_ranges_are_latest_wins_and_windowless_only() {
+        let shared = RuntimeShared::new(unused_console_string_free, None);
+        let browser = BrowserId(78);
+        let first =
+            crate::osr::OsrImeRange::new((0, 1), vec![crate::osr::OsrRect::new(1, 2, 3, 4)]);
+        let second =
+            crate::osr::OsrImeRange::new((1, 1), vec![crate::osr::OsrRect::new(5, 6, 7, 8)]);
+
+        // A report arriving for a browser that is not windowless is ignored:
+        // that browser's input method belongs to its native view.
+        shared.store_osr_ime_range(browser, first.clone());
+        assert_eq!(shared.osr_ime_range(browser), None);
+
+        shared.register_osr_browser(browser, OsrViewport::new(4, 2, 2.0).unwrap());
+        shared.store_osr_ime_range(browser, first.clone());
+        assert_eq!(shared.osr_ime_range(browser), Some(first));
+        // Latest wins rather than merging: the older range never resurfaces.
+        shared.store_osr_ime_range(browser, second.clone());
+        assert_eq!(shared.osr_ime_range(browser), Some(second));
+
+        // Closing drops the range with the rest of the browser's OSR state.
+        shared.finish_close(browser);
+        assert_eq!(shared.osr_ime_range(browser), None);
     }
 
     #[test]

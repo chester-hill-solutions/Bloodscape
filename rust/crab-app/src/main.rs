@@ -15,6 +15,7 @@ mod library;
 mod lifecycle;
 mod native_flows;
 mod omnibox;
+mod osr_ime;
 mod osr_input;
 mod osr_surface;
 mod page_surface;
@@ -123,6 +124,9 @@ struct WindowUI {
     /// The pane whose windowless page owns keyboard focus, if any. Rune chrome
     /// taking focus clears it and releases CEF's page focus.
     osr_focus: Option<SidebarItemID>,
+    /// The open IME composition for the focused windowless page and the caret
+    /// rect CEF last reported for its candidate window.
+    osr_ime: osr_ime::ImeState,
     /// The last off-screen push error, so a later accepted frame can clear the
     /// notice it put in the toolbar.
     osr_notice: Option<String>,
@@ -210,6 +214,7 @@ impl WindowUI {
             osr_surfaces: BTreeMap::new(),
             osr_viewports: BTreeMap::new(),
             osr_focus: None,
+            osr_ime: osr_ime::ImeState::default(),
             osr_notice: None,
             waker: None,
             address,
@@ -403,6 +408,7 @@ impl State {
                 self.ui.osr_focus = None;
                 if let Some(browser) = self.ui.browsers.get(&item).copied() {
                     let _ = runtime.osr_focus(browser, false);
+                    osr_ime::release(runtime, &mut self.ui.osr_ime, browser);
                 }
                 changed = true;
             }
@@ -987,6 +993,7 @@ fn commit_closed_tab(state: &mut State, item: &SidebarItemID) {
     state.ui.osr_viewports.remove(item);
     if state.ui.osr_focus.as_ref() == Some(item) {
         state.ui.osr_focus = None;
+        state.ui.osr_ime.clear();
     }
     state.ui.observed_titles.remove(item);
     state.ui.recorded_visits.remove(item);
@@ -1907,6 +1914,7 @@ fn poll(state: &mut State, _: f64, tx: &mut Tx) -> bool {
             state.ui.notice = error.to_string();
         }
         let painted = drain_osr_frames(state, runtime);
+        osr_ime::poll(state, runtime);
         let closed = state
             .ui
             .browsers
@@ -2105,6 +2113,7 @@ fn poll(state: &mut State, _: f64, tx: &mut Tx) -> bool {
                 state.ui.osr_focus = None;
                 if let Some(browser) = state.ui.browsers.get(&item).copied() {
                     let _ = runtime.osr_focus(browser, false);
+                    osr_ime::release(runtime, &mut state.ui.osr_ime, browser);
                 }
                 changed = true;
             }
@@ -3521,6 +3530,10 @@ fn window_app(state: State) -> App<State> {
         })
         .on_close(native_close)
         .on_reopen(on_reopen)
+        // IME composition for a windowless page: Rune has no per-element input
+        // method hook, so this app-level one is the documented path for an
+        // editor the app draws itself (the OSR pane's `El::ime_cursor` caret).
+        .on_ime(osr_ime::app_ime)
         .keep_running();
     app
 }

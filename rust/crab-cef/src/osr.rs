@@ -17,6 +17,15 @@
 //! `GetViewRect` documents that view rectangle in screen DIP. A view DIP is not
 //! a device pixel, so OSR input must not be multiplied by the device scale that
 //! sizes `OnPaint`.
+//!
+//! # IME text is UTF-16
+//!
+//! `ImeSetComposition`, `ImeCommitText` and `OnImeCompositionRangeChanged` all
+//! speak UTF-16: the strings are `cef_string_t` (UTF-16 code units) and both
+//! ranges count UTF-16 code units. That is not a byte offset and not a `char`
+//! index — astral text is two code units per scalar, so `"😀"` is length 2 and
+//! a selection of `(2, 2)` places the caret after it. [`OsrComposition`] and
+//! [`utf16_offset`] keep that conversion in one place.
 
 /// Bytes per pixel in CEF's software OSR paint buffer (BGRA).
 pub const BYTES_PER_PIXEL: usize = 4;
@@ -176,6 +185,180 @@ impl OsrKeyEvent {
     }
 }
 
+/// Longest composition accepted by [`OsrComposition`], in UTF-16 code units.
+pub const MAX_COMPOSITION_UNITS: usize = 4096;
+/// Most character bounds retained from one `OnImeCompositionRangeChanged`.
+pub const MAX_IME_BOUNDS: usize = 4096;
+
+/// One IME composition in the units CEF's `ImeSetComposition` takes.
+///
+/// `text` is a Rust `String` but every offset here is a UTF-16 code unit,
+/// matching `cef_string_t` and `cef_range_t`. The selection defaults to a caret
+/// at the end of the text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OsrComposition {
+    pub text: String,
+    /// Selection inside `text`, as `(from, to)` UTF-16 code units.
+    pub selection: (u32, u32),
+}
+
+impl OsrComposition {
+    /// A composition with the caret after its last code unit.
+    pub fn new(text: impl Into<String>) -> Self {
+        let text = text.into();
+        let caret = utf16_units(&text);
+        Self {
+            text,
+            selection: (caret, caret),
+        }
+    }
+
+    /// A composition with an explicit UTF-16 selection.
+    pub fn with_selection(text: impl Into<String>, from: u32, to: u32) -> Self {
+        Self {
+            text: text.into(),
+            selection: (from, to),
+        }
+    }
+
+    /// Length of the composition in UTF-16 code units.
+    pub fn utf16_len(&self) -> u32 {
+        utf16_units(&self.text)
+    }
+
+    /// Reject a composition CEF cannot take.
+    ///
+    /// A selection outside the text, or one that ends before it starts, would
+    /// make Blink place a caret in the middle of a surrogate pair or ignore the
+    /// composition; both are refused here instead of being clamped silently.
+    pub fn validate(&self) -> Result<(), OsrError> {
+        let units = self.utf16_len();
+        let units_usize = usize::try_from(units).unwrap_or(usize::MAX);
+        if units_usize > MAX_COMPOSITION_UNITS {
+            return Err(OsrError::ImeCompositionTooLong(units_usize));
+        }
+        let (from, to) = self.selection;
+        if from > to || to > units {
+            return Err(OsrError::InvalidImeSelection { units, from, to });
+        }
+        Ok(())
+    }
+}
+
+/// One character's bounds reported by `OnImeCompositionRangeChanged`, in view DIP.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OsrRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl OsrRect {
+    pub fn new(x: i32, y: i32, width: i32, height: i32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// True when the rect carries no area.
+    pub fn is_empty(&self) -> bool {
+        self.width <= 0 || self.height <= 0
+    }
+
+    /// The smallest rect covering both.
+    pub fn union(self, other: Self) -> Self {
+        let left = self.x.min(other.x);
+        let top = self.y.min(other.y);
+        let right = (self.x + self.width).max(other.x + other.width);
+        let bottom = (self.y + self.height).max(other.y + other.height);
+        Self::new(left, top, right - left, bottom - top)
+    }
+}
+
+/// The newest composition range CEF reported for one browser.
+///
+/// `selected` and the index into `character_bounds` are UTF-16 code units
+/// relative to the composition text, so character `n` of a composition whose
+/// first scalar is astral starts at unit 2. Latest report wins: a newer range
+/// replaces an older one wholesale rather than being merged.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OsrImeRange {
+    /// The selected range inside the composition, as `(from, to)`.
+    pub selected: (u32, u32),
+    /// One rect per composition character, in view DIP.
+    pub character_bounds: Vec<OsrRect>,
+}
+
+impl OsrImeRange {
+    /// Build a range, normalising the selection order and bounding its size.
+    pub fn new(selected: (u32, u32), mut character_bounds: Vec<OsrRect>) -> Self {
+        character_bounds.truncate(MAX_IME_BOUNDS);
+        let (from, to) = selected;
+        Self {
+            selected: if from <= to { (from, to) } else { (to, from) },
+            character_bounds,
+        }
+    }
+
+    /// The rect a candidate window should sit above, in view DIP.
+    ///
+    /// The union of the selected characters; for an empty selection, the
+    /// character the caret is on (or the last one past the end). `None` when
+    /// CEF has not reported any usable bounds yet.
+    pub fn caret_rect(&self) -> Option<OsrRect> {
+        let count = self.character_bounds.len();
+        if count == 0 {
+            return None;
+        }
+        let (from, to) = self.selected;
+        let from = usize::try_from(from).unwrap_or(usize::MAX).min(count);
+        let to = usize::try_from(to).unwrap_or(usize::MAX).min(count);
+        let rect = if from < to {
+            self.character_bounds[from..to]
+                .iter()
+                .copied()
+                .reduce(OsrRect::union)
+        } else {
+            self.character_bounds
+                .get(from)
+                .or_else(|| self.character_bounds.last())
+                .copied()
+        };
+        rect.filter(|rect| !rect.is_empty()).or_else(|| {
+            self.character_bounds
+                .iter()
+                .rev()
+                .copied()
+                .find(|rect| !rect.is_empty())
+        })
+    }
+}
+
+/// The length of `text` in UTF-16 code units.
+///
+/// This is the unit `cef_string_t` and `cef_range_t` both use. A scalar above
+/// the BMP is two units.
+pub fn utf16_units(text: &str) -> u32 {
+    u32::try_from(text.encode_utf16().count()).unwrap_or(u32::MAX)
+}
+
+/// A byte offset in `text` as a UTF-16 code-unit offset.
+///
+/// Byte offsets from an editor are clamped to the string and rounded down to a
+/// char boundary, so the result never splits a surrogate pair: an offset inside
+/// an astral scalar maps to the unit before it.
+pub fn utf16_offset(text: &str, byte: usize) -> u32 {
+    let mut byte = byte.min(text.len());
+    while !text.is_char_boundary(byte) {
+        byte -= 1;
+    }
+    utf16_units(&text[..byte])
+}
+
 /// CEF event-flag bits, shared by mouse and key events.
 ///
 /// The values are the pinned CEF 150 generated constants, so callers in other
@@ -321,9 +504,23 @@ pub enum OsrError {
     NonPositiveWidth(i32),
     NonPositiveHeight(i32),
     InvalidDeviceScale(f64),
-    InvalidStride { expected: usize, actual: usize },
-    InvalidByteLength { expected: usize, actual: usize },
+    InvalidStride {
+        expected: usize,
+        actual: usize,
+    },
+    InvalidByteLength {
+        expected: usize,
+        actual: usize,
+    },
     DimensionOverflow,
+    /// Composition selection outside its text, or ordered backwards.
+    InvalidImeSelection {
+        units: u32,
+        from: u32,
+        to: u32,
+    },
+    /// Composition text longer than [`MAX_COMPOSITION_UNITS`].
+    ImeCompositionTooLong(usize),
 }
 
 impl std::fmt::Display for OsrError {
@@ -350,6 +547,14 @@ impl std::fmt::Display for OsrError {
             Self::DimensionOverflow => {
                 f.write_str("off-screen frame dimensions exceed the supported byte size")
             }
+            Self::InvalidImeSelection { units, from, to } => write!(
+                f,
+                "IME composition selection {from}..{to} is outside the {units} UTF-16 code units of the text"
+            ),
+            Self::ImeCompositionTooLong(units) => write!(
+                f,
+                "IME composition is {units} UTF-16 code units, above the {MAX_COMPOSITION_UNITS} unit limit"
+            ),
         }
     }
 }
@@ -595,5 +800,132 @@ mod tests {
         // Astral text is rejected instead of truncated into half a pair.
         assert_eq!(OsrKeyEvent::character('😀', 0, 0), None);
         assert!(OsrKeyEvent::default().is_empty());
+    }
+
+    #[test]
+    fn utf16_units_count_a_scalar_above_the_bmp_twice() {
+        assert_eq!(utf16_units(""), 0);
+        assert_eq!(utf16_units("abc"), 3);
+        assert_eq!(utf16_units("é"), 1);
+        assert_eq!(utf16_units("你好"), 2);
+        assert_eq!(utf16_units("😀"), 2);
+        assert_eq!(utf16_units("a😀b"), 4);
+        assert_eq!(utf16_units("🏳️‍🌈"), 6, "flag, variation selector and ZWJ");
+    }
+
+    #[test]
+    fn utf16_offset_maps_bytes_and_never_splits_a_scalar() {
+        let text = "aé😀b";
+        assert_eq!(text.len(), 1 + 2 + 4 + 1);
+        assert_eq!(utf16_offset(text, 0), 0);
+        assert_eq!(utf16_offset(text, 1), 1, "after ASCII");
+        assert_eq!(utf16_offset(text, 3), 2, "after the two-byte é");
+        assert_eq!(utf16_offset(text, 4), 2, "inside 😀 rounds down");
+        assert_eq!(utf16_offset(text, 6), 2, "inside 😀 rounds down");
+        assert_eq!(utf16_offset(text, 7), 4, "one astral scalar is two units");
+        assert_eq!(utf16_offset(text, 8), 5, "end of the string");
+        // Past the end clamps instead of panicking.
+        assert_eq!(utf16_offset(text, 99), 5);
+        assert_eq!(utf16_offset("", 3), 0);
+    }
+
+    #[test]
+    fn a_composition_defaults_its_caret_to_the_end_in_utf16_units() {
+        let composition = OsrComposition::new("a😀");
+        assert_eq!(composition.utf16_len(), 3);
+        assert_eq!(composition.selection, (3, 3));
+        assert_eq!(composition.validate(), Ok(()));
+
+        let selected = OsrComposition::with_selection("你好", 0, 1);
+        assert_eq!(selected.selection, (0, 1));
+        assert_eq!(selected.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_composition_rejects_a_selection_outside_its_text_or_reversed() {
+        // The astral scalar is two units: 3 is a valid caret, 4 is not.
+        assert_eq!(
+            OsrComposition::with_selection("a😀", 0, 4).validate(),
+            Err(OsrError::InvalidImeSelection {
+                units: 3,
+                from: 0,
+                to: 4
+            })
+        );
+        assert_eq!(
+            OsrComposition::with_selection("ab", 2, 1).validate(),
+            Err(OsrError::InvalidImeSelection {
+                units: 2,
+                from: 2,
+                to: 1
+            })
+        );
+        // A caret exactly at the end is the default and is valid.
+        assert_eq!(
+            OsrComposition::with_selection("a😀", 3, 3).validate(),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_composition_is_bounded_by_its_unit_limit() {
+        let at_limit = "a".repeat(MAX_COMPOSITION_UNITS);
+        assert_eq!(OsrComposition::new(at_limit).validate(), Ok(()));
+        let over = "a".repeat(MAX_COMPOSITION_UNITS + 1);
+        assert_eq!(
+            OsrComposition::new(over).validate(),
+            Err(OsrError::ImeCompositionTooLong(MAX_COMPOSITION_UNITS + 1))
+        );
+    }
+
+    #[test]
+    fn a_range_unions_the_selected_characters_for_the_candidate_window() {
+        let range = OsrImeRange::new(
+            (0, 3),
+            vec![
+                OsrRect::new(10, 20, 12, 18),
+                OsrRect::new(22, 20, 12, 18),
+                OsrRect::new(34, 22, 16, 18),
+            ],
+        );
+        assert_eq!(range.caret_rect(), Some(OsrRect::new(10, 20, 40, 20)));
+    }
+
+    #[test]
+    fn an_empty_selection_uses_the_caret_character_then_the_last_one() {
+        let bounds = vec![OsrRect::new(10, 20, 12, 18), OsrRect::new(22, 20, 12, 18)];
+        assert_eq!(
+            OsrImeRange::new((1, 1), bounds.clone()).caret_rect(),
+            Some(OsrRect::new(22, 20, 12, 18))
+        );
+        // Past the end, the last reported character still anchors the window.
+        assert_eq!(
+            OsrImeRange::new((9, 9), bounds.clone()).caret_rect(),
+            Some(OsrRect::new(22, 20, 12, 18))
+        );
+        assert_eq!(OsrImeRange::new((0, 0), Vec::new()).caret_rect(), None);
+    }
+
+    #[test]
+    fn a_range_normalises_its_selection_and_ignores_empty_bounds() {
+        let range = OsrImeRange::new(
+            (2, 1),
+            vec![OsrRect::new(0, 0, 0, 0), OsrRect::new(5, 5, 8, 9)],
+        );
+        assert_eq!(range.selected, (1, 2));
+        // The selected rect is empty, so the first non-empty bound anchors it.
+        assert_eq!(range.caret_rect(), Some(OsrRect::new(5, 5, 8, 9)));
+        // An out-of-range selection clamps to the reported characters.
+        assert_eq!(
+            OsrImeRange::new((0, 99), vec![OsrRect::new(1, 2, 3, 4)]).caret_rect(),
+            Some(OsrRect::new(1, 2, 3, 4))
+        );
+    }
+
+    #[test]
+    fn a_range_keeps_at_most_the_bound_limit() {
+        let bounds = vec![OsrRect::new(1, 2, 3, 4); MAX_IME_BOUNDS + 10];
+        let range = OsrImeRange::new((0, 0), bounds);
+        assert_eq!(range.character_bounds.len(), MAX_IME_BOUNDS);
     }
 }
