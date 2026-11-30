@@ -13,7 +13,7 @@ use crab_agent::{
     reads::{self, ReadContext},
 };
 use crab_cef::{
-    ConsoleSnapshot,
+    ConsoleSnapshot, OsrMouseButton, OsrMouseEvent,
     page_interaction::{
         DomOutlineRequest, DomOutlineRequestId, SelectOptionChoice, SelectOptionTarget,
     },
@@ -132,6 +132,17 @@ enum Pending {
         document_version: u64,
         tool: String,
     },
+    /// A `click`, `fill` or `press_key` on a windowless agent tab. It resolves
+    /// the element through the same JavaScript handles and then delivers
+    /// trusted native input, so it never enters the CDP page-action path.
+    OsrAction {
+        item: SidebarItemID,
+        browser: BrowserId,
+        native: ElementHandlesRequestId,
+        document_version: u64,
+        url: String,
+        action: PageAction,
+    },
     Scroll {
         item: SidebarItemID,
         browser: BrowserId,
@@ -157,6 +168,7 @@ fn failed(code: &str, message: impl Into<String>) -> ProviderError {
 fn contract_error(e: journey::JourneyError) -> ProviderError {
     ProviderError::new(e.code(), e.to_string())
 }
+/// Provider codes for CEF page-work failures.
 fn native_error(e: CefError) -> ProviderError {
     let code = match e {
         CefError::PageTextTimedOut(_) => "timed_out",
@@ -184,6 +196,36 @@ fn native_error(e: CefError) -> ProviderError {
         _ => "state_unavailable",
     };
     ProviderError::new(code, e.to_string())
+}
+
+/// What one delivered OSR action reports about itself.
+struct OsrDelivery {
+    click_count: u8,
+    characters: usize,
+    key: Option<String>,
+    modifiers: u32,
+}
+
+/// The element handle a page action addresses.
+fn action_handle(action: &PageAction) -> &str {
+    match action {
+        PageAction::Click { handle, .. }
+        | PageAction::Fill { handle, .. }
+        | PageAction::PressKey { handle, .. } => handle,
+        PageAction::ScrollIntoView { handle } => handle,
+        PageAction::SelectOption { .. } => "",
+    }
+}
+
+/// The tool name for a page action that reached the OSR path.
+fn page_action_tool(action: &PageAction) -> &'static str {
+    match action {
+        PageAction::Click { .. } => "click",
+        PageAction::Fill { .. } => "fill",
+        PageAction::PressKey { .. } => "press_key",
+        PageAction::ScrollIntoView { .. } => "scroll_into_view",
+        PageAction::SelectOption { .. } => "select_option",
+    }
 }
 
 /// CEF surface a connection-owned agent tab is created on.
@@ -550,6 +592,9 @@ impl JourneyProvider<'_> {
             }
             Pending::PageAction { native, .. } => {
                 let _ = runtime.cancel_page_action(*native);
+            }
+            Pending::OsrAction { native, .. } => {
+                let _ = runtime.cancel_element_handles(*native);
             }
             Pending::Scroll { native, .. } => {
                 let _ = runtime.cancel_page_scroll(*native);
@@ -1046,6 +1091,12 @@ impl JourneyProvider<'_> {
         if let Some(error) = self.blocked_dialog(browser) {
             return Err(error);
         }
+        if osr_surface::requested() {
+            return Err(failed(
+                "unavailable",
+                "scroll is not available on off-screen agent tabs yet.",
+            ));
+        }
         let snapshot = self.snapshot(browser)?;
         let native = self
             .state
@@ -1083,6 +1134,12 @@ impl JourneyProvider<'_> {
         }
         if let Some(error) = self.blocked_dialog(browser) {
             return Err(error);
+        }
+        if osr_surface::requested() {
+            return Err(failed(
+                "unavailable",
+                "screenshot is not available on off-screen agent tabs yet.",
+            ));
         }
         let snapshot = self.snapshot(browser)?;
         let native = self
@@ -1126,6 +1183,41 @@ impl JourneyProvider<'_> {
             return Err(error);
         }
         let snapshot = self.snapshot(browser)?;
+        if osr_surface::requested() {
+            if !osr_actions::supports(&action) {
+                return Err(failed(
+                    "unavailable",
+                    format!(
+                        "{tool} is not available on off-screen agent tabs yet; click, fill and press_key are the current slice."
+                    ),
+                ));
+            }
+            // Resolve the handle through the same bounded JavaScript report a
+            // windowed action uses, then send native input in `poll`. The
+            // report is capped at 200 handles, matching the read path.
+            let native = self
+                .state
+                .engine
+                .borrow_mut()
+                .as_mut()
+                .ok_or_else(|| failed("state_unavailable", "CEF is unavailable."))?
+                .begin_element_handles(ElementHandlesRequest {
+                    browser,
+                    expected_document_version: snapshot.document_version,
+                    max_handles: 200,
+                    scope_selector: None,
+                    timeout: Duration::from_secs(2),
+                })
+                .map_err(native_error)?;
+            return Ok(self.ticket(Pending::OsrAction {
+                item,
+                browser,
+                native,
+                document_version: snapshot.document_version,
+                url: snapshot.url,
+                action,
+            }));
+        }
         let native = self
             .state
             .engine
@@ -1147,6 +1239,95 @@ impl JourneyProvider<'_> {
             document_version: snapshot.document_version,
             tool: tool.into(),
         }))
+    }
+
+    /// Deliver an OSR action as trusted native input.
+    ///
+    /// The element has already been resolved and refused in `poll`; this only
+    /// sends the input batch. The pointer click focuses the element for the
+    /// following keys or IME commit, so no browser-wide focus change is made.
+    /// `replace` is the field's UTF-16 value range for `fill`; one
+    /// `ImeCommitText` over that range replaces the value without a Command-A
+    /// accelerator that CEF's windowless key path never delivers to Blink.
+    fn dispatch_osr_action(
+        &mut self,
+        browser: BrowserId,
+        action: &PageAction,
+        point: (i32, i32),
+        editable: bool,
+        replace: Option<(u32, u32)>,
+    ) -> Result<OsrDelivery, ProviderError> {
+        let mut slot = self.state.engine.borrow_mut();
+        let runtime = slot
+            .as_mut()
+            .ok_or_else(|| failed("state_unavailable", "CEF is unavailable."))?;
+        let point_event = OsrMouseEvent::new(point.0, point.1);
+        let press_event = point_event.with_modifiers(crab_cef::osr::modifiers::LEFT_BUTTON);
+        let click = |runtime: &mut crab_cef::runtime::CefRuntime, count: i32| {
+            runtime
+                .osr_mouse_move(browser, point_event, false)
+                .map_err(native_error)?;
+            runtime
+                .osr_mouse_click(browser, press_event, OsrMouseButton::Left, false, count)
+                .map_err(native_error)?;
+            runtime
+                .osr_mouse_click(browser, point_event, OsrMouseButton::Left, true, count)
+                .map_err(native_error)
+        };
+        let delivered = match action {
+            PageAction::Click { click_count, .. } => {
+                click(runtime, i32::from(*click_count))?;
+                OsrDelivery {
+                    click_count: *click_count,
+                    characters: 0,
+                    key: None,
+                    modifiers: 0,
+                }
+            }
+            PageAction::Fill { text, .. } => {
+                click(runtime, 1)?;
+                let (from, to) = replace.expect("fill only starts for an input or textarea");
+                runtime
+                    .osr_ime_commit_text_replacing(browser, text, from, to)
+                    .map_err(native_error)?;
+                OsrDelivery {
+                    click_count: 1,
+                    characters: text.chars().count(),
+                    key: None,
+                    modifiers: 0,
+                }
+            }
+            PageAction::PressKey { key, modifiers, .. } => {
+                // An editable target is clicked to give it DOM focus; a
+                // button is not, because the click would activate it before
+                // the key.
+                if editable {
+                    click(runtime, 1)?;
+                }
+                let events =
+                    osr_actions::key_events(key, *modifiers, editable).ok_or_else(|| {
+                        failed(
+                            "unknown_value",
+                            "The key has no trusted off-screen input mapping.",
+                        )
+                    })?;
+                for (phase, event) in events {
+                    runtime
+                        .osr_key(browser, phase, event)
+                        .map_err(native_error)?;
+                }
+                OsrDelivery {
+                    click_count: 0,
+                    characters: 0,
+                    key: Some(key.clone()),
+                    modifiers: *modifiers,
+                }
+            }
+            PageAction::SelectOption { .. } | PageAction::ScrollIntoView { .. } => {
+                unreachable!("OSR actions only start for click, fill and press_key")
+            }
+        };
+        Ok(delivered)
     }
 }
 
@@ -1315,12 +1496,16 @@ impl BrowserProvider for JourneyProvider<'_> {
             | Pending::DomOutline { item, browser, .. }
             | Pending::ElementHandles { item, browser, .. }
             | Pending::PageAction { item, browser, .. }
+            | Pending::OsrAction { item, browser, .. }
             | Pending::Scroll { item, browser, .. }
             | Pending::Screenshot { item, browser, .. } => (item.clone(), *browser),
         };
         if let Err(error) = self.pending_target(call, &item, browser) {
             self.cancel_native(&pending);
-            let is_action = matches!(&pending, Pending::PageAction { .. });
+            let is_action = matches!(
+                &pending,
+                Pending::PageAction { .. } | Pending::OsrAction { .. }
+            );
             return Some(Err(if is_action {
                 failed(
                     "outcome_unknown",
@@ -1968,6 +2153,146 @@ impl BrowserProvider for JourneyProvider<'_> {
                             }),
                             "Reports native input delivery only; it does not claim the website accepted or saved the change.",
                             change,
+                            Some(outcome),
+                        )))
+                    }
+                }
+            }
+            Pending::OsrAction {
+                native,
+                document_version,
+                url,
+                action,
+                ..
+            } => {
+                let result = self
+                    .state
+                    .engine
+                    .borrow_mut()
+                    .as_mut()
+                    .ok_or(CefError::NotInitialized)
+                    .and_then(|runtime| runtime.poll_element_handles(native));
+                match result {
+                    Ok(None) => {
+                        self.state.app.borrow_mut().journey.pending.insert(
+                            ticket,
+                            Pending::OsrAction {
+                                item,
+                                browser,
+                                native,
+                                document_version,
+                                url,
+                                action,
+                            },
+                        );
+                        None
+                    }
+                    Err(error) => Some(Err(native_error(error))),
+                    Ok(Some(handles)) => {
+                        let current = match self.snapshot(browser) {
+                            Ok(snapshot) => snapshot,
+                            Err(error) => return Some(Err(error)),
+                        };
+                        if handles.browser != browser
+                            || handles.document_version != document_version
+                            || handles.document_version != current.document_version
+                            || handles.url != url
+                            || handles.url != current.url
+                        {
+                            return Some(Err(failed(
+                                "document_changed",
+                                "The page changed before the action could be delivered; read handles again.",
+                            )));
+                        }
+                        if let Err(error) = self.pending_target(call, &item, browser) {
+                            return Some(Err(error));
+                        }
+                        let Some(zoom_factor) = current.zoom_factor else {
+                            return Some(Err(failed(
+                                "state_unavailable",
+                                "The browser zoom transform is unavailable; coordinates were withheld.",
+                            )));
+                        };
+                        if !zoom_factor.is_finite() || zoom_factor <= 0.0 {
+                            return Some(Err(failed(
+                                "state_unavailable",
+                                "The browser zoom transform is unavailable; coordinates were withheld.",
+                            )));
+                        }
+                        let Some(element) = handles
+                            .elements
+                            .into_iter()
+                            .find(|element| element.handle == action_handle(&action))
+                        else {
+                            return Some(Err(failed(
+                                "no_such_handle",
+                                "No such element handle in this view; call get_element_handles again.",
+                            )));
+                        };
+                        let target = osr_actions::Target {
+                            visible: element.visible,
+                            in_viewport: element.in_viewport,
+                            enabled: element.enabled,
+                            native_control: element.native_control.is_some(),
+                            receives_events: element.receives_events,
+                            is_stable: element.is_stable,
+                            editable: element.editable,
+                        };
+                        if let Some((code, message)) = osr_actions::refusal(&action, &target) {
+                            return Some(Err(failed(code, message)));
+                        }
+                        let center_x = element.box_css.x + element.box_css.width / 2.0;
+                        let center_y = element.box_css.y + element.box_css.height / 2.0;
+                        let point = osr_actions::view_point(center_x, center_y, zoom_factor);
+                        let replace =
+                            osr_actions::fill_range(element.tag.as_deref(), element.value_length);
+                        if matches!(action, PageAction::Fill { .. }) && replace.is_none() {
+                            return Some(Err(failed(
+                                "unavailable",
+                                "fill on contenteditable elements is not available on off-screen agent tabs yet.",
+                            )));
+                        }
+                        let delivered = match self.dispatch_osr_action(
+                            browser,
+                            &action,
+                            point,
+                            target.editable,
+                            replace,
+                        ) {
+                            Ok(delivered) => delivered,
+                            Err(error) => return Some(Err(error)),
+                        };
+                        let outcome = ToolCallOutcome {
+                            delivered: true,
+                            changed: false,
+                            verified: Verification::None,
+                            evidence: "native_input_delivered".into(),
+                        };
+                        Some(Ok(page_content_result(
+                            page_action_tool(&action),
+                            json!({
+                                "tab_id": item.as_str(),
+                                "url": handles.url,
+                                "document_version": handles.document_version,
+                                "handle": element.handle,
+                                "role": element.role,
+                                "point": {
+                                    "x": point.0,
+                                    "y": point.1,
+                                },
+                                "click_count": delivered.click_count,
+                                "characters": delivered.characters,
+                                "character_count": delivered.characters,
+                                "key": delivered.key,
+                                "modifiers": delivered.modifiers,
+                                "box": null,
+                                "in_viewport": null,
+                                "scroll": null,
+                                "selection": null,
+                                "delivered": true,
+                            }),
+                            "Reports native input delivery only; it does not claim the website accepted or saved the change. Off-screen agent tabs do not compute a diff.",
+                            None,
                             Some(outcome),
                         )))
                     }

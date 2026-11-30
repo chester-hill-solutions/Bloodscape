@@ -15,6 +15,7 @@ mod library;
 mod lifecycle;
 mod native_flows;
 mod omnibox;
+mod osr_actions;
 mod osr_ime;
 mod osr_input;
 mod osr_surface;

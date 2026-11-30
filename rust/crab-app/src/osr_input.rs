@@ -137,11 +137,15 @@ pub(super) fn key_event(event: &KeyEvent, phase: OsrKeyPhase) -> Option<OsrKeyEv
         character,
         modifiers: key_modifiers(event.mods),
         is_system_key: false,
+        focus_on_editable_field: false,
     })
 }
 
 /// The VK_* code for a printable character, using the unshifted key.
-fn char_key_code(character: char) -> i32 {
+///
+/// Shared with the agent's `press_key` mapping so both pointer paths name the
+/// same key for the same character.
+pub(super) fn char_key_code(character: char) -> i32 {
     match character {
         'a'..='z' | 'A'..='Z' => character.to_ascii_uppercase() as i32,
         '0'..='9' => character as i32,

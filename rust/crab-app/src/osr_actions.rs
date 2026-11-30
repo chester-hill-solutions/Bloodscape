@@ -1,0 +1,607 @@
+//! Agent page actions on a windowless browser, without CDP.
+//!
+//! A windowed agent tab delivers `click`, `fill` and `press_key` through
+//! `crab-cef`'s page-action path, which uses `Input.dispatch*`. A windowless
+//! agent tab has no DevTools session in this slice, so the journey resolves the
+//! element through the same CEF JavaScript element handles and then sends
+//! trusted native input: `SendMouseClickEvent` for the pointer and
+//! `SendKeyEvent`/`ImeCommitText` for text.
+//!
+//! This module is pure: it decides which verbs the slice supports, maps an
+//! element observation to the same refusals the windowed path reports, and
+//! maps one key request to CEF key events. Nothing here calls CEF, so the rules
+//! are testable without a framework, a window, or a live browser.
+//!
+//! `press_key` targets the page's current focus because this slice has no
+//! focus-by-handle path. An editable target is clicked at its center first (a
+//! safe way to give an input focus); a non-editable target is not clicked,
+//! because clicking would activate it before the key arrived.
+//!
+//! `fill` also clicks to focus, then replaces an input or textarea's value with
+//! one `ImeCommitText` over the field's UTF-16 range. A Command-A/Ctrl-A chord
+//! is a browser accelerator: a live windowless probe saw the keydown reach the
+//! DOM with its modifier but produce no selection, so the replacement range is
+//! the trusted native equivalent of select-all + commit. Contenteditable hosts
+//! are refused for now rather than partly cleared.
+
+use crab_cef::osr::{OsrKeyEvent, OsrKeyPhase, modifiers};
+use crab_cef::runtime::PageAction;
+
+/// The element facts the refusal order needs, in one small value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Target {
+    pub visible: bool,
+    pub in_viewport: bool,
+    pub enabled: bool,
+    pub native_control: bool,
+    pub receives_events: bool,
+    pub is_stable: bool,
+    pub editable: bool,
+}
+
+/// Whether the 7b1 OSR path can deliver this verb without CDP.
+///
+/// `select_option`, `scroll_into_view`, `scroll`, `screenshot` and the waits
+/// are later slices; refusing them here keeps a windowless agent tab from
+/// falling through to the CDP page-action path by accident.
+pub(super) fn supports(action: &PageAction) -> bool {
+    matches!(
+        action,
+        PageAction::Click { .. } | PageAction::Fill { .. } | PageAction::PressKey { .. }
+    )
+}
+
+/// The refusal the windowed action path would report, with its provider code.
+///
+/// The order matches `runtime_interaction`: not displayed, outside the
+/// viewport, then not actionable, and only a non-click/non-key action also
+/// requires an editable target.
+pub(super) fn refusal(
+    action: &PageAction,
+    target: &Target,
+) -> Option<(&'static str, &'static str)> {
+    if !target.visible {
+        return Some(("not_displayed", "The element is not displayed."));
+    }
+    if !target.in_viewport {
+        return Some((
+            "outside_viewport",
+            "The element is outside the visible view; scroll it into view first.",
+        ));
+    }
+    if !target.enabled || target.native_control || !target.receives_events || !target.is_stable {
+        return Some((
+            "not_actionable",
+            "The element cannot take trusted input at its center.",
+        ));
+    }
+    if matches!(action, PageAction::Fill { .. }) && !target.editable {
+        return Some(("not_editable", "The element is not an editable field."));
+    }
+    None
+}
+
+/// The view-DIP point for an element center in CSS pixels.
+///
+/// CEF's mouse methods take view DIP; a page zoom of `zoom` makes one CSS pixel
+/// `zoom` DIP. The windowed result reports its point in the same space, so the
+/// two paths describe the same click point.
+pub(super) fn view_point(center_x: f64, center_y: f64, zoom: f64) -> (i32, i32) {
+    let scale = |value: f64| {
+        let value = value * zoom;
+        super::osr_input::dip(value as f32)
+    };
+    (scale(center_x), scale(center_y))
+}
+
+/// The UTF-16 value range `fill` replaces for an input or textarea.
+///
+/// `value_length` is the field's `value.length` (UTF-16 code units). A
+/// contenteditable host has no such value range in this slice, so it returns
+/// `None` and `fill` refuses instead of leaving mixed text behind.
+pub(super) fn fill_range(tag: Option<&str>, value_length: usize) -> Option<(u32, u32)> {
+    match tag {
+        Some("input") | Some("textarea") => Some((
+            0,
+            u32::try_from(value_length)
+                .unwrap_or(u32::MAX - 1)
+                .min(u32::MAX - 1),
+        )),
+        _ => None,
+    }
+}
+
+/// CEF event flags for the action protocol's modifier bits.
+///
+/// The protocol uses DevTools' bits (Alt=1, Ctrl=2, Meta=4, Shift=8). On macOS
+/// Meta is Command; elsewhere the primary shortcut modifier is Control, the
+/// same mapping the pane input path uses.
+pub(super) fn modifier_flags(bits: u32) -> u32 {
+    let mut flags = modifiers::NONE;
+    if bits & 0b0001 != 0 {
+        flags |= modifiers::ALT;
+    }
+    if bits & 0b0010 != 0 {
+        flags |= modifiers::CONTROL;
+    }
+    if bits & 0b0100 != 0 {
+        flags |= if cfg!(target_os = "macos") {
+            modifiers::COMMAND
+        } else {
+            modifiers::CONTROL
+        };
+    }
+    if bits & 0b1000 != 0 {
+        flags |= modifiers::SHIFT;
+    }
+    flags
+}
+
+/// The parts of one key press CEF's legacy event needs.
+///
+/// On macOS CEF builds a synthetic `NSEvent` from these fields: `native` is the
+/// physical key code, and a zero `character` makes the event a modifier change
+/// rather than a key press. Editing keys therefore need both a native code and
+/// the control character they produce, and a shortcut still needs its letter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KeyShape {
+    windows_key_code: i32,
+    native_key_code: i32,
+    character: char,
+    insert: Option<char>,
+}
+
+/// The macOS physical key code (`kVK_*`) for a printable character's key.
+fn mac_native_key_code(character: char) -> Option<i32> {
+    // Shifted punctuation shares the physical key of its unshifted form.
+    let base = unshifted(character).to_ascii_lowercase();
+    Some(match base {
+        'a' => 0,
+        's' => 1,
+        'd' => 2,
+        'f' => 3,
+        'h' => 4,
+        'g' => 5,
+        'z' => 6,
+        'x' => 7,
+        'c' => 8,
+        'v' => 9,
+        'b' => 11,
+        'q' => 12,
+        'w' => 13,
+        'e' => 14,
+        'r' => 15,
+        'y' => 16,
+        't' => 17,
+        '1' => 18,
+        '2' => 19,
+        '3' => 20,
+        '4' => 21,
+        '6' => 22,
+        '5' => 23,
+        '=' => 24,
+        '9' => 25,
+        '7' => 26,
+        '-' => 27,
+        '8' => 28,
+        '0' => 29,
+        ']' => 30,
+        'o' => 31,
+        'u' => 32,
+        '[' => 33,
+        'i' => 34,
+        'p' => 35,
+        'l' => 37,
+        'j' => 38,
+        '\'' => 39,
+        'k' => 40,
+        ';' => 41,
+        '\\' => 42,
+        ',' => 43,
+        '/' => 44,
+        'n' => 45,
+        'm' => 46,
+        '.' => 47,
+        ' ' => 49,
+        '`' => 50,
+        _ => return None,
+    })
+}
+
+/// The unshifted key a printable character shares a physical key with.
+fn unshifted(character: char) -> char {
+    match character {
+        '!' => '1',
+        '@' => '2',
+        '#' => '3',
+        '$' => '4',
+        '%' => '5',
+        '^' => '6',
+        '&' => '7',
+        '*' => '8',
+        '(' => '9',
+        ')' => '0',
+        '{' => '[',
+        '}' => ']',
+        ':' => ';',
+        '"' => '\'',
+        '<' => ',',
+        '>' => '.',
+        '?' => '/',
+        '|' => '\\',
+        '_' => '-',
+        '+' => '=',
+        '~' => '`',
+        other => other,
+    }
+}
+
+/// The macOS native code for a functional key, or zero elsewhere.
+fn mac_function_key_code(key: &str) -> i32 {
+    if !cfg!(target_os = "macos") {
+        return 0;
+    }
+    match key {
+        "Enter" => 36,
+        "Tab" => 48,
+        "Backspace" => 51,
+        "Escape" => 53,
+        "ArrowLeft" => 123,
+        "ArrowRight" => 124,
+        "ArrowDown" => 125,
+        "ArrowUp" => 126,
+        "Home" => 115,
+        "End" => 119,
+        "PageUp" => 116,
+        "PageDown" => 121,
+        " " => 49,
+        _ => 0,
+    }
+}
+
+/// The key identity and text insertion for one `press_key`.
+///
+/// A named key carries the control/function character CEF needs to treat it as
+/// a key press rather than a modifier change, but no text insertion. A
+/// printable key inserts its character unless Control or Command makes it a
+/// shortcut.
+fn key_shape(key: &str, bits: u32) -> Option<KeyShape> {
+    let named = match key {
+        "Enter" => Some(('\r', 0x0D)),
+        "Tab" => Some(('\t', 0x09)),
+        "Escape" => Some(('\u{1B}', 0x1B)),
+        "Backspace" => Some(('\u{7F}', 0x08)),
+        "ArrowUp" => Some(('\u{F700}', 0x26)),
+        "ArrowDown" => Some(('\u{F701}', 0x28)),
+        "ArrowLeft" => Some(('\u{F702}', 0x25)),
+        "ArrowRight" => Some(('\u{F703}', 0x27)),
+        "Home" => Some(('\u{F729}', 0x24)),
+        "End" => Some(('\u{F72B}', 0x23)),
+        "PageUp" => Some(('\u{F72C}', 0x21)),
+        "PageDown" => Some(('\u{F72D}', 0x22)),
+        " " => Some((' ', 0x20)),
+        _ => None,
+    };
+    if let Some((character, windows_key_code)) = named {
+        return Some(KeyShape {
+            windows_key_code,
+            native_key_code: mac_function_key_code(key),
+            character,
+            insert: (key == " ").then_some(character),
+        });
+    }
+    let mut characters = key.chars();
+    let character = characters.next()?;
+    if characters.next().is_some() {
+        return None;
+    }
+    let base = unshifted(character).to_ascii_lowercase();
+    let windows_key_code = super::osr_input::char_key_code(base);
+    if windows_key_code == 0 {
+        return None;
+    }
+    let native_key_code = if cfg!(target_os = "macos") {
+        mac_native_key_code(base)?
+    } else {
+        0
+    };
+    let produced = if bits & 0b1000 != 0 && character.is_ascii_alphabetic() {
+        character.to_ascii_uppercase()
+    } else {
+        character
+    };
+    Some(KeyShape {
+        windows_key_code,
+        native_key_code,
+        character: produced,
+        insert: (bits & 0b0110 == 0).then_some(produced),
+    })
+}
+
+/// One key press as the events CEF's key input takes.
+///
+/// The raw key down carries the key identity and, for printable text, the
+/// character; a separate `Char` event inserts it. A Control/Command chord is a
+/// shortcut, so it carries no inserted text, matching the windowed path.
+pub(super) fn key_events(
+    key: &str,
+    bits: u32,
+    editable: bool,
+) -> Option<Vec<(OsrKeyPhase, OsrKeyEvent)>> {
+    let shape = key_shape(key, bits)?;
+    let modifiers = modifier_flags(bits);
+    let base = OsrKeyEvent {
+        windows_key_code: shape.windows_key_code,
+        native_key_code: shape.native_key_code,
+        character: u16::try_from(u32::from(shape.character)).ok()?,
+        modifiers,
+        focus_on_editable_field: editable,
+        ..OsrKeyEvent::default()
+    };
+    let mut events = Vec::with_capacity(3);
+    events.push((OsrKeyPhase::Down, base));
+    if let Some(insert) = shape.insert {
+        events.push((
+            OsrKeyPhase::Char,
+            OsrKeyEvent {
+                windows_key_code: shape.windows_key_code,
+                native_key_code: shape.native_key_code,
+                character: u16::try_from(u32::from(insert)).ok()?,
+                modifiers,
+                focus_on_editable_field: editable,
+                ..OsrKeyEvent::default()
+            },
+        ));
+    }
+    events.push((OsrKeyPhase::Up, base));
+    Some(events)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn click() -> PageAction {
+        PageAction::Click {
+            handle: "eh_test_1".into(),
+            click_count: 1,
+        }
+    }
+
+    fn fill() -> PageAction {
+        PageAction::Fill {
+            handle: "eh_test_1".into(),
+            text: "Ada".into(),
+        }
+    }
+
+    fn press() -> PageAction {
+        PageAction::PressKey {
+            handle: "eh_test_1".into(),
+            key: "Enter".into(),
+            modifiers: 0,
+        }
+    }
+
+    fn target() -> Target {
+        Target {
+            visible: true,
+            in_viewport: true,
+            enabled: true,
+            native_control: false,
+            receives_events: true,
+            is_stable: true,
+            editable: true,
+        }
+    }
+
+    #[test]
+    fn only_the_three_core_actions_run_without_cdp() {
+        assert!(supports(&click()));
+        assert!(supports(&fill()));
+        assert!(supports(&press()));
+        assert!(!supports(&PageAction::ScrollIntoView {
+            handle: "eh_test_1".into(),
+        }));
+        assert!(!supports(&PageAction::SelectOption {
+            target: crab_cef::page_interaction::SelectOptionTarget::Handle("eh_test_1".into()),
+            choice: crab_cef::page_interaction::SelectOptionChoice::Label("One".into()),
+        }));
+    }
+
+    #[test]
+    fn refusals_follow_the_windowed_order_and_codes() {
+        let mut hidden = target();
+        hidden.visible = false;
+        assert_eq!(refusal(&click(), &hidden).unwrap().0, "not_displayed");
+
+        let mut outside = target();
+        outside.in_viewport = false;
+        assert_eq!(refusal(&click(), &outside).unwrap().0, "outside_viewport");
+
+        for target in [
+            Target {
+                enabled: false,
+                ..target()
+            },
+            Target {
+                native_control: true,
+                ..target()
+            },
+            Target {
+                receives_events: false,
+                ..target()
+            },
+            Target {
+                is_stable: false,
+                ..target()
+            },
+        ] {
+            assert_eq!(refusal(&click(), &target).unwrap().0, "not_actionable");
+        }
+
+        let plain = Target {
+            editable: false,
+            ..target()
+        };
+        assert!(refusal(&click(), &plain).is_none(), "a button is clickable");
+        assert!(
+            refusal(&press(), &plain).is_none(),
+            "keys need no editable target"
+        );
+        assert_eq!(refusal(&fill(), &plain).unwrap().0, "not_editable");
+        assert!(refusal(&fill(), &target()).is_none());
+    }
+
+    #[test]
+    fn fill_replaces_inputs_and_textareas_by_their_utf16_value_length() {
+        assert_eq!(fill_range(Some("input"), 12), Some((0, 12)));
+        assert_eq!(fill_range(Some("textarea"), 0), Some((0, 0)));
+        assert_eq!(fill_range(Some("div"), 12), None);
+        assert_eq!(fill_range(None, 12), None);
+        assert_eq!(
+            fill_range(Some("input"), usize::MAX),
+            Some((0, u32::MAX - 1))
+        );
+    }
+
+    #[test]
+    fn element_centers_convert_from_css_pixels_to_view_dip() {
+        assert_eq!(view_point(10.2, 5.0, 1.0), (10, 5));
+        assert_eq!(view_point(10.2, 5.6, 1.0), (10, 6));
+        assert_eq!(view_point(10.2, 5.0, 2.0), (20, 10));
+        assert_eq!(view_point(-3.0, 0.0, 1.0), (-3, 0));
+        assert_eq!(view_point(f64::NAN, 0.0, 1.0), (0, 0));
+    }
+
+    #[test]
+    fn modifier_bits_become_cef_event_flags() {
+        assert_eq!(modifier_flags(0), modifiers::NONE);
+        assert_eq!(modifier_flags(0b0001), modifiers::ALT);
+        assert_eq!(modifier_flags(0b0010), modifiers::CONTROL);
+        assert_eq!(modifier_flags(0b1000), modifiers::SHIFT);
+        assert_eq!(
+            modifier_flags(0b1011),
+            modifiers::ALT | modifiers::CONTROL | modifiers::SHIFT
+        );
+        let meta = modifier_flags(0b0100);
+        if cfg!(target_os = "macos") {
+            assert_eq!(meta, modifiers::COMMAND);
+        } else {
+            assert_eq!(meta, modifiers::CONTROL);
+        }
+    }
+
+    #[test]
+    fn printable_keys_type_their_character_once() {
+        let events = key_events("q", 0, false).unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].0, OsrKeyPhase::Down);
+        assert_eq!(events[0].1.windows_key_code, 0x51);
+        assert_eq!(events[0].1.character, b'q' as u16);
+        assert_eq!(events[1].0, OsrKeyPhase::Char);
+        assert_eq!(events[1].1.character, b'q' as u16);
+        assert_eq!(events[2].0, OsrKeyPhase::Up);
+        assert_eq!(events[2].1.character, b'q' as u16);
+
+        let shifted = key_events("a", 0b1000, false).unwrap();
+        assert_eq!(shifted[0].1.character, b'A' as u16);
+        assert_eq!(shifted[0].1.modifiers, modifiers::SHIFT);
+        assert_eq!(shifted[0].1.windows_key_code, 0x41);
+
+        // A shortcut keeps its letter (macOS needs it to identify the key) but
+        // inserts no text.
+        let chord = key_events("a", 0b0010, false).unwrap();
+        assert_eq!(chord.len(), 2);
+        assert_eq!(chord[0].0, OsrKeyPhase::Down);
+        assert_eq!(chord[1].0, OsrKeyPhase::Up);
+        assert_eq!(chord[0].1.windows_key_code, 0x41);
+        assert_eq!(chord[0].1.character, b'a' as u16);
+        assert_eq!(chord[0].1.modifiers, modifiers::CONTROL);
+
+        // Punctuation uses the VK Blink expects, not its ASCII code.
+        let slash = key_events("/", 0, false).unwrap();
+        assert_eq!(slash[0].1.windows_key_code, 0xBF);
+        assert_eq!(slash[0].1.character, b'/' as u16);
+
+        // A shifted punctuation key shares the physical key of its base.
+        let bang = key_events("!", 0b1000, false).unwrap();
+        assert_eq!(bang[0].1.windows_key_code, 0x31);
+        assert_eq!(bang[0].1.character, b'!' as u16);
+        if cfg!(target_os = "macos") {
+            assert_eq!(bang[0].1.native_key_code, 18);
+        }
+    }
+
+    #[test]
+    fn named_keys_carry_their_control_or_function_character() {
+        for (key, code, character) in [
+            ("Enter", 0x0D, '\r'),
+            ("Tab", 0x09, '\t'),
+            ("Escape", 0x1B, '\u{1B}'),
+            ("Backspace", 0x08, '\u{7F}'),
+            ("ArrowUp", 0x26, '\u{F700}'),
+            ("ArrowDown", 0x28, '\u{F701}'),
+            ("ArrowLeft", 0x25, '\u{F702}'),
+            ("ArrowRight", 0x27, '\u{F703}'),
+            ("Home", 0x24, '\u{F729}'),
+            ("End", 0x23, '\u{F72B}'),
+            ("PageUp", 0x21, '\u{F72C}'),
+            ("PageDown", 0x22, '\u{F72D}'),
+        ] {
+            let events = key_events(key, 0, false).unwrap();
+            assert_eq!(events.len(), 2, "{key} is a key down and up");
+            assert_eq!(events[0].0, OsrKeyPhase::Down, "{key}");
+            assert_eq!(events[1].0, OsrKeyPhase::Up, "{key}");
+            assert_eq!(events[0].1.windows_key_code, code, "{key}");
+            assert_eq!(
+                events[0].1.character,
+                u16::try_from(u32::from(character)).unwrap(),
+                "{key} carries its key character"
+            );
+        }
+        let space = key_events(" ", 0, false).unwrap();
+        assert_eq!(space.len(), 3);
+        assert_eq!(space[0].1.windows_key_code, 0x20);
+        assert_eq!(space[0].1.character, b' ' as u16);
+        assert_eq!(space[1].0, OsrKeyPhase::Char);
+    }
+
+    #[test]
+    fn editable_targets_mark_keys_for_the_renderer() {
+        assert!(
+            key_events("a", 0, true).unwrap()[0]
+                .1
+                .focus_on_editable_field
+        );
+        assert!(
+            !key_events("a", 0, false).unwrap()[0]
+                .1
+                .focus_on_editable_field
+        );
+    }
+
+    #[test]
+    fn mac_physical_codes_cover_functional_and_printable_keys() {
+        if !cfg!(target_os = "macos") {
+            return;
+        }
+        assert_eq!(mac_function_key_code("Backspace"), 51);
+        assert_eq!(mac_function_key_code("Enter"), 36);
+        assert_eq!(mac_function_key_code(" "), 49);
+        assert_eq!(mac_native_key_code('a'), Some(0));
+        assert_eq!(mac_native_key_code('z'), Some(6));
+        assert_eq!(mac_native_key_code('1'), Some(18));
+        assert_eq!(mac_native_key_code('/'), Some(44));
+        assert_eq!(mac_native_key_code('?'), Some(44));
+        assert_eq!(mac_native_key_code('😀'), None);
+    }
+
+    #[test]
+    fn unknown_or_multi_character_keys_have_no_mapping() {
+        assert!(key_events("F13", 0, false).is_none());
+        assert!(key_events("ab", 0, false).is_none());
+        assert!(key_events("", 0, false).is_none());
+        assert!(key_events("😀", 0, false).is_none());
+    }
+}

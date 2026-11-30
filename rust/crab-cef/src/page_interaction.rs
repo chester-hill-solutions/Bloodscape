@@ -59,6 +59,9 @@ pub struct ElementHandle {
     pub is_stable: bool,
     pub in_viewport: bool,
     pub is_clipped: bool,
+    /// Length of the field's value in UTF-16 code units, the unit CEF's IME
+    /// replacement range uses. Zero for non-fields.
+    pub value_length: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -427,6 +430,9 @@ pub(crate) fn handles_script(nonce: &str, max_handles: usize, scope: Option<&str
               var r=rect(el);if(!visible(el,r))continue;if(out.length>={max_handles}){{truncated=true;break;}}
               var cx=r.x+r.width/2,cy=r.y+r.height/2,hit=doc.elementFromPoint(cx,cy);
               var tag=String(el.tagName||'').toLowerCase(),type=String(el.type||'').toLowerCase();
+              var valueLength=0;
+              if(tag==='input'||tag==='textarea')valueLength=String(el.value||'').length;
+              else if(el.isContentEditable)valueLength=String(el.textContent||'').length;
               var raw=(tag==='input'||tag==='textarea'||tag==='select')&&type!=='password'?el.value:(el.getAttribute&&el.getAttribute('aria-label'))||el.innerText||el.textContent||'';
               var txt=String(raw||'').replace(/\s+/g,' ').trim();if(txt.length>200)txt=txt.slice(0,200);
               var role=(el.getAttribute&&el.getAttribute('role'))|| (tag==='a'?'link':tag==='button'?'button':tag==='textarea'||tag==='input'?'textbox':'generic');
@@ -434,7 +440,7 @@ pub(crate) fn handles_script(nonce: &str, max_handles: usize, scope: Option<&str
                 href:tag==='a'&&el.href?String(el.href).slice(0,2048):null,native_control:(tag==='select'||type==='file'||type==='date'||type==='time'||type==='color')?type:null,
                 visible:true,enabled:enabled(el),editable:editable(el),receives_events:!!hit&&(hit===el||el.contains(hit)),is_stable:true,
                 in_viewport:r.x>=0&&r.y>=0&&r.x+r.width<=v.width&&r.y+r.height<=v.height,
-                is_clipped:r.x<0||r.y<0||r.x+r.width>v.width||r.y+r.height>v.height}};
+                is_clipped:r.x<0||r.y<0||r.x+r.width>v.width||r.y+r.height>v.height,value_length:valueLength}};
               var size=JSON.stringify(candidate).length+1;if(bytes+size>262000){{truncated=true;break;}}bytes+=size;out.push(candidate);
             }}
             if(typeof w.__crabRustMutationGen!=='number'){{w.__crabRustMutationGen=0;try{{new MutationObserver(function(){{w.__crabRustMutationGen++;}}).observe(doc,{{childList:true,characterData:true,subtree:true}});}}catch(e){{}}}}
@@ -456,6 +462,9 @@ pub(crate) fn resolve_handle_script(nonce: &str, handle: &str) -> String {
           var before=el.getBoundingClientRect();var visible=function(){{for(var n=el;n&&n.nodeType===1;n=n.parentElement){{var s=getComputedStyle(n);if(s.display==='none'||s.visibility==='hidden'||parseFloat(s.opacity||'1')<=0)return false;}}return true;}};
           var enabled=!el.disabled&&!(el.matches&&el.matches(':disabled'))&&!(el.closest&&el.closest('[inert],[aria-disabled="true"]'));
           var tag=String(el.tagName||'').toLowerCase(),type=String(el.type||'').toLowerCase();
+          var valueLength=0;
+          if(tag==='input'||tag==='textarea')valueLength=String(el.value||'').length;
+          else if(el.isContentEditable)valueLength=String(el.textContent||'').length;
           var editable=enabled&&!el.readOnly&&((tag==='textarea')||(tag==='input'&&['text','search','email','password','tel','url','number'].indexOf(type||'text')>=0)||el.isContentEditable);
           var x=before.left+before.width/2,y=before.top+before.height/2,hit=document.elementFromPoint(x,y);
           var stable=(a,b)=>Math.abs(a.left-b.left)<0.5&&Math.abs(a.top-b.top)<0.5&&Math.abs(a.width-b.width)<0.5&&Math.abs(a.height-b.height)<0.5;
@@ -470,7 +479,7 @@ pub(crate) fn resolve_handle_script(nonce: &str, handle: &str) -> String {
             box:{{x:after.left,y:after.top,width:after.width,height:after.height}},
               visible:visible(),enabled:enabled,editable:editable,receives_events:!!hit&&(hit===el||el.contains(hit)),is_stable:stable(before,after),
               in_viewport:inView,is_clipped:after.left<0||after.top<0||after.right>innerWidth||after.bottom>innerHeight,native_control:native,
-              mutation_gen:w.__crabRustMutationGen||0}};
+              value_length:valueLength,mutation_gen:w.__crabRustMutationGen||0}};
             console.log('{BOX_SENTINEL}{nonce}:'+JSON.stringify(result));
           }}catch(e){{}}}},50);
         }}catch(e){{}}}})();"#,
@@ -1083,6 +1092,11 @@ fn parse_element(value: &serde_json::Value) -> Option<ElementHandle> {
         is_stable: value.get("is_stable")?.as_bool()?,
         in_viewport: value.get("in_viewport")?.as_bool()?,
         is_clipped: value.get("is_clipped")?.as_bool()?,
+        value_length: value
+            .get("value_length")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0)
+            .min(1_000_000) as usize,
     })
 }
 
@@ -1186,6 +1200,32 @@ mod tests {
             &format!("{HANDLES_SENTINEL}n:")
         )
         .is_none());
+    }
+
+    #[test]
+    fn handle_reports_keep_the_field_utf16_value_length() {
+        let element = |length: &str| {
+            format!(
+                r#"{{"handle":"eh_a_1","role":"textbox","text":"Ada","box":{{"x":0,"y":0,"width":10,"height":10}},"tag":"input","id":"name","name":"name","href":null,"native_control":null,"visible":true,"enabled":true,"editable":true,"receives_events":true,"is_stable":true,"in_viewport":true,"is_clipped":false{length}}}"#
+            )
+        };
+        let body = |length: &str| {
+            format!(
+                r#"{{"elements":[{}],"is_truncated":false,"mutation_gen":0,"viewport":{{"x":0,"y":0,"width":100,"height":100}}}}"#,
+                element(length)
+            )
+        };
+        let report = parse_handles_report(
+            &format!("{HANDLES_SENTINEL}n:{}", body(r#","value_length":12"#)),
+            "n",
+        )
+        .unwrap();
+        assert_eq!(report.elements[0].value_length, 12);
+
+        // An older report without the field is still a valid handle.
+        let report =
+            parse_handles_report(&format!("{HANDLES_SENTINEL}n:{}", body("")), "n").unwrap();
+        assert_eq!(report.elements[0].value_length, 0);
     }
 
     #[test]

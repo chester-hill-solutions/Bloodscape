@@ -156,6 +156,9 @@ pub struct OsrKeyEvent {
     /// `cef_event_flags_t_EVENTFLAG_*` bits; see [`modifiers`].
     pub modifiers: u32,
     pub is_system_key: bool,
+    /// True when the page's focused element is an editable field, which lets
+    /// CEF route shortcut-shaped keys to the renderer for editing.
+    pub focus_on_editable_field: bool,
 }
 
 impl OsrKeyEvent {
@@ -187,6 +190,12 @@ impl OsrKeyEvent {
 
 /// Longest composition accepted by [`OsrComposition`], in UTF-16 code units.
 pub const MAX_COMPOSITION_UNITS: usize = 4096;
+/// Longest text one `ImeCommitText` accepts, in UTF-16 code units.
+///
+/// A commit is text insertion, not marked composition, so it is not bounded by
+/// the composition limit. The windowed fill contract is 32 KiB of UTF-8, which
+/// cannot contain more than 32,768 UTF-16 units for BMP text.
+pub const MAX_COMMIT_UNITS: usize = 32_768;
 /// Most character bounds retained from one `OnImeCompositionRangeChanged`.
 pub const MAX_IME_BOUNDS: usize = 4096;
 

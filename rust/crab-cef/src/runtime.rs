@@ -5191,7 +5191,7 @@ fn cef_key_event(event: OsrKeyEvent, phase: OsrKeyPhase) -> cef150::cef_key_even
         is_system_key: i32::from(event.is_system_key),
         character: event.character,
         unmodified_character: event.character,
-        focus_on_editable_field: 0,
+        focus_on_editable_field: i32::from(event.focus_on_editable_field),
     }
 }
 
@@ -6419,11 +6419,49 @@ impl CefRuntime {
     ///
     /// The browser must be off-screen; see [`Self::osr_ime_set_composition`].
     pub fn osr_ime_commit_text(&mut self, browser: BrowserId, text: &str) -> Result<(), CefError> {
+        self.ime_commit_text_range(browser, text, None)
+    }
+
+    /// Commit `text`, replacing the field's UTF-16 range `from..to`.
+    ///
+    /// This is the windowless equivalent of a windowed `select_all` followed by
+    /// a commit: one trusted IME call replaces the whole value instead of
+    /// relying on a Command-A accelerator, which CEF's OSR key path does not
+    /// deliver to Blink. `from..to` counts UTF-16 code units, the unit
+    /// `cef_range_t` uses, and must not collide with the invalid-range
+    /// sentinel. The browser must be off-screen.
+    pub fn osr_ime_commit_text_replacing(
+        &mut self,
+        browser: BrowserId,
+        text: &str,
+        from: u32,
+        to: u32,
+    ) -> Result<(), CefError> {
+        if from > to || to == u32::MAX {
+            return Err(CefError::Native(
+                "CEF IME replacement range is outside its valid UTF-16 range".into(),
+            ));
+        }
+        self.ime_commit_text_range(browser, text, Some((from, to)))
+    }
+
+    fn ime_commit_text_range(
+        &mut self,
+        browser: BrowserId,
+        text: &str,
+        replacement_range: Option<(u32, u32)>,
+    ) -> Result<(), CefError> {
         let _mtm = main_thread()?;
-        let composition = crate::osr::OsrComposition::new(text);
-        composition
-            .validate()
-            .map_err(|error| CefError::Native(error.to_string()))?;
+        if text.contains('\0') {
+            return Err(CefError::Native(
+                "CEF commit text contains a NUL character".into(),
+            ));
+        }
+        if crate::osr::utf16_units(text) as usize > crate::osr::MAX_COMMIT_UNITS {
+            return Err(CefError::Native(
+                "CEF commit text exceeds its UTF-16 unit limit".into(),
+            ));
+        }
         let core = self.core.as_ref().ok_or(CefError::NotInitialized)?;
         let host = osr_browser_host(core, browser)?;
         let Some(commit) = host.as_ref().ime_commit_text else {
@@ -6431,11 +6469,14 @@ impl CefRuntime {
                 "CEF windowless IME API is unavailable".into(),
             ));
         };
-        let mut text = Utf16::new(&composition.text);
+        let mut text = Utf16::new(text);
         let mut text_raw = text.raw();
-        let replacement = cef150::cef_range_t {
-            from: u32::MAX,
-            to: u32::MAX,
+        let replacement = match replacement_range {
+            Some((from, to)) => cef150::cef_range_t { from, to },
+            None => cef150::cef_range_t {
+                from: u32::MAX,
+                to: u32::MAX,
+            },
         };
         unsafe { commit(host.as_ptr(), &mut text_raw, &replacement, -1) };
         Ok(())
@@ -9474,6 +9515,16 @@ mod tests {
         assert_eq!(layout.modifiers, crate::osr::modifiers::SHIFT);
         assert_eq!(layout.character, 0);
         assert_eq!(layout.is_system_key, 0);
+        assert_eq!(layout.focus_on_editable_field, 0);
+
+        let editable = OsrKeyEvent {
+            focus_on_editable_field: true,
+            ..down
+        };
+        assert_eq!(
+            cef_key_event(editable, OsrKeyPhase::Down).focus_on_editable_field,
+            1
+        );
 
         let typed = OsrKeyEvent::character('A', 0x41, crate::osr::modifiers::SHIFT).unwrap();
         let layout = cef_key_event(typed, OsrKeyPhase::Char);
