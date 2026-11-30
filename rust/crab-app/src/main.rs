@@ -15,6 +15,7 @@ mod library;
 mod lifecycle;
 mod native_flows;
 mod omnibox;
+mod osr_input;
 mod osr_surface;
 mod page_surface;
 mod persistence;
@@ -116,6 +117,15 @@ struct WindowUI {
     /// The Rune surface each off-screen pane paints into. It has an entry only
     /// for a tab whose browser was created windowless.
     osr_surfaces: BTreeMap<SidebarItemID, osr_surface::OsrSurface>,
+    /// The last viewport sent to each windowless browser, so an unchanged pane
+    /// rectangle does not ask CEF to repaint for the size it already has.
+    osr_viewports: BTreeMap<SidebarItemID, crab_cef::OsrViewport>,
+    /// The pane whose windowless page owns keyboard focus, if any. Rune chrome
+    /// taking focus clears it and releases CEF's page focus.
+    osr_focus: Option<SidebarItemID>,
+    /// The last off-screen push error, so a later accepted frame can clear the
+    /// notice it put in the toolbar.
+    osr_notice: Option<String>,
     /// The waker Rune gave this window, so a surface created after `setup` can
     /// wake it when CEF paints.
     waker: Option<rune::Waker>,
@@ -198,6 +208,9 @@ impl WindowUI {
             space,
             browsers: BTreeMap::new(),
             osr_surfaces: BTreeMap::new(),
+            osr_viewports: BTreeMap::new(),
+            osr_focus: None,
+            osr_notice: None,
             waker: None,
             address,
             address_validation_error: None,
@@ -384,6 +397,16 @@ impl State {
         // to show, hide or size, so the windowed calls below skip them.
         let osr = osr_surface::requested();
         let mut changed = false;
+        // A pane that left the visible layout cannot keep CEF's page focus.
+        if let Some(item) = self.ui.osr_focus.clone() {
+            if !visible.contains(&item) {
+                self.ui.osr_focus = None;
+                if let Some(browser) = self.ui.browsers.get(&item).copied() {
+                    let _ = runtime.osr_focus(browser, false);
+                }
+                changed = true;
+            }
+        }
         // Retain native resources for other spaces and other panes, but never
         // leave them visible: only the shown panes paint a page.
         for (item, browser) in self.ui.browsers.iter() {
@@ -527,8 +550,8 @@ fn window_device_scale(state: &State) -> f64 {
 }
 
 /// Clamp a window scale to what `OsrViewport` accepts. A missing or non-finite
-/// scale is a best-effort 1.0; OSR-3 recreates the browser when the window
-/// reports a different scale later.
+/// scale is a best-effort 1.0; a later scale change reaches CEF through
+/// `resize_osr`, which re-reads the screen info when the scale differs.
 fn osr_device_scale(scale: Option<f64>) -> f64 {
     match scale {
         Some(value) if value.is_finite() => value.clamp(0.1, 4.0),
@@ -961,6 +984,10 @@ fn commit_closed_tab(state: &mut State, item: &SidebarItemID) {
             .remove(&browser);
     }
     state.ui.osr_surfaces.remove(item);
+    state.ui.osr_viewports.remove(item);
+    if state.ui.osr_focus.as_ref() == Some(item) {
+        state.ui.osr_focus = None;
+    }
     state.ui.observed_titles.remove(item);
     state.ui.recorded_visits.remove(item);
     state.ui.close_flow.closed(item);
@@ -1085,12 +1112,23 @@ fn select_tab(state: &mut State, item: SidebarItemID, tx: &mut Tx) {
             state.ui.address.focused = false;
             state.ui.draft.focused = false;
             state.ui.chrome_focused = false;
-            tx.blur();
-            state.sync_browsers();
-            if let (Some(id), Some(runtime)) =
-                (state.active_browser(), state.engine.borrow_mut().as_mut())
-            {
-                let _ = runtime.focus(id, true);
+            let osr_browser = if state.ui.osr_surfaces.contains_key(&item) {
+                state.ui.browsers.get(&item).copied()
+            } else {
+                None
+            };
+            if let Some(browser) = osr_browser {
+                // A windowless page takes Rune focus through its pane element;
+                // blurring would send keys to the window handler instead.
+                page_surface::focus_page(state, &item, browser, tx);
+            } else {
+                tx.blur();
+                state.sync_browsers();
+                if let (Some(id), Some(runtime)) =
+                    (state.active_browser(), state.engine.borrow_mut().as_mut())
+                {
+                    let _ = runtime.focus(id, true);
+                }
             }
         }
         Err(error) => state.ui.notice = error.to_string(),
@@ -1587,9 +1625,22 @@ fn navigate(state: &mut State, tx: &mut Tx) {
                     state.ui.notice.clear();
                     state.ui.address.focused = false;
                     state.ui.chrome_focused = false;
-                    tx.blur();
-                    if let Some(runtime) = state.engine.borrow_mut().as_mut() {
-                        let _ = runtime.focus(id, true);
+                    let osr_item = tab.as_deref().and_then(|tab_id| {
+                        state
+                            .ui
+                            .osr_surfaces
+                            .keys()
+                            .find(|item| item.as_str() == tab_id)
+                            .cloned()
+                    });
+                    if let Some(item) = osr_item {
+                        // The page takes keyboard focus through its Rune pane.
+                        page_surface::focus_page(state, &item, id, tx);
+                    } else {
+                        tx.blur();
+                        if let Some(runtime) = state.engine.borrow_mut().as_mut() {
+                            let _ = runtime.focus(id, true);
+                        }
                     }
                 }
                 Err(error) => state.ui.notice = error.message,
@@ -2045,6 +2096,19 @@ fn poll(state: &mut State, _: f64, tx: &mut Tx) -> bool {
                 record_settled_visit(state, &snapshot.url);
             }
         }
+        // A windowless page has no first responder to observe, so the shell
+        // records page focus itself. Focusing the omnibox, Find, a dialog or
+        // any chrome surface releases it, exactly as AppKit focus moving to a
+        // Rune edit releases a native CEF view.
+        if let Some(item) = state.ui.osr_focus.clone() {
+            if chrome_owns_focus(state) || state.ui.components.open {
+                state.ui.osr_focus = None;
+                if let Some(browser) = state.ui.browsers.get(&item).copied() {
+                    let _ = runtime.osr_focus(browser, false);
+                }
+                changed = true;
+            }
+        }
         // Native page clicks return focus from Rune edits to Chromium. Otherwise
         // a stale edit focus flag could steal it on the next scheduled pump.
         let native_page_focused = runtime.native_page_focused(id).ok().flatten() == Some(true);
@@ -2187,7 +2251,8 @@ fn drain_osr_frames(state: &mut State, runtime: &mut CefRuntime) -> bool {
         let Some(frame) = runtime.take_frame(*browser) else {
             continue;
         };
-        match surface.push(&frame) {
+        let (width, height, byte_len) = (frame.width, frame.height, frame.byte_len());
+        match surface.push(frame) {
             Ok(id) => {
                 // One line per pane is the live proof that CEF painted into the
                 // surface; a per-frame log would be 30 lines a second.
@@ -2195,17 +2260,25 @@ fn drain_osr_frames(state: &mut State, runtime: &mut CefRuntime) -> bool {
                     eprintln!(
                         "RUST_BROWSER_OSR_FRAME item={} size={}x{} bytes={}",
                         item.as_str(),
-                        frame.width,
-                        frame.height,
-                        frame.byte_len()
+                        width,
+                        height,
+                        byte_len
                     );
+                }
+                // The pane is painting again: an earlier push failure's notice
+                // is no longer the newest truth about this pane.
+                if let Some(sticky) = state.ui.osr_notice.take() {
+                    if state.ui.notice == sticky {
+                        state.ui.notice.clear();
+                    }
                 }
                 painted = true;
             }
             Err(error) => {
                 if state.ui.notice != error {
-                    state.ui.notice = error;
+                    state.ui.notice = error.clone();
                 }
+                state.ui.osr_notice = Some(error);
             }
         }
     }
@@ -4920,8 +4993,31 @@ mod tests {
             .ui
             .osr_surfaces
             .insert(item.clone(), osr_surface::OsrSurface::new());
+        state.ui.osr_viewports.insert(
+            item.clone(),
+            crab_cef::OsrViewport::new(400, 300, 2.0).unwrap(),
+        );
+        state.ui.osr_focus = Some(item.clone());
         commit_closed_tab(&mut state, &item);
         assert!(!state.ui.osr_surfaces.contains_key(&item));
+        assert!(!state.ui.osr_viewports.contains_key(&item));
+        assert_eq!(state.ui.osr_focus, None);
+    }
+
+    #[test]
+    fn parking_the_page_clears_an_off_screen_surface() {
+        let mut state = initial_state();
+        let item = state.active_id().unwrap();
+        let mut surface = osr_surface::OsrSurface::new();
+        surface
+            .push(crab_cef::OsrFrame::from_bgra(1, 1, &[1, 2, 3, 4]).unwrap())
+            .unwrap();
+        assert!(surface.has_frame());
+        state.ui.osr_surfaces.insert(item.clone(), surface);
+
+        page_surface::park(&state);
+
+        assert!(!state.ui.osr_surfaces[&item].has_frame());
     }
 
     #[test]

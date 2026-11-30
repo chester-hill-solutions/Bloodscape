@@ -12,6 +12,7 @@
 
 use crab_cef::{OsrError, OsrFrame, OsrViewport};
 use rune::native_surface::{ByteFrame, Format};
+use std::cell::Cell;
 
 /// The off-screen switch, read from the process environment.
 ///
@@ -52,6 +53,12 @@ fn dip(points: f64) -> i32 {
 pub struct OsrSurface {
     surface: rune::NativeSurface,
     next_frame_id: u64,
+    /// Whether a frame is currently held, so a covered pane can be cleared and
+    /// a test can see that it was.
+    has_frame: Cell<bool>,
+    /// Set while a full-window cover hides this pane, so its frame is dropped
+    /// once rather than on every frame the cover is drawn.
+    parked: Cell<bool>,
     /// Set once the pane has drawn a frame; the first draw is reported once.
     drawn: bool,
 }
@@ -61,6 +68,8 @@ impl OsrSurface {
         Self {
             surface: rune::NativeSurface::new(),
             next_frame_id: 1,
+            has_frame: Cell::new(false),
+            parked: Cell::new(false),
             drawn: false,
         }
     }
@@ -97,14 +106,44 @@ impl OsrSurface {
     ///
     /// Ids are monotonic per surface and only advance on a frame Rune accepts,
     /// so a rejected frame cannot make the next one look newer than it is. The
-    /// pixels are copied into the surface's plane: Rune keeps one frame per
-    /// surface, so the copy is what stops the next `take_frame` from mutating
-    /// the frame currently being drawn.
-    pub fn push(&mut self, frame: &OsrFrame) -> Result<u64, String> {
+    /// frame is moved into the surface's plane — its BGRA buffer becomes the
+    /// plane buffer rather than a copy — and Rune keeps one frame per surface,
+    /// so nothing can mutate a frame the renderer is drawing.
+    pub fn push(&mut self, frame: OsrFrame) -> Result<u64, String> {
         let id = self.next_frame_id;
         self.surface.push_bytes(byte_frame(frame), id)?;
         self.next_frame_id = id + 1;
+        self.has_frame.set(true);
         Ok(id)
+    }
+
+    /// Drop the newest frame, leaving the pane blank.
+    ///
+    /// A parked pane under an overlay must not keep showing the page it last
+    /// painted. Called from `page_surface::park`, which runs every frame the
+    /// cover is up, so only the first call does anything. The next accepted
+    /// frame draws normally and keeps its id order.
+    pub fn park(&self) {
+        if self.parked.replace(true) {
+            return;
+        }
+        self.surface.clear();
+        self.has_frame.set(false);
+    }
+
+    /// Leave the parked state, returning true when this call is the transition.
+    ///
+    /// The caller then asks CEF to invalidate the page: its last frame was
+    /// dropped, and an idle page would otherwise leave the pane blank until it
+    /// paints for another reason.
+    pub fn unpark(&self) -> bool {
+        self.parked.replace(false)
+    }
+
+    /// Whether a frame is currently held and drawable.
+    #[cfg(test)]
+    pub fn has_frame(&self) -> bool {
+        self.has_frame.get()
     }
 }
 
@@ -115,13 +154,19 @@ impl Default for OsrSurface {
 }
 
 /// CEF's tightly packed BGRA frame as Rune's plane layout.
-fn byte_frame(frame: &OsrFrame) -> ByteFrame {
+fn byte_frame(frame: OsrFrame) -> ByteFrame {
+    let OsrFrame {
+        width,
+        height,
+        bgra,
+        ..
+    } = frame;
     ByteFrame {
-        width: frame.width as u32,
-        height: frame.height as u32,
+        width: width as u32,
+        height: height as u32,
         format: Format::Bgra,
         color: Default::default(),
-        planes: [frame.bgra.clone(), Vec::new()],
+        planes: [bgra, Vec::new()],
     }
 }
 
@@ -177,7 +222,7 @@ mod tests {
     #[test]
     fn a_frame_becomes_one_tightly_packed_bgra_plane() {
         let frame = OsrFrame::from_bgra(2, 3, &[0xAB; 2 * 3 * 4]).unwrap();
-        let converted = byte_frame(&frame);
+        let converted = byte_frame(frame);
         assert_eq!(converted.width, 2);
         assert_eq!(converted.height, 3);
         assert_eq!(converted.format, Format::Bgra);
@@ -189,16 +234,43 @@ mod tests {
     fn push_hands_out_monotonic_frame_ids() {
         let mut surface = OsrSurface::new();
         let frame = OsrFrame::from_bgra(1, 1, &[1, 2, 3, 4]).unwrap();
-        assert_eq!(surface.push(&frame), Ok(1));
-        assert_eq!(surface.push(&frame), Ok(2));
-        assert_eq!(surface.push(&frame), Ok(3));
+        assert_eq!(surface.push(frame.clone()), Ok(1));
+        assert_eq!(surface.push(frame.clone()), Ok(2));
+        assert_eq!(surface.push(frame), Ok(3));
+    }
+
+    #[test]
+    fn park_drops_the_frame_once_and_unpark_reports_the_transition() {
+        let mut surface = OsrSurface::new();
+        assert!(!surface.has_frame());
+        assert!(!surface.parked.get());
+        assert_eq!(
+            surface.push(OsrFrame::from_bgra(1, 1, &[1, 2, 3, 4]).unwrap()),
+            Ok(1)
+        );
+        assert!(surface.has_frame());
+        surface.park();
+        assert!(!surface.has_frame());
+        assert!(surface.parked.get());
+        // Repeated park calls (one per covered frame) do nothing further.
+        surface.park();
+        assert!(!surface.has_frame());
+        assert!(surface.unpark());
+        assert!(!surface.parked.get());
+        assert!(!surface.unpark());
+        // Clearing does not renumber frames: the next accepted frame is newer.
+        assert_eq!(
+            surface.push(OsrFrame::from_bgra(1, 1, &[5, 6, 7, 8]).unwrap()),
+            Ok(2)
+        );
+        assert!(surface.has_frame());
     }
 
     #[test]
     fn a_pushed_frame_is_not_yet_a_draw_receipt() {
         let mut surface = OsrSurface::new();
         let frame = OsrFrame::from_bgra(1, 1, &[0; 4]).unwrap();
-        assert_eq!(surface.push(&frame), Ok(1));
+        assert_eq!(surface.push(frame), Ok(1));
         // Nothing drew the surface: pushing only fills its latest-wins slot.
         assert_eq!(surface.first_draw(), None);
     }
@@ -209,8 +281,8 @@ mod tests {
         // Rune caps a surface at 16384 device pixels; CEF's frame is valid but
         // Rune's plane is not.
         let wide = OsrFrame::new(16_385, 1, 16_385 * 4, vec![0; 16_385 * 4]).unwrap();
-        assert!(surface.push(&wide).is_err());
+        assert!(surface.push(wide).is_err());
         let frame = OsrFrame::from_bgra(1, 1, &[1, 2, 3, 4]).unwrap();
-        assert_eq!(surface.push(&frame), Ok(1));
+        assert_eq!(surface.push(frame), Ok(1));
     }
 }

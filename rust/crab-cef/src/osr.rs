@@ -11,6 +11,12 @@
 //! - `GetScreenInfo` reports the device scale factor used to scale paint.
 //! - `OnPaint` receives `width * height * 4` bytes of BGRA with an upper-left
 //!   origin. There is no row padding, so the stride is always `width * 4`.
+//!
+//! Input lives in the same space: `SendMouseClickEvent`, `SendMouseMoveEvent`
+//! and `SendMouseWheelEvent` document `x`/`y` as view coordinates, and
+//! `GetViewRect` documents that view rectangle in screen DIP. A view DIP is not
+//! a device pixel, so OSR input must not be multiplied by the device scale that
+//! sizes `OnPaint`.
 
 /// Bytes per pixel in CEF's software OSR paint buffer (BGRA).
 pub const BYTES_PER_PIXEL: usize = 4;
@@ -77,6 +83,114 @@ impl OsrViewport {
         self.validate()?;
         scaled_dimension(self.height, self.device_scale)
     }
+}
+
+/// One mouse event in view DIP, the space `GetViewRect` answers and the CEF
+/// mouse input methods take.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OsrMouseEvent {
+    pub x: i32,
+    pub y: i32,
+    /// `cef_event_flags_t_EVENTFLAG_*` bits; see [`modifiers`].
+    pub modifiers: u32,
+}
+
+impl OsrMouseEvent {
+    /// A point in the view, with no modifier bits.
+    pub fn new(x: i32, y: i32) -> Self {
+        Self {
+            x,
+            y,
+            modifiers: modifiers::NONE,
+        }
+    }
+
+    /// Add modifier and held-button bits.
+    pub fn with_modifiers(mut self, modifiers: u32) -> Self {
+        self.modifiers = modifiers;
+        self
+    }
+}
+
+/// Mouse buttons `SendMouseClickEvent` accepts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OsrMouseButton {
+    #[default]
+    Left,
+    Middle,
+    Right,
+}
+
+/// Which `cef_key_event_t` one keyboard input becomes.
+///
+/// A typed character is two events in CEF: a raw key down for the key and a
+/// separate `Char` for its text. `CefKeyEvent` documents that `KEYEVENT_CHAR`
+/// is what performs text input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OsrKeyPhase {
+    Down,
+    Up,
+    Char,
+}
+
+/// A keyboard input in the fields CEF's legacy `cef_key_event_t` takes.
+///
+/// `windows_key_code` is the Windows virtual-key code CEF and Blink use on
+/// every platform (VK_*), and `character` is a single UTF-16 code unit. Text
+/// outside the BMP needs IME and is out of OSR-3's scope; [`Self::character`]
+/// rejects it rather than truncating a surrogate pair.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OsrKeyEvent {
+    pub windows_key_code: i32,
+    pub native_key_code: i32,
+    pub character: u16,
+    /// `cef_event_flags_t_EVENTFLAG_*` bits; see [`modifiers`].
+    pub modifiers: u32,
+    pub is_system_key: bool,
+}
+
+impl OsrKeyEvent {
+    /// A key with no text, for raw key down and key up.
+    pub fn new(windows_key_code: i32, modifiers: u32) -> Self {
+        Self {
+            windows_key_code,
+            modifiers,
+            ..Self::default()
+        }
+    }
+
+    /// A character event for one BMP character.
+    pub fn character(character: char, windows_key_code: i32, modifiers: u32) -> Option<Self> {
+        let character = u16::try_from(u32::from(character)).ok()?;
+        Some(Self {
+            windows_key_code,
+            character,
+            modifiers,
+            ..Self::default()
+        })
+    }
+
+    /// True when the event carries neither a key code nor a character.
+    pub fn is_empty(&self) -> bool {
+        self.windows_key_code == 0 && self.character == 0
+    }
+}
+
+/// CEF event-flag bits, shared by mouse and key events.
+///
+/// The values are the pinned CEF 150 generated constants, so callers in other
+/// crates do not need the private bindings module.
+pub mod modifiers {
+    use crate::cef150;
+
+    pub const NONE: u32 = 0;
+    pub const SHIFT: u32 = cef150::cef_event_flags_t_EVENTFLAG_SHIFT_DOWN;
+    pub const CONTROL: u32 = cef150::cef_event_flags_t_EVENTFLAG_CONTROL_DOWN;
+    pub const ALT: u32 = cef150::cef_event_flags_t_EVENTFLAG_ALT_DOWN;
+    pub const LEFT_BUTTON: u32 = cef150::cef_event_flags_t_EVENTFLAG_LEFT_MOUSE_BUTTON;
+    pub const MIDDLE_BUTTON: u32 = cef150::cef_event_flags_t_EVENTFLAG_MIDDLE_MOUSE_BUTTON;
+    pub const RIGHT_BUTTON: u32 = cef150::cef_event_flags_t_EVENTFLAG_RIGHT_MOUSE_BUTTON;
+    pub const COMMAND: u32 = cef150::cef_event_flags_t_EVENTFLAG_COMMAND_DOWN;
 }
 
 /// One full BGRA frame received from `OnPaint`.
@@ -428,5 +542,58 @@ mod tests {
                 actual: 4,
             })
         );
+    }
+
+    #[test]
+    fn modifier_bits_match_the_pinned_cef_bindings() {
+        use crate::cef150;
+        assert_eq!(modifiers::NONE, 0);
+        assert_eq!(
+            modifiers::SHIFT,
+            cef150::cef_event_flags_t_EVENTFLAG_SHIFT_DOWN
+        );
+        assert_eq!(
+            modifiers::CONTROL,
+            cef150::cef_event_flags_t_EVENTFLAG_CONTROL_DOWN
+        );
+        assert_eq!(modifiers::ALT, cef150::cef_event_flags_t_EVENTFLAG_ALT_DOWN);
+        assert_eq!(
+            modifiers::COMMAND,
+            cef150::cef_event_flags_t_EVENTFLAG_COMMAND_DOWN
+        );
+        assert_eq!(
+            modifiers::LEFT_BUTTON,
+            cef150::cef_event_flags_t_EVENTFLAG_LEFT_MOUSE_BUTTON
+        );
+    }
+
+    #[test]
+    fn mouse_events_are_view_dip_and_default_to_no_modifiers() {
+        let event = OsrMouseEvent::new(12, 34);
+        assert_eq!((event.x, event.y), (12, 34));
+        assert_eq!(event.modifiers, modifiers::NONE);
+        assert_eq!(
+            event.with_modifiers(modifiers::SHIFT | modifiers::LEFT_BUTTON),
+            OsrMouseEvent {
+                x: 12,
+                y: 34,
+                modifiers: modifiers::SHIFT | modifiers::LEFT_BUTTON,
+            }
+        );
+        assert_eq!(OsrMouseButton::default(), OsrMouseButton::Left);
+    }
+
+    #[test]
+    fn key_events_carry_one_bmp_character_or_none() {
+        let key = OsrKeyEvent::new(0x41, modifiers::SHIFT);
+        assert_eq!(key.character, 0);
+        assert!(!key.is_empty());
+
+        let typed = OsrKeyEvent::character('A', 0x41, modifiers::SHIFT).unwrap();
+        assert_eq!(typed.character, b'A' as u16);
+        assert_eq!(typed.windows_key_code, 0x41);
+        // Astral text is rejected instead of truncated into half a pair.
+        assert_eq!(OsrKeyEvent::character('😀', 0, 0), None);
+        assert!(OsrKeyEvent::default().is_empty());
     }
 }

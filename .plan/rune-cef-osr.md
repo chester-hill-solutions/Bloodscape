@@ -150,6 +150,40 @@ Checked against the Rune checkout, so OSR-2 does not re-research it:
   what CEF OSR expects; focus must be routed explicitly because the page is no longer a
   first responder.
 
+### 6.2 Linux packaging decision (OSR-9 research)
+
+**Decision: bundle CEF in the image, flat directory, non-root, sandbox off by default.**
+Confidence high on artifacts/packaging, medium on headless-ozone support in this build.
+
+- Runtime: CEF `150.0.9+g81b0088+chromium-150.0.7871.46` (branch 7871, LTS). Minimal
+  artifacts: `linux64` 315 MB (sha1 `b5d23577…41c67`), `linuxarm64` 397 MB
+  (`05c10224…203be`). Only SHA-1 is published; compute SHA-256 at first fetch for
+  `prepare-rust-cef.py`.
+- Layout: `/opt/crab/cef` (root:root, 0755), binary symlinked into `/usr/local/bin`;
+  `libcef.so`, `icudtl.dat`, `v8_context_snapshot.bin`, one locale, paks, `libEGL.so`,
+  `libGLESv2.so`, `libvk_swiftshader.so`, `libvulkan.so.1`, `vk_swiftshader_icd.json`.
+  No helper bundle on Linux: children re-exec the main binary with `--type=…`, so
+  `cef_execute_process` must run before argument parsing.
+- Base `debian:bookworm-slim` plus the X11/ATK/NSS/cups/drm/gbm/font packages; **drop
+  `chromium` and `xvfb`**. `libcef.so` still links X11 client libraries, but with
+  `--ozone-platform=headless` no X server is needed. Expected image delta roughly parity
+  (±100 MB); confirm with `docker history`.
+- Runtime: `--ozone-platform=headless`, `--disable-dev-shm-usage`, `--password-store=basic`,
+  `settings.no_sandbox` (rootless containers usually cannot use the SUID sandbox). Ship
+  amd64 and arm64.
+- Code surface: platform-specific API hash, `libcef.so` path instead of `.framework`,
+  `helper = current_exe()`, empty bundle paths, Linux-safe main-thread/sandbox
+  initialization, keep `external_message_pump=1`.
+- First smoke (OSR probe, not the agent service), pass: exit 0, windowless enabled, exactly
+  `width*height*4` frame bytes, at least two distinct pixel values, shutdown < 10 s, no
+  orphan `--type=renderer`.
+- **Open gate OSR-9a:** does this pinned build compile `ozone_platform_headless`? Settle in
+  minutes with the *standard* distribution's prebuilt `cefclient`:
+  `cefclient --off-screen-rendering-enabled --ozone-platform=headless` with `DISPLAY`
+  unset. Paint proves the path; failure means a custom CEF build or accepting Xvfb, which
+  OSR-9 forbids. This needs ~2–3 GB free on a Linux host; the current Mac is at 1.8 GB and
+  cannot download the 668 MB standard archive safely.
+
 ## 7. Workstreams
 
 Sizes are relative (S ≤ a week, M ≤ three, L > three) and deliberately not dates.
@@ -290,13 +324,17 @@ Parent-owned ledger; update as slices close.
 
 | Item | State | Evidence / gate |
 |---|---|---|
-| R10 promoted; CDP boundary ratchet | **done** | `MASTER-PLAN.md` R10; `scripts/check-cdp-boundary.py` pins `Input.dispatch` 10, `send_devtools` 9, `send_dev_tools_message` 2, `Page.captureScreenshot` 1, `Emulation.set` 1 |
-| OSR-1 — windowless path, render handler, live probe | **done (OSR-1a + OSR-1c)** | `crab-cef`: 108 tests; live `osr_probe` frame 1280×800 / 22,469 B in 610 ms, clean shutdown. `CRAB_CEF_OSR=1` enables `windowless_rendering_enabled`; unset keeps the windowed default. OSR `DoClose` returns 0; page background is opaque. Live runs must be from an app bundle (CEF helper sandbox) and `data:` URLs must encode `#` as `%23` |
-| OSR-2 — Rune `NativeSurface` pane | **implemented; live draw gate open** | `crab-app`: 117 tests, workspace check, CDP ratchet clean; windowless creation at 772×786@2 logged a 1544×1572 / 9,708,672-byte frame. `RUST_BROWSER_OSR_DRAWN` is absent because the macOS session is locked (display link fails), so the pane's completed draw is unobserved. Rerun command is in the handoff; OSR-3 waits until the OSR-2 owner is idle |
-| OSR-3 — Rune pointer/key routing to CEF | **blocked on OSR-2** | Needs the pane surface for local coordinates and focus ownership |
+| R10 promoted; CDP boundary ratchet | **done; merged #86** | `MASTER-PLAN.md` R10; ratchet baseline. Squashed as `26349e5c`; both CI jobs green |
+| OSR-1 — windowless path, render handler, live probe | **done; merged #86** | `crab-cef`: 108 tests; live `osr_probe` frame 1280×800 / 24,724 B, deterministic; AX tree 9 nodes (`heading`, `button`); default-off keeps `windowless_rendering_enabled=0`. OSR `DoClose` returns 0; page background opaque; bundle + `%23` constraints recorded |
+| OSR-2 — Rune `NativeSurface` pane | **done; merged #87** | Squashed as `65b2a121`. Live draw: `RUST_BROWSER_OSR_DRAWN submitted=1 completed=1`, 1544×1584 frame, page visible in the pane. Review fixes: origin pinned Start/Start, scale clamped/logged |
+| OSR-3 — Rune pointer/key/focus + resize | **PR #89; live gate passed** | 132 `crab-app` + 114 `crab-cef` tests, stable five runs. Live: clicked the page input, typed `hello`, resized 1280×892 → 1100×800 with reflow and origin pinned. #88 was auto-closed with its base; #89 targets `main` |
+| OSR-9a — ozone headless | **partial** | The pinned build accepts `--ozone-platform=headless` and CEF selects Alloy/OSR; no invalid-platform/X error. `cefclient` then SIGTRAPs before a frame with no fatal text (sample/GTK/GPU), so the paint proof is still open. The decisive test is our own OSR probe once ported in OSR-9 |
+| OSR-2 live draw gate | **closed** | Merged #87 after the unlocked session showed the page drawn, typed into and resized |
 | OSR-5 — accessibility model | **research done; blocked on OSR-5a** | Full mirror of CEF's incremental AXTreeUpdate as a grafted AccessKit subtree. CEF 150 exposes the handler and payload; Rune's adapter refuses external nodes. CEF AX payload delivery probe in flight |
 | OSR-5a — Rune graft API | **in flight (fork)** | Temporary fork `wra-sol/rune`, branch `crab-a11y-graft` at `cfd4340f`. Contract: `a11y_graft`, `a11y_subtree`, non-ROOT action host callback, graft + action tests. On return: pin `rust/crab-app/Cargo.toml` rune/rune-kit to the pushed SHA, update the lockfile, rebuild; upstream later |
-| OSR-4…OSR-10 | **not started** | Sequence after M0/M1 gates |
+| OSR-9 — Linux host | **research done; OSR-9a partial** | Bundle minimal CEF 150.0.9 in `/opt/crab/cef`, drop chromium/xvfb, keep X11 client libs, `--ozone-platform=headless`, sandbox off; amd64+arm64. OSR-9a: headless ozone is accepted (Alloy/OSR selected, no invalid-platform error); `cefclient` SIGTRAPs before a frame, so the decisive paint proof is our own OSR probe in OSR-9 |
+| OSR-4, OSR-6…OSR-8, OSR-10 | **not started** | IME, chrome behaviour, agent tabs/CDP deletion, qualification; sequence after M1/M4 |
+| Build environment | **ok** | ~10 GB free; `crab-app`/`crab-cef` target built. `.cache/crab-rust` is absent, so a packaged/live rebuild re-fetches CEF; the Docker VM disk (~3.4 GB) is reclaimable if the Rune pin needs room |
 
 Model note: delegation ran without an explicit model override because the subagent tool
 forbids unrequested selection; the slices are scoped for the runtime default. Rejected

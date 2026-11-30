@@ -19,7 +19,9 @@ pub mod macos_application;
 #[cfg(all(target_os = "macos", feature = "native-host"))]
 pub mod osr;
 #[cfg(all(target_os = "macos", feature = "native-host"))]
-pub use osr::{OsrError, OsrFrame, OsrViewport};
+pub use osr::{
+    OsrError, OsrFrame, OsrKeyEvent, OsrKeyPhase, OsrMouseButton, OsrMouseEvent, OsrViewport,
+};
 #[cfg(all(target_os = "macos", feature = "native-host"))]
 pub mod page_interaction;
 #[cfg(all(target_os = "macos", feature = "native-host"))]

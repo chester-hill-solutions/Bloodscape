@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use crate::cef150;
 use crate::console::{ConsoleBuffer, ConsoleSnapshot};
-use crate::osr::{OsrFrame, OsrViewport};
+use crate::osr::{OsrFrame, OsrKeyEvent, OsrKeyPhase, OsrMouseButton, OsrMouseEvent, OsrViewport};
 pub use crate::page_interaction::{
     ElementHandle, ElementHandlesRequest, ElementHandlesRequestId, ElementHandlesResult,
     PageAction, PageActionDiff, PageActionDiffEntry, PageActionRequest, PageActionRequestId,
@@ -1105,15 +1105,27 @@ impl RuntimeShared {
     }
 
     fn register_osr_browser(&self, id: BrowserId, viewport: crate::osr::OsrViewport) {
-        self.osr_viewports
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(id, viewport);
+        self.set_osr_viewport(id, viewport);
         self.osr_browsers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(id);
         self.set_pending_osr_viewport(None);
+    }
+
+    /// Store the viewport `GetViewRect` will answer, returning the previous one.
+    ///
+    /// `WasResized` can synchronously call `GetViewRect`, so the new size must
+    /// be visible before the host is notified.
+    fn set_osr_viewport(
+        &self,
+        id: BrowserId,
+        viewport: crate::osr::OsrViewport,
+    ) -> Option<crate::osr::OsrViewport> {
+        self.osr_viewports
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(id, viewport)
     }
 
     fn osr_viewport(&self, id: BrowserId) -> Option<crate::osr::OsrViewport> {
@@ -5050,6 +5062,67 @@ fn browser_host_window(
         .ok_or(CefError::UnknownBrowser(browser))
 }
 
+/// Resolve a windowless browser's host and reject a windowed browser.
+///
+/// Windowless browsers have no native view and no host-window entry, so every
+/// input and resize call checks the off-screen marker first instead of failing
+/// later with a misleading native-view error.
+fn osr_browser_host(
+    core: &RuntimeCore,
+    browser: BrowserId,
+) -> Result<OwnedCef<cef150::_cef_browser_host_t>, CefError> {
+    let native = core
+        .browsers
+        .get(&browser)
+        .ok_or(CefError::UnknownBrowser(browser))?;
+    if !core.shared.is_osr_browser(browser) {
+        return Err(CefError::Native(format!(
+            "browser {} is windowed, not an off-screen browser",
+            browser.0
+        )));
+    }
+    native
+        .cef_browser
+        .as_ref()
+        .get_host
+        .map(|get_host| unsafe { get_host(native.cef_browser.as_ptr()) })
+        .and_then(OwnedCef::new)
+        .ok_or(CefError::UnknownBrowser(browser))
+}
+
+/// Map a view-DIP mouse event onto CEF's fixed-width mouse struct.
+fn cef_mouse_event(event: OsrMouseEvent) -> cef150::cef_mouse_event_t {
+    cef150::cef_mouse_event_t {
+        x: event.x,
+        y: event.y,
+        modifiers: event.modifiers,
+    }
+}
+
+/// Map a key input onto `cef_key_event_t`.
+///
+/// `KEYEVENT_CHAR` is the event that inserts text; a raw key down carries the
+/// key identity and modifiers. `character` is set on both so a non-ASCII key
+/// with no Windows virtual-key code is still a valid event.
+fn cef_key_event(event: OsrKeyEvent, phase: OsrKeyPhase) -> cef150::cef_key_event_t {
+    let type_ = match phase {
+        OsrKeyPhase::Down => cef150::cef_key_event_type_t_KEYEVENT_RAWKEYDOWN,
+        OsrKeyPhase::Up => cef150::cef_key_event_type_t_KEYEVENT_KEYUP,
+        OsrKeyPhase::Char => cef150::cef_key_event_type_t_KEYEVENT_CHAR,
+    };
+    cef150::cef_key_event_t {
+        size: core::mem::size_of::<cef150::cef_key_event_t>(),
+        type_,
+        modifiers: event.modifiers,
+        windows_key_code: event.windows_key_code,
+        native_key_code: event.native_key_code,
+        is_system_key: i32::from(event.is_system_key),
+        character: event.character,
+        unmodified_character: event.character,
+        focus_on_editable_field: 0,
+    }
+}
+
 fn retire_unused_in_memory_profiles(core: &mut RuntimeCore) {
     let unused = core
         .profile_contexts
@@ -6039,6 +6112,186 @@ impl CefRuntime {
         self.core.as_ref()?.shared.take_osr_frame(browser)
     }
 
+    /// Resize a windowless browser's view and ask CEF to repaint it.
+    ///
+    /// `viewport.width`/`height` are view DIP and become the answer to
+    /// `GetViewRect`; the device scale continues to size `OnPaint` only. The
+    /// new viewport is stored before `WasResized`, because CEF can call
+    /// `GetViewRect` synchronously from inside it. Repeating the current
+    /// viewport is a no-op, so a layout pass may call this every frame.
+    pub fn resize_osr(
+        &mut self,
+        browser: BrowserId,
+        viewport: OsrViewport,
+    ) -> Result<(), CefError> {
+        let _mtm = main_thread()?;
+        viewport.validate()?;
+        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        let host = osr_browser_host(core, browser)?;
+        if core.shared.osr_viewport(browser) == Some(viewport) {
+            return Ok(());
+        }
+        let previous = core.shared.set_osr_viewport(browser, viewport);
+        if previous.is_some_and(|previous| previous.device_scale != viewport.device_scale) {
+            // A screen-info change re-reads GetScreenInfo, which is where the
+            // device scale lives; WasResized alone would keep the old paint
+            // size on a window moved between displays.
+            if let Some(notify) = host.as_ref().notify_screen_info_changed {
+                unsafe { notify(host.as_ptr()) };
+            }
+        }
+        if let Some(was_resized) = host.as_ref().was_resized {
+            unsafe { was_resized(host.as_ptr()) };
+        }
+        Ok(())
+    }
+
+    /// Ask CEF to paint the windowless view on its next frame.
+    ///
+    /// Used when a Rune pane starts drawing again after a cover was removed:
+    /// its last frame was dropped, and an idle page would otherwise stay blank
+    /// until it painted for another reason.
+    pub fn osr_invalidate(&mut self, browser: BrowserId) -> Result<(), CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_ref().ok_or(CefError::NotInitialized)?;
+        let host = osr_browser_host(core, browser)?;
+        let Some(invalidate) = host.as_ref().invalidate else {
+            return Err(CefError::Native(
+                "CEF windowless paint API is unavailable".into(),
+            ));
+        };
+        unsafe { invalidate(host.as_ptr(), cef150::cef_paint_element_type_t_PET_VIEW) };
+        Ok(())
+    }
+
+    /// Send a mouse move in view DIP. `mouse_leave` ends the page's hover state.
+    pub fn osr_mouse_move(
+        &mut self,
+        browser: BrowserId,
+        event: OsrMouseEvent,
+        mouse_leave: bool,
+    ) -> Result<(), CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_ref().ok_or(CefError::NotInitialized)?;
+        let host = osr_browser_host(core, browser)?;
+        let Some(send) = host.as_ref().send_mouse_move_event else {
+            return Err(CefError::Native(
+                "CEF windowless mouse API is unavailable".into(),
+            ));
+        };
+        let event = cef_mouse_event(event);
+        unsafe { send(host.as_ptr(), &event, i32::from(mouse_leave)) };
+        Ok(())
+    }
+
+    /// Send a mouse press (`mouse_up == false`) or release in view DIP.
+    ///
+    /// `click_count` follows AppKit's `clickCount`: 1 for a single click, 2 for
+    /// the second press of a double click. A zero or negative count is a single
+    /// click, which is what CEF and Blink expect.
+    pub fn osr_mouse_click(
+        &mut self,
+        browser: BrowserId,
+        event: OsrMouseEvent,
+        button: OsrMouseButton,
+        mouse_up: bool,
+        click_count: i32,
+    ) -> Result<(), CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_ref().ok_or(CefError::NotInitialized)?;
+        let host = osr_browser_host(core, browser)?;
+        let Some(send) = host.as_ref().send_mouse_click_event else {
+            return Err(CefError::Native(
+                "CEF windowless mouse API is unavailable".into(),
+            ));
+        };
+        let type_ = match button {
+            OsrMouseButton::Left => cef150::cef_mouse_button_type_t_MBT_LEFT,
+            OsrMouseButton::Middle => cef150::cef_mouse_button_type_t_MBT_MIDDLE,
+            OsrMouseButton::Right => cef150::cef_mouse_button_type_t_MBT_RIGHT,
+        };
+        let event = cef_mouse_event(event);
+        unsafe {
+            send(
+                host.as_ptr(),
+                &event,
+                type_,
+                i32::from(mouse_up),
+                click_count.max(1),
+            )
+        };
+        Ok(())
+    }
+
+    /// Send a wheel event in view DIP. Deltas use Blink's sign: positive scrolls
+    /// content right and down, the same direction Rune's `WheelEvent` reports.
+    pub fn osr_mouse_wheel(
+        &mut self,
+        browser: BrowserId,
+        event: OsrMouseEvent,
+        delta_x: i32,
+        delta_y: i32,
+    ) -> Result<(), CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_ref().ok_or(CefError::NotInitialized)?;
+        let host = osr_browser_host(core, browser)?;
+        let Some(send) = host.as_ref().send_mouse_wheel_event else {
+            return Err(CefError::Native(
+                "CEF windowless wheel API is unavailable".into(),
+            ));
+        };
+        let event = cef_mouse_event(event);
+        unsafe { send(host.as_ptr(), &event, delta_x, delta_y) };
+        Ok(())
+    }
+
+    /// Send one key input to a windowless browser.
+    ///
+    /// Typing is `Down` (raw key down) followed by `Char` and then `Up`; CEF
+    /// documents `KEYEVENT_CHAR` as the event that inserts text. An event with
+    /// neither a key code nor a character is rejected instead of being sent as
+    /// a keyless no-op.
+    pub fn osr_key(
+        &mut self,
+        browser: BrowserId,
+        phase: OsrKeyPhase,
+        event: OsrKeyEvent,
+    ) -> Result<(), CefError> {
+        let _mtm = main_thread()?;
+        if event.is_empty() || (phase == OsrKeyPhase::Char && event.character == 0) {
+            return Err(CefError::Native(
+                "CEF key event has no key code or character".into(),
+            ));
+        }
+        let core = self.core.as_ref().ok_or(CefError::NotInitialized)?;
+        let host = osr_browser_host(core, browser)?;
+        let Some(send) = host.as_ref().send_key_event else {
+            return Err(CefError::Native(
+                "CEF windowless key API is unavailable".into(),
+            ));
+        };
+        let event = cef_key_event(event, phase);
+        unsafe { send(host.as_ptr(), &event) };
+        Ok(())
+    }
+
+    /// Give a windowless browser the page's keyboard focus, or take it away.
+    ///
+    /// This is `CefBrowserHost::SetFocus` alone: there is no native view and no
+    /// first responder to hand off to.
+    pub fn osr_focus(&mut self, browser: BrowserId, focused: bool) -> Result<(), CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_ref().ok_or(CefError::NotInitialized)?;
+        let host = osr_browser_host(core, browser)?;
+        let Some(set_focus) = host.as_ref().set_focus else {
+            return Err(CefError::Native(
+                "CEF windowless focus API is unavailable".into(),
+            ));
+        };
+        unsafe { set_focus(host.as_ptr(), i32::from(focused)) };
+        Ok(())
+    }
+
     /// Enable CEF accessibility for one browser and start capturing bounded
     /// tree-change summaries.
     ///
@@ -6367,6 +6620,13 @@ impl CefRuntime {
     pub fn set_visible(&mut self, id: BrowserId, visible: bool) -> Result<(), CefError> {
         let _mtm = main_thread()?;
         let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        if core.shared.is_osr_browser(id) {
+            // A windowless browser has no native view to show or hide, and its
+            // pane is drawn only while the Rune element exists. CEF frame-rate
+            // throttling for a hidden windowless tab is OSR-7's work; the
+            // native accessibility bridge below must not run for it.
+            return Ok(());
+        }
         let host_window = browser_host_window(&core.browser_host_windows, id)?;
         let browser = core.browsers.get(&id).ok_or(CefError::UnknownBrowser(id))?;
         if expected_detached_view(&core.shared, id, browser.view.is_some()) {
@@ -6419,6 +6679,23 @@ impl CefRuntime {
     pub fn focus(&mut self, id: BrowserId, focused: bool) -> Result<(), CefError> {
         let _mtm = main_thread()?;
         let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        if core.shared.is_osr_browser(id) {
+            // A windowless browser has no first responder. `SetFocus` is the
+            // whole focus handoff; the AppKit responder dance below is for a
+            // native child view and would fail here.
+            let host = osr_browser_host(core, id)?;
+            let Some(set_focus) = host.as_ref().set_focus else {
+                return Err(CefError::Native(
+                    "CEF windowless focus API is unavailable".into(),
+                ));
+            };
+            unsafe { set_focus(host.as_ptr(), i32::from(focused)) };
+            eprintln!(
+                "crab-cef: osr focus_handoff browser_id={} focused={focused}",
+                id.0
+            );
+            return Ok(());
+        }
         let host_window = browser_host_window(&core.browser_host_windows, id)?;
         let browser = core.browsers.get(&id).ok_or(CefError::UnknownBrowser(id))?;
         let browser_ref = browser.cef_browser.as_ref();
@@ -6475,10 +6752,11 @@ impl CefRuntime {
         let _mtm = main_thread()?;
         let core = self.core.as_ref().ok_or(CefError::NotInitialized)?;
         let browser = core.browsers.get(&id).ok_or(CefError::UnknownBrowser(id))?;
-        let view = browser
-            .view
-            .as_ref()
-            .ok_or(CefError::BrowserCreationFailed)?;
+        let Some(view) = browser.view.as_ref() else {
+            // A windowless browser has no AppKit view; focus is tracked by the
+            // shell, which owns the Rune pane and calls `osr_focus`.
+            return Ok(None);
+        };
         let Some(window) = view.window() else {
             return Ok(None);
         };
@@ -8248,6 +8526,9 @@ mod tests {
     static TEST_PERMISSION_RESULT: AtomicUsize = AtomicUsize::new(usize::MAX);
     static TEST_PERMISSION_CONTINUES: AtomicUsize = AtomicUsize::new(0);
     static TEST_PERMISSION_RELEASES: AtomicUsize = AtomicUsize::new(0);
+    /// These tests share process-wide callback counters and run in parallel by
+    /// default; serialise only the ones that reset and assert on them.
+    static TEST_PERMISSION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     fn test_permission_callback() -> PermissionCallback {
         let raw = Box::into_raw(Box::new(TestPermissionCallback::new()))
             .cast::<cef150::_cef_permission_prompt_callback_t>();
@@ -8298,6 +8579,9 @@ mod tests {
 
     #[test]
     fn permission_callback_is_consumed_once_with_expected_decision() {
+        let _guard = TEST_PERMISSION_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         TEST_PERMISSION_RESULT.store(usize::MAX, Ordering::SeqCst);
         TEST_PERMISSION_CONTINUES.store(0, Ordering::SeqCst);
         TEST_PERMISSION_RELEASES.store(0, Ordering::SeqCst);
@@ -8313,6 +8597,9 @@ mod tests {
 
     #[test]
     fn explicit_invalidation_dismisses_once_but_engine_dismiss_only_releases() {
+        let _guard = TEST_PERMISSION_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         TEST_PERMISSION_RESULT.store(usize::MAX, Ordering::SeqCst);
         TEST_PERMISSION_CONTINUES.store(0, Ordering::SeqCst);
         TEST_PERMISSION_RELEASES.store(0, Ordering::SeqCst);
@@ -8910,6 +9197,60 @@ mod tests {
         assert_eq!(shared.osr_viewport(BrowserId(5)), Some(viewport));
         // Registering consumed the pending value: unknown browsers get nothing.
         assert_eq!(shared.osr_viewport(BrowserId(6)), None);
+    }
+
+    #[test]
+    fn osr_resize_updates_the_viewport_that_get_view_rect_answers() {
+        let shared = RuntimeShared::new(unused_console_string_free, None);
+        let browser = BrowserId(79);
+        let first = OsrViewport::new(400, 300, 2.0).unwrap();
+        shared.register_osr_browser(browser, first);
+        assert_eq!(shared.osr_viewport(browser), Some(first));
+
+        let second = OsrViewport::new(800, 600, 2.0).unwrap();
+        assert_eq!(shared.set_osr_viewport(browser, second), Some(first));
+        assert_eq!(shared.osr_viewport(browser), Some(second));
+        assert_eq!(
+            shared.osr_viewport(browser).unwrap().view_rect(),
+            (0, 0, 800, 600)
+        );
+
+        // A close drops the resized viewport with the browser.
+        shared.finish_close(browser);
+        assert_eq!(shared.osr_viewport(browser), None);
+    }
+
+    #[test]
+    fn osr_key_layout_maps_phase_and_character() {
+        let down = OsrKeyEvent::new(0x41, crate::osr::modifiers::SHIFT);
+        let layout = cef_key_event(down, OsrKeyPhase::Down);
+        assert_eq!(layout.size, core::mem::size_of::<cef150::cef_key_event_t>());
+        assert_eq!(
+            layout.type_,
+            cef150::cef_key_event_type_t_KEYEVENT_RAWKEYDOWN
+        );
+        assert_eq!(layout.windows_key_code, 0x41);
+        assert_eq!(layout.modifiers, crate::osr::modifiers::SHIFT);
+        assert_eq!(layout.character, 0);
+        assert_eq!(layout.is_system_key, 0);
+
+        let typed = OsrKeyEvent::character('A', 0x41, crate::osr::modifiers::SHIFT).unwrap();
+        let layout = cef_key_event(typed, OsrKeyPhase::Char);
+        assert_eq!(layout.type_, cef150::cef_key_event_type_t_KEYEVENT_CHAR);
+        assert_eq!(layout.character, b'A' as u16);
+        assert_eq!(layout.unmodified_character, b'A' as u16);
+
+        let layout = cef_key_event(down, OsrKeyPhase::Up);
+        assert_eq!(layout.type_, cef150::cef_key_event_type_t_KEYEVENT_KEYUP);
+    }
+
+    #[test]
+    fn osr_mouse_layout_stays_in_view_dip() {
+        let event = OsrMouseEvent::new(123, 456).with_modifiers(crate::osr::modifiers::LEFT_BUTTON);
+        let layout = cef_mouse_event(event);
+        assert_eq!(layout.x, 123);
+        assert_eq!(layout.y, 456);
+        assert_eq!(layout.modifiers, crate::osr::modifiers::LEFT_BUTTON);
     }
 
     #[test]
