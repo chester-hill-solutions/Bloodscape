@@ -94,6 +94,40 @@ pub(super) fn view_point(center_x: f64, center_y: f64, zoom: f64) -> (i32, i32) 
     (scale(center_x), scale(center_y))
 }
 
+/// Validate a `click_at` point against the view rectangle.
+///
+/// `click_at` takes view DIP, the same space `GetViewRect` reports and
+/// `SendMouseClickEvent` consumes. A point on or beyond the far edge is
+/// outside the view; a rounded point is clamped to the last addressable DIP so
+/// a fractional 1279.7 in a 1280-wide view cannot round past the edge.
+pub(super) fn click_at_point(
+    x: f64,
+    y: f64,
+    view_width: i32,
+    view_height: i32,
+) -> Result<(i32, i32), (&'static str, &'static str)> {
+    if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
+        return Err((
+            "out_of_range",
+            "x and y must be finite, non-negative view-DIP coordinates.",
+        ));
+    }
+    if view_width <= 0 || view_height <= 0 {
+        return Err((
+            "state_unavailable",
+            "The off-screen view has no usable size.",
+        ));
+    }
+    if x >= f64::from(view_width) || y >= f64::from(view_height) {
+        return Err((
+            "outside_viewport",
+            "The point is outside the off-screen view.",
+        ));
+    }
+    let point = |value: f64, limit: i32| super::osr_input::dip(value as f32).clamp(0, limit - 1);
+    Ok((point(x, view_width), point(y, view_height)))
+}
+
 /// The UTF-16 value range `fill` replaces for an input or textarea.
 ///
 /// `value_length` is the field's `value.length` (UTF-16 code units). A
@@ -462,6 +496,37 @@ mod tests {
         assert_eq!(
             fill_range(Some("input"), usize::MAX),
             Some((0, u32::MAX - 1))
+        );
+    }
+
+    #[test]
+    fn click_at_accepts_points_inside_the_view_and_clamps_the_edge() {
+        assert_eq!(click_at_point(0.0, 0.0, 1280, 800), Ok((0, 0)));
+        assert_eq!(click_at_point(10.4, 20.6, 1280, 800), Ok((10, 21)));
+        assert_eq!(click_at_point(1279.6, 799.6, 1280, 800), Ok((1279, 799)));
+        assert_eq!(
+            click_at_point(1280.0, 0.0, 1280, 800).unwrap_err().0,
+            "outside_viewport"
+        );
+        assert_eq!(
+            click_at_point(0.0, 800.0, 1280, 800).unwrap_err().0,
+            "outside_viewport"
+        );
+        assert_eq!(
+            click_at_point(-1.0, 0.0, 1280, 800).unwrap_err().0,
+            "out_of_range"
+        );
+        assert_eq!(
+            click_at_point(f64::NAN, 0.0, 1280, 800).unwrap_err().0,
+            "out_of_range"
+        );
+        assert_eq!(
+            click_at_point(f64::INFINITY, 0.0, 1280, 800).unwrap_err().0,
+            "out_of_range"
+        );
+        assert_eq!(
+            click_at_point(0.0, 0.0, 0, 800).unwrap_err().0,
+            "state_unavailable"
         );
     }
 

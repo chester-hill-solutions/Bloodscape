@@ -19,10 +19,14 @@ pub mod macos_application;
 #[cfg(all(target_os = "macos", feature = "native-host"))]
 pub mod osr;
 #[cfg(all(target_os = "macos", feature = "native-host"))]
+pub mod osr_png;
+#[cfg(all(target_os = "macos", feature = "native-host"))]
 pub use osr::{
     OsrComposition, OsrError, OsrFrame, OsrImeRange, OsrKeyEvent, OsrKeyPhase, OsrMouseButton,
     OsrMouseEvent, OsrRect, OsrViewport,
 };
+#[cfg(all(target_os = "macos", feature = "native-host"))]
+pub use osr_png::{OsrPng, MAX_PNG_BYTES};
 #[cfg(all(target_os = "macos", feature = "native-host"))]
 pub mod page_interaction;
 #[cfg(all(target_os = "macos", feature = "native-host"))]

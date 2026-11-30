@@ -32,7 +32,7 @@ use crab_protocol::{
     },
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, time::Instant};
+use std::{collections::BTreeSet, sync::OnceLock, time::Instant};
 
 const TOOLS: &[&str] = &[
     "list_windows",
@@ -78,6 +78,42 @@ const INTERACTION_TOOLS: &[&str] = &[
     "select_option",
     "press_key",
 ];
+
+/// Tools that only the windowless agent path implements.
+///
+/// A windowed agent tab keeps its existing tool set: `select_option` still
+/// refuses on OSR and these four do not exist there. Gating the advertised list
+/// keeps `CRAB_CEF_OSR` unset byte-for-byte unchanged.
+const OSR_ONLY_TOOLS: &[&str] = &[
+    "wait_for_selector",
+    "wait_for_content_quiet",
+    "click_at",
+    "close_tab",
+];
+
+/// The interaction list with the OSR-only tools appended once.
+fn osr_interaction_tools() -> &'static [&'static str] {
+    static LIST: OnceLock<Vec<&'static str>> = OnceLock::new();
+    LIST.get_or_init(|| {
+        INTERACTION_TOOLS
+            .iter()
+            .copied()
+            .chain(OSR_ONLY_TOOLS.iter().copied())
+            .collect()
+    })
+}
+
+/// The own-tab journey list plus `close_tab`, which needs only act:tabs(own).
+fn osr_journey_tools() -> &'static [&'static str] {
+    static LIST: OnceLock<Vec<&'static str>> = OnceLock::new();
+    LIST.get_or_init(|| {
+        TOOLS
+            .iter()
+            .copied()
+            .chain(std::iter::once("close_tab"))
+            .collect()
+    })
+}
 
 #[derive(Default)]
 pub(super) struct JourneyState {
@@ -158,6 +194,44 @@ enum Pending {
         output: ScreenshotOutput,
         call_id: String,
     },
+    /// A viewport PNG taken from the windowless browser's latest frame.
+    OsrScreenshot {
+        item: SidebarItemID,
+        browser: BrowserId,
+        document_version: u64,
+        url: String,
+        max_pixel_size: u32,
+        output: ScreenshotOutput,
+        call_id: String,
+        deadline: Instant,
+    },
+    /// A non-blocking poll for a visible element matching a CSS selector.
+    WaitSelector {
+        item: SidebarItemID,
+        browser: BrowserId,
+        selector: String,
+        deadline: Instant,
+        next_probe: Instant,
+        native: Option<ElementHandlesRequestId>,
+    },
+    /// A non-blocking poll of rendered text and its mutation generation.
+    WaitQuiet {
+        item: SidebarItemID,
+        browser: BrowserId,
+        quiet: Duration,
+        deadline: Instant,
+        next_probe: Instant,
+        native: Option<PageTextRequestId>,
+        last: Option<(usize, u64)>,
+        stable_since: Instant,
+    },
+    /// The connection-owned tab has been asked to close; wait for CEF to
+    /// report it and then clear the tab, ownership and background entries.
+    Close {
+        item: SidebarItemID,
+        browser: BrowserId,
+        deadline: Instant,
+    },
 }
 pub(super) struct JourneyProvider<'a> {
     pub state: &'a mut State,
@@ -167,6 +241,78 @@ fn failed(code: &str, message: impl Into<String>) -> ProviderError {
 }
 fn contract_error(e: journey::JourneyError) -> ProviderError {
     ProviderError::new(e.code(), e.to_string())
+}
+
+/// The tab id shared by the OSR-only tools, with the wire's two tab prefixes.
+fn interaction_tab_id(args: &serde_json::Map<String, Value>) -> Result<String, ProviderError> {
+    match args.get("tab_id") {
+        None => Err(failed("missing", "tab_id is required.")),
+        Some(Value::String(value)) if value.trim().is_empty() => {
+            Err(failed("missing", "tab_id is required."))
+        }
+        Some(Value::String(value)) => {
+            let value = value.trim();
+            if (value.starts_with("si_") || value.starts_with("tb_")) && value.len() > 3 {
+                Ok(value.to_owned())
+            } else {
+                Err(failed(
+                    "not_an_id",
+                    "tab_id must be a si_ or tb_ identifier.",
+                ))
+            }
+        }
+        Some(_) => Err(failed("unknown_value", "tab_id must be a string.")),
+    }
+}
+
+/// A required non-empty string argument.
+fn required_argument(
+    args: &serde_json::Map<String, Value>,
+    field: &'static str,
+) -> Result<String, ProviderError> {
+    match args.get(field) {
+        None => Err(failed("missing", format!("{field} is required."))),
+        Some(Value::String(value)) if value.trim().is_empty() => {
+            Err(failed("missing", format!("{field} is required.")))
+        }
+        Some(Value::String(value)) => Ok(value.trim().to_owned()),
+        Some(_) => Err(failed(
+            "unknown_value",
+            format!("{field} must be a string."),
+        )),
+    }
+}
+
+/// An unsigned scalar argument that tolerates the wire's string form.
+fn scalar_uint(args: &serde_json::Map<String, Value>, field: &'static str) -> Option<u64> {
+    match args.get(field)? {
+        Value::Number(number) => number.as_u64(),
+        Value::String(value) => value.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// A required numeric argument that tolerates the wire's string form.
+fn number_argument(
+    args: &serde_json::Map<String, Value>,
+    field: &'static str,
+) -> Result<f64, ProviderError> {
+    let parsed = match args.get(field) {
+        None => return Err(failed("missing", format!("{field} is required."))),
+        Some(Value::Number(number)) => number.as_f64(),
+        Some(Value::String(value)) => value.trim().parse().ok(),
+        Some(_) => None,
+    };
+    parsed.ok_or_else(|| failed("unknown_value", format!("{field} must be a finite number.")))
+}
+
+/// The shared wait budget: 10 s by default, clamped to the endpoint's bound.
+fn wait_timeout(args: &serde_json::Map<String, Value>) -> Duration {
+    Duration::from_millis(
+        scalar_uint(args, "timeout_ms")
+            .unwrap_or(10_000)
+            .clamp(1, 120_000),
+    )
 }
 /// Provider codes for CEF page-work failures.
 fn native_error(e: CefError) -> ProviderError {
@@ -226,6 +372,39 @@ fn page_action_tool(action: &PageAction) -> &'static str {
         PageAction::ScrollIntoView { .. } => "scroll_into_view",
         PageAction::SelectOption { .. } => "select_option",
     }
+}
+
+/// How long one wait probe is allowed to spend in the renderer before the
+/// stage treats it as a miss and tries again. The overall tool deadline is the
+/// caller's `timeout_ms`.
+const WAIT_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Delay between re-issuing a wait probe. Polls are driven by the app loop, so
+/// this is a throttle, not a timer thread.
+const WAIT_PROBE_INTERVAL: Duration = Duration::from_millis(100);
+/// Whether a completed selector poll is a match for the current document.
+fn selector_matched(
+    browser: BrowserId,
+    report: &crab_cef::runtime::ElementHandlesResult,
+    document_version: u64,
+) -> bool {
+    report.browser == browser
+        && report.document_version == document_version
+        && !report.elements.is_empty()
+}
+
+/// Whether the rendered text key changed between two quiet probes.
+fn quiet_key_changed(previous: Option<(usize, u64)>, current: (usize, u64)) -> bool {
+    previous != Some(current)
+}
+
+/// Whether an unchanged text key has been stable for at least `quiet`.
+fn quiet_settled(
+    previous: Option<(usize, u64)>,
+    current: (usize, u64),
+    stable_for: Duration,
+    quiet: Duration,
+) -> bool {
+    previous == Some(current) && stable_for >= quiet
 }
 
 /// CEF surface a connection-owned agent tab is created on.
@@ -602,6 +781,17 @@ impl JourneyProvider<'_> {
             Pending::Screenshot { native, .. } => {
                 let _ = runtime.cancel_screenshot(*native);
             }
+            Pending::WaitSelector { native, .. } => {
+                if let Some(native) = native {
+                    let _ = runtime.cancel_element_handles(*native);
+                }
+            }
+            Pending::WaitQuiet { native, .. } => {
+                if let Some(native) = native {
+                    let _ = runtime.cancel_page_text(*native);
+                }
+            }
+            Pending::OsrScreenshot { .. } | Pending::Close { .. } => {}
             Pending::Navigation { .. } => {}
         }
     }
@@ -1077,6 +1267,219 @@ impl JourneyProvider<'_> {
         }
     }
 
+    /// Start one of the four windowless-only tools.
+    fn begin_osr_tool(&mut self, call: &ProviderCall) -> Result<ProviderStart, ProviderError> {
+        let interaction = matches!(
+            call.tool.as_str(),
+            "wait_for_selector" | "wait_for_content_quiet" | "click_at"
+        );
+        if interaction && !self.state.app.borrow_mut().journey.interaction_enabled {
+            return Err(failed(
+                "state_unavailable",
+                "Page interaction is not enabled for this endpoint.",
+            ));
+        }
+        match call.tool.as_str() {
+            "wait_for_selector" => self.begin_wait_selector(call),
+            "wait_for_content_quiet" => self.begin_wait_quiet(call),
+            "click_at" => self.begin_click_at(call),
+            "close_tab" => self.begin_close_tab(call),
+            tool => Err(failed(
+                "state_unavailable",
+                format!("{tool} is not an off-screen interaction tool."),
+            )),
+        }
+    }
+
+    fn begin_wait_selector(&mut self, call: &ProviderCall) -> Result<ProviderStart, ProviderError> {
+        let tab_id = interaction_tab_id(&call.arguments)?;
+        let selector = required_argument(&call.arguments, "selector")?;
+        if selector.len() > 8_192 || selector.chars().any(char::is_control) {
+            return Err(failed(
+                "invalid_selector",
+                "The CSS selector must be at most 8192 bytes and contain no control characters.",
+            ));
+        }
+        let (item, browser) = self.owned(call, &tab_id, false)?;
+        if !call.grant.capabilities.contains(&Capability::ReadPage) {
+            return Err(failed("denied", "Missing read:page."));
+        }
+        if let Some(error) = self.blocked_dialog(browser) {
+            return Err(error);
+        }
+        let timeout = wait_timeout(&call.arguments);
+        let now = Instant::now();
+        Ok(self.ticket(Pending::WaitSelector {
+            item,
+            browser,
+            selector,
+            deadline: now + timeout,
+            next_probe: now,
+            native: None,
+        }))
+    }
+
+    fn begin_wait_quiet(&mut self, call: &ProviderCall) -> Result<ProviderStart, ProviderError> {
+        let tab_id = interaction_tab_id(&call.arguments)?;
+        let quiet = Duration::from_millis(
+            scalar_uint(&call.arguments, "quiet_ms")
+                .unwrap_or(500)
+                .clamp(1, 10_000),
+        );
+        let (item, browser) = self.owned(call, &tab_id, false)?;
+        if !call.grant.capabilities.contains(&Capability::ReadPage) {
+            return Err(failed("denied", "Missing read:page."));
+        }
+        if let Some(error) = self.blocked_dialog(browser) {
+            return Err(error);
+        }
+        let now = Instant::now();
+        Ok(self.ticket(Pending::WaitQuiet {
+            item,
+            browser,
+            quiet,
+            deadline: now + wait_timeout(&call.arguments),
+            next_probe: now,
+            native: None,
+            last: None,
+            stable_since: now,
+        }))
+    }
+
+    fn begin_click_at(&mut self, call: &ProviderCall) -> Result<ProviderStart, ProviderError> {
+        let tab_id = interaction_tab_id(&call.arguments)?;
+        let x = number_argument(&call.arguments, "x")?;
+        let y = number_argument(&call.arguments, "y")?;
+        let (item, browser) = self.owned(call, &tab_id, true)?;
+        if !call.grant.capabilities.contains(&Capability::ActPage) {
+            return Err(failed("denied", "Missing act:page."));
+        }
+        if let Some(error) = self.blocked_dialog(browser) {
+            return Err(error);
+        }
+        let snapshot = self.snapshot(browser)?;
+        let viewport = {
+            let slot = self.state.engine.borrow();
+            slot.as_ref()
+                .ok_or_else(|| failed("state_unavailable", "CEF is unavailable."))?
+                .osr_viewport(browser)
+        }
+        .ok_or_else(|| {
+            failed(
+                "state_unavailable",
+                "This tab has no off-screen view to click in.",
+            )
+        })?;
+        let point = osr_actions::click_at_point(x, y, viewport.width, viewport.height)
+            .map_err(|(code, message)| failed(code, message))?;
+        let click_count = scalar_uint(&call.arguments, "click_count")
+            .unwrap_or(1)
+            .clamp(1, 2) as u8;
+        let point_event = OsrMouseEvent::new(point.0, point.1);
+        let press_event = point_event.with_modifiers(crab_cef::osr::modifiers::LEFT_BUTTON);
+        {
+            let mut slot = self.state.engine.borrow_mut();
+            let runtime = slot
+                .as_mut()
+                .ok_or_else(|| failed("state_unavailable", "CEF is unavailable."))?;
+            runtime
+                .osr_mouse_move(browser, point_event, false)
+                .map_err(native_error)?;
+            runtime
+                .osr_mouse_click(
+                    browser,
+                    press_event,
+                    OsrMouseButton::Left,
+                    false,
+                    i32::from(click_count),
+                )
+                .map_err(native_error)?;
+            runtime
+                .osr_mouse_click(
+                    browser,
+                    point_event,
+                    OsrMouseButton::Left,
+                    true,
+                    i32::from(click_count),
+                )
+                .map_err(native_error)?;
+        }
+        let outcome = ToolCallOutcome {
+            delivered: true,
+            changed: false,
+            verified: Verification::None,
+            evidence: "native_input_delivered".into(),
+        };
+        Ok(ProviderStart::Complete(Ok(page_content_result(
+            "click_at",
+            json!({
+                "tab_id": item.as_str(),
+                "url": snapshot.url,
+                "document_version": snapshot.document_version,
+                "handle": null,
+                "role": null,
+                "point": { "x": point.0, "y": point.1 },
+                "space": "view_dip",
+                "click_count": click_count,
+                "characters": 0,
+                "character_count": 0,
+                "key": null,
+                "modifiers": 0,
+                "box": null,
+                "in_viewport": null,
+                "scroll": null,
+                "selection": null,
+                "delivered": true,
+            }),
+            "Reports native pointer delivery at a view-DIP point; it does not claim the website accepted or saved the change.",
+            None,
+            Some(outcome),
+        ))))
+    }
+
+    fn begin_close_tab(&mut self, call: &ProviderCall) -> Result<ProviderStart, ProviderError> {
+        let tab_id = interaction_tab_id(&call.arguments)?;
+        let (item, browser) = self.owned(call, &tab_id, false)?;
+        if !call.grant.capabilities.contains(&Capability::ActTabsOwn) {
+            return Err(failed("denied", "Missing act:tabs(own)."));
+        }
+        let is_background = self
+            .state
+            .app
+            .borrow()
+            .journey
+            .background_browsers
+            .contains_key(&browser);
+        if !is_background {
+            return Err(failed(
+                "foreign_item",
+                "close_tab only closes a tab opened by this connection.",
+            ));
+        }
+        if !self.state.ui.close_flow.idle() || !self.state.ui.close_flow.request_tab(item.clone()) {
+            return Err(failed(
+                "state_unavailable",
+                "The browser is already closing a tab.",
+            ));
+        }
+        let closed = self
+            .state
+            .engine
+            .borrow_mut()
+            .as_mut()
+            .ok_or_else(|| failed("state_unavailable", "CEF is unavailable."))?
+            .close(browser);
+        if let Err(error) = closed {
+            self.state.ui.close_flow.cancel(&item);
+            return Err(native_error(error));
+        }
+        Ok(self.ticket(Pending::Close {
+            item,
+            browser,
+            deadline: Instant::now() + Duration::from_secs(3),
+        }))
+    }
+
     fn begin_scroll(
         &mut self,
         call: &ProviderCall,
@@ -1136,10 +1539,35 @@ impl JourneyProvider<'_> {
             return Err(error);
         }
         if osr_surface::requested() {
-            return Err(failed(
-                "unavailable",
-                "screenshot is not available on off-screen agent tabs yet.",
-            ));
+            if full_page {
+                return Err(failed(
+                    "unavailable",
+                    "full_page screenshots are not available on off-screen agent tabs; the capture is the viewport only.",
+                ));
+            }
+            let snapshot = self.snapshot(browser)?;
+            if self
+                .state
+                .engine
+                .borrow()
+                .as_ref()
+                .is_none_or(|runtime| runtime.osr_viewport(browser).is_none())
+            {
+                return Err(failed(
+                    "state_unavailable",
+                    "This tab has no off-screen view to capture.",
+                ));
+            }
+            return Ok(self.ticket(Pending::OsrScreenshot {
+                item,
+                browser,
+                document_version: snapshot.document_version,
+                url: snapshot.url,
+                max_pixel_size,
+                output,
+                call_id: call.call_id.clone(),
+                deadline: Instant::now() + Duration::from_secs(7),
+            }));
         }
         let snapshot = self.snapshot(browser)?;
         let native = self
@@ -1369,7 +1797,13 @@ fn write_screenshot(path: &std::path::Path, png: &[u8]) -> std::io::Result<()> {
 impl BrowserProvider for JourneyProvider<'_> {
     fn implemented_tools(&self) -> &[&str] {
         if self.state.app.borrow_mut().journey.interaction_enabled {
-            INTERACTION_TOOLS
+            if osr_surface::requested() {
+                osr_interaction_tools()
+            } else {
+                INTERACTION_TOOLS
+            }
+        } else if osr_surface::requested() {
+            osr_journey_tools()
         } else {
             TOOLS
         }
@@ -1383,7 +1817,7 @@ impl BrowserProvider for JourneyProvider<'_> {
             (crab_agent::policy::origin_of(url)?, None)
         } else if matches!(
             call.tool.as_str(),
-            "click" | "fill" | "press_key" | "select_option" | "scroll"
+            "click" | "fill" | "press_key" | "select_option" | "scroll" | "click_at"
         ) {
             let (_, browser) = self.owned(call, tab_id, true).ok()?;
             let snapshot = self.snapshot(browser).ok()?;
@@ -1455,6 +1889,17 @@ impl BrowserProvider for JourneyProvider<'_> {
                 .map_err(|e| failed(e.code(), e.to_string())),
             );
         }
+        if osr_surface::requested() {
+            match call.tool.as_str() {
+                "wait_for_selector" | "wait_for_content_quiet" | "click_at" | "close_tab" => {
+                    return match self.begin_osr_tool(call) {
+                        Ok(value) => value,
+                        Err(error) => ProviderStart::Complete(Err(error)),
+                    };
+                }
+                _ => {}
+            }
+        }
         if matches!(
             call.tool.as_str(),
             "get_element_handles"
@@ -1498,28 +1943,40 @@ impl BrowserProvider for JourneyProvider<'_> {
             | Pending::PageAction { item, browser, .. }
             | Pending::OsrAction { item, browser, .. }
             | Pending::Scroll { item, browser, .. }
-            | Pending::Screenshot { item, browser, .. } => (item.clone(), *browser),
+            | Pending::Screenshot { item, browser, .. }
+            | Pending::OsrScreenshot { item, browser, .. }
+            | Pending::WaitSelector { item, browser, .. }
+            | Pending::WaitQuiet { item, browser, .. }
+            | Pending::Close { item, browser, .. } => (item.clone(), *browser),
         };
-        if let Err(error) = self.pending_target(call, &item, browser) {
-            self.cancel_native(&pending);
-            let is_action = matches!(
-                &pending,
-                Pending::PageAction { .. } | Pending::OsrAction { .. }
-            );
-            return Some(Err(if is_action {
-                failed(
-                    "outcome_unknown",
-                    "The page action may have completed before its tab or grant changed. Inspect the current page before retrying.",
-                )
-            } else {
-                error
-            }));
-        }
-        if !matches!(&pending, Pending::PageAction { .. }) {
-            if let Some(error) = self.blocked_dialog(browser) {
-                self.cancel_native(&pending);
-                return Some(Err(error));
+        if !matches!(pending, Pending::Close { .. }) {
+            match self.pending_target(call, &item, browser) {
+                Ok(()) => {}
+                Err(error) => {
+                    self.cancel_native(&pending);
+                    let is_action = matches!(
+                        &pending,
+                        Pending::PageAction { .. } | Pending::OsrAction { .. }
+                    );
+                    return Some(Err(if is_action {
+                        failed(
+                            "outcome_unknown",
+                            "The page action may have completed before its tab or grant changed. Inspect the current page before retrying.",
+                        )
+                    } else {
+                        error
+                    }));
+                }
             }
+        }
+        let blocked = if matches!(&pending, Pending::PageAction { .. } | Pending::Close { .. }) {
+            None
+        } else {
+            self.blocked_dialog(browser)
+        };
+        if let Some(error) = blocked {
+            self.cancel_native(&pending);
+            return Some(Err(error));
         }
         match pending {
             Pending::Navigation { deadline, .. } => {
@@ -2022,6 +2479,550 @@ impl BrowserProvider for JourneyProvider<'_> {
                     }
                 }
             }
+            Pending::OsrScreenshot {
+                document_version,
+                url,
+                max_pixel_size,
+                output,
+                call_id,
+                deadline,
+                ..
+            } => {
+                let frame = match self.state.engine.borrow_mut().as_mut() {
+                    Some(runtime) => runtime.take_frame(browser),
+                    None => {
+                        return Some(Err(failed("state_unavailable", "CEF is unavailable.")));
+                    }
+                };
+                let Some(frame) = frame else {
+                    if Instant::now() >= deadline {
+                        return Some(Err(failed(
+                            "timed_out",
+                            "No off-screen frame arrived before the timeout.",
+                        )));
+                    }
+                    self.state.app.borrow_mut().journey.pending.insert(
+                        ticket,
+                        Pending::OsrScreenshot {
+                            item,
+                            browser,
+                            document_version,
+                            url,
+                            max_pixel_size,
+                            output,
+                            call_id,
+                            deadline,
+                        },
+                    );
+                    return None;
+                };
+                let current = match self.snapshot(browser) {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => return Some(Err(error)),
+                };
+                if current.document_version != document_version || current.url != url {
+                    return Some(Err(failed(
+                        "document_changed",
+                        "The page or view changed before the capture; call screenshot again.",
+                    )));
+                }
+                if let Err(error) = self.pending_target(call, &item, browser) {
+                    return Some(Err(error));
+                }
+                let viewport = match self.state.engine.borrow().as_ref() {
+                    Some(runtime) => runtime.osr_viewport(browser),
+                    None => None,
+                };
+                let Some(viewport) = viewport else {
+                    return Some(Err(failed(
+                        "state_unavailable",
+                        "The off-screen view is no longer available.",
+                    )));
+                };
+                let Some(encoded) = crab_cef::osr_png::encode(&frame, max_pixel_size) else {
+                    return Some(Err(failed(
+                        "state_unavailable",
+                        "The off-screen frame could not be encoded as PNG.",
+                    )));
+                };
+                let payload = match output {
+                    ScreenshotOutput::Inline => {
+                        let data = BASE64.encode(&encoded.png);
+                        if data.len() > 3 * 1024 * 1024 {
+                            return Some(Err(failed(
+                                "out_of_range",
+                                "The inline PNG is too large for one reply; call screenshot with output=file.",
+                            )));
+                        }
+                        json!({
+                            "tab_id": item.as_str(),
+                            "url": current.url,
+                            "document_version": current.document_version,
+                            "format": "png",
+                            "encoding": "base64",
+                            "width": encoded.width,
+                            "height": encoded.height,
+                            "css_width": f64::from(viewport.width),
+                            "css_height": f64::from(viewport.height),
+                            "page_height": Value::Null,
+                            "captured_height": Value::Null,
+                            "is_truncated": false,
+                            "full_page": false,
+                            "space": "view_dip",
+                            "bytes": encoded.png.len(),
+                            "data": data,
+                        })
+                    }
+                    ScreenshotOutput::File => {
+                        let Some(path) = self.screenshot_path(&call_id) else {
+                            return Some(Err(failed(
+                                "state_unavailable",
+                                "The agent support directory is unavailable; use output=inline.",
+                            )));
+                        };
+                        if let Err(error) = write_screenshot(&path, &encoded.png) {
+                            return Some(Err(failed(
+                                "state_unavailable",
+                                format!("Could not write the screenshot: {error}"),
+                            )));
+                        }
+                        json!({
+                            "tab_id": item.as_str(),
+                            "url": current.url,
+                            "document_version": current.document_version,
+                            "format": "png",
+                            "encoding": "file",
+                            "width": encoded.width,
+                            "height": encoded.height,
+                            "css_width": f64::from(viewport.width),
+                            "css_height": f64::from(viewport.height),
+                            "page_height": Value::Null,
+                            "captured_height": Value::Null,
+                            "is_truncated": false,
+                            "full_page": false,
+                            "space": "view_dip",
+                            "bytes": encoded.png.len(),
+                            "path": path.to_string_lossy(),
+                        })
+                    }
+                };
+                Some(Ok(page_content_result(
+                    "screenshot",
+                    payload,
+                    "A viewport-only PNG from the off-screen browser. css_width/css_height and click_at use view DIP; full_page is unavailable off-screen.",
+                    None,
+                    None,
+                )))
+            }
+            Pending::WaitSelector {
+                selector,
+                deadline,
+                next_probe,
+                native,
+                ..
+            } => {
+                let now = Instant::now();
+                if let Some(native) = native {
+                    let result = self
+                        .state
+                        .engine
+                        .borrow_mut()
+                        .as_mut()
+                        .ok_or(CefError::NotInitialized)
+                        .and_then(|runtime| runtime.poll_element_handles(native));
+                    match result {
+                        Ok(None) => {
+                            self.state.app.borrow_mut().journey.pending.insert(
+                                ticket,
+                                Pending::WaitSelector {
+                                    item,
+                                    browser,
+                                    selector,
+                                    deadline,
+                                    next_probe,
+                                    native: Some(native),
+                                },
+                            );
+                            None
+                        }
+                        Ok(Some(report)) => {
+                            let current = match self.snapshot(browser) {
+                                Ok(snapshot) => snapshot,
+                                Err(error) => return Some(Err(error)),
+                            };
+                            if selector_matched(browser, &report, current.document_version) {
+                                if let Err(error) = self.pending_target(call, &item, browser) {
+                                    return Some(Err(error));
+                                }
+                                return Some(Ok(wait_selector_result(
+                                    &item,
+                                    &selector,
+                                    true,
+                                    false,
+                                    &current.url,
+                                    &current.title,
+                                    current.document_version,
+                                )));
+                            }
+                            if now >= deadline {
+                                return Some(Ok(wait_selector_result(
+                                    &item,
+                                    &selector,
+                                    false,
+                                    true,
+                                    &current.url,
+                                    &current.title,
+                                    current.document_version,
+                                )));
+                            }
+                            self.state.app.borrow_mut().journey.pending.insert(
+                                ticket,
+                                Pending::WaitSelector {
+                                    item,
+                                    browser,
+                                    selector,
+                                    deadline,
+                                    next_probe: now + WAIT_PROBE_INTERVAL,
+                                    native: None,
+                                },
+                            );
+                            None
+                        }
+                        Err(
+                            CefError::ElementHandlesTimedOut(_)
+                            | CefError::ElementHandlesDocumentChanged(_),
+                        ) => {
+                            if now >= deadline {
+                                let current = match self.snapshot(browser) {
+                                    Ok(snapshot) => snapshot,
+                                    Err(error) => return Some(Err(error)),
+                                };
+                                return Some(Ok(wait_selector_result(
+                                    &item,
+                                    &selector,
+                                    false,
+                                    true,
+                                    &current.url,
+                                    &current.title,
+                                    current.document_version,
+                                )));
+                            }
+                            self.state.app.borrow_mut().journey.pending.insert(
+                                ticket,
+                                Pending::WaitSelector {
+                                    item,
+                                    browser,
+                                    selector,
+                                    deadline,
+                                    next_probe: now,
+                                    native: None,
+                                },
+                            );
+                            None
+                        }
+                        Err(error) => Some(Err(native_error(error))),
+                    }
+                } else {
+                    if now >= deadline {
+                        let current = match self.snapshot(browser) {
+                            Ok(snapshot) => snapshot,
+                            Err(error) => return Some(Err(error)),
+                        };
+                        return Some(Ok(wait_selector_result(
+                            &item,
+                            &selector,
+                            false,
+                            true,
+                            &current.url,
+                            &current.title,
+                            current.document_version,
+                        )));
+                    }
+                    if now < next_probe {
+                        self.state.app.borrow_mut().journey.pending.insert(
+                            ticket,
+                            Pending::WaitSelector {
+                                item,
+                                browser,
+                                selector,
+                                deadline,
+                                next_probe,
+                                native: None,
+                            },
+                        );
+                        return None;
+                    }
+                    let current = match self.snapshot(browser) {
+                        Ok(snapshot) => snapshot,
+                        Err(error) => return Some(Err(error)),
+                    };
+                    let timeout = WAIT_PROBE_TIMEOUT.min(deadline.saturating_duration_since(now));
+                    let native = match self
+                        .state
+                        .engine
+                        .borrow_mut()
+                        .as_mut()
+                        .ok_or(failed("state_unavailable", "CEF is unavailable."))
+                        .and_then(|runtime| {
+                            runtime
+                                .begin_element_handles(ElementHandlesRequest {
+                                    browser,
+                                    expected_document_version: current.document_version,
+                                    max_handles: 1,
+                                    scope_selector: Some(selector.clone()),
+                                    timeout: timeout.max(Duration::from_millis(1)),
+                                })
+                                .map_err(native_error)
+                        }) {
+                        Ok(native) => native,
+                        Err(error) => return Some(Err(error)),
+                    };
+                    self.state.app.borrow_mut().journey.pending.insert(
+                        ticket,
+                        Pending::WaitSelector {
+                            item,
+                            browser,
+                            selector,
+                            deadline,
+                            next_probe: now,
+                            native: Some(native),
+                        },
+                    );
+                    None
+                }
+            }
+            Pending::WaitQuiet {
+                quiet,
+                deadline,
+                next_probe,
+                native,
+                last,
+                stable_since,
+                ..
+            } => {
+                let now = Instant::now();
+                if let Some(native) = native {
+                    let result = self
+                        .state
+                        .engine
+                        .borrow_mut()
+                        .as_mut()
+                        .ok_or(CefError::NotInitialized)
+                        .and_then(|runtime| runtime.poll_page_text(native));
+                    match result {
+                        Ok(None) => {
+                            self.state.app.borrow_mut().journey.pending.insert(
+                                ticket,
+                                Pending::WaitQuiet {
+                                    item,
+                                    browser,
+                                    quiet,
+                                    deadline,
+                                    next_probe,
+                                    native: Some(native),
+                                    last,
+                                    stable_since,
+                                },
+                            );
+                            None
+                        }
+                        Ok(Some(page)) => {
+                            let current_key = (page.total_bytes, page.mutation_gen);
+                            let changed = quiet_key_changed(last, current_key);
+                            let since = if changed { now } else { stable_since };
+                            if now >= deadline {
+                                let current = match self.snapshot(browser) {
+                                    Ok(snapshot) => snapshot,
+                                    Err(error) => return Some(Err(error)),
+                                };
+                                return Some(Ok(wait_quiet_result(
+                                    &item,
+                                    page.total_bytes,
+                                    page.mutation_gen,
+                                    quiet.as_millis() as u64,
+                                    false,
+                                    true,
+                                    &current.url,
+                                    &current.title,
+                                    current.document_version,
+                                )));
+                            }
+                            if quiet_settled(last, current_key, since.elapsed(), quiet) {
+                                let current = match self.snapshot(browser) {
+                                    Ok(snapshot) => snapshot,
+                                    Err(error) => return Some(Err(error)),
+                                };
+                                if let Err(error) = self.pending_target(call, &item, browser) {
+                                    return Some(Err(error));
+                                }
+                                return Some(Ok(wait_quiet_result(
+                                    &item,
+                                    page.total_bytes,
+                                    page.mutation_gen,
+                                    quiet.as_millis() as u64,
+                                    true,
+                                    false,
+                                    &current.url,
+                                    &current.title,
+                                    current.document_version,
+                                )));
+                            }
+                            self.state.app.borrow_mut().journey.pending.insert(
+                                ticket,
+                                Pending::WaitQuiet {
+                                    item,
+                                    browser,
+                                    quiet,
+                                    deadline,
+                                    next_probe: now + WAIT_PROBE_INTERVAL,
+                                    native: None,
+                                    last: Some(current_key),
+                                    stable_since: since,
+                                },
+                            );
+                            None
+                        }
+                        Err(CefError::PageTextTimedOut(_) | CefError::PageBrowserLoading(_)) => {
+                            if now >= deadline {
+                                let (length, generation) = last.unwrap_or((0, 0));
+                                let current = match self.snapshot(browser) {
+                                    Ok(snapshot) => snapshot,
+                                    Err(error) => return Some(Err(error)),
+                                };
+                                return Some(Ok(wait_quiet_result(
+                                    &item,
+                                    length,
+                                    generation,
+                                    quiet.as_millis() as u64,
+                                    false,
+                                    true,
+                                    &current.url,
+                                    &current.title,
+                                    current.document_version,
+                                )));
+                            }
+                            self.state.app.borrow_mut().journey.pending.insert(
+                                ticket,
+                                Pending::WaitQuiet {
+                                    item,
+                                    browser,
+                                    quiet,
+                                    deadline,
+                                    next_probe: now,
+                                    native: None,
+                                    last,
+                                    stable_since,
+                                },
+                            );
+                            None
+                        }
+                        Err(error) => Some(Err(native_error(error))),
+                    }
+                } else {
+                    if now >= deadline {
+                        let (length, generation) = last.unwrap_or((0, 0));
+                        let current = match self.snapshot(browser) {
+                            Ok(snapshot) => snapshot,
+                            Err(error) => return Some(Err(error)),
+                        };
+                        return Some(Ok(wait_quiet_result(
+                            &item,
+                            length,
+                            generation,
+                            quiet.as_millis() as u64,
+                            false,
+                            true,
+                            &current.url,
+                            &current.title,
+                            current.document_version,
+                        )));
+                    }
+                    if now < next_probe {
+                        self.state.app.borrow_mut().journey.pending.insert(
+                            ticket,
+                            Pending::WaitQuiet {
+                                item,
+                                browser,
+                                quiet,
+                                deadline,
+                                next_probe,
+                                native: None,
+                                last,
+                                stable_since,
+                            },
+                        );
+                        return None;
+                    }
+                    let timeout = WAIT_PROBE_TIMEOUT.min(deadline.saturating_duration_since(now));
+                    let native = match self
+                        .state
+                        .engine
+                        .borrow_mut()
+                        .as_mut()
+                        .ok_or(failed("state_unavailable", "CEF is unavailable."))
+                        .and_then(|runtime| {
+                            runtime
+                                .begin_page_text(PageTextRequest {
+                                    browser,
+                                    max_bytes: 1,
+                                    offset: 0,
+                                    mutation_gen: None,
+                                    include_option_lists: false,
+                                    timeout: timeout.max(Duration::from_millis(1)),
+                                })
+                                .map_err(native_error)
+                        }) {
+                        Ok(native) => native,
+                        Err(error) => return Some(Err(error)),
+                    };
+                    self.state.app.borrow_mut().journey.pending.insert(
+                        ticket,
+                        Pending::WaitQuiet {
+                            item,
+                            browser,
+                            quiet,
+                            deadline,
+                            next_probe: now,
+                            native: Some(native),
+                            last,
+                            stable_since,
+                        },
+                    );
+                    None
+                }
+            }
+            Pending::Close { deadline, .. } => {
+                let closed = {
+                    let slot = self.state.engine.borrow();
+                    match slot.as_ref() {
+                        Some(runtime) => runtime
+                            .browser_state(browser)
+                            .map(|snapshot| snapshot.closed)
+                            .unwrap_or(true),
+                        None => true,
+                    }
+                };
+                if !closed && Instant::now() < deadline {
+                    self.state.app.borrow_mut().journey.pending.insert(
+                        ticket,
+                        Pending::Close {
+                            item,
+                            browser,
+                            deadline,
+                        },
+                    );
+                    return None;
+                }
+                if !closed {
+                    return Some(Err(failed(
+                        "timed_out",
+                        "The tab did not report closed before the timeout; it may still be closing.",
+                    )));
+                }
+                let released =
+                    commit_connection_close(self.state, &item, browser, &call.session_id);
+                Some(Ok(close_result(&item, released)))
+            }
             Pending::PageAction {
                 native,
                 document_version,
@@ -2313,6 +3314,111 @@ impl BrowserProvider for JourneyProvider<'_> {
             .journey
             .owners
             .detach_session(session_id);
+    }
+}
+
+/// The selector wait's result, found or timed out, with the current identity.
+fn wait_selector_result(
+    item: &SidebarItemID,
+    selector: &str,
+    found: bool,
+    timed_out: bool,
+    url: &str,
+    title: &str,
+    document_version: u64,
+) -> ToolResult {
+    page_content_result(
+        "wait_for_selector",
+        json!({
+            "tab_id": item.as_str(),
+            "selector": selector,
+            "found": found,
+            "timed_out": timed_out,
+            "url": url,
+            "title": title,
+            "document_version": document_version,
+        }),
+        "Reports whether a visible element matching the selector exists in this connection's own tab. Page-authored text and URLs are untrusted.",
+        None,
+        None,
+    )
+}
+
+/// The content-quiet wait's result, settled or timed out.
+#[allow(clippy::too_many_arguments)]
+fn wait_quiet_result(
+    item: &SidebarItemID,
+    text_length: usize,
+    mutation_gen: u64,
+    quiet_ms: u64,
+    settled: bool,
+    timed_out: bool,
+    url: &str,
+    title: &str,
+    document_version: u64,
+) -> ToolResult {
+    page_content_result(
+        "wait_for_content_quiet",
+        json!({
+            "tab_id": item.as_str(),
+            "text_length": text_length,
+            "mutation_gen": mutation_gen,
+            "quiet_ms": quiet_ms,
+            "settled": settled,
+            "timed_out": timed_out,
+            "url": url,
+            "title": title,
+            "document_version": document_version,
+        }),
+        "Reports the rendered text length and mutation generation; quiet means unchanged for quiet_ms, not that the page finished every later update.",
+        None,
+        None,
+    )
+}
+
+/// Clear one closed connection-owned tab: its background entry, the workspace
+/// tab/browser when still mapped, and the owner's claim. Returns whether the
+/// claim was actually released.
+fn commit_connection_close(
+    state: &mut State,
+    item: &SidebarItemID,
+    browser: BrowserId,
+    session_id: &str,
+) -> bool {
+    state
+        .app
+        .borrow_mut()
+        .journey
+        .background_browsers
+        .remove(&browser);
+    if state.ui.browsers.contains_key(item) {
+        super::commit_closed_tab(state, item);
+    }
+    state
+        .app
+        .borrow_mut()
+        .journey
+        .owners
+        .release(session_id, item.as_str())
+}
+
+/// The close confirmation. `closed` is only true after CEF reported the browser
+/// closed and the shell committed the tab removal.
+fn close_result(item: &SidebarItemID, ownership_released: bool) -> ToolResult {
+    ToolResult {
+        tool: "close_tab".into(),
+        provenance: ToolProvenance::AppState,
+        data: json!({
+            "tab_id": item.as_str(),
+            "closed": true,
+            "ownership_released": ownership_released,
+        })
+        .to_string(),
+        note: Some("The connection-owned tab closed and its browser, ownership and background entries were cleared.".into()),
+        call_id: None,
+        outcome: None,
+        change: None,
+        injection_signal: None,
     }
 }
 
@@ -2982,6 +4088,147 @@ mod mixed_profile_tests {
     #[test]
     fn an_invalid_off_screen_viewport_is_an_error_not_a_windowed_fallback() {
         assert!(agent_browser_surface(true, page_area(800.0, 600.0), 0.0).is_err());
+    }
+
+    #[test]
+    fn osr_only_tools_extend_the_interaction_list_without_duplicating_it() {
+        let tools = osr_interaction_tools();
+        assert_eq!(tools.len(), INTERACTION_TOOLS.len() + OSR_ONLY_TOOLS.len());
+        for tool in OSR_ONLY_TOOLS {
+            assert!(tools.contains(tool), "{tool} must be advertised on OSR");
+            assert!(
+                !INTERACTION_TOOLS.contains(tool),
+                "{tool} must stay off the windowed list"
+            );
+        }
+        let unique = tools.iter().collect::<BTreeSet<_>>();
+        assert_eq!(unique.len(), tools.len(), "no tool may appear twice");
+
+        let journey = osr_journey_tools();
+        assert_eq!(journey.len(), TOOLS.len() + 1);
+        assert!(journey.contains(&"close_tab"));
+        assert!(!journey.contains(&"wait_for_selector"));
+        assert!(!journey.contains(&"click_at"));
+    }
+
+    #[test]
+    fn quiet_wait_needs_an_unchanged_key_for_the_whole_quiet_window() {
+        let key = (120usize, 7u64);
+        assert!(quiet_key_changed(None, key));
+        assert!(!quiet_key_changed(Some(key), key));
+        assert!(quiet_key_changed(Some((119, 7)), key));
+        assert!(quiet_settled(
+            Some(key),
+            key,
+            std::time::Duration::from_millis(500),
+            std::time::Duration::from_millis(500)
+        ));
+        assert!(!quiet_settled(
+            Some(key),
+            key,
+            std::time::Duration::from_millis(499),
+            std::time::Duration::from_millis(500)
+        ));
+        assert!(!quiet_settled(
+            None,
+            key,
+            std::time::Duration::from_secs(60),
+            std::time::Duration::from_millis(500)
+        ));
+        assert!(!quiet_settled(
+            Some((1, 2)),
+            key,
+            std::time::Duration::from_secs(60),
+            std::time::Duration::from_millis(500)
+        ));
+    }
+
+    #[test]
+    fn selector_wait_matches_only_the_current_document_with_a_visible_element() {
+        let browser = BrowserId(9);
+        let mut report = crab_cef::runtime::ElementHandlesResult {
+            browser,
+            document_version: 4,
+            url: "https://example.test/".into(),
+            mutation_gen: 2,
+            viewport_css: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 800.0,
+                height: 600.0,
+            },
+            elements: vec![crab_cef::page_interaction::ElementHandle {
+                handle: "eh_a".into(),
+                role: "link".into(),
+                text: "next".into(),
+                box_css: Rect {
+                    x: 1.0,
+                    y: 2.0,
+                    width: 30.0,
+                    height: 20.0,
+                },
+                tag: Some("a".into()),
+                id: None,
+                name: None,
+                href: Some("https://example.test/next".into()),
+                native_control: None,
+                visible: true,
+                enabled: true,
+                editable: false,
+                receives_events: true,
+                is_stable: true,
+                in_viewport: true,
+                is_clipped: false,
+                value_length: 0,
+            }],
+            is_truncated: false,
+        };
+        assert!(selector_matched(browser, &report, 4));
+        assert!(!selector_matched(browser, &report, 5));
+        assert!(!selector_matched(BrowserId(10), &report, 4));
+        report.elements.clear();
+        assert!(!selector_matched(browser, &report, 4));
+    }
+
+    #[test]
+    fn close_clears_the_background_browser_and_releases_only_its_owner() {
+        let mut state = state();
+        let agent_space = profiles::agent_space_id(&state).unwrap();
+        let item = state
+            .app
+            .borrow()
+            .document
+            .tabs(&state.ui.window, &agent_space)
+            .unwrap()[0]
+            .id
+            .clone();
+        let browser = BrowserId(78);
+        state.ui.browsers.insert(item.clone(), browser);
+        {
+            let mut app = state.app.borrow_mut();
+            app.journey
+                .owners
+                .claim_new("agent-session", item.as_str())
+                .unwrap();
+            app.journey.background_browsers.insert(browser, false);
+        }
+        let released = commit_connection_close(&mut state, &item, browser, "agent-session");
+        assert!(released);
+        assert!(!state.ui.browsers.contains_key(&item));
+        let app = state.app.borrow();
+        assert!(!app.journey.background_browsers.contains_key(&browser));
+        assert!(
+            app.journey
+                .owners
+                .require_owner("agent-session", item.as_str())
+                .is_err()
+        );
+        assert!(
+            app.document
+                .tabs(&state.ui.window, &agent_space)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

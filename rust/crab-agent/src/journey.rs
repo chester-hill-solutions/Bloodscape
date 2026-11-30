@@ -469,6 +469,22 @@ impl TabOwnership {
             })
         }
     }
+    /// Release one item's authority when its tab is closed by its owner.
+    ///
+    /// Returns whether `session_id` actually held the claim; another session's
+    /// claim is never removed.
+    pub fn release(&self, session_id: &str, item_id: &str) -> bool {
+        let mut owners = self
+            .owners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if owners.get(item_id).is_some_and(|owner| owner == session_id) {
+            owners.remove(item_id);
+            true
+        } else {
+            false
+        }
+    }
     /// Detaches authority while leaving WorkspaceDocument items and engine browsers untouched.
     pub fn detach_session(&self, session_id: &str) -> Vec<String> {
         let mut owners = self

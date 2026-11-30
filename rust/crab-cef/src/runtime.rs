@@ -6184,6 +6184,15 @@ impl CefRuntime {
         self.core.as_ref()?.shared.take_osr_frame(browser)
     }
 
+    /// The view rectangle a windowless browser paints at, in view DIP.
+    ///
+    /// This is the same space `GetViewRect` answers and the mouse methods take,
+    /// so a screenshot's reported CSS size and a `click_at` point can share it.
+    /// `None` for a windowed browser or an unknown ID.
+    pub fn osr_viewport(&self, browser: BrowserId) -> Option<crate::osr::OsrViewport> {
+        self.core.as_ref()?.shared.osr_viewport(browser)
+    }
+
     /// Resize a windowless browser's view and ask CEF to repaint it.
     ///
     /// `viewport.width`/`height` are view DIP and become the answer to

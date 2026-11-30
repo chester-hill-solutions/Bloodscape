@@ -173,6 +173,18 @@ fn tab_ownership_is_ephemeral_and_disconnect_does_not_close_or_remove_model_item
             item_id: "si_a".into()
         }
     );
+    // A close by the owner releases only its own claim.
+    assert!(!ownership.release("session-b", "si_a"));
+    assert!(ownership.require_owner("session-a", "si_a").is_ok());
+    assert!(ownership.release("session-a", "si_a"));
+    assert!(!ownership.release("session-a", "si_a"));
+    assert_eq!(
+        ownership.require_owner("session-a", "si_a").unwrap_err(),
+        JourneyError::ForeignSession {
+            item_id: "si_a".into()
+        }
+    );
+    ownership.claim_new("session-a", "si_a").unwrap();
     assert_eq!(ownership.detach_session("session-a"), vec!["si_a"]);
     assert_eq!(
         ownership.require_owner("session-a", "si_a").unwrap_err(),
