@@ -341,4 +341,45 @@ mod tests {
         let err = check_required_symbols(|symbol| symbol != b"cef_version_info\0").unwrap_err();
         assert_eq!(err, ProbeError::MissingSymbol("cef_version_info"));
     }
+
+    /// R10 OSR-8a's gate: no call site in `crab-cef` may speak CDP.
+    ///
+    /// The generated bindings (`cef150.rs`) declare the host vtable and are
+    /// ignored; a new DevTools message call, a dispatched input event, a page
+    /// capture or an emulation override in the hand-written modules fails this
+    /// test. `scripts/check-cdp-boundary.py` enforces the same rule in CI with
+    /// an empty baseline.
+    #[test]
+    fn no_cdp_call_sites_in_the_hand_written_crab_cef_sources() {
+        const FORBIDDEN: [&str; 5] = [
+            concat!("send_dev", "_tools_message"),
+            concat!("send_dev", "tools"),
+            concat!("Input.", "dispatch"),
+            concat!("Page.", "captureScreenshot"),
+            concat!("Emulation.", "set"),
+        ];
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut checked = 0;
+        for entry in std::fs::read_dir(&source).expect("crab-cef/src is readable") {
+            let path = entry.expect("directory entry").path();
+            if path.extension().and_then(|value| value.to_str()) != Some("rs")
+                || path.file_name().and_then(|value| value.to_str()) == Some("cef150.rs")
+            {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).expect("crab-cef source is UTF-8");
+            for pattern in FORBIDDEN {
+                assert!(
+                    !text.contains(pattern),
+                    "{} still contains {pattern}",
+                    path.display()
+                );
+            }
+            checked += 1;
+        }
+        assert!(
+            checked > 0,
+            "the CDP scan must read at least one source file"
+        );
+    }
 }

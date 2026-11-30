@@ -1,7 +1,7 @@
 //! Fixed, bounded renderer reports for native page interaction.
 //!
 //! The page-authored data returned here is untrusted. Scripts are private builders; callers can
-//! select only a bounded CSS scope and never supply JavaScript or a DevTools method.
+//! select only a bounded CSS scope and never supply JavaScript or a browser protocol method.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -15,8 +15,6 @@ pub const MAX_SELECTION_BYTES: usize = 4_096;
 pub const MAX_FILE_NAMES: usize = 8;
 pub const MAX_FILE_NAME_BYTES: usize = 128;
 pub const MAX_SCROLL_DELTA: f64 = 5_000.0;
-pub const MAX_SCREENSHOT_PIXELS: u32 = 4_000;
-pub const MAX_CAPTURE_CSS_HEIGHT: f64 = 20_000.0;
 pub const DEFAULT_DOM_OUTLINE_NODES: usize = 400;
 pub const MAX_DOM_OUTLINE_NODES: usize = 2_000;
 pub const MAX_ACTION_TIMEOUT: Duration = Duration::from_secs(10);
@@ -26,9 +24,7 @@ pub(super) const DIFF_SENTINEL: &str = "__crab_page_diff__";
 pub(super) const DOM_OUTLINE_SENTINEL: &str = "__crab_distilled_dom__";
 pub(super) const SELECT_OPTION_SENTINEL: &str = "__crab_select_option__";
 pub(super) const SCROLL_SENTINEL: &str = "__crab_page_scroll__";
-pub(super) const FOCUS_SENTINEL: &str = "__crab_focus__";
 pub(super) const SCROLL_INTO_VIEW_SENTINEL: &str = "__crab_scroll_into_view__";
-pub(super) const SCREENSHOT_METRICS_SENTINEL: &str = "__crab_screenshot_metrics__";
 const MAX_REPORT_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Debug)]
@@ -195,8 +191,8 @@ pub(crate) enum SelectionOutcome {
     Unknown,
 }
 
-/// Classify a select report's status the same way whether the script ran over
-/// DevTools (windowed) or directly in the page (windowless).
+/// Classify a select report's status. The script runs directly in the page
+/// through `execute_java_script`, windowed or windowless alike.
 pub(crate) fn classify_selection(status: &str) -> SelectionOutcome {
     match status {
         "selected" => SelectionOutcome::Selected,
@@ -218,6 +214,10 @@ pub struct ScreenshotRequest {
     pub timeout: Duration,
 }
 
+/// Retained for the `BrowserCore` adapter's return shape. R10 OSR-8a removed
+/// the renderer-side capture with CDP; off-screen tabs encode their latest OSR
+/// frame in `crab-app` instead.
+
 #[derive(Clone, Debug)]
 pub struct ScreenshotResult {
     pub browser: BrowserId,
@@ -231,15 +231,6 @@ pub struct ScreenshotResult {
     pub page_height: Option<f64>,
     pub captured_height: Option<f64>,
     pub is_truncated: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct ScreenshotMetrics {
-    pub inner_width: f64,
-    pub inner_height: f64,
-    pub device_pixel_ratio: f64,
-    pub scroll_width: f64,
-    pub scroll_height: f64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -383,12 +374,6 @@ pub(crate) fn validate_scroll_request(request: &ScrollRequest) -> bool {
         && request.delta_y.abs() <= MAX_SCROLL_DELTA
 }
 
-pub(crate) fn validate_screenshot_request(request: &ScreenshotRequest) -> bool {
-    (1..=MAX_SCREENSHOT_PIXELS).contains(&request.max_pixel_size)
-        && request.timeout > Duration::ZERO
-        && request.timeout <= MAX_ACTION_TIMEOUT
-}
-
 fn valid_press_key(key: &str) -> bool {
     matches!(
         key,
@@ -520,26 +505,6 @@ pub(crate) fn resolve_handle_script(nonce: &str, handle: &str) -> String {
         handle = handle,
         nonce = nonce,
     )
-}
-
-pub(crate) fn focus_handle_script(nonce: &str, handle: &str) -> String {
-    let handle = serde_json::to_string(handle).expect("handle serialization is infallible");
-    format!(
-        r#"(function(){{try{{var doc=document,w=window,reg=w.__crabRustHandles,wanted={handle};
-          function report(slot){{console.log('{FOCUS_SENTINEL}{nonce}:'+JSON.stringify(slot));}}
-          if(!reg||reg.doc!==doc){{report({{found:false}});return;}}
-          var el=reg.byHandle.get(wanted);if(!el||!el.isConnected||el.ownerDocument!==doc){{report({{found:false}});return;}}
-          try{{el.focus({{preventScroll:true}});}}catch(e){{}}
-          report({{found:true,focused:doc.activeElement===el}});
-        }}catch(e){{}}}})();"#,
-        handle = handle,
-        nonce = nonce,
-    )
-}
-
-pub(crate) fn parse_focus_report(message: &str, nonce: &str) -> Option<bool> {
-    let prefix = format!("{FOCUS_SENTINEL}{nonce}:");
-    parse_json_report(message, &prefix).and_then(|value| value.get("focused")?.as_bool())
 }
 
 pub(crate) fn dom_outline_script(nonce: &str, max_nodes: usize) -> String {
@@ -819,36 +784,6 @@ pub(crate) fn parse_scroll_into_view_report(
             viewport_height: scroll.get("viewport_height")?.as_f64()?,
         },
     })
-}
-
-pub(crate) fn screenshot_metrics_script(nonce: &str) -> String {
-    format!(
-        r#"(function(){{try{{var d=document.documentElement;
-          console.log('{SCREENSHOT_METRICS_SENTINEL}{nonce}:'+JSON.stringify({{
-            inner_width:Number(innerWidth||0),inner_height:Number(innerHeight||0),
-            device_pixel_ratio:Number(devicePixelRatio||1),
-            scroll_width:d?Number(d.scrollWidth||0):0,scroll_height:d?Number(d.scrollHeight||0):0
-          }}));
-        }}catch(e){{}}}})();"#,
-        nonce = nonce,
-    )
-}
-
-pub(crate) fn parse_screenshot_metrics(message: &str, nonce: &str) -> Option<ScreenshotMetrics> {
-    let prefix = format!("{SCREENSHOT_METRICS_SENTINEL}{nonce}:");
-    let value = parse_json_report(message, &prefix)?;
-    let metrics = ScreenshotMetrics {
-        inner_width: value.get("inner_width")?.as_f64()?,
-        inner_height: value.get("inner_height")?.as_f64()?,
-        device_pixel_ratio: value.get("device_pixel_ratio")?.as_f64()?,
-        scroll_width: value.get("scroll_width")?.as_f64()?,
-        scroll_height: value.get("scroll_height")?.as_f64()?,
-    };
-    (metrics.inner_width > 0.0
-        && metrics.inner_height > 0.0
-        && metrics.device_pixel_ratio.is_finite()
-        && metrics.device_pixel_ratio > 0.0)
-        .then_some(metrics)
 }
 
 pub(crate) fn parse_handles_report(message: &str, nonce: &str) -> Option<ParsedHandles> {

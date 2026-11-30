@@ -125,10 +125,10 @@ impl OsrMouseEvent {
 ///
 /// A page script measures the top document in CSS pixels; CEF's windowless
 /// mouse methods take view DIP. Page zoom is the ratio between them, so a
-/// script point or a DevTools-style wheel delta is multiplied by `zoom` before
-/// it reaches `SendMouseMoveEvent`/`SendMouseWheelEvent`. A non-finite or
-/// non-positive zoom falls back to 1:1 rather than sending a wrapped integer,
-/// and the result clamps at the `i32` range like the pointer path does.
+/// script point or a DOM wheel delta is multiplied by `zoom` before it reaches
+/// `SendMouseMoveEvent`/`SendMouseWheelEvent`. A non-finite or non-positive zoom
+/// falls back to 1:1 rather than sending a wrapped integer, and the result clamps
+/// at the `i32` range like the pointer path does.
 pub fn view_dip(value: f64, zoom: f64) -> i32 {
     let scale = if zoom.is_finite() && zoom > 0.0 {
         zoom
@@ -150,8 +150,8 @@ pub fn view_dip(value: f64, zoom: f64) -> i32 {
 
 /// One DOM/CSS-pixel wheel delta as CEF's native windowless wheel delta.
 ///
-/// The agent request and DevTools use the DOM sign: positive `deltaY` scrolls
-/// content down. CEF's `SendMouseWheelEvent` keeps the platform sign instead,
+/// The agent request uses the DOM sign: positive `deltaY` scrolls content down.
+/// CEF's `SendMouseWheelEvent` keeps the platform sign instead,
 /// where positive moves content up and left, so the signal is negated once
 /// here alongside the zoom scaling.
 pub fn wheel_delta(delta: f64, zoom: f64) -> i32 {

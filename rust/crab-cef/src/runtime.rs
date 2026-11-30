@@ -706,7 +706,8 @@ pub enum CefError {
     ScreenshotCancelled(ScreenshotRequestId),
     ScreenshotDocumentChanged(ScreenshotRequestId),
     MalformedScreenshotReport(ScreenshotRequestId),
-    /// The tab has no pixels (hidden, closing, or no DevTools surface).
+    /// The tab has no renderer-side capture; windowed capture was removed with
+    /// CDP and off-screen tabs capture from their OSR frame in `crab-app`.
     ScreenshotUnavailable(BrowserId),
     UnknownPageTextRequest(PageTextRequestId),
     PageTextTimedOut(PageTextRequestId),
@@ -922,7 +923,7 @@ impl std::fmt::Display for CefError {
             ),
             Self::ScreenshotUnavailable(browser) => write!(
                 f,
-                "browser {} has no displayed surface to capture",
+                "browser {} has no renderer-side capture; capture off-screen tabs from their OSR frame",
                 browser.0
             ),
             Self::UnknownPageTextRequest(id) => write!(f, "unknown page text request {}", id.0),
@@ -1043,7 +1044,6 @@ struct RuntimeShared {
     console_buffers: Arc<Mutex<HashMap<BrowserId, ConsoleBuffer>>>,
     embedded_views: Mutex<std::collections::HashSet<BrowserId>>,
     hidden_browsers: Mutex<std::collections::HashSet<BrowserId>>,
-    creating_hidden_browser: AtomicBool,
     close_requested: Mutex<std::collections::HashSet<BrowserId>>,
     cancelled_close_requests: Mutex<std::collections::HashSet<BrowserId>>,
     close_ready: Mutex<std::collections::HashSet<BrowserId>>,
@@ -1099,7 +1099,6 @@ impl RuntimeShared {
             console_buffers: Arc::new(Mutex::new(HashMap::new())),
             embedded_views: Mutex::new(std::collections::HashSet::new()),
             hidden_browsers: Mutex::new(std::collections::HashSet::new()),
-            creating_hidden_browser: AtomicBool::new(false),
             close_requested: Mutex::new(std::collections::HashSet::new()),
             cancelled_close_requests: Mutex::new(std::collections::HashSet::new()),
             close_ready: Mutex::new(std::collections::HashSet::new()),
@@ -1392,20 +1391,11 @@ impl RuntimeShared {
         }
     }
 
-    pub(crate) fn browser_hidden(&self, id: BrowserId) -> bool {
+    fn should_cancel_focus(&self, id: BrowserId) -> bool {
         self.hidden_browsers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .contains(&id)
-    }
-
-    fn should_cancel_focus(&self, id: BrowserId) -> bool {
-        self.creating_hidden_browser.load(Ordering::Acquire)
-            || self
-                .hidden_browsers
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .contains(&id)
     }
 
     fn mark_close_ready(&self, id: BrowserId) -> bool {
@@ -4592,26 +4582,6 @@ struct BrowserNative {
     view: Option<Retained<NSView>>,
 }
 
-struct HiddenBrowserCreation {
-    shared: Arc<RuntimeShared>,
-    previous: bool,
-}
-
-impl HiddenBrowserCreation {
-    fn begin(shared: Arc<RuntimeShared>) -> Self {
-        let previous = shared.creating_hidden_browser.swap(true, Ordering::AcqRel);
-        Self { shared, previous }
-    }
-}
-
-impl Drop for HiddenBrowserCreation {
-    fn drop(&mut self) {
-        self.shared
-            .creating_hidden_browser
-            .store(self.previous, Ordering::Release);
-    }
-}
-
 struct PendingDialogRecord {
     projection: PendingPageDialog,
     callback: PendingJsDialogCallback,
@@ -5121,23 +5091,6 @@ fn apply_fake_media_policy(args: &[std::ffi::OsString], enabled: bool) -> Vec<st
         result.push("--use-fake-device-for-media-stream".into());
     }
     result
-}
-
-/// Application-level CEF off-screen capability switch, read once at initialize.
-///
-/// Only `1` and `true` (case-insensitive, surrounding whitespace ignored) enable
-/// it. This is capability, not browser selection: a browser still opts in
-/// through [`CefRuntime::create_windowless_browser`].
-fn windowless_rendering_requested() -> bool {
-    let value = std::env::var_os("CRAB_CEF_OSR").map(|value| value.to_string_lossy().into_owned());
-    env_flag_enabled(value.as_deref())
-}
-
-fn env_flag_enabled(value: Option<&str>) -> bool {
-    value.is_some_and(|value| {
-        let value = value.trim();
-        value.eq_ignore_ascii_case("1") || value.eq_ignore_ascii_case("true")
-    })
 }
 
 struct Utf16(Vec<u16>);
@@ -5869,11 +5822,11 @@ pub unsafe fn run_helper_process(
 impl CefRuntime {
     /// Initialize CEF for this process. Must run on the main thread.
     ///
-    /// `CRAB_CEF_OSR=1` (or `true`, case-insensitive) enables CEF's
-    /// application-level windowless rendering capability; unset or any other
-    /// value keeps the current windowed default. The switch does not change how
-    /// existing browsers are created — a browser still opts in per browser via
-    /// [`Self::create_windowless_browser`].
+    /// CEF's application-level windowless rendering capability is always on:
+    /// every connection-owned agent tab is windowless, so the capability must
+    /// not depend on a launch flag. The setting does not change how existing
+    /// browsers are created — a browser still opts in per browser via
+    /// [`Self::create_windowless_browser`], and windowed browsing is unchanged.
     pub fn initialize(paths: CefPaths) -> Result<Self, CefError> {
         let mtm = main_thread()?;
         validate_paths(&paths)?;
@@ -5977,12 +5930,9 @@ impl CefRuntime {
         settings.locales_dir_path = raw_strings[6];
         settings.multi_threaded_message_loop = 0;
         settings.external_message_pump = 1;
-        let windowless_rendering_enabled = windowless_rendering_requested();
-        eprintln!(
-            "crab-cef: windowless_rendering_enabled={}",
-            i32::from(windowless_rendering_enabled)
-        );
-        settings.windowless_rendering_enabled = i32::from(windowless_rendering_enabled);
+        // Agent tabs are always windowless (R10 OSR-8a), so the capability is
+        // unconditional; the person's windowed browsers are unaffected.
+        settings.windowless_rendering_enabled = 1;
 
         // The C API consumes one transferred reference even when initialization
         // fails. Keep our original +1 for runtime teardown.
@@ -6180,9 +6130,6 @@ impl CefRuntime {
             profile,
         );
         core.browser_host_windows.insert(id, window);
-        if core.shared.creating_hidden_browser.load(Ordering::Acquire) {
-            core.shared.set_browser_hidden(id, true);
-        }
         let host = browser
             .as_ref()
             .get_host
@@ -6342,10 +6289,9 @@ impl CefRuntime {
     ///
     /// CEF must have been initialized with
     /// `cef_settings_t::windowless_rendering_enabled` set to 1. [`Self::initialize`]
-    /// does that when the process environment has `CRAB_CEF_OSR=1` (or `true`,
-    /// case-insensitive); otherwise the switch stays off and this method's
-    /// browsers will not paint. This method only marks the browser as windowless
-    /// and does not change global settings.
+    /// always sets it, because every connection-owned agent tab is windowless;
+    /// this method marks one browser as windowless and does not change global
+    /// settings.
     pub fn create_windowless_browser(
         &mut self,
         profile: &ProfileSpec,
@@ -6490,7 +6436,7 @@ impl CefRuntime {
     /// The view rectangle a windowless browser paints at, in view DIP.
     ///
     /// This is the same space `GetViewRect` answers and the mouse methods take,
-    /// so a screenshot's reported CSS size and a `click_at` point can share it.
+    /// so an OSR screenshot's CSS size and a `click_at` point can share it.
     /// `None` for a windowed browser or an unknown ID.
     pub fn osr_viewport(&self, browser: BrowserId) -> Option<crate::osr::OsrViewport> {
         self.core.as_ref()?.shared.osr_viewport(browser)
@@ -6929,64 +6875,6 @@ impl CefRuntime {
             .as_ref()
             .map(|core| core.shared.take_ax_changes())
             .unwrap_or_default()
-    }
-
-    /// Create an inactive browser without changing the host window's current
-    /// first responder. The returned browser starts hidden for tab creation.
-    pub fn create_background_browser(
-        &mut self,
-        bounds: Rect,
-        url: &str,
-    ) -> Result<BrowserId, CefError> {
-        self.create_background_browser_in_profile(&ProfileSpec::default_profile(), bounds, url)
-    }
-
-    pub fn create_background_browser_in_profile(
-        &mut self,
-        profile: &ProfileSpec,
-        bounds: Rect,
-        url: &str,
-    ) -> Result<BrowserId, CefError> {
-        let _mtm = main_thread()?;
-        let (window, first_responder) = {
-            let core = self.core.as_ref().ok_or(CefError::NotInitialized)?;
-            let parent = core
-                .host_windows
-                .get(&HostWindowId::PRIMARY)
-                .map(|attachment| &attachment.parent_view)
-                .ok_or(CefError::ParentViewNotAttached)?;
-            let window = parent.window().ok_or_else(|| {
-                CefError::Native("Rune root NSView is not attached to an AppKit window".into())
-            })?;
-            let responder = window.firstResponder();
-            (window, responder)
-        };
-        let shared = self
-            .core
-            .as_ref()
-            .ok_or(CefError::NotInitialized)?
-            .shared
-            .clone();
-        // CEF may request focus synchronously during creation; veto all such
-        // requests until the new browser ID is recorded as hidden.
-        let hidden_creation = HiddenBrowserCreation::begin(shared.clone());
-        let created = self.create_browser_in_window(HostWindowId::PRIMARY, profile, bounds, url);
-        let result = match created {
-            Ok(id) => {
-                shared.set_browser_hidden(id, true);
-                match self.set_visible(id, false) {
-                    Ok(()) => Ok(id),
-                    Err(error) => {
-                        let _ = self.close(id);
-                        Err(error)
-                    }
-                }
-            }
-            Err(error) => Err(error),
-        };
-        drop(hidden_creation);
-        let _ = window.makeFirstResponder(first_responder.as_deref());
-        result
     }
 
     /// Return the immutable profile assignment after a browser closes. Persistent
@@ -7588,7 +7476,12 @@ impl CefRuntime {
         runtime_interaction::cancel_handles(&core.shared, id)
     }
 
-    /// Start one bounded page action (trusted click or fill) in an owned tab.
+    /// Start one bounded scripted page action in a windowless agent tab.
+    ///
+    /// Only `select_option` and `scroll_into_view` are accepted; `click`, `fill`
+    /// and `press_key` resolve a handle and send trusted native input in
+    /// `crab-app`. A windowed browser is refused: the CDP page-action path was
+    /// removed in R10 OSR-8a.
     pub fn begin_page_action(
         &mut self,
         request: PageActionRequest,
@@ -7616,32 +7509,36 @@ impl CefRuntime {
         runtime_interaction::cancel_action(core, id)
     }
 
-    /// Start one bounded PNG capture of a displayed tab.
+    /// Windowed PNG capture is removed with CDP (R10 OSR-8a).
+    ///
+    /// Off-screen agent tabs capture from their latest OSR frame in `crab-app`;
+    /// there is no renderer-side capture left to drive. This entry point stays
+    /// so the `BrowserCore` adapter still compiles, and it refuses every request
+    /// instead of reopening a DevTools session.
     pub fn begin_screenshot(
         &mut self,
         request: ScreenshotRequest,
     ) -> Result<ScreenshotRequestId, CefError> {
         let _mtm = main_thread()?;
-        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
-        runtime_interaction::begin_screenshot(core, request)
+        let _core = self.core.as_ref().ok_or(CefError::NotInitialized)?;
+        Err(CefError::ScreenshotUnavailable(request.browser))
     }
 
-    /// Return a completed screenshot, or `None` while CEF is working.
+    /// Always `UnknownScreenshot`: [`Self::begin_screenshot`] refuses every id.
     pub fn poll_screenshot(
         &mut self,
         id: ScreenshotRequestId,
     ) -> Result<Option<ScreenshotResult>, CefError> {
         let _mtm = main_thread()?;
-        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
-        runtime_interaction::expire(&core.shared, Instant::now());
-        runtime_interaction::poll_screenshot(core, id)
+        let _core = self.core.as_ref().ok_or(CefError::NotInitialized)?;
+        Err(CefError::UnknownScreenshot(id))
     }
 
-    /// Cancel one pending screenshot. A late renderer result is ignored.
+    /// Always `UnknownScreenshot`: [`Self::begin_screenshot`] refuses every id.
     pub fn cancel_screenshot(&mut self, id: ScreenshotRequestId) -> Result<(), CefError> {
         let _mtm = main_thread()?;
-        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
-        runtime_interaction::cancel_screenshot(core, id)
+        let _core = self.core.as_ref().ok_or(CefError::NotInitialized)?;
+        Err(CefError::UnknownScreenshot(id))
     }
 
     /// Start one bounded wheel scroll in an owned tab.
@@ -9726,20 +9623,6 @@ mod tests {
     }
 
     #[test]
-    fn osr_environment_switch_accepts_only_explicit_truthy_values() {
-        for value in ["1", "true", "TRUE", "True", " 1 ", " true "] {
-            assert!(env_flag_enabled(Some(value)), "{value:?} should enable OSR");
-        }
-        for value in ["", "0", "false", "yes", "on", "tru", "2", "no", "true!"] {
-            assert!(
-                !env_flag_enabled(Some(value)),
-                "{value:?} must not enable OSR"
-            );
-        }
-        assert!(!env_flag_enabled(None));
-    }
-
-    #[test]
     fn osr_frame_slot_is_latest_wins_and_is_cleared_on_take_and_close() {
         use crate::osr::frame_size;
 
@@ -10611,22 +10494,6 @@ mod tests {
         assert_eq!(unsafe { (*browser).refs.load(Ordering::SeqCst) }, 1);
 
         shared.set_browser_hidden(browser_id, false);
-        {
-            let _creation = HiddenBrowserCreation::begin(shared.clone());
-            unsafe { browser_add_ref(&mut (*browser).interface.base) };
-            assert_eq!(
-                unsafe {
-                    on_set_focus(
-                        &mut (*focus).interface,
-                        &mut (*browser).interface,
-                        cef150::cef_focus_source_t_FOCUS_SOURCE_SYSTEM,
-                    )
-                },
-                1,
-                "focus requests are vetoed during background browser creation"
-            );
-            assert_eq!(unsafe { (*browser).refs.load(Ordering::SeqCst) }, 1);
-        }
         assert!(!shared.should_cancel_focus(browser_id));
 
         shared.set_browser_hidden(browser_id, true);

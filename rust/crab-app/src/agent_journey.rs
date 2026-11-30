@@ -21,7 +21,7 @@ use crab_cef::{
     runtime::{
         CefError, ElementHandlesRequest, ElementHandlesRequestId, FrameSnapshot, OsrUploadOutcome,
         PageAction, PageActionDiff, PageActionRefusal, PageActionRequest, PageActionRequestId,
-        ScreenshotRequest, ScreenshotRequestId, ScrollRequest, ScrollRequestId,
+        ScrollRequest, ScrollRequestId,
     },
 };
 use crab_protocol::{
@@ -81,9 +81,8 @@ const INTERACTION_TOOLS: &[&str] = &[
 
 /// Tools that only the windowless agent path implements.
 ///
-/// A windowed agent tab keeps its existing tool set; these five do not exist
-/// there. Gating the advertised list keeps `CRAB_CEF_OSR` unset byte-for-byte
-/// unchanged.
+/// Every connection-owned agent tab is windowless (R10 OSR-8a), so these are
+/// always advertised; there is no windowed agent list any more.
 const OSR_ONLY_TOOLS: &[&str] = &[
     "wait_for_selector",
     "wait_for_content_quiet",
@@ -125,10 +124,10 @@ pub(super) struct JourneyState {
     next_ticket: u64,
     navigation: BTreeMap<SidebarItemID, NavigationFence>,
     /// Background agent browsers live on the primary window's shell state even
-    /// though their tab belongs to a connection. They are either hidden native
-    /// views on the primary AppKit host or, with `CRAB_CEF_OSR` on, windowless
-    /// browsers with no AppKit parent; both close through the same path. The
-    /// bool records whether the close request has already been sent.
+    /// though their tab belongs to a connection. They are always windowless
+    /// browsers with no AppKit parent (R10 OSR-8a) and close through the same
+    /// path as a person's tab. The bool records whether the close request has
+    /// already been sent.
     pub(super) background_browsers: BTreeMap<BrowserId, bool>,
     pub timeouts: BTreeMap<SidebarItemID, String>,
     pub timeout_versions: BTreeMap<SidebarItemID, u64>,
@@ -197,15 +196,6 @@ enum Pending {
         browser: BrowserId,
         native: ScrollRequestId,
         document_version: u64,
-    },
-    Screenshot {
-        item: SidebarItemID,
-        browser: BrowserId,
-        native: ScreenshotRequestId,
-        document_version: u64,
-        full_page: bool,
-        output: ScreenshotOutput,
-        call_id: String,
     },
     /// A viewport PNG taken from the windowless browser's latest frame.
     OsrScreenshot {
@@ -438,43 +428,24 @@ fn quiet_settled(
     previous == Some(current) && stable_for >= quiet
 }
 
-/// CEF surface a connection-owned agent tab is created on.
-///
-/// An agent tab has no pane in the shell's layout, so it cannot borrow a pane
-/// rectangle the way a tab the person opened can.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum AgentBrowserSurface {
-    /// A hidden native view on the primary AppKit host (the default).
-    Windowed,
-    /// A windowless browser painting into a latest-wins frame slot at a fixed
-    /// view. It has no AppKit parent, so it needs no attached host window.
-    Windowless(crab_cef::OsrViewport),
-}
-
 /// The view an agent's windowless page paints at when the shell has no usable
 /// page rectangle yet: the OSR probe's default, not CEF's one-point minimum.
 const DEFAULT_AGENT_OSR_VIEWPORT: (f64, f64) = (1_280.0, 800.0);
 
-/// Choose the surface for one agent tab.
+/// Choose the off-screen viewport for one agent tab.
 ///
-/// `osr` is the same `CRAB_CEF_OSR` switch `crab-cef` reads at initialize, so
-/// the app only asks for windowless browsers when CEF is painting them. A
-/// windowless browser needs its view before the tab exists, and an agent tab is
-/// never laid out in a pane, so the active page area stands in for one; an
-/// unset (non-positive or non-finite) area uses [`DEFAULT_AGENT_OSR_VIEWPORT`].
-fn agent_browser_surface(
-    osr: bool,
+/// Every connection-owned agent tab is windowless: it has no pane in the
+/// shell's layout, so the active page area stands in for one. An unset
+/// (non-positive or non-finite) area uses [`DEFAULT_AGENT_OSR_VIEWPORT`].
+fn agent_browser_viewport(
     viewport: Rect,
     device_scale: f64,
-) -> Result<AgentBrowserSurface, crab_cef::OsrError> {
-    if !osr {
-        return Ok(AgentBrowserSurface::Windowed);
-    }
+) -> Result<crab_cef::OsrViewport, crab_cef::OsrError> {
     let (width, height) = match (usable_side(viewport.width), usable_side(viewport.height)) {
         (Some(width), Some(height)) => (width, height),
         _ => DEFAULT_AGENT_OSR_VIEWPORT,
     };
-    osr_surface::viewport_for(width, height, device_scale).map(AgentBrowserSurface::Windowless)
+    osr_surface::viewport_for(width, height, device_scale)
 }
 
 /// A page-area side that can size a view, or `None` when it has not been laid
@@ -823,9 +794,6 @@ impl JourneyProvider<'_> {
             Pending::Scroll { native, .. } => {
                 let _ = runtime.cancel_page_scroll(*native);
             }
-            Pending::Screenshot { native, .. } => {
-                let _ = runtime.cancel_screenshot(*native);
-            }
             Pending::WaitSelector { native, .. } => {
                 if let Some(native) = native {
                     let _ = runtime.cancel_element_handles(*native);
@@ -974,15 +942,8 @@ impl JourneyProvider<'_> {
                         "The browser profile differs from this session.",
                     ));
                 }
-                let osr = osr_surface::requested();
-                // Reading the window scale only matters for a windowless view;
-                // the windowed path must not touch it (or log about it).
-                let device_scale = if osr {
-                    window_device_scale(self.state)
-                } else {
-                    1.0
-                };
-                let surface = agent_browser_surface(osr, self.state.ui.viewport, device_scale)
+                let device_scale = window_device_scale(self.state);
+                let viewport = agent_browser_viewport(self.state.ui.viewport, device_scale)
                     .map_err(|error| {
                         failed(
                             "state_unavailable",
@@ -994,18 +955,9 @@ impl JourneyProvider<'_> {
                     let runtime = engine
                         .as_mut()
                         .ok_or_else(|| failed("state_unavailable", "CEF is unavailable."))?;
-                    match surface {
-                        AgentBrowserSurface::Windowed => runtime
-                            .create_background_browser_in_profile(
-                                &profile,
-                                self.state.ui.viewport,
-                                actual,
-                            ),
-                        AgentBrowserSurface::Windowless(viewport) => {
-                            runtime.create_windowless_browser(&profile, viewport, actual)
-                        }
-                    }
-                    .map_err(native_error)?
+                    runtime
+                        .create_windowless_browser(&profile, viewport, actual)
+                        .map_err(native_error)?
                 };
                 if let Err(e) = self
                     .state
@@ -1035,12 +987,8 @@ impl JourneyProvider<'_> {
                     );
                 }
                 eprintln!(
-                    "RUST_AGENT_TAB_CREATED item={} browser={browser:?} surface={} profile={}",
+                    "RUST_AGENT_TAB_CREATED item={} browser={browser:?} surface=windowless profile={}",
                     item.as_str(),
-                    match surface {
-                        AgentBrowserSurface::Windowed => "windowed",
-                        AgentBrowserSurface::Windowless(_) => "windowless",
-                    },
                     profile.id.as_str()
                 );
                 Ok(ProviderStart::Complete(Ok(journey::action_result(
@@ -1544,9 +1492,9 @@ impl JourneyProvider<'_> {
         if let Some(error) = self.blocked_dialog(browser) {
             return Err(error);
         }
-        // A windowless tab takes the same request: crab-cef reads the point
-        // and the resulting scroll offsets through CEF JavaScript, then sends
-        // `SendMouseWheelEvent` at that point instead of DevTools input.
+        // crab-cef reads the point and the resulting scroll offsets through CEF
+        // JavaScript, then sends `SendMouseWheelEvent` at that point. No agent
+        // tab has a browser-protocol session.
         let snapshot = self.snapshot(browser)?;
         let native = self
             .state
@@ -1585,60 +1533,34 @@ impl JourneyProvider<'_> {
         if let Some(error) = self.blocked_dialog(browser) {
             return Err(error);
         }
-        if osr_surface::requested() {
-            if full_page {
-                return Err(failed(
-                    "unavailable",
-                    "full_page screenshots are not available on off-screen agent tabs; the capture is the viewport only.",
-                ));
-            }
-            let snapshot = self.snapshot(browser)?;
-            if self
-                .state
-                .engine
-                .borrow()
-                .as_ref()
-                .is_none_or(|runtime| runtime.osr_viewport(browser).is_none())
-            {
-                return Err(failed(
-                    "state_unavailable",
-                    "This tab has no off-screen view to capture.",
-                ));
-            }
-            return Ok(self.ticket(Pending::OsrScreenshot {
-                item,
-                browser,
-                document_version: snapshot.document_version,
-                url: snapshot.url,
-                max_pixel_size,
-                output,
-                call_id: call.call_id.clone(),
-                deadline: Instant::now() + Duration::from_secs(7),
-            }));
+        if full_page {
+            return Err(failed(
+                "unavailable",
+                "full_page screenshots are not available on off-screen agent tabs; the capture is the viewport only.",
+            ));
         }
         let snapshot = self.snapshot(browser)?;
-        let native = self
+        if self
             .state
             .engine
-            .borrow_mut()
-            .as_mut()
-            .ok_or_else(|| failed("state_unavailable", "CEF is unavailable."))?
-            .begin_screenshot(ScreenshotRequest {
-                browser,
-                expected_document_version: snapshot.document_version,
-                max_pixel_size,
-                full_page,
-                timeout: Duration::from_secs(7),
-            })
-            .map_err(native_error)?;
-        Ok(self.ticket(Pending::Screenshot {
+            .borrow()
+            .as_ref()
+            .is_none_or(|runtime| runtime.osr_viewport(browser).is_none())
+        {
+            return Err(failed(
+                "state_unavailable",
+                "This tab has no off-screen view to capture.",
+            ));
+        }
+        Ok(self.ticket(Pending::OsrScreenshot {
             item,
             browser,
-            native,
             document_version: snapshot.document_version,
-            full_page,
+            url: snapshot.url,
+            max_pixel_size,
             output,
             call_id: call.call_id.clone(),
+            deadline: Instant::now() + Duration::from_secs(7),
         }))
     }
 
@@ -1658,44 +1580,41 @@ impl JourneyProvider<'_> {
             return Err(error);
         }
         let snapshot = self.snapshot(browser)?;
-        if osr_surface::requested() {
-            if !osr_actions::supports(&action) {
-                return Err(failed(
-                    "unavailable",
-                    format!("{tool} has no off-screen path yet."),
-                ));
-            }
-            if osr_actions::native_input(&action) {
-                // Resolve the handle through the same bounded JavaScript report
-                // a windowed action uses, then send native input in `poll`. The
-                // report is capped at 200 handles, matching the read path.
-                let native = self
-                    .state
-                    .engine
-                    .borrow_mut()
-                    .as_mut()
-                    .ok_or_else(|| failed("state_unavailable", "CEF is unavailable."))?
-                    .begin_element_handles(ElementHandlesRequest {
-                        browser,
-                        expected_document_version: snapshot.document_version,
-                        max_handles: 200,
-                        scope_selector: None,
-                        timeout: Duration::from_secs(2),
-                    })
-                    .map_err(native_error)?;
-                return Ok(self.ticket(Pending::OsrAction {
-                    item,
-                    browser,
-                    native,
-                    document_version: snapshot.document_version,
-                    url: snapshot.url,
-                    action,
-                }));
-            }
-            // `scroll_into_view` and `select_option` use the shared CEF
-            // JavaScript reports; crab-cef skips DevTools on a windowless
-            // browser, so this stays CDP-free and keeps the windowed shape.
+        if !osr_actions::supports(&action) {
+            return Err(failed(
+                "unavailable",
+                format!("{tool} has no off-screen path yet."),
+            ));
         }
+        if osr_actions::native_input(&action) {
+            // Resolve the handle through the same bounded JavaScript report
+            // the scripted actions use, then send native input in `poll`. The
+            // report is capped at 200 handles, matching the read path.
+            let native = self
+                .state
+                .engine
+                .borrow_mut()
+                .as_mut()
+                .ok_or_else(|| failed("state_unavailable", "CEF is unavailable."))?
+                .begin_element_handles(ElementHandlesRequest {
+                    browser,
+                    expected_document_version: snapshot.document_version,
+                    max_handles: 200,
+                    scope_selector: None,
+                    timeout: Duration::from_secs(2),
+                })
+                .map_err(native_error)?;
+            return Ok(self.ticket(Pending::OsrAction {
+                item,
+                browser,
+                native,
+                document_version: snapshot.document_version,
+                url: snapshot.url,
+                action,
+            }));
+        }
+        // `scroll_into_view` and `select_option` use the shared CEF JavaScript
+        // reports; crab-cef refuses a windowed browser, so this stays CDP-free.
         let native = self
             .state
             .engine
@@ -1735,12 +1654,6 @@ impl JourneyProvider<'_> {
         let (item, browser) = self.owned(call, &tab_id, true)?;
         if !call.grant.capabilities.contains(&Capability::UploadFile) {
             return Err(failed("denied", "Missing upload:file."));
-        }
-        if !osr_surface::requested() {
-            return Err(failed(
-                "unavailable",
-                "upload_file requires windowless agent tabs (CRAB_CEF_OSR=1).",
-            ));
         }
         if let Some(error) = self.blocked_dialog(browser) {
             return Err(error);
@@ -1957,15 +1870,9 @@ fn write_screenshot(path: &std::path::Path, png: &[u8]) -> std::io::Result<()> {
 impl BrowserProvider for JourneyProvider<'_> {
     fn implemented_tools(&self) -> &[&str] {
         if self.state.app.borrow_mut().journey.interaction_enabled {
-            if osr_surface::requested() {
-                osr_interaction_tools()
-            } else {
-                INTERACTION_TOOLS
-            }
-        } else if osr_surface::requested() {
-            osr_journey_tools()
+            osr_interaction_tools()
         } else {
-            TOOLS
+            osr_journey_tools()
         }
     }
     fn approval_subject(&self, call: &ProviderCall) -> Option<ApprovalSubject> {
@@ -2049,16 +1956,14 @@ impl BrowserProvider for JourneyProvider<'_> {
                 .map_err(|e| failed(e.code(), e.to_string())),
             );
         }
-        if osr_surface::requested() {
-            match call.tool.as_str() {
-                "wait_for_selector" | "wait_for_content_quiet" | "click_at" | "close_tab" => {
-                    return match self.begin_osr_tool(call) {
-                        Ok(value) => value,
-                        Err(error) => ProviderStart::Complete(Err(error)),
-                    };
-                }
-                _ => {}
-            }
+        if matches!(
+            call.tool.as_str(),
+            "wait_for_selector" | "wait_for_content_quiet" | "click_at" | "close_tab"
+        ) {
+            return match self.begin_osr_tool(call) {
+                Ok(value) => value,
+                Err(error) => ProviderStart::Complete(Err(error)),
+            };
         }
         if matches!(
             call.tool.as_str(),
@@ -2105,7 +2010,6 @@ impl BrowserProvider for JourneyProvider<'_> {
             | Pending::OsrAction { item, browser, .. }
             | Pending::OsrUpload { item, browser, .. }
             | Pending::Scroll { item, browser, .. }
-            | Pending::Screenshot { item, browser, .. }
             | Pending::OsrScreenshot { item, browser, .. }
             | Pending::WaitSelector { item, browser, .. }
             | Pending::WaitQuiet { item, browser, .. }
@@ -2524,122 +2428,6 @@ impl BrowserProvider for JourneyProvider<'_> {
                                 verified: Verification::None,
                                 evidence: "native_input_delivered".into(),
                             }),
-                        )))
-                    }
-                }
-            }
-            Pending::Screenshot {
-                native,
-                document_version,
-                full_page,
-                output,
-                call_id,
-                ..
-            } => {
-                let result = self
-                    .state
-                    .engine
-                    .borrow_mut()
-                    .as_mut()
-                    .ok_or(CefError::NotInitialized)
-                    .and_then(|runtime| runtime.poll_screenshot(native));
-                match result {
-                    Ok(None) => {
-                        self.state.app.borrow_mut().journey.pending.insert(
-                            ticket,
-                            Pending::Screenshot {
-                                item,
-                                browser,
-                                native,
-                                document_version,
-                                full_page,
-                                output,
-                                call_id,
-                            },
-                        );
-                        None
-                    }
-                    Err(error) => Some(Err(native_error(error))),
-                    Ok(Some(result)) => {
-                        if result.browser != browser || result.document_version != document_version
-                        {
-                            return Some(Err(failed(
-                                "outcome_unknown",
-                                "The screenshot completed against a different document. Inspect the tab before retrying.",
-                            )));
-                        }
-                        if let Err(error) = self.pending_target(call, &item, browser) {
-                            return Some(Err(failed(
-                                "outcome_unknown",
-                                format!(
-                                    "The screenshot may have completed, but tab authority changed: {}",
-                                    error.message
-                                ),
-                            )));
-                        }
-                        let payload = match output {
-                            ScreenshotOutput::Inline => {
-                                let data = BASE64.encode(&result.png);
-                                if data.len() > 3 * 1024 * 1024 {
-                                    return Some(Err(failed(
-                                        "out_of_range",
-                                        "The inline PNG is too large for one reply; call screenshot with output=file.",
-                                    )));
-                                }
-                                json!({
-                                    "tab_id": item.as_str(),
-                                    "url": result.url,
-                                    "document_version": result.document_version,
-                                    "format": "png",
-                                    "encoding": "base64",
-                                    "width": result.width,
-                                    "height": result.height,
-                                    "css_width": result.css_width,
-                                    "css_height": result.css_height,
-                                    "page_height": result.page_height,
-                                    "captured_height": result.captured_height,
-                                    "is_truncated": result.is_truncated,
-                                    "bytes": result.png.len(),
-                                    "data": data,
-                                })
-                            }
-                            ScreenshotOutput::File => {
-                                let Some(path) = self.screenshot_path(&call_id) else {
-                                    return Some(Err(failed(
-                                        "state_unavailable",
-                                        "The agent support directory is unavailable; use output=inline.",
-                                    )));
-                                };
-                                if let Err(error) = write_screenshot(&path, &result.png) {
-                                    return Some(Err(failed(
-                                        "state_unavailable",
-                                        format!("Could not write the screenshot: {error}"),
-                                    )));
-                                }
-                                json!({
-                                    "tab_id": item.as_str(),
-                                    "url": result.url,
-                                    "document_version": result.document_version,
-                                    "format": "png",
-                                    "encoding": "file",
-                                    "width": result.width,
-                                    "height": result.height,
-                                    "css_width": result.css_width,
-                                    "css_height": result.css_height,
-                                    "page_height": result.page_height,
-                                    "captured_height": result.captured_height,
-                                    "is_truncated": result.is_truncated,
-                                    "bytes": result.png.len(),
-                                    "path": path.to_string_lossy(),
-                                })
-                            }
-                        };
-                        Some(Ok(page_content_result(
-                            "screenshot",
-                            payload,
-                            "The PNG is what the tab rendered at capture time. For a viewport capture, CSS sizes convert click_at points; for a full-page capture y is document-relative.",
-                            None,
-                            None,
                         )))
                     }
                 }
@@ -4263,9 +4051,10 @@ mod mixed_profile_tests {
         let mut state = state();
         let provider = JourneyProvider { state: &mut state };
         assert!(TOOLS.contains(&"get_dom_outline"));
-        assert_eq!(provider.implemented_tools(), TOOLS);
+        // Every agent tab is windowless, so the OSR-only tools are always on.
+        assert_eq!(provider.implemented_tools(), osr_journey_tools());
         provider.state.app.borrow_mut().journey.interaction_enabled = true;
-        assert_eq!(provider.implemented_tools(), INTERACTION_TOOLS);
+        assert_eq!(provider.implemented_tools(), osr_interaction_tools());
         assert!(INTERACTION_TOOLS.starts_with(TOOLS));
         assert!(INTERACTION_TOOLS.contains(&"get_dom_outline"));
         assert_eq!(INTERACTION_TOOLS.len(), TOOLS.len() + 8);
@@ -4588,26 +4377,8 @@ mod mixed_profile_tests {
     }
 
     #[test]
-    fn agent_tabs_stay_windowed_when_the_off_screen_switch_is_off() {
-        assert_eq!(
-            agent_browser_surface(false, page_area(772.0, 786.0), 2.0),
-            Ok(AgentBrowserSurface::Windowed)
-        );
-        // The windowed path takes the page area itself, so an unlaid one is
-        // still a windowed choice rather than a windowless fallback.
-        assert_eq!(
-            agent_browser_surface(false, page_area(0.0, 0.0), 2.0),
-            Ok(AgentBrowserSurface::Windowed)
-        );
-    }
-
-    #[test]
-    fn agent_tabs_are_windowless_at_the_active_page_area_when_the_switch_is_on() {
-        let AgentBrowserSurface::Windowless(viewport) =
-            agent_browser_surface(true, page_area(772.4, 786.6), 2.0).unwrap()
-        else {
-            panic!("the off-screen switch must create a windowless browser");
-        };
+    fn every_agent_tab_is_windowless_at_the_active_page_area() {
+        let viewport = agent_browser_viewport(page_area(772.4, 786.6), 2.0).unwrap();
         assert_eq!((viewport.width, viewport.height), (772, 787));
         assert_eq!(viewport.device_scale, 2.0);
     }
@@ -4619,18 +4390,23 @@ mod mixed_profile_tests {
             page_area(-8.0, 600.0),
             page_area(f64::NAN, f64::INFINITY),
         ] {
-            let AgentBrowserSurface::Windowless(viewport) =
-                agent_browser_surface(true, unset, 1.0).unwrap()
-            else {
-                panic!("the off-screen switch must create a windowless browser");
-            };
+            let viewport = agent_browser_viewport(unset, 1.0).unwrap();
             assert_eq!((viewport.width, viewport.height), (1280, 800));
         }
     }
 
     #[test]
-    fn an_invalid_off_screen_viewport_is_an_error_not_a_windowed_fallback() {
-        assert!(agent_browser_surface(true, page_area(800.0, 600.0), 0.0).is_err());
+    fn an_invalid_off_screen_viewport_is_an_error() {
+        assert!(agent_browser_viewport(page_area(800.0, 600.0), 0.0).is_err());
+    }
+
+    /// R10 OSR-8a guard: no agent tab may ask for a windowed background browser.
+    #[test]
+    fn agent_tabs_never_create_a_windowed_background_browser() {
+        let source = include_str!("agent_journey.rs");
+        assert!(!source.contains(concat!("create_background", "_browser")));
+        assert!(!source.contains(concat!("AgentBrowser", "Surface")));
+        assert!(source.contains(concat!("create_windowless", "_browser")));
     }
 
     #[test]
@@ -4638,10 +4414,10 @@ mod mixed_profile_tests {
         let tools = osr_interaction_tools();
         assert_eq!(tools.len(), INTERACTION_TOOLS.len() + OSR_ONLY_TOOLS.len());
         for tool in OSR_ONLY_TOOLS {
-            assert!(tools.contains(tool), "{tool} must be advertised on OSR");
+            assert!(tools.contains(tool), "{tool} must be advertised");
             assert!(
                 !INTERACTION_TOOLS.contains(tool),
-                "{tool} must stay off the windowed list"
+                "{tool} must stay off the shared action list"
             );
         }
         let unique = tools.iter().collect::<BTreeSet<_>>();
@@ -4795,7 +4571,7 @@ mod mixed_profile_tests {
             .id
             .clone();
         let browser = BrowserId(77);
-        // A windowless agent browser is tracked exactly like a windowed one:
+        // A windowless agent browser is tracked exactly like a person's tab:
         // the tab map, the close-drain set and the owner all name it. It has no
         // Rune surface because no pane draws a connection-owned tab.
         state.ui.browsers.insert(item.clone(), browser);

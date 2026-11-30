@@ -933,10 +933,9 @@ fn attach_window_parent(state: &mut State) -> bool {
 
 /// Close the primary window's connection-owned agent browsers.
 ///
-/// Windowed agent tabs are hidden views on this host; windowless ones have no
-/// AppKit parent at all. The drain reads CEF's browser state and asks either
-/// kind to close, so teardown makes no native-view assumption and only the
-/// primary window owns agent tabs.
+/// Agent tabs are always windowless and have no AppKit parent. The drain reads
+/// CEF's browser state and asks each one to close, so teardown makes no
+/// native-view assumption and only the primary window owns agent tabs.
 fn drain_primary_agent_browsers(state: &mut State) -> bool {
     if state.ui.host_window != HostWindowId::PRIMARY {
         return true;

@@ -18,9 +18,9 @@ const MAX_UPLOAD_NAME_BYTES: usize = 255;
 ///
 /// `upload:file` is part of the interaction surface because `upload_file` is an
 /// interaction tool on windowless agent tabs, and the Interaction endpoint's
-/// grant is validated as one exact shape rather than per runtime mode. The
-/// windowed path never advertises or dispatches the tool; the read-only and
-/// journey grants remain untouched.
+/// grant is validated as one exact shape rather than per runtime mode. Agent
+/// tabs are always windowless (R10 OSR-8a), so the tool is always available to
+/// this grant; the read-only and journey grants remain untouched.
 pub fn interaction_grant(profile_id: EngineProfileId, transport: Transport) -> SessionGrant {
     let mut grant = own_tab_grant(profile_id, transport);
     grant.capabilities.insert(Capability::ActPage);

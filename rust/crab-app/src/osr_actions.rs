@@ -1,14 +1,12 @@
-//! Agent page actions on a windowless browser, without CDP.
+//! Agent page actions on a windowless browser.
 //!
-//! A windowed agent tab delivers `click`, `fill` and `press_key` through
-//! `crab-cef`'s page-action path, which uses `Input.dispatch*`. A windowless
-//! agent tab has no DevTools session in this slice, so the journey resolves the
-//! element through the same CEF JavaScript element handles and then sends
-//! trusted native input: `SendMouseClickEvent` for the pointer and
-//! `SendKeyEvent`/`ImeCommitText` for text.
+//! `click`, `fill` and `press_key` have no browser-protocol path in this slice:
+//! the journey resolves the element through the CEF JavaScript element handles
+//! and then sends trusted native input: `SendMouseClickEvent` for the pointer
+//! and `SendKeyEvent`/`ImeCommitText` for text.
 //!
 //! This module is pure: it decides which verbs the slice supports, maps an
-//! element observation to the same refusals the windowed path reports, and
+//! element observation to the same refusals the native path reports, and
 //! maps one key request to CEF key events. Nothing here calls CEF, so the rules
 //! are testable without a framework, a window, or a live browser.
 //!
@@ -25,13 +23,13 @@
 //! are refused for now rather than partly cleared.
 //!
 //! `scroll_into_view` and `select_option` do not need native input: they reuse
-//! the windowed CEF JavaScript reports, which run with `execute_java_script`
-//! and answer over `console.log`, so they are CDP-free on a windowless tab.
+//! CEF's page JavaScript reports, which run with `execute_java_script` and
+//! answer over `console.log`, so they stay protocol-free on a windowless tab.
 //! `scroll_into_view` asks the owning document to scroll the handle into view,
 //! then re-derives its box and scroll position. `select_option` validates the
 //! requested label or value against the select's options, selects the unique
 //! match, dispatches `input`/`change` and verifies the result - the same
-//! deliberate trusted-input deviation the windowed CEF backend already makes,
+//! deliberate trusted-input deviation the scripted backend already makes,
 //! because a native `<select>` popup is `PET_POPUP`, which OSR does not
 //! compose: a trusted click would open an unpainted popup whose keyboard
 //! commit cannot be observed, and Enter can submit the owning form.
@@ -58,14 +56,13 @@ pub(super) struct Target {
     pub editable: bool,
 }
 
-/// Whether the OSR path can deliver this verb without CDP.
+/// Whether the OSR path can deliver this verb.
 ///
-/// Every page-action verb now has a windowless path: `click`, `fill` and
+/// Every page-action verb has a windowless path: `click`, `fill` and
 /// `press_key` resolve a handle and send native input, while `scroll_into_view`
-/// and `select_option` run the same CEF JavaScript reports the windowed path
-/// uses. (`scroll` is a wheel request, not a `PageAction`, and is covered by
-/// `begin_scroll`.) The gate stays so a new `PageAction` variant cannot fall
-/// through to the CDP page-action path by accident.
+/// and `select_option` run the CEF JavaScript reports. (`scroll` is a wheel
+/// request, not a `PageAction`, and is covered by `begin_scroll`.) The gate
+/// stays so a new `PageAction` variant cannot fall through by accident.
 pub(super) fn supports(action: &PageAction) -> bool {
     native_input(action)
         || matches!(
@@ -85,10 +82,10 @@ pub(super) fn native_input(action: &PageAction) -> bool {
     )
 }
 
-/// The refusal the windowed action path would report, with its provider code.
+/// The refusal the windowless action path reports, with its provider code.
 ///
-/// The order matches `runtime_interaction`: not displayed, outside the
-/// viewport, then not actionable, and only a non-click/non-key action also
+/// The order matches `runtime_interaction`'s scripted-action checks: not
+/// displayed, outside the viewport, then not actionable, and only `fill` also
 /// requires an editable target.
 pub(super) fn refusal(
     action: &PageAction,
@@ -118,8 +115,8 @@ pub(super) fn refusal(
 /// The view-DIP point for an element center in CSS pixels.
 ///
 /// CEF's mouse methods take view DIP; a page zoom of `zoom` makes one CSS pixel
-/// `zoom` DIP. The windowed result reports its point in the same space, so the
-/// two paths describe the same click point.
+/// `zoom` DIP. An element report's box is in the same space, so both paths
+/// describe the same click point.
 pub(super) fn view_point(center_x: f64, center_y: f64, zoom: f64) -> (i32, i32) {
     let scale = |value: f64| {
         let value = value * zoom;
@@ -484,7 +481,7 @@ fn key_shape(key: &str, bits: u32) -> Option<KeyShape> {
 ///
 /// The raw key down carries the key identity and, for printable text, the
 /// character; a separate `Char` event inserts it. A Control/Command chord is a
-/// shortcut, so it carries no inserted text, matching the windowed path.
+/// shortcut, so it carries no inserted text, matching the scripted path.
 pub(super) fn key_events(
     key: &str,
     bits: u32,
@@ -585,7 +582,7 @@ mod tests {
     }
 
     #[test]
-    fn refusals_follow_the_windowed_order_and_codes() {
+    fn refusals_follow_the_native_order_and_codes() {
         let mut hidden = target();
         hidden.visible = false;
         assert_eq!(refusal(&click(), &hidden).unwrap().0, "not_displayed");

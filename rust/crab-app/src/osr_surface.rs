@@ -6,24 +6,23 @@
 //! here touches CEF or the GPU, so the conversion and its geometry are testable
 //! without a window.
 //!
-//! `CRAB_CEF_OSR` is the same switch `crab-cef` reads at initialize: `1` or
-//! `true`, case-insensitive, surrounding whitespace ignored. Anything else,
-//! including unset, keeps the windowed browser.
+//! `CRAB_CEF_OSR` selects off-screen panes for the person's browsing. Agent tabs
+//! are always windowless (R10 OSR-8a) and do not read this switch; `crab-cef`
+//! always enables CEF's windowless rendering capability at initialize.
 
 use crab_cef::{OsrError, OsrFrame, OsrViewport};
 use rune::native_surface::{ByteFrame, Format};
 use std::cell::Cell;
 
-/// The off-screen switch, read from the process environment.
+/// The person-pane off-screen switch, read from the process environment.
 ///
-/// Not cached: this is consulted only when a pane is created and when a pump
-/// drains frames, and a single `getenv` there is cheaper than keeping a second
-/// copy of a value `crab-cef` already read at initialize.
+/// Agent tabs never consult it: they are always windowless. Not cached: this is
+/// consulted only when a pane is created and when a pump drains frames.
 pub fn requested() -> bool {
     flag(std::env::var("CRAB_CEF_OSR").ok().as_deref())
 }
 
-/// The truthy rule `crab-cef` applies: exactly `1` or `true`.
+/// The truthy rule person panes apply: exactly `1` or `true`.
 fn flag(value: Option<&str>) -> bool {
     value.is_some_and(|value| {
         let value = value.trim();
