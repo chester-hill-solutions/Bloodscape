@@ -609,6 +609,34 @@ pub(super) fn poll_scroll(
                 )
             })
             .ok_or(CefError::BrowserCreationFailed)?;
+            if shared.is_osr_browser(pending.request.browser) {
+                // A windowless tab has no DevTools session. The script measured
+                // the point in CSS pixels, so zoom maps it and the deltas to
+                // view DIP, then `SendMouseWheelEvent` delivers one wheel.
+                let zoom = super::observe_cef_host(host.as_ref(), host.as_ptr())
+                    .ok()
+                    .and_then(|(_, zoom)| zoom)
+                    .unwrap_or(1.0);
+                let event = crate::osr::OsrMouseEvent::new(
+                    crate::osr::view_dip(x, zoom),
+                    crate::osr::view_dip(y, zoom),
+                );
+                let delta_x = crate::osr::wheel_delta(pending.request.delta_x, zoom);
+                let delta_y = crate::osr::wheel_delta(pending.request.delta_y, zoom);
+                if let Err(error) =
+                    super::send_osr_wheel(core, pending.request.browser, event, delta_x, delta_y)
+                {
+                    fail_scroll(shared, id, error.clone());
+                    return Err(error);
+                }
+                // The compositor may apply the wheel after the input returns,
+                // so read the position after the same bounded settle the
+                // DevTools acknowledgment path uses.
+                let until = Instant::now() + Duration::from_millis(120);
+                set_scroll_stage(shared, id, ScrollStage::Settle { until });
+                shared.schedule_work(121);
+                return Ok(None);
+            }
             let message_id = next_devtools_id();
             if !send_devtools(
                 shared,
@@ -1180,6 +1208,7 @@ pub(super) fn begin_action(
         BrowserRefusal::Closing => CefError::PageBrowserClosing(request.browser),
         BrowserRefusal::DocumentChanged => CefError::PageActionDocumentChanged(id),
     })?;
+    let windowless = core.shared.is_osr_browser(request.browser);
     let browser = core
         .browsers
         .get(&request.browser)
@@ -1191,7 +1220,12 @@ pub(super) fn begin_action(
         .ok_or(CefError::BrowserCreationFailed)?;
     let host = super::OwnedCef::new(unsafe { get_host(browser.cef_browser.as_ptr()) })
         .ok_or(CefError::BrowserCreationFailed)?;
-    ensure_observer(&core.shared, request.browser, host.as_ptr())?;
+    // A windowless tab has no DevTools session. `select_option` and
+    // `scroll_into_view` are CEF JavaScript reports, so they need neither the
+    // DevTools observer nor focus emulation.
+    if !windowless {
+        ensure_observer(&core.shared, request.browser, host.as_ptr())?;
+    }
     let get_frame = browser
         .cef_browser
         .as_ref()
@@ -1265,13 +1299,15 @@ pub(super) fn begin_action(
                 .remove(&id);
             return Err(error);
         }
-    } else if !send_devtools(
-        &core.shared,
-        request.browser,
-        host.as_ptr(),
-        message_id,
-        FixedCommand::Focus(true),
-    ) {
+    } else if !windowless
+        && !send_devtools(
+            &core.shared,
+            request.browser,
+            host.as_ptr(),
+            message_id,
+            FixedCommand::Focus(true),
+        )
+    {
         core.shared
             .interaction
             .actions
@@ -1789,18 +1825,18 @@ pub(super) fn poll_action(
                 return Ok(None);
             };
             let report = report?;
-            match report.status.as_str() {
-                "selected" => {}
-                "no_such_element" | "no_such_option" => {
+            match api::classify_selection(&report.status) {
+                api::SelectionOutcome::Selected => {}
+                api::SelectionOutcome::NoSuchTarget => {
                     fail_action(core, id, CefError::PageActionNoSuchHandle(id));
                     return Err(CefError::PageActionNoSuchHandle(id));
                 }
-                "ambiguous_element" | "ambiguous_option" | "refused" => {
+                api::SelectionOutcome::Refused => {
                     let error = CefError::PageActionRefused(id, PageActionRefusal::NotActionable);
                     fail_action(core, id, error.clone());
                     return Err(error);
                 }
-                _ => {
+                api::SelectionOutcome::Unknown => {
                     let error = CefError::Native("select_option did not report a selection".into());
                     fail_action(core, id, error.clone());
                     return Err(error);

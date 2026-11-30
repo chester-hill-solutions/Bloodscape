@@ -176,6 +176,29 @@ pub struct SelectOptionReport {
     pub is_truncated: bool,
 }
 
+/// What one `select_option` report means for the pending action.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SelectionOutcome {
+    Selected,
+    /// The handle, selector or requested option did not exist.
+    NoSuchTarget,
+    /// The element was not a usable select, or the request was ambiguous.
+    Refused,
+    /// A report the script never produces, or one that lost its status.
+    Unknown,
+}
+
+/// Classify a select report's status the same way whether the script ran over
+/// DevTools (windowed) or directly in the page (windowless).
+pub(crate) fn classify_selection(status: &str) -> SelectionOutcome {
+    match status {
+        "selected" => SelectionOutcome::Selected,
+        "no_such_element" | "no_such_option" => SelectionOutcome::NoSuchTarget,
+        "ambiguous_element" | "ambiguous_option" | "refused" => SelectionOutcome::Refused,
+        _ => SelectionOutcome::Unknown,
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ScreenshotRequestId(pub u64);
 
@@ -1274,5 +1297,71 @@ mod tests {
         assert_eq!(report.viewport_css.width, 100.0);
         assert!(dom_outline_script("n", 5).contains("considered >= 5"));
         assert!(dom_outline_script("n", 5).contains(&format!("{DOM_OUTLINE_SENTINEL}n:")));
+    }
+
+    #[test]
+    fn select_statuses_classify_the_same_for_both_transports() {
+        assert_eq!(classify_selection("selected"), SelectionOutcome::Selected);
+        for status in ["no_such_element", "no_such_option"] {
+            assert_eq!(
+                classify_selection(status),
+                SelectionOutcome::NoSuchTarget,
+                "{status}"
+            );
+        }
+        for status in ["ambiguous_element", "ambiguous_option", "refused"] {
+            assert_eq!(
+                classify_selection(status),
+                SelectionOutcome::Refused,
+                "{status}"
+            );
+        }
+        for status in ["", "mystery", "SELECTED"] {
+            assert_eq!(
+                classify_selection(status),
+                SelectionOutcome::Unknown,
+                "{status}"
+            );
+        }
+    }
+
+    #[test]
+    fn select_reports_carry_the_resolved_choice_and_verification() {
+        let body = r#"{"status":"selected","value":"two","label":"Second","index":1,"count":3,"events":["input","change"],"verified":true,"is_truncated":false}"#;
+        let report =
+            parse_select_option_report(&format!("{SELECT_OPTION_SENTINEL}n:{body}"), "n").unwrap();
+        assert_eq!(report.status, "selected");
+        assert_eq!(report.value.as_deref(), Some("two"));
+        assert_eq!(report.label.as_deref(), Some("Second"));
+        assert_eq!(report.index, Some(1));
+        assert_eq!(report.count, Some(3));
+        assert_eq!(report.events, ["input", "change"]);
+        assert!(report.verified);
+        assert!(
+            parse_select_option_report(&format!("{SELECT_OPTION_SENTINEL}n:{body}"), "x").is_none()
+        );
+    }
+
+    #[test]
+    fn scroll_into_view_reports_the_box_viewport_and_scroll_position() {
+        let body = r#"{"found":true,"role":"button","in_viewport":true,"box":{"x":10.5,"y":40,"width":80,"height":24},"scroll":{"x":0,"y":320,"scroll_width":1280,"scroll_height":2400,"viewport_width":1280,"viewport_height":800}}"#;
+        let report =
+            parse_scroll_into_view_report(&format!("{SCROLL_INTO_VIEW_SENTINEL}n:{body}"), "n")
+                .unwrap();
+        assert!(report.found);
+        assert!(report.in_viewport);
+        assert_eq!(report.box_css.x, 10.5);
+        assert_eq!(report.box_css.width, 80.0);
+        assert_eq!(report.scroll.y, 320.0);
+        assert_eq!(report.scroll.scroll_height, 2400.0);
+        assert_eq!(report.scroll.viewport_height, 800.0);
+
+        let missing = parse_scroll_into_view_report(
+            &format!("{SCROLL_INTO_VIEW_SENTINEL}n:{{\"found\":false}}"),
+            "n",
+        )
+        .unwrap();
+        assert!(!missing.found);
+        assert!(!missing.in_viewport);
     }
 }

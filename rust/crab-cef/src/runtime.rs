@@ -5162,6 +5162,28 @@ fn osr_browser_host(
         .ok_or(CefError::UnknownBrowser(browser))
 }
 
+/// Send one wheel input to a windowless browser.
+///
+/// Shared by the Rune pane's `WheelEvent` path and the agent `scroll` path so a
+/// wheel is delivered the same way to both: view DIP, Blink's sign, one event.
+fn send_osr_wheel(
+    core: &RuntimeCore,
+    browser: BrowserId,
+    event: OsrMouseEvent,
+    delta_x: i32,
+    delta_y: i32,
+) -> Result<(), CefError> {
+    let host = osr_browser_host(core, browser)?;
+    let Some(send) = host.as_ref().send_mouse_wheel_event else {
+        return Err(CefError::Native(
+            "CEF windowless wheel API is unavailable".into(),
+        ));
+    };
+    let event = cef_mouse_event(event);
+    unsafe { send(host.as_ptr(), &event, delta_x, delta_y) };
+    Ok(())
+}
+
 /// Map a view-DIP mouse event onto CEF's fixed-width mouse struct.
 fn cef_mouse_event(event: OsrMouseEvent) -> cef150::cef_mouse_event_t {
     cef150::cef_mouse_event_t {
@@ -6304,8 +6326,12 @@ impl CefRuntime {
         Ok(())
     }
 
-    /// Send a wheel event in view DIP. Deltas use Blink's sign: positive scrolls
-    /// content right and down, the same direction Rune's `WheelEvent` reports.
+    /// Send a wheel event in view DIP with CEF's native wheel values.
+    ///
+    /// `SendMouseWheelEvent` follows the platform wheel sign, where positive
+    /// moves content up and left. The agent `scroll` path converts a DOM/CSS
+    /// delta with [`crate::osr::wheel_delta`]; the Rune pane passes its own
+    /// deltas through unchanged.
     pub fn osr_mouse_wheel(
         &mut self,
         browser: BrowserId,
@@ -6315,15 +6341,7 @@ impl CefRuntime {
     ) -> Result<(), CefError> {
         let _mtm = main_thread()?;
         let core = self.core.as_ref().ok_or(CefError::NotInitialized)?;
-        let host = osr_browser_host(core, browser)?;
-        let Some(send) = host.as_ref().send_mouse_wheel_event else {
-            return Err(CefError::Native(
-                "CEF windowless wheel API is unavailable".into(),
-            ));
-        };
-        let event = cef_mouse_event(event);
-        unsafe { send(host.as_ptr(), &event, delta_x, delta_y) };
-        Ok(())
+        send_osr_wheel(core, browser, event, delta_x, delta_y)
     }
 
     /// Send one key input to a windowless browser.

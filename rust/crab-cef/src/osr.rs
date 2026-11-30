@@ -121,6 +121,43 @@ impl OsrMouseEvent {
     }
 }
 
+/// One CSS-pixel coordinate or wheel delta as whole view DIP at page `zoom`.
+///
+/// A page script measures the top document in CSS pixels; CEF's windowless
+/// mouse methods take view DIP. Page zoom is the ratio between them, so a
+/// script point or a DevTools-style wheel delta is multiplied by `zoom` before
+/// it reaches `SendMouseMoveEvent`/`SendMouseWheelEvent`. A non-finite or
+/// non-positive zoom falls back to 1:1 rather than sending a wrapped integer,
+/// and the result clamps at the `i32` range like the pointer path does.
+pub fn view_dip(value: f64, zoom: f64) -> i32 {
+    let scale = if zoom.is_finite() && zoom > 0.0 {
+        zoom
+    } else {
+        1.0
+    };
+    let scaled = (value * scale).round();
+    if scaled.is_nan() {
+        return 0;
+    }
+    if scaled <= i32::MIN as f64 {
+        i32::MIN
+    } else if scaled >= i32::MAX as f64 {
+        i32::MAX
+    } else {
+        scaled as i32
+    }
+}
+
+/// One DOM/CSS-pixel wheel delta as CEF's native windowless wheel delta.
+///
+/// The agent request and DevTools use the DOM sign: positive `deltaY` scrolls
+/// content down. CEF's `SendMouseWheelEvent` keeps the platform sign instead,
+/// where positive moves content up and left, so the signal is negated once
+/// here alongside the zoom scaling.
+pub fn wheel_delta(delta: f64, zoom: f64) -> i32 {
+    view_dip(-delta, zoom)
+}
+
 /// Mouse buttons `SendMouseClickEvent` accepts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OsrMouseButton {
@@ -573,6 +610,27 @@ impl std::error::Error for OsrError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn css_points_and_wheel_deltas_scale_to_view_dip() {
+        assert_eq!(view_dip(10.2, 1.0), 10);
+        assert_eq!(view_dip(10.6, 1.0), 11);
+        assert_eq!(view_dip(10.0, 2.0), 20);
+        assert_eq!(view_dip(-120.0, 1.0), -120);
+        // A vanished zoom falls back to 1:1 instead of erasing the input.
+        for zoom in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(view_dip(12.0, zoom), 12, "zoom {zoom}");
+        }
+        assert_eq!(view_dip(f64::NAN, 1.0), 0);
+        assert_eq!(view_dip(f64::INFINITY, 1.0), i32::MAX);
+        assert_eq!(view_dip(f64::NEG_INFINITY, 1.0), i32::MIN);
+
+        // The DOM sign is positive-down; CEF's native wheel is positive-up.
+        assert_eq!(wheel_delta(700.0, 1.0), -700);
+        assert_eq!(wheel_delta(-120.0, 1.0), 120);
+        assert_eq!(wheel_delta(100.0, 2.0), -200);
+        assert_eq!(wheel_delta(-120.0, f64::NAN), 120);
+    }
 
     #[test]
     fn accepts_a_representative_viewport_and_reports_its_view_rect() {

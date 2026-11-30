@@ -23,6 +23,18 @@
 //! DOM with its modifier but produce no selection, so the replacement range is
 //! the trusted native equivalent of select-all + commit. Contenteditable hosts
 //! are refused for now rather than partly cleared.
+//!
+//! `scroll_into_view` and `select_option` do not need native input: they reuse
+//! the windowed CEF JavaScript reports, which run with `execute_java_script`
+//! and answer over `console.log`, so they are CDP-free on a windowless tab.
+//! `scroll_into_view` asks the owning document to scroll the handle into view,
+//! then re-derives its box and scroll position. `select_option` validates the
+//! requested label or value against the select's options, selects the unique
+//! match, dispatches `input`/`change` and verifies the result - the same
+//! deliberate trusted-input deviation the windowed CEF backend already makes,
+//! because a native `<select>` popup is `PET_POPUP`, which OSR does not
+//! compose: a trusted click would open an unpainted popup whose keyboard
+//! commit cannot be observed, and Enter can submit the owning form.
 
 use crab_cef::osr::{OsrKeyEvent, OsrKeyPhase, modifiers};
 use crab_cef::runtime::PageAction;
@@ -39,12 +51,27 @@ pub(super) struct Target {
     pub editable: bool,
 }
 
-/// Whether the 7b1 OSR path can deliver this verb without CDP.
+/// Whether the OSR path can deliver this verb without CDP.
 ///
-/// `select_option`, `scroll_into_view`, `scroll`, `screenshot` and the waits
-/// are later slices; refusing them here keeps a windowless agent tab from
-/// falling through to the CDP page-action path by accident.
+/// Every page-action verb now has a windowless path: `click`, `fill` and
+/// `press_key` resolve a handle and send native input, while `scroll_into_view`
+/// and `select_option` run the same CEF JavaScript reports the windowed path
+/// uses. (`scroll` is a wheel request, not a `PageAction`, and is covered by
+/// `begin_scroll`.) The gate stays so a new `PageAction` variant cannot fall
+/// through to the CDP page-action path by accident.
 pub(super) fn supports(action: &PageAction) -> bool {
+    native_input(action)
+        || matches!(
+            action,
+            PageAction::ScrollIntoView { .. } | PageAction::SelectOption { .. }
+        )
+}
+
+/// Whether the verb needs a resolved element and trusted native input.
+///
+/// The two JavaScript verbs take the shared CEF page-action path instead: they
+/// reuse its handle resolution, option validation and result shape.
+pub(super) fn native_input(action: &PageAction) -> bool {
     matches!(
         action,
         PageAction::Click { .. } | PageAction::Fill { .. } | PageAction::PressKey { .. }
@@ -430,16 +457,29 @@ mod tests {
     }
 
     #[test]
-    fn only_the_three_core_actions_run_without_cdp() {
+    fn every_page_action_has_an_off_screen_path_without_cdp() {
         assert!(supports(&click()));
         assert!(supports(&fill()));
         assert!(supports(&press()));
-        assert!(!supports(&PageAction::ScrollIntoView {
+        assert!(supports(&PageAction::ScrollIntoView {
             handle: "eh_test_1".into(),
         }));
-        assert!(!supports(&PageAction::SelectOption {
+        assert!(supports(&PageAction::SelectOption {
             target: crab_cef::page_interaction::SelectOptionTarget::Handle("eh_test_1".into()),
             choice: crab_cef::page_interaction::SelectOptionChoice::Label("One".into()),
+        }));
+
+        // Only the three input verbs resolve a handle and send native input;
+        // the two JavaScript verbs take the shared CEF report path.
+        assert!(native_input(&click()));
+        assert!(native_input(&fill()));
+        assert!(native_input(&press()));
+        assert!(!native_input(&PageAction::ScrollIntoView {
+            handle: "eh_test_1".into(),
+        }));
+        assert!(!native_input(&PageAction::SelectOption {
+            target: crab_cef::page_interaction::SelectOptionTarget::Selector("#choice".into()),
+            choice: crab_cef::page_interaction::SelectOptionChoice::Value("two".into()),
         }));
     }
 

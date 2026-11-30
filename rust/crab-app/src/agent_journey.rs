@@ -81,9 +81,9 @@ const INTERACTION_TOOLS: &[&str] = &[
 
 /// Tools that only the windowless agent path implements.
 ///
-/// A windowed agent tab keeps its existing tool set: `select_option` still
-/// refuses on OSR and these four do not exist there. Gating the advertised list
-/// keeps `CRAB_CEF_OSR` unset byte-for-byte unchanged.
+/// A windowed agent tab keeps its existing tool set; these four do not exist
+/// there. Gating the advertised list keeps `CRAB_CEF_OSR` unset byte-for-byte
+/// unchanged.
 const OSR_ONLY_TOOLS: &[&str] = &[
     "wait_for_selector",
     "wait_for_content_quiet",
@@ -1494,12 +1494,9 @@ impl JourneyProvider<'_> {
         if let Some(error) = self.blocked_dialog(browser) {
             return Err(error);
         }
-        if osr_surface::requested() {
-            return Err(failed(
-                "unavailable",
-                "scroll is not available on off-screen agent tabs yet.",
-            ));
-        }
+        // A windowless tab takes the same request: crab-cef reads the point
+        // and the resulting scroll offsets through CEF JavaScript, then sends
+        // `SendMouseWheelEvent` at that point instead of DevTools input.
         let snapshot = self.snapshot(browser)?;
         let native = self
             .state
@@ -1615,36 +1612,39 @@ impl JourneyProvider<'_> {
             if !osr_actions::supports(&action) {
                 return Err(failed(
                     "unavailable",
-                    format!(
-                        "{tool} is not available on off-screen agent tabs yet; click, fill and press_key are the current slice."
-                    ),
+                    format!("{tool} has no off-screen path yet."),
                 ));
             }
-            // Resolve the handle through the same bounded JavaScript report a
-            // windowed action uses, then send native input in `poll`. The
-            // report is capped at 200 handles, matching the read path.
-            let native = self
-                .state
-                .engine
-                .borrow_mut()
-                .as_mut()
-                .ok_or_else(|| failed("state_unavailable", "CEF is unavailable."))?
-                .begin_element_handles(ElementHandlesRequest {
+            if osr_actions::native_input(&action) {
+                // Resolve the handle through the same bounded JavaScript report
+                // a windowed action uses, then send native input in `poll`. The
+                // report is capped at 200 handles, matching the read path.
+                let native = self
+                    .state
+                    .engine
+                    .borrow_mut()
+                    .as_mut()
+                    .ok_or_else(|| failed("state_unavailable", "CEF is unavailable."))?
+                    .begin_element_handles(ElementHandlesRequest {
+                        browser,
+                        expected_document_version: snapshot.document_version,
+                        max_handles: 200,
+                        scope_selector: None,
+                        timeout: Duration::from_secs(2),
+                    })
+                    .map_err(native_error)?;
+                return Ok(self.ticket(Pending::OsrAction {
+                    item,
                     browser,
-                    expected_document_version: snapshot.document_version,
-                    max_handles: 200,
-                    scope_selector: None,
-                    timeout: Duration::from_secs(2),
-                })
-                .map_err(native_error)?;
-            return Ok(self.ticket(Pending::OsrAction {
-                item,
-                browser,
-                native,
-                document_version: snapshot.document_version,
-                url: snapshot.url,
-                action,
-            }));
+                    native,
+                    document_version: snapshot.document_version,
+                    url: snapshot.url,
+                    action,
+                }));
+            }
+            // `scroll_into_view` and `select_option` use the shared CEF
+            // JavaScript reports; crab-cef skips DevTools on a windowless
+            // browser, so this stays CDP-free and keeps the windowed shape.
         }
         let native = self
             .state
@@ -1752,7 +1752,10 @@ impl JourneyProvider<'_> {
                 }
             }
             PageAction::SelectOption { .. } | PageAction::ScrollIntoView { .. } => {
-                unreachable!("OSR actions only start for click, fill and press_key")
+                return Err(failed(
+                    "internal",
+                    "This verb is delivered as a CEF JavaScript report, not native input.",
+                ));
             }
         };
         Ok(delivered)
