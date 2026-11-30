@@ -2718,7 +2718,7 @@ dependencies = [
 [[package]]
 name = "rune"
 version = "0.0.1"
-source = "git+https://github.com/anomalyco/rune.git?rev=cfd4340f700f4534bfd56af4923cde925a512682#cfd4340f700f4534bfd56af4923cde925a512682"
+source = "git+https://github.com/wra-sol/rune.git?rev=2311ea42aabeb98069dfc52b21203db05b279c13#2311ea42aabeb98069dfc52b21203db05b279c13"
 dependencies = [
  "accesskit",
  "accesskit_macos",
@@ -2799,7 +2799,7 @@ dependencies = [
 [[package]]
 name = "rune-highlights"
 version = "0.0.1"
-source = "git+https://github.com/anomalyco/rune.git?rev=cfd4340f700f4534bfd56af4923cde925a512682#cfd4340f700f4534bfd56af4923cde925a512682"
+source = "git+https://github.com/wra-sol/rune.git?rev=2311ea42aabeb98069dfc52b21203db05b279c13#2311ea42aabeb98069dfc52b21203db05b279c13"
 dependencies = [
  "unicode-ident",
  "wasmparser",
@@ -2808,7 +2808,7 @@ dependencies = [
 [[package]]
 name = "rune-kit"
 version = "0.0.1"
-source = "git+https://github.com/anomalyco/rune.git?rev=cfd4340f700f4534bfd56af4923cde925a512682#cfd4340f700f4534bfd56af4923cde925a512682"
+source = "git+https://github.com/wra-sol/rune.git?rev=2311ea42aabeb98069dfc52b21203db05b279c13#2311ea42aabeb98069dfc52b21203db05b279c13"
 dependencies = [
  "rune",
  "rune-highlights",
@@ -2819,12 +2819,12 @@ dependencies = [
 [[package]]
 name = "rune-motion"
 version = "0.1.0"
-source = "git+https://github.com/anomalyco/rune.git?rev=cfd4340f700f4534bfd56af4923cde925a512682#cfd4340f700f4534bfd56af4923cde925a512682"
+source = "git+https://github.com/wra-sol/rune.git?rev=2311ea42aabeb98069dfc52b21203db05b279c13#2311ea42aabeb98069dfc52b21203db05b279c13"
 
 [[package]]
 name = "rune-staging"
 version = "0.0.1"
-source = "git+https://github.com/anomalyco/rune.git?rev=cfd4340f700f4534bfd56af4923cde925a512682#cfd4340f700f4534bfd56af4923cde925a512682"
+source = "git+https://github.com/wra-sol/rune.git?rev=2311ea42aabeb98069dfc52b21203db05b279c13#2311ea42aabeb98069dfc52b21203db05b279c13"
 dependencies = [
  "wgpu",
 ]
@@ -2832,7 +2832,7 @@ dependencies = [
 [[package]]
 name = "rune-taffy"
 version = "0.0.1"
-source = "git+https://github.com/anomalyco/rune.git?rev=cfd4340f700f4534bfd56af4923cde925a512682#cfd4340f700f4534bfd56af4923cde925a512682"
+source = "git+https://github.com/wra-sol/rune.git?rev=2311ea42aabeb98069dfc52b21203db05b279c13#2311ea42aabeb98069dfc52b21203db05b279c13"
 dependencies = [
  "taffy",
 ]
