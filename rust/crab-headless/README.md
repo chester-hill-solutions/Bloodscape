@@ -48,8 +48,11 @@ the button, re-reads (the title must become `Pressed`), goes to a second page an
 steps back and forward over it (the body text must match each time), captures a
 PNG and closes the tab, then prints a JSON receipt and exits non-zero if any
 step failed. The
-script lives in `crab-browser-core::journey`; `crabscape --core-journey` runs it
-against the windowed CEF engine.
+script lives in `crab-browser-core::journey`. It runs on the headless engine only:
+the desktop shell's equivalent harness (`crabscape --core-journey`) was retired with
+CDP in R10 OSR-8, because a windowed CEF browser can no longer drive scripted page
+actions. Desktop interaction is covered by the OSR agent provider and its live
+receipts.
 
 Use `--chrome PATH` or `CRAB_CHROME` when Chromium is not at a default path.
 `--sandbox` keeps Chromium's sandbox; the container path runs with

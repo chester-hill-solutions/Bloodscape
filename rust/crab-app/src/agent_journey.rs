@@ -32,87 +32,16 @@ use crab_protocol::{
     },
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, sync::OnceLock, time::Instant};
+use std::{collections::BTreeSet, time::Instant};
 
-const TOOLS: &[&str] = &[
-    "list_windows",
-    "list_spaces",
-    "list_tabs",
-    "get_tab",
-    "get_active_context",
-    "list_profiles",
-    "search_history",
-    "list_downloads",
-    "list_bookmarks",
-    "open_tab",
-    "navigate",
-    "wait_for_navigation",
-    "get_page_text",
-    "get_dom_outline",
-    "get_console",
-    "list_frames",
-];
-const INTERACTION_TOOLS: &[&str] = &[
-    "list_windows",
-    "list_spaces",
-    "list_tabs",
-    "get_tab",
-    "get_active_context",
-    "list_profiles",
-    "search_history",
-    "list_downloads",
-    "list_bookmarks",
-    "open_tab",
-    "navigate",
-    "wait_for_navigation",
-    "get_page_text",
-    "get_dom_outline",
-    "get_console",
-    "list_frames",
-    "get_element_handles",
-    "click",
-    "fill",
-    "scroll",
-    "scroll_into_view",
-    "screenshot",
-    "select_option",
-    "press_key",
-];
-
-/// Tools that only the windowless agent path implements.
-///
-/// Every connection-owned agent tab is windowless (R10 OSR-8a), so these are
-/// always advertised; there is no windowed agent list any more.
-const OSR_ONLY_TOOLS: &[&str] = &[
-    "wait_for_selector",
-    "wait_for_content_quiet",
-    "click_at",
-    "close_tab",
-    "upload_file",
-];
-
-/// The interaction list with the OSR-only tools appended once.
+/// The tools this provider implements, from the one shared list.
 fn osr_interaction_tools() -> &'static [&'static str] {
-    static LIST: OnceLock<Vec<&'static str>> = OnceLock::new();
-    LIST.get_or_init(|| {
-        INTERACTION_TOOLS
-            .iter()
-            .copied()
-            .chain(OSR_ONLY_TOOLS.iter().copied())
-            .collect()
-    })
+    crab_agent::catalog::cef_tools()
 }
 
-/// The own-tab journey list plus `close_tab`, which needs only act:tabs(own).
+/// The journey list plus `close_tab`, which needs only act:tabs(own).
 fn osr_journey_tools() -> &'static [&'static str] {
-    static LIST: OnceLock<Vec<&'static str>> = OnceLock::new();
-    LIST.get_or_init(|| {
-        TOOLS
-            .iter()
-            .copied()
-            .chain(std::iter::once("close_tab"))
-            .collect()
-    })
+    crab_agent::catalog::cef_journey_tools()
 }
 
 #[derive(Default)]
@@ -4050,16 +3979,20 @@ mod mixed_profile_tests {
     fn outline_is_a_journey_read_and_interaction_mode_adds_only_action_tools() {
         let mut state = state();
         let provider = JourneyProvider { state: &mut state };
-        assert!(TOOLS.contains(&"get_dom_outline"));
+        let journey = crab_agent::catalog::JOURNEY_TOOLS;
+        assert!(journey.contains(&"get_dom_outline"));
         // Every agent tab is windowless, so the OSR-only tools are always on.
         assert_eq!(provider.implemented_tools(), osr_journey_tools());
         provider.state.app.borrow_mut().journey.interaction_enabled = true;
         assert_eq!(provider.implemented_tools(), osr_interaction_tools());
-        assert!(INTERACTION_TOOLS.starts_with(TOOLS));
-        assert!(INTERACTION_TOOLS.contains(&"get_dom_outline"));
-        assert_eq!(INTERACTION_TOOLS.len(), TOOLS.len() + 8);
-        assert!(TOOLS.contains(&"get_console"));
-        assert!(TOOLS.contains(&"list_frames"));
+        assert!(crab_agent::catalog::INTERACTION_TOOLS.starts_with(journey));
+        assert!(crab_agent::catalog::INTERACTION_TOOLS.contains(&"get_dom_outline"));
+        assert_eq!(
+            crab_agent::catalog::INTERACTION_TOOLS.len(),
+            journey.len() + 8
+        );
+        assert!(journey.contains(&"get_console"));
+        assert!(journey.contains(&"list_frames"));
     }
 
     fn library_call(state: &State, tool: &str, args: Value) -> ProviderCall {
@@ -4412,25 +4345,29 @@ mod mixed_profile_tests {
     #[test]
     fn osr_only_tools_extend_the_interaction_list_without_duplicating_it() {
         let tools = osr_interaction_tools();
-        assert_eq!(tools.len(), INTERACTION_TOOLS.len() + OSR_ONLY_TOOLS.len());
-        for tool in OSR_ONLY_TOOLS {
+        let interaction = crab_agent::catalog::INTERACTION_TOOLS;
+        assert_eq!(
+            tools.len(),
+            interaction.len() + crab_agent::catalog::OSR_ONLY_TOOLS.len()
+        );
+        for tool in crab_agent::catalog::OSR_ONLY_TOOLS {
             assert!(tools.contains(tool), "{tool} must be advertised");
             assert!(
-                !INTERACTION_TOOLS.contains(tool),
+                !interaction.contains(tool),
                 "{tool} must stay off the shared action list"
             );
         }
         let unique = tools.iter().collect::<BTreeSet<_>>();
         assert_eq!(unique.len(), tools.len(), "no tool may appear twice");
         assert!(tools.contains(&"upload_file"));
-        assert!(!INTERACTION_TOOLS.contains(&"upload_file"));
+        assert!(!interaction.contains(&"upload_file"));
         assert_eq!(
             crab_agent::policy::PolicyEngine::capability_for_tool("upload_file"),
             Some(Capability::UploadFile)
         );
 
         let journey = osr_journey_tools();
-        assert_eq!(journey.len(), TOOLS.len() + 1);
+        assert_eq!(journey.len(), crab_agent::catalog::JOURNEY_TOOLS.len() + 1);
         assert!(journey.contains(&"close_tab"));
         assert!(!journey.contains(&"wait_for_selector"));
         assert!(!journey.contains(&"click_at"));

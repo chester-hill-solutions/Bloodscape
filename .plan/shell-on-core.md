@@ -81,8 +81,9 @@ click is proven rather than assumed.
 # headless Chromium (own mode: opens and closes its tab)
 rust/target/debug/crab-headless --journey --support-dir /tmp/crab-journey
 
-# windowed CEF (adopt mode: uses the shell's displayed tab)
-CrabScape.app/Contents/MacOS/crabscape --core-journey --disposable --support-dir /tmp/crab-journey-cef
+# windowed CEF (adopt mode): RETIRED in R10 OSR-8. The windowed adapter lost its
+# scripted page-action transport with CDP; the desktop path is the OSR agent
+# provider, and only the headless engine runs this journey now.
 ```
 
 Both print the same receipt shape. 2026-11-17 results:

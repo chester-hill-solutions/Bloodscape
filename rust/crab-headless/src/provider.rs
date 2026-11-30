@@ -13,36 +13,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-const TOOLS: &[&str] = &[
-    "list_windows",
-    "list_spaces",
-    "list_tabs",
-    "get_tab",
-    "get_active_context",
-    "list_profiles",
-    "open_tab",
-    "navigate",
-    "wait_for_navigation",
-    "get_page_text",
-    "screenshot",
-    "get_element_handles",
-    "click",
-    "fill",
-    "press_key",
-    "select_option",
-    "scroll",
-    "scroll_into_view",
-    "click_at",
-    "get_dom_outline",
-    "get_console",
-    "wait_for_selector",
-    "wait_for_content_quiet",
-    "close_tab",
-    "list_downloads",
-    "upload_file",
-    "list_frames",
-];
-
 #[derive(Clone)]
 enum WaitKind {
     Navigation,
@@ -343,7 +313,7 @@ impl HeadlessProvider {
 
 impl BrowserProvider for HeadlessProvider {
     fn implemented_tools(&self) -> &[&str] {
-        TOOLS
+        crab_agent::catalog::headless_tools()
     }
 
     fn known_ids(&self) -> BTreeSet<String> {
