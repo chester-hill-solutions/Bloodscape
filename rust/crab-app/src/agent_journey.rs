@@ -87,9 +87,11 @@ pub(super) struct JourneyState {
     pending: BTreeMap<u64, Pending>,
     next_ticket: u64,
     navigation: BTreeMap<SidebarItemID, NavigationFence>,
-    /// Background agent browsers are attached to the primary AppKit host by
-    /// CEF's background-browser API, even if their shell state is window-local.
-    /// The bool records whether the close request has already been sent.
+    /// Background agent browsers live on the primary window's shell state even
+    /// though their tab belongs to a connection. They are either hidden native
+    /// views on the primary AppKit host or, with `CRAB_CEF_OSR` on, windowless
+    /// browsers with no AppKit parent; both close through the same path. The
+    /// bool records whether the close request has already been sent.
     pub(super) background_browsers: BTreeMap<BrowserId, bool>,
     pub timeouts: BTreeMap<SidebarItemID, String>,
     pub timeout_versions: BTreeMap<SidebarItemID, u64>,
@@ -182,6 +184,51 @@ fn native_error(e: CefError) -> ProviderError {
         _ => "state_unavailable",
     };
     ProviderError::new(code, e.to_string())
+}
+
+/// CEF surface a connection-owned agent tab is created on.
+///
+/// An agent tab has no pane in the shell's layout, so it cannot borrow a pane
+/// rectangle the way a tab the person opened can.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum AgentBrowserSurface {
+    /// A hidden native view on the primary AppKit host (the default).
+    Windowed,
+    /// A windowless browser painting into a latest-wins frame slot at a fixed
+    /// view. It has no AppKit parent, so it needs no attached host window.
+    Windowless(crab_cef::OsrViewport),
+}
+
+/// The view an agent's windowless page paints at when the shell has no usable
+/// page rectangle yet: the OSR probe's default, not CEF's one-point minimum.
+const DEFAULT_AGENT_OSR_VIEWPORT: (f64, f64) = (1_280.0, 800.0);
+
+/// Choose the surface for one agent tab.
+///
+/// `osr` is the same `CRAB_CEF_OSR` switch `crab-cef` reads at initialize, so
+/// the app only asks for windowless browsers when CEF is painting them. A
+/// windowless browser needs its view before the tab exists, and an agent tab is
+/// never laid out in a pane, so the active page area stands in for one; an
+/// unset (non-positive or non-finite) area uses [`DEFAULT_AGENT_OSR_VIEWPORT`].
+fn agent_browser_surface(
+    osr: bool,
+    viewport: Rect,
+    device_scale: f64,
+) -> Result<AgentBrowserSurface, crab_cef::OsrError> {
+    if !osr {
+        return Ok(AgentBrowserSurface::Windowed);
+    }
+    let (width, height) = match (usable_side(viewport.width), usable_side(viewport.height)) {
+        (Some(width), Some(height)) => (width, height),
+        _ => DEFAULT_AGENT_OSR_VIEWPORT,
+    };
+    osr_surface::viewport_for(width, height, device_scale).map(AgentBrowserSurface::Windowless)
+}
+
+/// A page-area side that can size a view, or `None` when it has not been laid
+/// out (or reports a value no viewport can use).
+fn usable_side(points: f64) -> Option<f64> {
+    (points.is_finite() && points > 0.0).then_some(points)
 }
 
 impl JourneyProvider<'_> {
@@ -647,14 +694,39 @@ impl JourneyProvider<'_> {
                         "The browser profile differs from this session.",
                     ));
                 }
-                let browser = self
-                    .state
-                    .engine
-                    .borrow_mut()
-                    .as_mut()
-                    .ok_or_else(|| failed("state_unavailable", "CEF is unavailable."))?
-                    .create_background_browser_in_profile(&profile, self.state.ui.viewport, actual)
-                    .map_err(native_error)?;
+                let osr = osr_surface::requested();
+                // Reading the window scale only matters for a windowless view;
+                // the windowed path must not touch it (or log about it).
+                let device_scale = if osr {
+                    window_device_scale(self.state)
+                } else {
+                    1.0
+                };
+                let surface = agent_browser_surface(osr, self.state.ui.viewport, device_scale)
+                    .map_err(|error| {
+                        failed(
+                            "state_unavailable",
+                            format!("Off-screen viewport is invalid: {error}"),
+                        )
+                    })?;
+                let browser = {
+                    let mut engine = self.state.engine.borrow_mut();
+                    let runtime = engine
+                        .as_mut()
+                        .ok_or_else(|| failed("state_unavailable", "CEF is unavailable."))?;
+                    match surface {
+                        AgentBrowserSurface::Windowed => runtime
+                            .create_background_browser_in_profile(
+                                &profile,
+                                self.state.ui.viewport,
+                                actual,
+                            ),
+                        AgentBrowserSurface::Windowless(viewport) => {
+                            runtime.create_windowless_browser(&profile, viewport, actual)
+                        }
+                    }
+                    .map_err(native_error)?
+                };
                 if let Err(e) = self
                     .state
                     .app
@@ -682,6 +754,15 @@ impl JourneyProvider<'_> {
                         },
                     );
                 }
+                eprintln!(
+                    "RUST_AGENT_TAB_CREATED item={} browser={browser:?} surface={} profile={}",
+                    item.as_str(),
+                    match surface {
+                        AgentBrowserSurface::Windowed => "windowed",
+                        AgentBrowserSurface::Windowless(_) => "windowless",
+                    },
+                    profile.id.as_str()
+                );
                 Ok(ProviderStart::Complete(Ok(journey::action_result(
                     "open_tab",
                     item.as_str(),
@@ -2520,6 +2601,121 @@ mod mixed_profile_tests {
         assert_eq!(
             provider.list_frames(&call).unwrap_err().code,
             "state_unavailable"
+        );
+    }
+
+    fn page_area(width: f64, height: f64) -> Rect {
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn agent_tabs_stay_windowed_when_the_off_screen_switch_is_off() {
+        assert_eq!(
+            agent_browser_surface(false, page_area(772.0, 786.0), 2.0),
+            Ok(AgentBrowserSurface::Windowed)
+        );
+        // The windowed path takes the page area itself, so an unlaid one is
+        // still a windowed choice rather than a windowless fallback.
+        assert_eq!(
+            agent_browser_surface(false, page_area(0.0, 0.0), 2.0),
+            Ok(AgentBrowserSurface::Windowed)
+        );
+    }
+
+    #[test]
+    fn agent_tabs_are_windowless_at_the_active_page_area_when_the_switch_is_on() {
+        let AgentBrowserSurface::Windowless(viewport) =
+            agent_browser_surface(true, page_area(772.4, 786.6), 2.0).unwrap()
+        else {
+            panic!("the off-screen switch must create a windowless browser");
+        };
+        assert_eq!((viewport.width, viewport.height), (772, 787));
+        assert_eq!(viewport.device_scale, 2.0);
+    }
+
+    #[test]
+    fn an_unset_page_area_falls_back_to_the_probe_viewport() {
+        for unset in [
+            page_area(0.0, 0.0),
+            page_area(-8.0, 600.0),
+            page_area(f64::NAN, f64::INFINITY),
+        ] {
+            let AgentBrowserSurface::Windowless(viewport) =
+                agent_browser_surface(true, unset, 1.0).unwrap()
+            else {
+                panic!("the off-screen switch must create a windowless browser");
+            };
+            assert_eq!((viewport.width, viewport.height), (1280, 800));
+        }
+    }
+
+    #[test]
+    fn an_invalid_off_screen_viewport_is_an_error_not_a_windowed_fallback() {
+        assert!(agent_browser_surface(true, page_area(800.0, 600.0), 0.0).is_err());
+    }
+
+    #[test]
+    fn closing_a_connection_owned_off_screen_tab_clears_its_bookkeeping() {
+        let mut state = state();
+        let agent_space = profiles::agent_space_id(&state).unwrap();
+        let item = state
+            .app
+            .borrow()
+            .document
+            .tabs(&state.ui.window, &agent_space)
+            .unwrap()[0]
+            .id
+            .clone();
+        let browser = BrowserId(77);
+        // A windowless agent browser is tracked exactly like a windowed one:
+        // the tab map, the close-drain set and the owner all name it. It has no
+        // Rune surface because no pane draws a connection-owned tab.
+        state.ui.browsers.insert(item.clone(), browser);
+        {
+            let mut app = state.app.borrow_mut();
+            app.journey
+                .owners
+                .claim_new("agent-session", item.as_str())
+                .unwrap();
+            app.journey.background_browsers.insert(browser, false);
+        }
+        commit_closed_tab(&mut state, &item);
+        assert!(!state.ui.browsers.contains_key(&item));
+        assert!(!state.ui.osr_surfaces.contains_key(&item));
+        {
+            let app = state.app.borrow();
+            assert!(!app.journey.background_browsers.contains_key(&browser));
+            assert!(
+                app.document
+                    .tabs(&state.ui.window, &agent_space)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        // Disconnect is what revokes ownership; a closed tab keeps its claim
+        // only until the session that opened it detaches.
+        let detached = state
+            .app
+            .borrow_mut()
+            .journey
+            .owners
+            .detach_session("agent-session");
+        assert_eq!(detached, vec![item.as_str().to_owned()]);
+        assert_eq!(
+            state
+                .app
+                .borrow()
+                .journey
+                .owners
+                .require_owner("agent-session", item.as_str()),
+            Err(crab_agent::journey::JourneyError::ForeignSession {
+                item_id: item.as_str().into()
+            })
         );
     }
 }
