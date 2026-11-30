@@ -12,6 +12,8 @@ pub const MAX_ELEMENT_HANDLES: usize = 1_000;
 pub const MAX_SELECTOR_BYTES: usize = 8_192;
 pub const MAX_ACTION_TEXT_BYTES: usize = 32_768;
 pub const MAX_SELECTION_BYTES: usize = 4_096;
+pub const MAX_FILE_NAMES: usize = 8;
+pub const MAX_FILE_NAME_BYTES: usize = 128;
 pub const MAX_SCROLL_DELTA: f64 = 5_000.0;
 pub const MAX_SCREENSHOT_PIXELS: u32 = 4_000;
 pub const MAX_CAPTURE_CSS_HEIGHT: f64 = 20_000.0;
@@ -62,6 +64,11 @@ pub struct ElementHandle {
     /// Length of the field's value in UTF-16 code units, the unit CEF's IME
     /// replacement range uses. Zero for non-fields.
     pub value_length: usize,
+    /// Number of files an `<input type=file>` currently holds; zero elsewhere.
+    pub file_count: usize,
+    /// Up to [`MAX_FILE_NAMES`] names an `<input type=file>` holds. Names only:
+    /// a page never receives or reports the local path.
+    pub file_names: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -456,6 +463,9 @@ pub(crate) fn handles_script(nonce: &str, max_handles: usize, scope: Option<&str
               var valueLength=0;
               if(tag==='input'||tag==='textarea')valueLength=String(el.value||'').length;
               else if(el.isContentEditable)valueLength=String(el.textContent||'').length;
+              var fileCount=0,fileNames=[];
+              if(tag==='input'&&type==='file'&&el.files){{fileCount=el.files.length;
+                for(var fi=0;fi<el.files.length&&fi<8;fi++)fileNames.push(String(el.files[fi].name||'').slice(0,128));}}
               var raw=(tag==='input'||tag==='textarea'||tag==='select')&&type!=='password'?el.value:(el.getAttribute&&el.getAttribute('aria-label'))||el.innerText||el.textContent||'';
               var txt=String(raw||'').replace(/\s+/g,' ').trim();if(txt.length>200)txt=txt.slice(0,200);
               var role=(el.getAttribute&&el.getAttribute('role'))|| (tag==='a'?'link':tag==='button'?'button':tag==='textarea'||tag==='input'?'textbox':'generic');
@@ -463,7 +473,8 @@ pub(crate) fn handles_script(nonce: &str, max_handles: usize, scope: Option<&str
                 href:tag==='a'&&el.href?String(el.href).slice(0,2048):null,native_control:(tag==='select'||type==='file'||type==='date'||type==='time'||type==='color')?type:null,
                 visible:true,enabled:enabled(el),editable:editable(el),receives_events:!!hit&&(hit===el||el.contains(hit)),is_stable:true,
                 in_viewport:r.x>=0&&r.y>=0&&r.x+r.width<=v.width&&r.y+r.height<=v.height,
-                is_clipped:r.x<0||r.y<0||r.x+r.width>v.width||r.y+r.height>v.height,value_length:valueLength}};
+                is_clipped:r.x<0||r.y<0||r.x+r.width>v.width||r.y+r.height>v.height,value_length:valueLength,
+                file_count:fileCount,file_names:fileNames}};
               var size=JSON.stringify(candidate).length+1;if(bytes+size>262000){{truncated=true;break;}}bytes+=size;out.push(candidate);
             }}
             if(typeof w.__crabRustMutationGen!=='number'){{w.__crabRustMutationGen=0;try{{new MutationObserver(function(){{w.__crabRustMutationGen++;}}).observe(doc,{{childList:true,characterData:true,subtree:true}});}}catch(e){{}}}}
@@ -1120,6 +1131,23 @@ fn parse_element(value: &serde_json::Value) -> Option<ElementHandle> {
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(0)
             .min(1_000_000) as usize,
+        file_count: value
+            .get("file_count")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0)
+            .min(10_000) as usize,
+        file_names: value
+            .get("file_names")
+            .and_then(serde_json::Value::as_array)
+            .map(|names| {
+                names
+                    .iter()
+                    .take(MAX_FILE_NAMES)
+                    .filter_map(serde_json::Value::as_str)
+                    .map(|name| capped(name, MAX_FILE_NAME_BYTES))
+                    .collect()
+            })
+            .unwrap_or_default(),
     })
 }
 
@@ -1249,6 +1277,56 @@ mod tests {
         let report =
             parse_handles_report(&format!("{HANDLES_SENTINEL}n:{}", body("")), "n").unwrap();
         assert_eq!(report.elements[0].value_length, 0);
+    }
+
+    #[test]
+    fn handle_reports_expose_bounded_file_names_only() {
+        let element = |files: &str| {
+            format!(
+                r#"{{"handle":"eh_a_1","role":"textbox","text":"","box":{{"x":0,"y":0,"width":10,"height":10}},"tag":"input","id":"upload","name":"upload","href":null,"native_control":"file","visible":true,"enabled":true,"editable":false,"receives_events":true,"is_stable":true,"in_viewport":true,"is_clipped":false,"value_length":0{files}}}"#
+            )
+        };
+        let body = |files: &str| {
+            format!(
+                r#"{{"elements":[{}],"is_truncated":false,"mutation_gen":0,"viewport":{{"x":0,"y":0,"width":100,"height":100}}}}"#,
+                element(files)
+            )
+        };
+        let long = "x".repeat(MAX_FILE_NAME_BYTES + 40);
+        let names = format!(r#","file_count":2,"file_names":["report.pdf","{long}"]"#);
+        let report =
+            parse_handles_report(&format!("{HANDLES_SENTINEL}n:{}", body(&names)), "n").unwrap();
+        assert_eq!(report.elements[0].file_count, 2);
+        assert_eq!(report.elements[0].file_names[0], "report.pdf");
+        assert_eq!(
+            report.elements[0].file_names[1].len(),
+            MAX_FILE_NAME_BYTES,
+            "a name is capped to the report bound"
+        );
+
+        // More than the bounded number of names is truncated by count.
+        let many = (0..MAX_FILE_NAMES + 4)
+            .map(|index| format!("\"f{index}.txt\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        let many = format!(
+            r#","file_count":{},"file_names":[{many}]"#,
+            MAX_FILE_NAMES + 4
+        );
+        let report =
+            parse_handles_report(&format!("{HANDLES_SENTINEL}n:{}", body(&many)), "n").unwrap();
+        assert_eq!(report.elements[0].file_count, MAX_FILE_NAMES + 4);
+        assert_eq!(report.elements[0].file_names.len(), MAX_FILE_NAMES);
+
+        // A report without the fields is still a valid handle.
+        let report =
+            parse_handles_report(&format!("{HANDLES_SENTINEL}n:{}", body("")), "n").unwrap();
+        assert_eq!(report.elements[0].file_count, 0);
+        assert!(report.elements[0].file_names.is_empty());
+
+        let script = handles_script("n3", 10, Some("input[type=file]"));
+        assert!(script.contains("el.files"));
+        assert!(script.contains("file_names:fileNames"));
     }
 
     #[test]

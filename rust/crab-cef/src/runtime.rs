@@ -145,6 +145,18 @@ impl Rect {
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct BrowserId(pub i32);
 
+/// What a windowless agent upload's file chooser answered.
+///
+/// Only produced for a browser with an armed upload, so an unanswered chooser
+/// (no outcome yet) is distinguishable from one that was dismissed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum OsrUploadOutcome {
+    /// The chooser was continued with exactly the armed absolute path.
+    Continued { files: Vec<String> },
+    /// The chooser was dismissed, or asked for a mode an upload cannot satisfy.
+    Cancelled,
+}
+
 /// Stable identity for one native window that hosts CEF browsers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HostWindowId(pub u64);
@@ -710,6 +722,8 @@ pub enum CefError {
     BrowsersStillOpen(usize),
     NotInitialized,
     Native(String),
+    /// A file-dialog arm was requested for a browser that is not windowless.
+    UploadRequiresWindowless(BrowserId),
 }
 
 impl std::fmt::Display for CefError {
@@ -939,6 +953,11 @@ impl std::fmt::Display for CefError {
             }
             Self::NotInitialized => f.write_str("CEF runtime is not initialized"),
             Self::Native(message) => f.write_str(message),
+            Self::UploadRequiresWindowless(id) => write!(
+                f,
+                "browser {} is not windowless; an agent upload needs an off-screen browser",
+                id.0
+            ),
         }
     }
 }
@@ -989,6 +1008,8 @@ type CefStringListAllocFn = unsafe extern "C" fn() -> cef150::cef_string_list_t;
 type CefStringListSizeFn = unsafe extern "C" fn(cef150::cef_string_list_t) -> usize;
 type CefStringListValueFn =
     unsafe extern "C" fn(cef150::cef_string_list_t, usize, *mut cef150::cef_string_t) -> i32;
+type CefStringListAppendFn =
+    unsafe extern "C" fn(cef150::cef_string_list_t, *const cef150::cef_string_t);
 type CefStringListFreeFn = unsafe extern "C" fn(cef150::cef_string_list_t);
 
 #[derive(Clone, Copy)]
@@ -1002,7 +1023,19 @@ struct CefApi {
     string_list_alloc: CefStringListAllocFn,
     string_list_size: CefStringListSizeFn,
     string_list_value: CefStringListValueFn,
+    string_list_append: CefStringListAppendFn,
     string_list_free: CefStringListFreeFn,
+}
+
+/// The three string-list calls a file-dialog handler needs at callback time.
+///
+/// Handlers only hold `Arc<RuntimeShared>`, not the runtime's full `CefApi`, so
+/// these exports are mirrored here during initialization.
+#[derive(Clone, Copy)]
+struct StringListApi {
+    alloc: CefStringListAllocFn,
+    append: CefStringListAppendFn,
+    free: CefStringListFreeFn,
 }
 
 struct RuntimeShared {
@@ -1043,6 +1076,16 @@ struct RuntimeShared {
     osr_frames: Mutex<HashMap<BrowserId, crate::osr::OsrFrame>>,
     /// The newest `OnImeCompositionRangeChanged` per windowless browser.
     osr_ime_ranges: Mutex<HashMap<BrowserId, crate::osr::OsrImeRange>>,
+    /// One-shot file-dialog arms for windowless agent uploads. A browser has an
+    /// entry only between `arm_osr_upload` and the chooser it was armed for, so
+    /// CEF's default, person-owned chooser serves every other request.
+    osr_uploads: Mutex<HashMap<BrowserId, PathBuf>>,
+    /// The chooser's answer for a browser whose arm was consumed. The app takes
+    /// this before arming another upload, and `clear_osr_browser` drops it.
+    osr_upload_results: Mutex<HashMap<BrowserId, OsrUploadOutcome>>,
+    /// The string-list exports needed to answer a CEF file dialog. Resolved at
+    /// initialize; `None` only in tests that never exercise a chooser.
+    string_list_api: Mutex<Option<StringListApi>>,
     /// Opt-in accessibility capture. Off by default so CEF keeps its default
     /// platform accessibility implementation unless a caller asks for payloads.
     ax_capture: AtomicBool,
@@ -1085,6 +1128,9 @@ impl RuntimeShared {
             osr_browsers: Mutex::new(std::collections::HashSet::new()),
             osr_frames: Mutex::new(HashMap::new()),
             osr_ime_ranges: Mutex::new(HashMap::new()),
+            osr_uploads: Mutex::new(HashMap::new()),
+            osr_upload_results: Mutex::new(HashMap::new()),
+            string_list_api: Mutex::new(None),
             ax_capture: AtomicBool::new(false),
             ax_changes: Mutex::new(std::collections::VecDeque::new()),
         }
@@ -1153,6 +1199,112 @@ impl RuntimeShared {
             .contains(&id)
     }
 
+    fn set_string_list_api(&self, api: StringListApi) {
+        *self
+            .string_list_api
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(api);
+    }
+
+    fn string_list_api(&self) -> Option<StringListApi> {
+        *self
+            .string_list_api
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Arm one windowless browser's next file chooser with an absolute path.
+    ///
+    /// A non-windowless browser is refused: this path exists so an agent tab
+    /// with no native window can answer a chooser it triggered. Re-arming while
+    /// the previous answer is still unread is refused rather than overwritten.
+    fn arm_osr_upload(&self, id: BrowserId, path: PathBuf) -> Result<(), CefError> {
+        if !self.is_osr_browser(id) {
+            return Err(CefError::UploadRequiresWindowless(id));
+        }
+        let mut uploads = self
+            .osr_uploads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if uploads.contains_key(&id) {
+            return Err(CefError::Native(
+                "an upload chooser is already armed for this browser".into(),
+            ));
+        }
+        let mut results = self
+            .osr_upload_results
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        results.remove(&id);
+        uploads.insert(id, path);
+        Ok(())
+    }
+
+    fn disarm_osr_upload(&self, id: BrowserId) {
+        self.osr_uploads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&id);
+        self.osr_upload_results
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&id);
+    }
+
+    /// Whether any browser is waiting for a chooser answer.
+    ///
+    /// `GetDialogHandler` consults this: with nothing armed CEF keeps its
+    /// default, person-owned dialog implementation.
+    fn osr_upload_armed(&self) -> bool {
+        !self
+            .osr_uploads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty()
+    }
+
+    fn take_osr_upload(&self, id: BrowserId) -> Option<PathBuf> {
+        self.osr_uploads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&id)
+    }
+
+    fn finish_osr_upload(&self, id: BrowserId, outcome: OsrUploadOutcome) {
+        self.osr_upload_results
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(id, outcome);
+    }
+
+    fn osr_upload_outcome(&self, id: BrowserId) -> Option<OsrUploadOutcome> {
+        self.osr_upload_results
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&id)
+            .cloned()
+    }
+
+    fn clear_osr_browser(&self, id: BrowserId) {
+        self.osr_viewports
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&id);
+        self.osr_browsers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&id);
+        self.osr_frames
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&id);
+        self.osr_ime_ranges
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&id);
+        self.disarm_osr_upload(id);
+    }
+
     /// Reuse the browser's frame buffer when its size has not changed and
     /// allocate a new one otherwise. Latest paint wins; there is no queue.
     fn store_osr_frame(&self, id: BrowserId, width: i32, height: i32, source: &[u8]) {
@@ -1206,25 +1358,6 @@ impl RuntimeShared {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(&id)
             .cloned()
-    }
-
-    fn clear_osr_browser(&self, id: BrowserId) {
-        self.osr_viewports
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&id);
-        self.osr_browsers
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&id);
-        self.osr_frames
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&id);
-        self.osr_ime_ranges
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&id);
     }
 
     /// Keep the newest summaries; older payloads fall off the front.
@@ -1466,6 +1599,7 @@ struct ClientObject {
     js_dialog: *mut JsDialogObject,
     permission: *mut PermissionObject,
     download: *mut DownloadObject,
+    dialog: *mut DialogObject,
     render: *mut RenderObject,
 }
 
@@ -1528,6 +1662,16 @@ struct PermissionObject {
 #[repr(C)]
 struct DownloadObject {
     interface: cef150::_cef_download_handler_t,
+    refs: std::sync::atomic::AtomicUsize,
+    shared: Arc<RuntimeShared>,
+}
+
+/// File-dialog handler shared by every browser. It is only exposed to CEF
+/// while [`RuntimeShared::osr_upload_armed`], so CEF's default, person-owned
+/// file chooser answers every request that is not an armed agent upload.
+#[repr(C)]
+struct DialogObject {
+    interface: cef150::_cef_dialog_handler_t,
     refs: std::sync::atomic::AtomicUsize,
     shared: Arc<RuntimeShared>,
 }
@@ -1635,6 +1779,15 @@ ref_count_callbacks!(
     cef150::_cef_download_handler_t,
     DownloadObject,
     cleanup_download
+);
+ref_count_callbacks!(
+    dialog_add_ref,
+    dialog_release,
+    dialog_has_one_ref,
+    dialog_has_at_least_one_ref,
+    cef150::_cef_dialog_handler_t,
+    DialogObject,
+    cleanup_dialog
 );
 ref_count_callbacks!(
     render_add_ref,
@@ -1760,6 +1913,7 @@ unsafe fn cleanup_client(owner: Box<ClientObject>) {
         release_base(&mut (*owner.js_dialog).interface.base);
         release_base(&mut (*owner.permission).interface.base);
         release_base(&mut (*owner.download).interface.base);
+        release_base(&mut (*owner.dialog).interface.base);
         release_base(&mut (*owner.render).interface.base);
     }
 }
@@ -1772,6 +1926,7 @@ unsafe fn cleanup_find(_owner: Box<FindObject>) {}
 unsafe fn cleanup_js_dialog(_owner: Box<JsDialogObject>) {}
 unsafe fn cleanup_permission(_owner: Box<PermissionObject>) {}
 unsafe fn cleanup_download(_owner: Box<DownloadObject>) {}
+unsafe fn cleanup_dialog(_owner: Box<DialogObject>) {}
 unsafe fn cleanup_render(owner: Box<RenderObject>) {
     unsafe { release_base(&mut (*owner.accessibility).interface.base) };
 }
@@ -2103,7 +2258,7 @@ fn new_client(shared: Arc<RuntimeShared>) -> *mut cef150::cef_client_t {
     let mut download = Box::new(DownloadObject {
         interface: cef150::_cef_download_handler_t::default(),
         refs: std::sync::atomic::AtomicUsize::new(1),
-        shared,
+        shared: shared.clone(),
     });
     unsafe {
         setup_ref_base(
@@ -2119,6 +2274,23 @@ fn new_client(shared: Arc<RuntimeShared>) -> *mut cef150::cef_client_t {
     download.interface.on_before_download = Some(on_before_download);
     download.interface.on_download_updated = Some(on_download_updated);
 
+    let mut dialog = Box::new(DialogObject {
+        interface: cef150::_cef_dialog_handler_t::default(),
+        refs: std::sync::atomic::AtomicUsize::new(1),
+        shared: shared.clone(),
+    });
+    unsafe {
+        setup_ref_base(
+            &mut dialog.interface.base,
+            core::mem::size_of::<cef150::_cef_dialog_handler_t>(),
+            dialog_add_ref,
+            dialog_release,
+            dialog_has_one_ref,
+            dialog_has_at_least_one_ref,
+        );
+    }
+    dialog.interface.on_file_dialog = Some(on_file_dialog);
+
     let life = Box::into_raw(life);
     let load = Box::into_raw(load);
     let display = Box::into_raw(display);
@@ -2127,6 +2299,7 @@ fn new_client(shared: Arc<RuntimeShared>) -> *mut cef150::cef_client_t {
     let js_dialog = Box::into_raw(js_dialog);
     let permission = Box::into_raw(permission);
     let download = Box::into_raw(download);
+    let dialog = Box::into_raw(dialog);
     let render = Box::into_raw(render);
     let mut client = Box::new(ClientObject {
         interface: cef150::cef_client_t::default(),
@@ -2140,6 +2313,7 @@ fn new_client(shared: Arc<RuntimeShared>) -> *mut cef150::cef_client_t {
         js_dialog,
         permission,
         download,
+        dialog,
         render,
     });
     unsafe {
@@ -2161,6 +2335,7 @@ fn new_client(shared: Arc<RuntimeShared>) -> *mut cef150::cef_client_t {
     client.interface.get_jsdialog_handler = Some(get_js_dialog_handler);
     client.interface.get_permission_handler = Some(get_permission_handler);
     client.interface.get_download_handler = Some(get_download_handler);
+    client.interface.get_dialog_handler = Some(get_dialog_handler);
     client.interface.get_render_handler = Some(get_render_handler);
     Box::into_raw(client).cast::<cef150::cef_client_t>()
 }
@@ -2397,6 +2572,100 @@ unsafe extern "C" fn get_render_handler(
     };
     unsafe { app_add_child_ref(&mut (*client.render).interface.base) };
     client.render.cast::<cef150::_cef_render_handler_t>()
+}
+
+/// Expose the dialog handler only while an upload chooser is armed.
+///
+/// `cef_dialog_handler.h`: "To display the default dialog return false." With
+/// nothing armed this returns null, which keeps CEF's built-in, person-owned
+/// file chooser byte-for-byte unchanged.
+unsafe extern "C" fn get_dialog_handler(
+    self_: *mut cef150::cef_client_t,
+) -> *mut cef150::_cef_dialog_handler_t {
+    let Some(client) = (unsafe { self_.cast::<ClientObject>().as_ref() }) else {
+        return std::ptr::null_mut();
+    };
+    let Some(dialog) = (unsafe { client.dialog.as_ref() }) else {
+        return std::ptr::null_mut();
+    };
+    if !dialog.shared.osr_upload_armed() {
+        return std::ptr::null_mut();
+    }
+    unsafe { app_add_child_ref(&mut (*client.dialog).interface.base) };
+    client.dialog.cast::<cef150::_cef_dialog_handler_t>()
+}
+
+/// Answer one armed windowless upload chooser with its validated absolute path.
+///
+/// The arm is consumed first, so a second chooser in the same browser is
+/// person-owned again. A different browser's chooser (or one that arrives after
+/// the arm was consumed) returns 0, which asks CEF for its default dialog.
+unsafe extern "C" fn on_file_dialog(
+    self_: *mut cef150::_cef_dialog_handler_t,
+    browser_ptr: *mut cef150::cef_browser_t,
+    mode: cef150::cef_file_dialog_mode_t,
+    _title: *const cef150::cef_string_t,
+    _default_file_path: *const cef150::cef_string_t,
+    _accept_filters: cef150::cef_string_list_t,
+    _accept_extensions: cef150::cef_string_list_t,
+    _accept_descriptions: cef150::cef_string_list_t,
+    callback_ptr: *mut cef150::_cef_file_dialog_callback_t,
+) -> i32 {
+    let Some(owner) = (unsafe { self_.cast::<DialogObject>().as_ref() }) else {
+        return 0;
+    };
+    let Some(browser) = OwnedCef::new(browser_ptr) else {
+        return 0;
+    };
+    let Some(id) = browser_id(browser.as_ptr()) else {
+        return 0;
+    };
+    let Some(path) = owner.shared.take_osr_upload(id) else {
+        return 0;
+    };
+    let Some(callback) = OwnedCef::new(callback_ptr) else {
+        owner
+            .shared
+            .finish_osr_upload(id, OsrUploadOutcome::Cancelled);
+        return 0;
+    };
+    let cancel = |owner: &RuntimeShared,
+                  callback: &OwnedCef<cef150::_cef_file_dialog_callback_t>| {
+        if let Some(cancel) = callback.as_ref().cancel {
+            unsafe { cancel(callback.as_ptr()) };
+        }
+        owner.finish_osr_upload(id, OsrUploadOutcome::Cancelled);
+    };
+    if mode != cef150::cef_file_dialog_mode_t_FILE_DIALOG_OPEN
+        && mode != cef150::cef_file_dialog_mode_t_FILE_DIALOG_OPEN_MULTIPLE
+    {
+        cancel(&owner.shared, &callback);
+        return 1;
+    }
+    let Some(api) = owner.shared.string_list_api() else {
+        cancel(&owner.shared, &callback);
+        return 1;
+    };
+    let list = unsafe { (api.alloc)() };
+    if list.is_null() {
+        cancel(&owner.shared, &callback);
+        return 1;
+    }
+    let file = path.to_string_lossy().into_owned();
+    let mut utf16 = Utf16::new(&file);
+    let raw = utf16.raw();
+    unsafe { (api.append)(list, &raw) };
+    let Some(cont) = callback.as_ref().cont else {
+        unsafe { (api.free)(list) };
+        cancel(&owner.shared, &callback);
+        return 1;
+    };
+    unsafe { cont(callback.as_ptr(), list) };
+    unsafe { (api.free)(list) };
+    owner
+        .shared
+        .finish_osr_upload(id, OsrUploadOutcome::Continued { files: vec![file] });
+    1
 }
 
 /// Answer `GetViewRect` in view DIP coordinates for the windowless browser.
@@ -5029,6 +5298,13 @@ unsafe fn resolve_api(framework: &crate::LoadedFramework) -> Result<CefApi, CefE
                 "cef_string_list_value",
             )?
         },
+        string_list_append: unsafe {
+            resolve(
+                framework,
+                b"cef_string_list_append\0",
+                "cef_string_list_append",
+            )?
+        },
         string_list_free: unsafe {
             resolve(framework, b"cef_string_list_free\0", "cef_string_list_free")?
         },
@@ -5638,6 +5914,11 @@ impl CefRuntime {
             api.free_userfree_string,
             Some(Instant::now()),
         ));
+        shared.set_string_list_api(StringListApi {
+            alloc: api.string_list_alloc,
+            append: api.string_list_append,
+            free: api.string_list_free,
+        });
         let console_buffers = shared.console_buffers.clone();
         let download_root = paths
             .cache
@@ -6213,6 +6494,32 @@ impl CefRuntime {
     /// `None` for a windowed browser or an unknown ID.
     pub fn osr_viewport(&self, browser: BrowserId) -> Option<crate::osr::OsrViewport> {
         self.core.as_ref()?.shared.osr_viewport(browser)
+    }
+
+    /// Arm the next file chooser in a windowless browser with an absolute path.
+    ///
+    /// The path is chosen by the app after validating the person's upload inbox;
+    /// this layer only refuses a browser that is not windowless or one that
+    /// already has an unanswered arm. CEF asks for the dialog handler at chooser
+    /// time, so nothing is exposed until an arm exists.
+    pub fn arm_osr_upload(&self, browser: BrowserId, path: PathBuf) -> Result<(), CefError> {
+        let core = self.core.as_ref().ok_or(CefError::NotInitialized)?;
+        if !core.browsers.contains_key(&browser) {
+            return Err(CefError::UnknownBrowser(browser));
+        }
+        core.shared.arm_osr_upload(browser, path)
+    }
+
+    /// Drop a windowless browser's arm and any unread chooser answer.
+    pub fn disarm_osr_upload(&self, browser: BrowserId) {
+        if let Some(core) = self.core.as_ref() {
+            core.shared.disarm_osr_upload(browser);
+        }
+    }
+
+    /// The answer from an armed chooser, or `None` while it is still open.
+    pub fn osr_upload_outcome(&self, browser: BrowserId) -> Option<OsrUploadOutcome> {
+        self.core.as_ref()?.shared.osr_upload_outcome(browser)
     }
 
     /// Resize a windowless browser's view and ask CEF to repaint it.
@@ -10330,5 +10637,305 @@ mod tests {
             focus_release(&mut (*focus).interface.base);
         }
         assert_eq!(BROWSER_RELEASES.load(Ordering::SeqCst), 1);
+    }
+
+    static DIALOG_TEST_LOCK: Mutex<()> = Mutex::new(());
+    static UPLOAD_DIALOG_CONTINUES: AtomicUsize = AtomicUsize::new(0);
+    static UPLOAD_DIALOG_CANCELS: AtomicUsize = AtomicUsize::new(0);
+    static UPLOAD_DIALOG_RELEASES: AtomicUsize = AtomicUsize::new(0);
+    static CAPTURED_UPLOAD_FILES: Mutex<Vec<Vec<String>>> = Mutex::new(Vec::new());
+
+    #[repr(C)]
+    struct UploadDialogBrowser {
+        interface: cef150::cef_browser_t,
+        id: i32,
+    }
+    #[repr(C)]
+    struct UploadFileDialogCallback {
+        interface: cef150::_cef_file_dialog_callback_t,
+    }
+
+    unsafe extern "C" fn upload_dialog_list_alloc() -> cef150::cef_string_list_t {
+        Box::into_raw(Box::new(Vec::<Vec<u16>>::new())).cast()
+    }
+    unsafe extern "C" fn upload_dialog_list_append(
+        list: cef150::cef_string_list_t,
+        value: *const cef150::cef_string_t,
+    ) {
+        let Some(list) = (unsafe { list.cast::<Vec<Vec<u16>>>().as_mut() }) else {
+            return;
+        };
+        let Some(value) = (unsafe { value.as_ref() }) else {
+            return;
+        };
+        if value.str_.is_null() {
+            list.push(Vec::new());
+            return;
+        }
+        // SAFETY: the test caller builds `value` from a live `Utf16`.
+        list.push(unsafe { std::slice::from_raw_parts(value.str_, value.length) }.to_vec());
+    }
+    unsafe extern "C" fn upload_dialog_list_free(list: cef150::cef_string_list_t) {
+        drop(unsafe { Box::from_raw(list.cast::<Vec<Vec<u16>>>()) });
+    }
+    unsafe extern "C" fn upload_dialog_browser_release(
+        base: *mut cef150::cef_base_ref_counted_t,
+    ) -> i32 {
+        drop(unsafe { Box::from_raw(base.cast::<UploadDialogBrowser>()) });
+        UPLOAD_DIALOG_RELEASES.fetch_add(1, Ordering::SeqCst);
+        1
+    }
+    unsafe extern "C" fn upload_dialog_callback_release(
+        base: *mut cef150::cef_base_ref_counted_t,
+    ) -> i32 {
+        drop(unsafe { Box::from_raw(base.cast::<UploadFileDialogCallback>()) });
+        UPLOAD_DIALOG_RELEASES.fetch_add(1, Ordering::SeqCst);
+        1
+    }
+    unsafe extern "C" fn upload_dialog_has_one(_: *mut cef150::cef_base_ref_counted_t) -> i32 {
+        1
+    }
+    unsafe extern "C" fn upload_dialog_has_refs(_: *mut cef150::cef_base_ref_counted_t) -> i32 {
+        1
+    }
+    unsafe extern "C" fn upload_dialog_browser_id(browser: *mut cef150::cef_browser_t) -> i32 {
+        // SAFETY: the handler only receives the fake for these tests.
+        unsafe { browser.cast::<UploadDialogBrowser>().as_ref() }.map_or(0, |browser| browser.id)
+    }
+    unsafe extern "C" fn upload_dialog_continue(
+        _: *mut cef150::_cef_file_dialog_callback_t,
+        files: cef150::cef_string_list_t,
+    ) {
+        UPLOAD_DIALOG_CONTINUES.fetch_add(1, Ordering::SeqCst);
+        let captured = if files.is_null() {
+            Vec::new()
+        } else {
+            // SAFETY: the handler builds this list with the fake allocator.
+            unsafe { &*files.cast::<Vec<Vec<u16>>>() }
+                .iter()
+                .map(|units| String::from_utf16_lossy(units))
+                .collect()
+        };
+        CAPTURED_UPLOAD_FILES.lock().unwrap().push(captured);
+    }
+    unsafe extern "C" fn upload_dialog_cancel(_: *mut cef150::_cef_file_dialog_callback_t) {
+        UPLOAD_DIALOG_CANCELS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn upload_file_dialog_callback() -> *mut UploadFileDialogCallback {
+        let mut callback = Box::new(UploadFileDialogCallback {
+            interface: cef150::_cef_file_dialog_callback_t::default(),
+        });
+        callback.interface.base.size = core::mem::size_of::<cef150::_cef_file_dialog_callback_t>();
+        callback.interface.base.release = Some(upload_dialog_callback_release);
+        callback.interface.base.has_one_ref = Some(upload_dialog_has_one);
+        callback.interface.base.has_at_least_one_ref = Some(upload_dialog_has_refs);
+        callback.interface.cont = Some(upload_dialog_continue);
+        callback.interface.cancel = Some(upload_dialog_cancel);
+        Box::into_raw(callback)
+    }
+
+    fn upload_dialog_browser(id: i32) -> *mut UploadDialogBrowser {
+        let mut browser = Box::new(UploadDialogBrowser {
+            interface: cef150::cef_browser_t::default(),
+            id,
+        });
+        browser.interface.base.size = core::mem::size_of::<cef150::cef_browser_t>();
+        browser.interface.base.release = Some(upload_dialog_browser_release);
+        browser.interface.base.has_one_ref = Some(upload_dialog_has_one);
+        browser.interface.base.has_at_least_one_ref = Some(upload_dialog_has_refs);
+        browser.interface.get_identifier = Some(upload_dialog_browser_id);
+        Box::into_raw(browser)
+    }
+
+    fn dialog_test_shared() -> Arc<RuntimeShared> {
+        let shared = Arc::new(RuntimeShared::new(unused_free, None));
+        shared.set_string_list_api(StringListApi {
+            alloc: upload_dialog_list_alloc,
+            append: upload_dialog_list_append,
+            free: upload_dialog_list_free,
+        });
+        shared
+    }
+
+    fn reset_dialog_counters() {
+        UPLOAD_DIALOG_CONTINUES.store(0, Ordering::SeqCst);
+        UPLOAD_DIALOG_CANCELS.store(0, Ordering::SeqCst);
+        UPLOAD_DIALOG_RELEASES.store(0, Ordering::SeqCst);
+        CAPTURED_UPLOAD_FILES.lock().unwrap().clear();
+    }
+
+    #[test]
+    fn dialog_handler_stays_hidden_until_an_upload_is_armed() {
+        let _guard = DIALOG_TEST_LOCK.lock().unwrap();
+        reset_dialog_counters();
+        let shared = dialog_test_shared();
+        let client = new_client(shared.clone());
+        assert!(
+            unsafe { get_dialog_handler(client) }.is_null(),
+            "an unarmed runtime keeps CEF's default, person-owned chooser"
+        );
+        unsafe { release_base(&mut (*client).base) };
+
+        // Only a windowless browser may be armed.
+        assert_eq!(
+            shared.arm_osr_upload(BrowserId(41), PathBuf::from("/tmp/report.pdf")),
+            Err(CefError::UploadRequiresWindowless(BrowserId(41)))
+        );
+        shared.register_osr_browser(
+            BrowserId(41),
+            crate::osr::OsrViewport::new(100, 100, 1.0).unwrap(),
+        );
+        shared
+            .arm_osr_upload(BrowserId(41), PathBuf::from("/tmp/report.pdf"))
+            .unwrap();
+        assert!(shared.osr_upload_armed());
+
+        let client = new_client(shared.clone());
+        let handler = unsafe { get_dialog_handler(client) };
+        assert!(!handler.is_null(), "an armed upload exposes the handler");
+        unsafe { release_base(&mut (*handler).base) };
+        shared.disarm_osr_upload(BrowserId(41));
+        assert!(unsafe { get_dialog_handler(client) }.is_null());
+        unsafe { release_base(&mut (*client).base) };
+    }
+
+    #[test]
+    fn an_armed_upload_continues_the_chooser_with_its_absolute_path() {
+        let _guard = DIALOG_TEST_LOCK.lock().unwrap();
+        reset_dialog_counters();
+        let shared = dialog_test_shared();
+        shared.register_osr_browser(
+            BrowserId(41),
+            crate::osr::OsrViewport::new(100, 100, 1.0).unwrap(),
+        );
+        shared
+            .arm_osr_upload(BrowserId(41), PathBuf::from("/tmp/report.pdf"))
+            .unwrap();
+        let client = new_client(shared.clone());
+        let handler = unsafe { get_dialog_handler(client) };
+        assert!(!handler.is_null());
+        let result = unsafe {
+            on_file_dialog(
+                handler,
+                upload_dialog_browser(41).cast(),
+                cef150::cef_file_dialog_mode_t_FILE_DIALOG_OPEN,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                upload_file_dialog_callback().cast(),
+            )
+        };
+        assert_eq!(result, 1);
+        assert_eq!(UPLOAD_DIALOG_CONTINUES.load(Ordering::SeqCst), 1);
+        assert_eq!(UPLOAD_DIALOG_CANCELS.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            CAPTURED_UPLOAD_FILES.lock().unwrap().as_slice(),
+            [vec!["/tmp/report.pdf".to_string()]]
+        );
+        assert_eq!(
+            shared.osr_upload_outcome(BrowserId(41)),
+            Some(OsrUploadOutcome::Continued {
+                files: vec!["/tmp/report.pdf".into()]
+            })
+        );
+        assert!(!shared.osr_upload_armed(), "the arm is one-shot");
+        unsafe { release_base(&mut (*handler).base) };
+        unsafe { release_base(&mut (*client).base) };
+    }
+
+    #[test]
+    fn an_armed_chooser_for_another_browser_uses_the_default_dialog() {
+        let _guard = DIALOG_TEST_LOCK.lock().unwrap();
+        reset_dialog_counters();
+        let shared = dialog_test_shared();
+        shared.register_osr_browser(
+            BrowserId(41),
+            crate::osr::OsrViewport::new(100, 100, 1.0).unwrap(),
+        );
+        shared
+            .arm_osr_upload(BrowserId(41), PathBuf::from("/tmp/report.pdf"))
+            .unwrap();
+        let mut owner = DialogObject {
+            interface: cef150::_cef_dialog_handler_t::default(),
+            refs: AtomicUsize::new(1),
+            shared: shared.clone(),
+        };
+        // Browser 42 has no arm, so the handler declines and CEF keeps the
+        // default chooser; browser 41's arm is untouched.
+        let result = unsafe {
+            on_file_dialog(
+                &mut owner.interface,
+                upload_dialog_browser(42).cast(),
+                cef150::cef_file_dialog_mode_t_FILE_DIALOG_OPEN,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                upload_file_dialog_callback().cast(),
+            )
+        };
+        assert_eq!(result, 0, "a different browser keeps its default dialog");
+        assert_eq!(UPLOAD_DIALOG_CONTINUES.load(Ordering::SeqCst), 0);
+        assert!(shared.osr_upload_armed());
+
+        let result = unsafe {
+            on_file_dialog(
+                &mut owner.interface,
+                upload_dialog_browser(41).cast(),
+                cef150::cef_file_dialog_mode_t_FILE_DIALOG_OPEN,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                upload_file_dialog_callback().cast(),
+            )
+        };
+        assert_eq!(result, 1, "browser 41's armed chooser was answered");
+        assert_eq!(UPLOAD_DIALOG_CONTINUES.load(Ordering::SeqCst), 1);
+        assert!(!shared.osr_upload_armed());
+    }
+
+    #[test]
+    fn an_unexpected_chooser_mode_is_cancelled_not_continued() {
+        let _guard = DIALOG_TEST_LOCK.lock().unwrap();
+        reset_dialog_counters();
+        let shared = dialog_test_shared();
+        shared.register_osr_browser(
+            BrowserId(41),
+            crate::osr::OsrViewport::new(100, 100, 1.0).unwrap(),
+        );
+        shared
+            .arm_osr_upload(BrowserId(41), PathBuf::from("/tmp/report.pdf"))
+            .unwrap();
+        let mut owner = DialogObject {
+            interface: cef150::_cef_dialog_handler_t::default(),
+            refs: AtomicUsize::new(1),
+            shared: shared.clone(),
+        };
+        let result = unsafe {
+            on_file_dialog(
+                &mut owner.interface,
+                upload_dialog_browser(41).cast(),
+                cef150::cef_file_dialog_mode_t_FILE_DIALOG_SAVE,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                upload_file_dialog_callback().cast(),
+            )
+        };
+        assert_eq!(result, 1);
+        assert_eq!(UPLOAD_DIALOG_CONTINUES.load(Ordering::SeqCst), 0);
+        assert_eq!(UPLOAD_DIALOG_CANCELS.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            shared.osr_upload_outcome(BrowserId(41)),
+            Some(OsrUploadOutcome::Cancelled)
+        );
     }
 }

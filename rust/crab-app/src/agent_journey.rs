@@ -19,8 +19,8 @@ use crab_cef::{
     },
     page_text::{PageTextRequest, PageTextRequestId, PageTextStatus},
     runtime::{
-        CefError, ElementHandlesRequest, ElementHandlesRequestId, FrameSnapshot, PageAction,
-        PageActionDiff, PageActionRefusal, PageActionRequest, PageActionRequestId,
+        CefError, ElementHandlesRequest, ElementHandlesRequestId, FrameSnapshot, OsrUploadOutcome,
+        PageAction, PageActionDiff, PageActionRefusal, PageActionRequest, PageActionRequestId,
         ScreenshotRequest, ScreenshotRequestId, ScrollRequest, ScrollRequestId,
     },
 };
@@ -81,7 +81,7 @@ const INTERACTION_TOOLS: &[&str] = &[
 
 /// Tools that only the windowless agent path implements.
 ///
-/// A windowed agent tab keeps its existing tool set; these four do not exist
+/// A windowed agent tab keeps its existing tool set; these five do not exist
 /// there. Gating the advertised list keeps `CRAB_CEF_OSR` unset byte-for-byte
 /// unchanged.
 const OSR_ONLY_TOOLS: &[&str] = &[
@@ -89,6 +89,7 @@ const OSR_ONLY_TOOLS: &[&str] = &[
     "wait_for_content_quiet",
     "click_at",
     "close_tab",
+    "upload_file",
 ];
 
 /// The interaction list with the OSR-only tools appended once.
@@ -179,6 +180,18 @@ enum Pending {
         url: String,
         action: PageAction,
     },
+    /// An `upload_file` on a windowless agent tab. One ticket spans three
+    /// reports: resolve the file input, wait for the armed CEF file chooser, then
+    /// read the input's `files` back.
+    OsrUpload {
+        item: SidebarItemID,
+        browser: BrowserId,
+        document_version: u64,
+        url: String,
+        selector: String,
+        name: String,
+        stage: UploadStage,
+    },
     Scroll {
         item: SidebarItemID,
         browser: BrowserId,
@@ -231,6 +244,24 @@ enum Pending {
         item: SidebarItemID,
         browser: BrowserId,
         deadline: Instant,
+    },
+}
+
+/// Which report an `upload_file` ticket is waiting for.
+enum UploadStage {
+    /// The scoped element-handle report that must name one displayed file input.
+    Resolve(ElementHandlesRequestId),
+    /// The armed CEF chooser's answer; the deadline bounds a chooser that never
+    /// opens at all.
+    AwaitDialog { deadline: Instant },
+    /// The scoped element-handle report that reads the input's `files` back.
+    /// The renderer applies a chooser answer asynchronously, so this keeps
+    /// probing every 100 ms until the input reports the file or the deadline
+    /// expires.
+    Verify {
+        native: Option<ElementHandlesRequestId>,
+        deadline: Instant,
+        next_probe: Instant,
     },
 }
 pub(super) struct JourneyProvider<'a> {
@@ -775,6 +806,20 @@ impl JourneyProvider<'_> {
             Pending::OsrAction { native, .. } => {
                 let _ = runtime.cancel_element_handles(*native);
             }
+            Pending::OsrUpload { browser, stage, .. } => {
+                match stage {
+                    UploadStage::Resolve(native) => {
+                        let _ = runtime.cancel_element_handles(*native);
+                    }
+                    UploadStage::Verify { native, .. } => {
+                        if let Some(native) = native {
+                            let _ = runtime.cancel_element_handles(*native);
+                        }
+                    }
+                    UploadStage::AwaitDialog { .. } => {}
+                }
+                runtime.disarm_osr_upload(*browser);
+            }
             Pending::Scroll { native, .. } => {
                 let _ = runtime.cancel_page_scroll(*native);
             }
@@ -1223,6 +1268,11 @@ impl JourneyProvider<'_> {
                 },
                 diff,
             ),
+            InteractionRequest::UploadFile {
+                tab_id,
+                selector,
+                name,
+            } => self.begin_upload_file(call, tab_id, selector, name),
             InteractionRequest::SelectOption {
                 tab_id,
                 target,
@@ -1669,6 +1719,113 @@ impl JourneyProvider<'_> {
         }))
     }
 
+    /// Start one `upload_file` on a windowless tab.
+    ///
+    /// The inbox path is validated before CEF sees it. The chooser is armed
+    /// while nothing is open yet; the ticket then resolves the selector's one
+    /// displayed file input, sends the trusted click that opens the chooser, and
+    /// reads the input's `files` back after the dialog answers.
+    fn begin_upload_file(
+        &mut self,
+        call: &ProviderCall,
+        tab_id: String,
+        selector: String,
+        name: String,
+    ) -> Result<ProviderStart, ProviderError> {
+        let (item, browser) = self.owned(call, &tab_id, true)?;
+        if !call.grant.capabilities.contains(&Capability::UploadFile) {
+            return Err(failed("denied", "Missing upload:file."));
+        }
+        if !osr_surface::requested() {
+            return Err(failed(
+                "unavailable",
+                "upload_file requires windowless agent tabs (CRAB_CEF_OSR=1).",
+            ));
+        }
+        if let Some(error) = self.blocked_dialog(browser) {
+            return Err(error);
+        }
+        let support = self
+            .state
+            .app
+            .borrow()
+            .agent_support
+            .clone()
+            .ok_or_else(|| {
+                failed(
+                    "state_unavailable",
+                    "The agent support directory is unavailable.",
+                )
+            })?;
+        let path = osr_actions::upload_path(&support, &name)
+            .map_err(|(code, message)| failed(code, message))?;
+        let snapshot = self.snapshot(browser)?;
+        let native = {
+            let mut slot = self.state.engine.borrow_mut();
+            let runtime = slot
+                .as_mut()
+                .ok_or_else(|| failed("state_unavailable", "CEF is unavailable."))?;
+            runtime
+                .arm_osr_upload(browser, path)
+                .map_err(native_error)?;
+            match runtime.begin_element_handles(ElementHandlesRequest {
+                browser,
+                expected_document_version: snapshot.document_version,
+                max_handles: 200,
+                scope_selector: Some(selector.clone()),
+                timeout: Duration::from_secs(2),
+            }) {
+                Ok(native) => native,
+                Err(error) => {
+                    runtime.disarm_osr_upload(browser);
+                    return Err(native_error(error));
+                }
+            }
+        };
+        Ok(self.ticket(Pending::OsrUpload {
+            item,
+            browser,
+            document_version: snapshot.document_version,
+            url: snapshot.url,
+            selector,
+            name,
+            stage: UploadStage::Resolve(native),
+        }))
+    }
+
+    /// Drop an armed chooser and any unread answer for this browser.
+    fn disarm_upload(&self, browser: BrowserId) {
+        if let Some(runtime) = self.state.engine.borrow().as_ref() {
+            runtime.disarm_osr_upload(browser);
+        }
+    }
+
+    /// Send the trusted left click that opens a file input's chooser.
+    ///
+    /// This is the same pointer shape `click` uses; it is kept separate because
+    /// the upload flow owns its own arm and result rather than a page action.
+    fn click_upload_input(
+        &mut self,
+        browser: BrowserId,
+        point: (i32, i32),
+    ) -> Result<(), ProviderError> {
+        let mut slot = self.state.engine.borrow_mut();
+        let runtime = slot
+            .as_mut()
+            .ok_or_else(|| failed("state_unavailable", "CEF is unavailable."))?;
+        let point_event = OsrMouseEvent::new(point.0, point.1);
+        let press_event = point_event.with_modifiers(crab_cef::osr::modifiers::LEFT_BUTTON);
+        runtime
+            .osr_mouse_move(browser, point_event, false)
+            .map_err(native_error)?;
+        runtime
+            .osr_mouse_click(browser, press_event, OsrMouseButton::Left, false, 1)
+            .map_err(native_error)?;
+        runtime
+            .osr_mouse_click(browser, point_event, OsrMouseButton::Left, true, 1)
+            .map_err(native_error)
+    }
+
     /// Deliver an OSR action as trusted native input.
     ///
     /// The element has already been resolved and refused in `poll`; this only
@@ -1913,6 +2070,7 @@ impl BrowserProvider for JourneyProvider<'_> {
                 | "screenshot"
                 | "select_option"
                 | "press_key"
+                | "upload_file"
         ) {
             return match InteractionRequest::parse(&call.tool, &call.arguments)
                 .map_err(contract_error)
@@ -1945,6 +2103,7 @@ impl BrowserProvider for JourneyProvider<'_> {
             | Pending::ElementHandles { item, browser, .. }
             | Pending::PageAction { item, browser, .. }
             | Pending::OsrAction { item, browser, .. }
+            | Pending::OsrUpload { item, browser, .. }
             | Pending::Scroll { item, browser, .. }
             | Pending::Screenshot { item, browser, .. }
             | Pending::OsrScreenshot { item, browser, .. }
@@ -2264,6 +2423,9 @@ impl BrowserProvider for JourneyProvider<'_> {
                                     "is_stable": element.is_stable,
                                     "in_viewport": element.in_viewport,
                                     "is_clipped": element.is_clipped,
+                                    "value_length": element.value_length,
+                                    "file_count": element.file_count,
+                                    "file_names": element.file_names,
                                 })
                             })
                             .collect::<Vec<_>>();
@@ -3302,6 +3464,384 @@ impl BrowserProvider for JourneyProvider<'_> {
                     }
                 }
             }
+            Pending::OsrUpload {
+                document_version,
+                url,
+                selector,
+                name,
+                stage,
+                ..
+            } => match stage {
+                UploadStage::Resolve(native) => {
+                    let result = self
+                        .state
+                        .engine
+                        .borrow_mut()
+                        .as_mut()
+                        .ok_or(CefError::NotInitialized)
+                        .and_then(|runtime| runtime.poll_element_handles(native));
+                    match result {
+                        Ok(None) => {
+                            self.state.app.borrow_mut().journey.pending.insert(
+                                ticket,
+                                Pending::OsrUpload {
+                                    item,
+                                    browser,
+                                    document_version,
+                                    url,
+                                    selector,
+                                    name,
+                                    stage: UploadStage::Resolve(native),
+                                },
+                            );
+                            None
+                        }
+                        Err(error) => {
+                            self.disarm_upload(browser);
+                            Some(Err(native_error(error)))
+                        }
+                        Ok(Some(handles)) => {
+                            let current = match self.snapshot(browser) {
+                                Ok(snapshot) => snapshot,
+                                Err(error) => {
+                                    self.disarm_upload(browser);
+                                    return Some(Err(error));
+                                }
+                            };
+                            if handles.browser != browser
+                                || handles.document_version != document_version
+                                || handles.document_version != current.document_version
+                                || handles.url != url
+                                || handles.url != current.url
+                            {
+                                self.disarm_upload(browser);
+                                return Some(Err(failed(
+                                    "document_changed",
+                                    "The page changed before the upload could start; read handles again.",
+                                )));
+                            }
+                            if let Err(error) = self.pending_target(call, &item, browser) {
+                                self.disarm_upload(browser);
+                                return Some(Err(error));
+                            }
+                            let Some(zoom_factor) = current.zoom_factor else {
+                                self.disarm_upload(browser);
+                                return Some(Err(failed(
+                                    "state_unavailable",
+                                    "The browser zoom transform is unavailable; coordinates were withheld.",
+                                )));
+                            };
+                            if !zoom_factor.is_finite() || zoom_factor <= 0.0 {
+                                self.disarm_upload(browser);
+                                return Some(Err(failed(
+                                    "state_unavailable",
+                                    "The browser zoom transform is unavailable; coordinates were withheld.",
+                                )));
+                            }
+                            let element = match osr_actions::upload_target(&handles.elements) {
+                                Ok(element) => element,
+                                Err((code, message)) => {
+                                    self.disarm_upload(browser);
+                                    return Some(Err(failed(code, message)));
+                                }
+                            };
+                            let center_x = element.box_css.x + element.box_css.width / 2.0;
+                            let center_y = element.box_css.y + element.box_css.height / 2.0;
+                            let point = osr_actions::view_point(center_x, center_y, zoom_factor);
+                            if let Err(error) = self.click_upload_input(browser, point) {
+                                self.disarm_upload(browser);
+                                return Some(Err(error));
+                            }
+                            // A trusted click on `<input type=file>` opens CEF's
+                            // file chooser; the armed handler answers it. Bound
+                            // the wait because a page can suppress the chooser.
+                            self.state.app.borrow_mut().journey.pending.insert(
+                                ticket,
+                                Pending::OsrUpload {
+                                    item,
+                                    browser,
+                                    document_version,
+                                    url,
+                                    selector,
+                                    name,
+                                    stage: UploadStage::AwaitDialog {
+                                        deadline: Instant::now() + Duration::from_secs(5),
+                                    },
+                                },
+                            );
+                            None
+                        }
+                    }
+                }
+                UploadStage::AwaitDialog { deadline } => {
+                    let outcome = self
+                        .state
+                        .engine
+                        .borrow()
+                        .as_ref()
+                        .and_then(|runtime| runtime.osr_upload_outcome(browser));
+                    match outcome {
+                        None if Instant::now() < deadline => {
+                            self.state.app.borrow_mut().journey.pending.insert(
+                                ticket,
+                                Pending::OsrUpload {
+                                    item,
+                                    browser,
+                                    document_version,
+                                    url,
+                                    selector,
+                                    name,
+                                    stage: UploadStage::AwaitDialog { deadline },
+                                },
+                            );
+                            None
+                        }
+                        None => {
+                            self.disarm_upload(browser);
+                            Some(Err(failed(
+                                "timed_out",
+                                "The file chooser did not answer before the timeout.",
+                            )))
+                        }
+                        Some(OsrUploadOutcome::Cancelled) => {
+                            self.disarm_upload(browser);
+                            Some(Err(failed(
+                                "state_unavailable",
+                                "The file chooser was dismissed before a file was selected.",
+                            )))
+                        }
+                        Some(OsrUploadOutcome::Continued { .. }) => {
+                            // The renderer applies the chooser answer
+                            // asynchronously, so start a bounded verify poll
+                            // instead of reading `files` in this same tick.
+                            self.state.app.borrow_mut().journey.pending.insert(
+                                ticket,
+                                Pending::OsrUpload {
+                                    item,
+                                    browser,
+                                    document_version,
+                                    url,
+                                    selector,
+                                    name,
+                                    stage: UploadStage::Verify {
+                                        native: None,
+                                        deadline: Instant::now() + Duration::from_secs(3),
+                                        next_probe: Instant::now(),
+                                    },
+                                },
+                            );
+                            None
+                        }
+                    }
+                }
+                UploadStage::Verify {
+                    native,
+                    deadline,
+                    next_probe,
+                } => {
+                    let Some(native) = native else {
+                        if Instant::now() < next_probe {
+                            self.state.app.borrow_mut().journey.pending.insert(
+                                ticket,
+                                Pending::OsrUpload {
+                                    item,
+                                    browser,
+                                    document_version,
+                                    url,
+                                    selector,
+                                    name,
+                                    stage: UploadStage::Verify {
+                                        native: None,
+                                        deadline,
+                                        next_probe,
+                                    },
+                                },
+                            );
+                            return None;
+                        }
+                        let current = match self.snapshot(browser) {
+                            Ok(snapshot) => snapshot,
+                            Err(error) => {
+                                self.disarm_upload(browser);
+                                return Some(Err(error));
+                            }
+                        };
+                        if current.document_version != document_version || current.url != url {
+                            self.disarm_upload(browser);
+                            return Some(Err(failed(
+                                "document_changed",
+                                "The page changed while the upload was being delivered; inspect it before retrying.",
+                            )));
+                        }
+                        let native = {
+                            let mut slot = self.state.engine.borrow_mut();
+                            match slot.as_mut() {
+                                Some(runtime) => {
+                                    runtime.begin_element_handles(ElementHandlesRequest {
+                                        browser,
+                                        expected_document_version: current.document_version,
+                                        max_handles: 200,
+                                        scope_selector: Some(selector.clone()),
+                                        timeout: Duration::from_secs(2),
+                                    })
+                                }
+                                None => Err(CefError::NotInitialized),
+                            }
+                        };
+                        match native {
+                            Ok(native) => {
+                                self.state.app.borrow_mut().journey.pending.insert(
+                                    ticket,
+                                    Pending::OsrUpload {
+                                        item,
+                                        browser,
+                                        document_version,
+                                        url,
+                                        selector,
+                                        name,
+                                        stage: UploadStage::Verify {
+                                            native: Some(native),
+                                            deadline,
+                                            next_probe,
+                                        },
+                                    },
+                                );
+                                return None;
+                            }
+                            Err(_error) if Instant::now() < deadline => {
+                                self.state.app.borrow_mut().journey.pending.insert(
+                                    ticket,
+                                    Pending::OsrUpload {
+                                        item,
+                                        browser,
+                                        document_version,
+                                        url,
+                                        selector,
+                                        name,
+                                        stage: UploadStage::Verify {
+                                            native: None,
+                                            deadline,
+                                            next_probe: Instant::now() + Duration::from_millis(100),
+                                        },
+                                    },
+                                );
+                                return None;
+                            }
+                            Err(error) => {
+                                self.disarm_upload(browser);
+                                return Some(Err(native_error(error)));
+                            }
+                        }
+                    };
+                    let result = self
+                        .state
+                        .engine
+                        .borrow_mut()
+                        .as_mut()
+                        .ok_or(CefError::NotInitialized)
+                        .and_then(|runtime| runtime.poll_element_handles(native));
+                    match result {
+                        Ok(None) => {
+                            self.state.app.borrow_mut().journey.pending.insert(
+                                ticket,
+                                Pending::OsrUpload {
+                                    item,
+                                    browser,
+                                    document_version,
+                                    url,
+                                    selector,
+                                    name,
+                                    stage: UploadStage::Verify {
+                                        native: Some(native),
+                                        deadline,
+                                        next_probe,
+                                    },
+                                },
+                            );
+                            None
+                        }
+                        Err(error) => {
+                            self.disarm_upload(browser);
+                            Some(Err(native_error(error)))
+                        }
+                        Ok(Some(handles)) => {
+                            if handles.browser != browser
+                                || handles.document_version != document_version
+                                || handles.url != url
+                            {
+                                self.disarm_upload(browser);
+                                return Some(Err(failed(
+                                    "document_changed",
+                                    "The page changed while the upload was being delivered; inspect it before retrying.",
+                                )));
+                            }
+                            if let Err(error) = self.pending_target(call, &item, browser) {
+                                self.disarm_upload(browser);
+                                return Some(Err(failed(
+                                    "outcome_unknown",
+                                    format!(
+                                        "The upload may have been delivered, but tab authority changed: {}",
+                                        error.message
+                                    ),
+                                )));
+                            }
+                            let element = osr_actions::upload_target(&handles.elements).ok();
+                            let element = element
+                                .filter(|element| osr_actions::upload_verified(element, &name));
+                            let Some(element) = element else {
+                                if Instant::now() < deadline {
+                                    // The change event may not have reached the
+                                    // input yet; probe again after a short gap.
+                                    self.state.app.borrow_mut().journey.pending.insert(
+                                        ticket,
+                                        Pending::OsrUpload {
+                                            item,
+                                            browser,
+                                            document_version,
+                                            url,
+                                            selector,
+                                            name,
+                                            stage: UploadStage::Verify {
+                                                native: None,
+                                                deadline,
+                                                next_probe: Instant::now()
+                                                    + Duration::from_millis(100),
+                                            },
+                                        },
+                                    );
+                                    return None;
+                                }
+                                self.disarm_upload(browser);
+                                return Some(Err(failed(
+                                    "state_unavailable",
+                                    "The file input did not accept the file.",
+                                )));
+                            };
+                            self.disarm_upload(browser);
+                            let outcome = ToolCallOutcome {
+                                delivered: true,
+                                changed: false,
+                                verified: Verification::Dom,
+                                evidence: "file_input_verified".into(),
+                            };
+                            Some(Ok(page_content_result(
+                                "upload_file",
+                                json!({
+                                    "tab_id": item.as_str(),
+                                    "selector": selector,
+                                    "name": name,
+                                    "files": element.file_names,
+                                    "delivered": true,
+                                    "verified": true,
+                                }),
+                                "Reports the file input's own files list; it does not claim the website accepted or saved the upload.",
+                                None,
+                                Some(outcome),
+                            )))
+                        }
+                    }
+                }
+            },
         }
     }
     fn cancel(&mut self, ticket: u64) {
@@ -4106,6 +4646,12 @@ mod mixed_profile_tests {
         }
         let unique = tools.iter().collect::<BTreeSet<_>>();
         assert_eq!(unique.len(), tools.len(), "no tool may appear twice");
+        assert!(tools.contains(&"upload_file"));
+        assert!(!INTERACTION_TOOLS.contains(&"upload_file"));
+        assert_eq!(
+            crab_agent::policy::PolicyEngine::capability_for_tool("upload_file"),
+            Some(Capability::UploadFile)
+        );
 
         let journey = osr_journey_tools();
         assert_eq!(journey.len(), TOOLS.len() + 1);
@@ -4183,6 +4729,8 @@ mod mixed_profile_tests {
                 in_viewport: true,
                 is_clipped: false,
                 value_length: 0,
+                file_count: 0,
+                file_names: Vec::new(),
             }],
             is_truncated: false,
         };

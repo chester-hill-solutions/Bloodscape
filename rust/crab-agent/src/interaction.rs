@@ -12,20 +12,27 @@ const MAX_ELEMENT_HANDLES: usize = 1_000;
 const MAX_SELECTOR_BYTES: usize = 8 * 1024;
 const MAX_FILL_BYTES: usize = 32_768;
 const MAX_SELECTION_BYTES: usize = 4_096;
+const MAX_UPLOAD_NAME_BYTES: usize = 255;
 
 /// Explicitly broader than `own_tab_grant`; existing journey sessions remain unchanged.
+///
+/// `upload:file` is part of the interaction surface because `upload_file` is an
+/// interaction tool on windowless agent tabs, and the Interaction endpoint's
+/// grant is validated as one exact shape rather than per runtime mode. The
+/// windowed path never advertises or dispatches the tool; the read-only and
+/// journey grants remain untouched.
 pub fn interaction_grant(profile_id: EngineProfileId, transport: Transport) -> SessionGrant {
     let mut grant = own_tab_grant(profile_id, transport);
     grant.capabilities.insert(Capability::ActPage);
+    grant.capabilities.insert(Capability::UploadFile);
     grant
 }
 
-/// Headless browser grant: the interaction surface plus the bounded agent-upload
-/// inbox. The desktop interaction grant stays narrower.
+/// Headless browser grant: the same interaction surface, kept as its own
+/// constructor because the shipped endpoint validates this exact shape and
+/// publishes a production discovery label.
 pub fn headless_grant(profile_id: EngineProfileId, transport: Transport) -> SessionGrant {
-    let mut grant = interaction_grant(profile_id, transport);
-    grant.capabilities.insert(Capability::UploadFile);
-    grant
+    interaction_grant(profile_id, transport)
 }
 
 /// Element reads and bounded page actions, matching the existing catalog names and wire fields.
@@ -76,6 +83,13 @@ pub enum InteractionRequest {
         key: String,
         modifiers: u32,
         diff: DiffMode,
+    },
+    /// Put one plain file from the person's agent-uploads inbox into an
+    /// `<input type=file>` selected in the top document.
+    UploadFile {
+        tab_id: String,
+        selector: String,
+        name: String,
     },
 }
 
@@ -313,6 +327,47 @@ impl InteractionRequest {
                     key: parse_key(args)?,
                     modifiers: parse_modifiers(args)?,
                     diff: parse_diff(args)?,
+                })
+            }
+            "upload_file" => {
+                let tab_id = required_string(args, "tab_id")?;
+                validate_id("tab_id", &tab_id, &["si_", "tb_"])?;
+                let selector = required_string(args, "selector")?;
+                if selector.len() > MAX_SELECTOR_BYTES || selector.chars().any(char::is_control) {
+                    return Err(JourneyError::OutOfRange {
+                        field: "selector".into(),
+                        value: selector.len().to_string(),
+                        min: 0,
+                        max: MAX_SELECTOR_BYTES as u64,
+                    });
+                }
+                // A name is a plain file in the person's inbox, never a path or
+                // an empty string. The filesystem rules (regular file only,
+                // 1 MiB) are enforced by the backend against the inbox root.
+                let name = required_string(args, "name")?;
+                if name.is_empty()
+                    || name.len() > MAX_UPLOAD_NAME_BYTES
+                    || name.contains('/')
+                    || name.contains('\\')
+                    || name == "."
+                    || name == ".."
+                    || name.chars().any(char::is_control)
+                {
+                    return Err(JourneyError::UnknownValue {
+                        field: "name".into(),
+                        value: "expected a plain file name".into(),
+                    });
+                }
+                if optional_string(args, "frame_id")?.is_some() {
+                    return Err(JourneyError::Unavailable {
+                        field: "frame_id".into(),
+                        reason: "upload_file addresses the top document only".into(),
+                    });
+                }
+                Ok(Self::UploadFile {
+                    tab_id,
+                    selector,
+                    name,
                 })
             }
             _ => Err(JourneyError::Unavailable {

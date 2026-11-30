@@ -1330,9 +1330,10 @@ fn call_budget(params: &Value) -> Duration {
         // Native click/fill may spend up to five seconds in CEF plus time
         // returning a bounded DOM diff. Keep the endpoint deadline distinct
         // from the older three-second default.
-        Some("click" | "fill" | "press_key" | "select_option" | "scroll" | "scroll_into_view") => {
-            Duration::from_secs(7)
-        }
+        Some(
+            "click" | "fill" | "press_key" | "select_option" | "scroll" | "scroll_into_view"
+            | "upload_file",
+        ) => Duration::from_secs(7),
         _ => Duration::from_secs(3),
     }
 }
@@ -1387,6 +1388,10 @@ mod call_budget_tests {
             Duration::from_secs(7)
         );
         assert_eq!(call_budget(&json!({"name":"fill"})), Duration::from_secs(7));
+        assert_eq!(
+            call_budget(&json!({"name":"upload_file"})),
+            Duration::from_secs(7)
+        );
         assert_eq!(
             call_budget(&json!({"name":"get_page_text"})),
             Duration::from_secs(7)

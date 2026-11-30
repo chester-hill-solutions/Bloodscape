@@ -31,6 +31,7 @@ fn interaction_grant_adds_only_explicit_page_action_authority() {
         ]),
     );
     assert!(!ordinary.capabilities.contains(&Capability::ActPage));
+    assert!(!ordinary.capabilities.contains(&Capability::UploadFile));
 
     let interaction = interaction_grant(profile(), Transport::Stdio);
     assert_eq!(
@@ -40,12 +41,88 @@ fn interaction_grant_adds_only_explicit_page_action_authority() {
             Capability::ReadPage,
             Capability::ActTabsOwn,
             Capability::ActPage,
+            // The windowless interaction surface advertises upload_file, so the
+            // interaction grant carries its capability. Read-only and journey
+            // grants stay as they were.
+            Capability::UploadFile,
         ]),
     );
     assert!(!interaction.capabilities.contains(&Capability::AskUser));
     assert!(!interaction
         .capabilities
         .contains(&Capability::ExecuteScript));
+}
+
+#[test]
+fn upload_file_accepts_only_a_plain_inbox_name_and_the_top_document() {
+    assert_eq!(
+        parse(
+            "upload_file",
+            json!({"tab_id":"si_tab","selector":"input[name=attachment]","name":"report.pdf"})
+        )
+        .unwrap(),
+        InteractionRequest::UploadFile {
+            tab_id: "si_tab".into(),
+            selector: "input[name=attachment]".into(),
+            name: "report.pdf".into(),
+        },
+    );
+
+    assert_eq!(
+        parse(
+            "upload_file",
+            json!({"tab_id":"si_tab","selector":"input","name":""})
+        )
+        .unwrap_err()
+        .code(),
+        "missing",
+        "an empty value is absent, not a file name"
+    );
+    for name in [".", "..", "dir/report.pdf", "..\\report.pdf"] {
+        assert_eq!(
+            parse(
+                "upload_file",
+                json!({"tab_id":"si_tab","selector":"input","name":name})
+            )
+            .unwrap_err()
+            .code(),
+            "unknown_value",
+            "{name:?} must be refused as a path, not a plain name"
+        );
+    }
+    assert_eq!(
+        parse(
+            "upload_file",
+            json!({"tab_id":"si_tab","selector":"input","name":"x".repeat(256)})
+        )
+        .unwrap_err()
+        .code(),
+        "unknown_value",
+    );
+    assert_eq!(
+        parse(
+            "upload_file",
+            json!({"tab_id":"si_tab","selector":"x".repeat(8193),"name":"a.txt"})
+        )
+        .unwrap_err()
+        .code(),
+        "out_of_range",
+    );
+    assert_eq!(
+        parse(
+            "upload_file",
+            json!({"tab_id":"si_tab","selector":"input","name":"a.txt","frame_id":"fr_child"})
+        )
+        .unwrap_err()
+        .code(),
+        "unavailable",
+    );
+    assert_eq!(
+        parse("upload_file", json!({"tab_id":"si_tab","selector":"input"}))
+            .unwrap_err()
+            .code(),
+        "missing",
+    );
 }
 
 #[test]

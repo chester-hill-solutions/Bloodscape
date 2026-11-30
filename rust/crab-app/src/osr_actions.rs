@@ -37,7 +37,14 @@
 //! commit cannot be observed, and Enter can submit the owning form.
 
 use crab_cef::osr::{OsrKeyEvent, OsrKeyPhase, modifiers};
+use crab_cef::page_interaction::ElementHandle;
 use crab_cef::runtime::PageAction;
+use std::path::{Path, PathBuf};
+
+/// The headless upload inbox bound, repeated here because this backend reads the
+/// same person-owned directory and must refuse the same oversized entries.
+pub(super) const MAX_UPLOAD_BYTES: u64 = 1024 * 1024;
+const MAX_UPLOAD_NAME_BYTES: usize = 255;
 
 /// The element facts the refusal order needs, in one small value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,6 +160,100 @@ pub(super) fn click_at_point(
     }
     let point = |value: f64, limit: i32| super::osr_input::dip(value as f32).clamp(0, limit - 1);
     Ok((point(x, view_width), point(y, view_height)))
+}
+
+/// The headless upload inbox rules, shared by the windowless agent path.
+///
+/// A name is a plain file directly in `<support>/agent-uploads`; the path never
+/// comes from the caller. Symlinks and directories are refused rather than
+/// followed, and the file is capped at [`MAX_UPLOAD_BYTES`]. The returned path
+/// is absolute because CEF's file dialog requires one.
+pub(super) fn upload_path(
+    support: &Path,
+    name: &str,
+) -> Result<PathBuf, (&'static str, &'static str)> {
+    if name.is_empty()
+        || name.len() > MAX_UPLOAD_NAME_BYTES
+        || name.contains('/')
+        || name.contains('\\')
+        || name == "."
+        || name == ".."
+        || name.chars().any(char::is_control)
+    {
+        return Err(("out_of_range", "name must be a plain file name"));
+    }
+    let inbox = support.join("agent-uploads");
+    std::fs::create_dir_all(&inbox)
+        .map_err(|_| ("state_unavailable", "The upload inbox is unavailable."))?;
+    let inbox = std::path::absolute(&inbox).unwrap_or(inbox);
+    let path = inbox.join(name);
+    let metadata = std::fs::symlink_metadata(&path)
+        .map_err(|_| ("no_such_file", "The upload file is not in the inbox."))?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(("no_such_file", "The upload entry is not a regular file."));
+    }
+    if metadata.len() > MAX_UPLOAD_BYTES {
+        return Err(("out_of_range", "Upload files are limited to 1 MiB."));
+    }
+    Ok(path)
+}
+
+/// Pick the one file input a scoped handle report matched.
+///
+/// The report only contains displayed elements matching the caller's selector.
+/// Zero matches and a non-file control use the headless backend's
+/// `no_such_handle`; more than one match is refused as an ambiguous selector
+/// instead of silently taking the first, because the catalog promises exactly
+/// one file input. A file input is a native control by design, so the ordinary
+/// `not_actionable` native-picker refusal does not apply here: the trusted click
+/// is what opens the chooser this backend answers.
+pub(super) fn upload_target(
+    elements: &[ElementHandle],
+) -> Result<&ElementHandle, (&'static str, &'static str)> {
+    if elements.len() > 1 {
+        return Err((
+            "invalid_selector",
+            "The selector matches more than one element; name one file input.",
+        ));
+    }
+    let Some(element) = elements.first() else {
+        return Err((
+            "no_such_handle",
+            "The selector does not match one file input.",
+        ));
+    };
+    if element.native_control.as_deref() != Some("file") {
+        return Err((
+            "no_such_handle",
+            "The selector does not match one file input.",
+        ));
+    }
+    if !element.visible {
+        return Err(("not_displayed", "The file input is not displayed."));
+    }
+    if !element.in_viewport {
+        return Err((
+            "outside_viewport",
+            "The file input is outside the visible view; scroll it into view first.",
+        ));
+    }
+    if !element.enabled || !element.receives_events || !element.is_stable {
+        return Err((
+            "not_actionable",
+            "The file input cannot take a trusted click at its center.",
+        ));
+    }
+    Ok(element)
+}
+
+/// Whether the input kept the file this call chose, as the page reports it.
+///
+/// This is the same evidence the headless backend calls `verified`: the input's
+/// own `files` list, not a claim that the website accepted an upload.
+pub(super) fn upload_verified(element: &ElementHandle, name: &str) -> bool {
+    element.native_control.as_deref() == Some("file")
+        && element.file_count > 0
+        && element.file_names.iter().any(|reported| reported == name)
 }
 
 /// The UTF-16 value range `fill` replaces for an input or textarea.
@@ -708,5 +809,166 @@ mod tests {
         assert!(key_events("ab", 0, false).is_none());
         assert!(key_events("", 0, false).is_none());
         assert!(key_events("😀", 0, false).is_none());
+    }
+
+    #[test]
+    fn upload_names_are_plain_files_and_never_paths() {
+        let root = std::env::temp_dir();
+        for name in [
+            "",
+            ".",
+            "..",
+            "notes/report.pdf",
+            "notes\\report.pdf",
+            "../agent-uploads/report.pdf",
+            "line\nbreak.pdf",
+        ] {
+            assert_eq!(
+                upload_path(&root, name).unwrap_err().0,
+                "out_of_range",
+                "{name:?} must not become a path"
+            );
+        }
+        assert_eq!(
+            upload_path(&root, &"x".repeat(256)).unwrap_err().0,
+            "out_of_range"
+        );
+    }
+
+    #[test]
+    fn upload_inbox_accepts_one_regular_file_and_refuses_the_rest() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!(
+            "crab-app-upload-inbox-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let inbox = root.join("agent-uploads");
+        std::fs::create_dir_all(&inbox).unwrap();
+        std::fs::write(inbox.join("report.pdf"), b"pdf").unwrap();
+        std::fs::create_dir(inbox.join("folder")).unwrap();
+        let outside = root.join("outside.pdf");
+        std::fs::write(&outside, b"outside").unwrap();
+        symlink(&outside, inbox.join("link.pdf")).unwrap();
+        std::fs::write(
+            inbox.join("large.bin"),
+            vec![0u8; MAX_UPLOAD_BYTES as usize + 1],
+        )
+        .unwrap();
+
+        let path = upload_path(&root, "report.pdf").unwrap();
+        assert!(path.is_absolute());
+        assert_eq!(std::fs::read(&path).unwrap(), b"pdf");
+        assert_eq!(
+            upload_path(&root, "missing.pdf").unwrap_err().0,
+            "no_such_file"
+        );
+        assert_eq!(upload_path(&root, "folder").unwrap_err().0, "no_such_file");
+        assert_eq!(
+            upload_path(&root, "link.pdf").unwrap_err().0,
+            "no_such_file"
+        );
+        assert_eq!(
+            upload_path(&root, "large.bin").unwrap_err().0,
+            "out_of_range"
+        );
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn upload_element() -> ElementHandle {
+        ElementHandle {
+            handle: "eh_upload_1".into(),
+            role: "textbox".into(),
+            text: String::new(),
+            box_css: crab_cef::runtime::Rect {
+                x: 10.0,
+                y: 20.0,
+                width: 100.0,
+                height: 30.0,
+            },
+            tag: Some("input".into()),
+            id: Some("attachment".into()),
+            name: None,
+            href: None,
+            native_control: Some("file".into()),
+            visible: true,
+            enabled: true,
+            editable: false,
+            receives_events: true,
+            is_stable: true,
+            in_viewport: true,
+            is_clipped: false,
+            value_length: 0,
+            file_count: 0,
+            file_names: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn upload_selector_must_match_one_actionable_file_input() {
+        let one = upload_element();
+        assert!(upload_target(std::slice::from_ref(&one)).is_ok());
+
+        assert_eq!(upload_target(&[]).unwrap_err().0, "no_such_handle");
+        assert_eq!(
+            upload_target(&[one.clone(), one.clone()]).unwrap_err().0,
+            "invalid_selector"
+        );
+        let mut text = upload_element();
+        text.native_control = None;
+        assert_eq!(upload_target(&[text]).unwrap_err().0, "no_such_handle");
+
+        for broken in [
+            ElementHandle {
+                visible: false,
+                ..upload_element()
+            },
+            ElementHandle {
+                in_viewport: false,
+                ..upload_element()
+            },
+            ElementHandle {
+                enabled: false,
+                ..upload_element()
+            },
+            ElementHandle {
+                receives_events: false,
+                ..upload_element()
+            },
+            ElementHandle {
+                is_stable: false,
+                ..upload_element()
+            },
+        ] {
+            let code = upload_target(&[broken]).unwrap_err().0;
+            assert!(
+                matches!(
+                    code,
+                    "not_displayed" | "outside_viewport" | "not_actionable"
+                ),
+                "unexpected refusal {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn upload_verification_needs_the_input_to_hold_the_named_file() {
+        let mut element = upload_element();
+        assert!(!upload_verified(&element, "report.pdf"));
+        element.file_count = 1;
+        element.file_names = vec!["other.pdf".into()];
+        assert!(!upload_verified(&element, "report.pdf"));
+        element.file_names = vec!["report.pdf".into()];
+        assert!(upload_verified(&element, "report.pdf"));
+
+        let mut text = upload_element();
+        text.native_control = None;
+        text.file_count = 1;
+        text.file_names = vec!["report.pdf".into()];
+        assert!(!upload_verified(&text, "report.pdf"));
     }
 }
