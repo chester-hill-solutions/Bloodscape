@@ -58,7 +58,7 @@ fn main() {
 mod probe {
     use crab_cef::osr::frame_size;
     use crab_cef::runtime::{
-        AxTreeChange, BrowserId, CefError, CefPaths, CefRuntime, ProfileSpec, SafeStoragePolicy,
+        AxTreeUpdate, BrowserId, CefError, CefPaths, CefRuntime, ProfileSpec, SafeStoragePolicy,
     };
     use crab_cef::{OsrFrame, OsrMouseButton, OsrViewport};
     use std::io::{BufWriter, Write};
@@ -456,47 +456,56 @@ mod probe {
     fn capture_ax(
         runtime: &mut CefRuntime,
         browser: BrowserId,
-    ) -> Result<Vec<AxTreeChange>, Box<dyn std::error::Error>> {
+    ) -> Result<Vec<AxTreeUpdate>, Box<dyn std::error::Error>> {
         runtime.enable_accessibility(browser)?;
         println!(
             "osr_probe: ax enabled browser_id={} state=ENABLED (windowless TreeOnly)",
             browser.0
         );
         let deadline = Instant::now() + AX_DEADLINE;
-        let mut changes = Vec::new();
-        while changes.len() < AX_MAX_CHANGES && Instant::now() < deadline {
+        let mut updates = Vec::new();
+        while updates.len() < AX_MAX_CHANGES && Instant::now() < deadline {
             pump(runtime)?;
-            changes.extend(runtime.take_accessibility_changes());
+            updates.extend(
+                runtime
+                    .take_accessibility_updates(Some(browser))
+                    .into_iter()
+                    .map(|(_, update)| update),
+            );
         }
-        changes.truncate(AX_MAX_CHANGES);
-        if changes.is_empty() {
+        updates.truncate(AX_MAX_CHANGES);
+        if updates.is_empty() {
             return Err(format!(
-                "CEF delivered no accessibility tree change within {}s \
+                "CEF delivered no accessibility tree update within {}s \
                  (handler requested, state ENABLED)",
                 AX_DEADLINE.as_secs()
             )
             .into());
         }
-        Ok(changes)
+        Ok(updates)
     }
 
-    fn print_ax(changes: &[AxTreeChange]) {
-        println!("osr_probe: ax changes={}", changes.len());
-        for (index, change) in changes.iter().enumerate() {
+    fn print_ax(updates: &[AxTreeUpdate]) {
+        println!("osr_probe: ax updates={}", updates.len());
+        for (index, update) in updates.iter().enumerate() {
             println!(
-                "osr_probe: ax change {} ax_tree_id={:?} updates={} events={} root_id={:?} nodes={} truncated={}",
+                "osr_probe: ax update {} ax_tree_id={:?} root_id={:?} clear={:?} nodes={} truncated={} url={:?}",
                 index + 1,
-                change.ax_tree_id,
-                change.update_count,
-                change.event_count,
-                change.root_id,
-                change.node_count,
-                change.truncated
+                update.ax_tree_id,
+                update.root_id,
+                update.node_id_to_clear,
+                update.nodes.len(),
+                update.truncated,
+                update.tree_data.as_ref().and_then(|data| data.url.as_deref()),
             );
-            for node in &change.nodes {
+            for node in update.nodes.iter().take(8) {
                 println!(
-                    "osr_probe: ax node id={} role={} name={:?} children={}",
-                    node.id, node.role, node.name, node.child_count
+                    "osr_probe: ax node id={} role={} name={:?} children={} states={:?}",
+                    node.id,
+                    node.role,
+                    node.attribute("name"),
+                    node.child_ids.len(),
+                    node.states
                 );
             }
         }

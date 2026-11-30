@@ -15,7 +15,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::runtime::HostWindowId;
+use crate::host_window::HostWindowId;
 use objc2::ffi::object_setClass;
 use objc2::msg_send;
 use objc2::rc::{Retained, Weak};

@@ -15,6 +15,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+pub use crate::ax::AxTreeUpdate;
+use crate::ax::{
+    AxNodeData, AxRect, AxTreeData, AxValue, MAX_AX_NODE_ATTRIBUTES, MAX_AX_QUEUED_NODES,
+    MAX_AX_QUEUED_UPDATES, MAX_AX_STRING_BYTES, MAX_AX_UPDATE_NODES,
+};
 use crate::cef150;
 use crate::console::{ConsoleBuffer, ConsoleSnapshot};
 use crate::osr::{OsrFrame, OsrKeyEvent, OsrKeyPhase, OsrMouseButton, OsrMouseEvent, OsrViewport};
@@ -158,13 +163,10 @@ pub enum OsrUploadOutcome {
 }
 
 /// Stable identity for one native window that hosts CEF browsers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct HostWindowId(pub u64);
-
-impl HostWindowId {
-    /// The original single-window attachment used by compatibility APIs.
-    pub const PRIMARY: Self = Self(0);
-}
+///
+/// Defined in [`crate::host_window`] so the always-built macOS application
+/// glue can use it without the `native-host` runtime being compiled in.
+pub use crate::host_window::HostWindowId;
 
 /// Stable identifier for one outstanding page dialog. IDs are never reused
 /// during this process lifetime, so stale UI actions cannot resolve a new dialog.
@@ -293,47 +295,6 @@ pub struct FrameInfo {
 pub struct FrameSnapshot {
     pub frames: Vec<FrameInfo>,
     pub truncated: bool,
-}
-
-/// Maximum nodes summarized per `OnAccessibilityTreeChange` payload.
-pub const MAX_AX_SUMMARY_NODES: usize = 20;
-/// Maximum bytes kept from one accessibility node name.
-pub const MAX_AX_NAME_BYTES: usize = 128;
-/// Maximum retained payload summaries between take calls.
-pub const MAX_AX_CHANGES: usize = 8;
-
-/// One bounded summary of a CEF `OnAccessibilityTreeChange` payload.
-///
-/// CEF serializes Chromium's accessibility tree update as a value dictionary;
-/// this mirrors the parts a host needs for a first look, without page content
-/// beyond element roles, generated names and child counts.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct AxTreeChange {
-    /// CEF's tree identifier for the renderer that produced the update.
-    pub ax_tree_id: String,
-    /// Number of `AXTreeUpdate` entries in the payload.
-    pub update_count: usize,
-    /// Number of `AXEvent` entries in the payload.
-    pub event_count: usize,
-    /// Root node id of the first update, when the payload declares one.
-    pub root_id: Option<i32>,
-    /// Total node count across every update in the payload.
-    pub node_count: usize,
-    /// The first few nodes, bounded by [`MAX_AX_SUMMARY_NODES`].
-    pub nodes: Vec<AxNode>,
-    /// True when `nodes` omits nodes from the payload.
-    pub truncated: bool,
-}
-
-/// One accessibility node from a [`AxTreeChange`] summary.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct AxNode {
-    pub id: i32,
-    /// Chromium's role name, for example `"heading"` or `"button"`.
-    pub role: String,
-    /// The node's `name` attribute, truncated to [`MAX_AX_NAME_BYTES`].
-    pub name: String,
-    pub child_count: usize,
 }
 
 /// Stable ID assigned to one host-visible find operation.
@@ -1086,10 +1047,23 @@ struct RuntimeShared {
     /// The string-list exports needed to answer a CEF file dialog. Resolved at
     /// initialize; `None` only in tests that never exercise a chooser.
     string_list_api: Mutex<Option<StringListApi>>,
-    /// Opt-in accessibility capture. Off by default so CEF keeps its default
-    /// platform accessibility implementation unless a caller asks for payloads.
-    ax_capture: AtomicBool,
-    ax_changes: Mutex<std::collections::VecDeque<AxTreeChange>>,
+    /// Opt-in accessibility capture, one target per browser, so a windowless
+    /// page can hand its tree to the embedding UI while windowed pages keep
+    /// CEF's default platform implementation.
+    ax_targets: Mutex<HashMap<BrowserId, Arc<AxTarget>>>,
+    /// Captured updates, oldest first, already attributed to a browser.
+    ax_updates: Mutex<std::collections::VecDeque<(BrowserId, AxTreeUpdate)>>,
+}
+
+/// One browser's accessibility opt-in and identity.
+///
+/// CEF delivers `OnAccessibilityTreeChange` on the shared render handler, which
+/// carries no browser argument; a client per browser is what lets the handler
+/// name the page it is describing.
+#[derive(Default)]
+struct AxTarget {
+    browser: std::sync::OnceLock<BrowserId>,
+    enabled: AtomicBool,
 }
 
 impl RuntimeShared {
@@ -1130,8 +1104,8 @@ impl RuntimeShared {
             osr_uploads: Mutex::new(HashMap::new()),
             osr_upload_results: Mutex::new(HashMap::new()),
             string_list_api: Mutex::new(None),
-            ax_capture: AtomicBool::new(false),
-            ax_changes: Mutex::new(std::collections::VecDeque::new()),
+            ax_targets: Mutex::new(HashMap::new()),
+            ax_updates: Mutex::new(std::collections::VecDeque::new()),
         }
     }
 
@@ -1359,24 +1333,79 @@ impl RuntimeShared {
             .cloned()
     }
 
-    /// Keep the newest summaries; older payloads fall off the front.
-    fn push_ax_change(&self, change: AxTreeChange) {
-        let mut changes = self
-            .ax_changes
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        while changes.len() >= MAX_AX_CHANGES {
-            changes.pop_front();
-        }
-        changes.push_back(change);
-    }
-
-    fn take_ax_changes(&self) -> Vec<AxTreeChange> {
-        self.ax_changes
+    ///
+    /// Register one browser's accessibility target. The client CEF calls for
+    /// that browser holds the same `Arc`, so a payload can name its page.
+    fn register_ax_target(&self, id: BrowserId, target: Arc<AxTarget>) {
+        self.ax_targets
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .drain(..)
-            .collect()
+            .insert(id, target);
+    }
+
+    fn ax_target(&self, id: BrowserId) -> Option<Arc<AxTarget>> {
+        self.ax_targets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&id)
+            .cloned()
+    }
+
+    /// Forget one closed browser's target and anything it left queued.
+    fn forget_ax(&self, id: BrowserId) {
+        self.ax_targets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&id);
+        self.drop_ax_updates(id);
+    }
+
+    /// Drop one browser's queued updates, keeping its target so it can capture
+    /// again after a re-graft.
+    fn drop_ax_updates(&self, id: BrowserId) {
+        self.ax_updates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|(owner, _)| *owner != id);
+    }
+
+    /// Keep the newest updates; the oldest goes when either bound is reached, so
+    /// a stalled reader cannot pin a whole document's trees.
+    fn push_ax_update(&self, id: BrowserId, update: AxTreeUpdate) {
+        let mut updates = self
+            .ax_updates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        updates.push_back((id, update));
+        let total = |updates: &std::collections::VecDeque<(BrowserId, AxTreeUpdate)>| {
+            updates
+                .iter()
+                .map(|(_, update)| update.nodes.len())
+                .sum::<usize>()
+        };
+        while updates.len() > MAX_AX_QUEUED_UPDATES
+            || (updates.len() > 1 && total(&updates) > MAX_AX_QUEUED_NODES)
+        {
+            updates.pop_front();
+        }
+    }
+
+    fn take_ax_updates(&self, browser: Option<BrowserId>) -> Vec<(BrowserId, AxTreeUpdate)> {
+        let mut updates = self
+            .ax_updates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut kept = std::collections::VecDeque::with_capacity(updates.len());
+        let mut taken = Vec::new();
+        for entry in updates.drain(..) {
+            if browser.is_none_or(|id| entry.0 == id) {
+                taken.push(entry);
+            } else {
+                kept.push_back(entry);
+            }
+        }
+        *updates = kept;
+        taken
     }
 
     fn set_browser_hidden(&self, id: BrowserId, hidden: bool) {
@@ -1674,16 +1703,18 @@ struct RenderObject {
     refs: std::sync::atomic::AtomicUsize,
     shared: Arc<RuntimeShared>,
     accessibility: *mut AccessibilityObject,
+    ax: Arc<AxTarget>,
 }
 
-/// Accessibility handler for one client. It is only exposed to CEF while
-/// [`RuntimeShared::ax_capture`] is on, so the default platform implementation
-/// keeps serving every caller that has not opted into capture.
+/// Accessibility handler for one browser's client. It only hears updates while
+/// that browser's [`AxTarget`] is enabled, so a page whose tree nobody grafts
+/// keeps CEF's default platform implementation.
 #[repr(C)]
 struct AccessibilityObject {
     interface: cef150::_cef_accessibility_handler_t,
     refs: std::sync::atomic::AtomicUsize,
     shared: Arc<RuntimeShared>,
+    ax: Arc<AxTarget>,
 }
 
 struct ProfileContextReadiness {
@@ -2052,7 +2083,7 @@ unsafe extern "C" fn on_before_command_line_processing(
     unsafe { append_switch(command_line, &switch_name) };
 }
 
-fn new_client(shared: Arc<RuntimeShared>) -> *mut cef150::cef_client_t {
+fn new_client(shared: Arc<RuntimeShared>, ax: Arc<AxTarget>) -> *mut cef150::cef_client_t {
     let mut request = Box::new(RequestObject {
         interface: cef150::_cef_request_handler_t::default(),
         refs: std::sync::atomic::AtomicUsize::new(1),
@@ -2206,6 +2237,7 @@ fn new_client(shared: Arc<RuntimeShared>) -> *mut cef150::cef_client_t {
         interface: cef150::_cef_accessibility_handler_t::default(),
         refs: std::sync::atomic::AtomicUsize::new(1),
         shared: shared.clone(),
+        ax: ax.clone(),
     });
     unsafe {
         setup_ref_base(
@@ -2227,6 +2259,7 @@ fn new_client(shared: Arc<RuntimeShared>) -> *mut cef150::cef_client_t {
         refs: std::sync::atomic::AtomicUsize::new(1),
         shared: shared.clone(),
         accessibility,
+        ax,
     });
     unsafe {
         setup_ref_base(
@@ -2816,18 +2849,18 @@ unsafe extern "C" fn on_ime_composition_range_changed(
         .store_osr_ime_range(id, crate::osr::OsrImeRange::new(selected, bounds));
 }
 
-/// Expose the accessibility handler only to callers that opted into capture.
+/// Expose the accessibility handler only to browsers that opted into capture.
 ///
 /// `cef_render_handler.h`: "If no handler is provided the default
 /// implementation will be used." Windowed browsers rely on that default, so an
-/// untouched runtime keeps returning null here.
+/// untouched browser keeps returning null here.
 unsafe extern "C" fn get_accessibility_handler(
     self_: *mut cef150::_cef_render_handler_t,
 ) -> *mut cef150::_cef_accessibility_handler_t {
     let Some(owner) = (unsafe { self_.cast::<RenderObject>().as_ref() }) else {
         return std::ptr::null_mut();
     };
-    if !owner.shared.ax_capture.load(Ordering::Acquire) {
+    if !owner.ax.enabled.load(Ordering::Acquire) {
         return std::ptr::null_mut();
     }
     unsafe { app_add_child_ref(&mut (*owner.accessibility).interface.base) };
@@ -2836,7 +2869,7 @@ unsafe extern "C" fn get_accessibility_handler(
         .cast::<cef150::_cef_accessibility_handler_t>()
 }
 
-/// Record one bounded summary of `OnAccessibilityTreeChange`.
+/// Record every tree update in one `OnAccessibilityTreeChange` payload.
 ///
 /// The `value` argument is borrowed: CEF owns the `CefValue` for the duration
 /// of the call, so it must not be released here. Objects obtained from its
@@ -2848,11 +2881,14 @@ unsafe extern "C" fn on_accessibility_tree_change(
     let Some(owner) = (unsafe { self_.cast::<AccessibilityObject>().as_ref() }) else {
         return;
     };
-    if !owner.shared.ax_capture.load(Ordering::Acquire) {
+    if !owner.ax.enabled.load(Ordering::Acquire) {
         return;
     }
-    if let Some(change) = unsafe { ax_tree_change(&owner.shared, value) } {
-        owner.shared.push_ax_change(change);
+    let Some(browser) = owner.ax.browser.get().copied() else {
+        return;
+    };
+    for update in unsafe { ax_tree_updates(&owner.shared, value) } {
+        owner.shared.push_ax_update(browser, update);
     }
 }
 
@@ -2863,72 +2899,297 @@ unsafe extern "C" fn on_accessibility_location_change(
     let Some(owner) = (unsafe { self_.cast::<AccessibilityObject>().as_ref() }) else {
         return;
     };
-    if !owner.shared.ax_capture.load(Ordering::Acquire) {
+    if !owner.ax.enabled.load(Ordering::Acquire) {
         return;
     }
 }
 
-/// Summarize the payload CEF builds in `osr_accessibility_util.cc`:
+/// Parse the payload CEF builds in `osr_accessibility_util.cc`:
 /// `{ "ax_tree_id", "updates": [{ "root_id", "nodes": [...] }], "events": [...] }`.
-unsafe fn ax_tree_change(
+///
+/// Events are not mirrored: an update already carries everything the grafted
+/// tree needs, and the platform adapter derives its own announcements.
+unsafe fn ax_tree_updates(
     shared: &RuntimeShared,
     value: *mut cef150::_cef_value_t,
-) -> Option<AxTreeChange> {
-    let value_ref = unsafe { value.as_ref() }?;
-    let get_dictionary = value_ref.get_dictionary?;
-    let dictionary = OwnedCef::new(unsafe { get_dictionary(value) })?;
+) -> Vec<AxTreeUpdate> {
+    let Some(value_ref) = (unsafe { value.as_ref() }) else {
+        return Vec::new();
+    };
+    let Some(get_dictionary) = value_ref.get_dictionary else {
+        return Vec::new();
+    };
+    let Some(dictionary) = OwnedCef::new(unsafe { get_dictionary(value) }) else {
+        return Vec::new();
+    };
     let dictionary_ptr = dictionary.as_ptr();
-    let mut change = AxTreeChange {
-        ax_tree_id: unsafe { ax_dictionary_string(shared, dictionary_ptr, "ax_tree_id") }
-            .unwrap_or_default(),
-        event_count: unsafe { ax_dictionary_list(dictionary_ptr, "events") }
-            .map(|events| unsafe { ax_list_size(events.as_ptr()) })
-            .unwrap_or(0),
-        ..Default::default()
-    };
     let Some(updates) = (unsafe { ax_dictionary_list(dictionary_ptr, "updates") }) else {
-        return Some(change);
+        return Vec::new();
     };
-    change.update_count = unsafe { ax_list_size(updates.as_ptr()) };
-    for update_index in 0..change.update_count {
+    let ax_tree_id =
+        unsafe { ax_dictionary_string(shared, dictionary_ptr, "ax_tree_id") }.unwrap_or_default();
+    let mut parsed = Vec::new();
+    for update_index in 0..unsafe { ax_list_size(updates.as_ptr()) } {
         let Some(update) = (unsafe { ax_list_dictionary(updates.as_ptr(), update_index) }) else {
             continue;
         };
-        let root_id = unsafe { ax_dictionary_int(update.as_ptr(), "root_id") };
-        if change.root_id.is_none() && root_id != 0 {
-            change.root_id = Some(root_id);
-        }
-        let Some(nodes) = (unsafe { ax_dictionary_list(update.as_ptr(), "nodes") }) else {
-            continue;
-        };
-        let node_count = unsafe { ax_list_size(nodes.as_ptr()) };
-        change.node_count = change.node_count.saturating_add(node_count);
-        for node_index in 0..node_count {
-            if change.nodes.len() >= MAX_AX_SUMMARY_NODES {
-                change.truncated = true;
-                continue;
-            }
-            let Some(node) = (unsafe { ax_list_dictionary(nodes.as_ptr(), node_index) }) else {
-                continue;
-            };
-            change.nodes.push(unsafe { ax_node(shared, node.as_ptr()) });
-        }
+        parsed.push(unsafe { ax_tree_update(shared, &ax_tree_id, update.as_ptr()) });
     }
-    Some(change)
+    parsed
 }
 
-unsafe fn ax_node(shared: &RuntimeShared, node: *mut cef150::_cef_dictionary_value_t) -> AxNode {
-    let name = unsafe { ax_dictionary_dictionary(node, "attributes") }
-        .and_then(|attributes| unsafe { ax_dictionary_string(shared, attributes.as_ptr(), "name") })
-        .unwrap_or_default();
-    AxNode {
+unsafe fn ax_tree_update(
+    shared: &RuntimeShared,
+    ax_tree_id: &str,
+    update: *mut cef150::_cef_dictionary_value_t,
+) -> AxTreeUpdate {
+    let mut parsed = AxTreeUpdate {
+        ax_tree_id: ax_tree_id.to_owned(),
+        root_id: unsafe { ax_optional_int(update, "root_id") },
+        node_id_to_clear: unsafe { ax_optional_int(update, "node_id_to_clear") },
+        tree_data: unsafe { ax_dictionary_dictionary(update, "tree_data") }
+            .map(|data| unsafe { ax_tree_data(shared, data.as_ptr()) }),
+        nodes: Vec::new(),
+        truncated: false,
+    };
+    let Some(nodes) = (unsafe { ax_dictionary_list(update, "nodes") }) else {
+        return parsed;
+    };
+    let node_count = unsafe { ax_list_size(nodes.as_ptr()) };
+    parsed.truncated = node_count > MAX_AX_UPDATE_NODES;
+    for node_index in 0..node_count.min(MAX_AX_UPDATE_NODES) {
+        let Some(node) = (unsafe { ax_list_dictionary(nodes.as_ptr(), node_index) }) else {
+            continue;
+        };
+        parsed.nodes.push(unsafe { ax_node(shared, node.as_ptr()) });
+    }
+    parsed
+}
+
+unsafe fn ax_tree_data(
+    shared: &RuntimeShared,
+    data: *mut cef150::_cef_dictionary_value_t,
+) -> AxTreeData {
+    AxTreeData {
+        url: unsafe { ax_dictionary_string(shared, data, "url") }.map(|url| ax_string(&url)),
+        title: unsafe { ax_dictionary_string(shared, data, "title") }
+            .map(|title| ax_string(&title)),
+        doctype: unsafe { ax_dictionary_string(shared, data, "doctype") }
+            .map(|doctype| ax_string(&doctype)),
+        mimetype: unsafe { ax_dictionary_string(shared, data, "mimetype") }
+            .map(|mimetype| ax_string(&mimetype)),
+        loaded: unsafe { ax_dictionary_bool(data, "loaded") }.unwrap_or(false),
+        focus_id: unsafe { ax_optional_int(data, "focus_id") },
+    }
+}
+
+unsafe fn ax_node(
+    shared: &RuntimeShared,
+    node: *mut cef150::_cef_dictionary_value_t,
+) -> AxNodeData {
+    AxNodeData {
         id: unsafe { ax_dictionary_int(node, "id") },
         role: unsafe { ax_dictionary_string(shared, node, "role") }.unwrap_or_default(),
-        name: crate::console::cap_utf8(&name, MAX_AX_NAME_BYTES),
-        child_count: unsafe { ax_dictionary_list(node, "child_ids") }
-            .map(|children| unsafe { ax_list_size(children.as_ptr()) })
-            .unwrap_or(0),
+        states: unsafe { ax_dictionary_list(node, "state") }
+            .map(|states| unsafe { ax_string_list(shared, states.as_ptr()) })
+            .unwrap_or_default(),
+        bounds: unsafe { ax_dictionary_dictionary(node, "location") }
+            .map(|location| unsafe { ax_rect(location.as_ptr()) })
+            .unwrap_or_default(),
+        offset_container_id: unsafe { ax_optional_int(node, "offset_container_id") },
+        transform: unsafe { ax_dictionary_string(shared, node, "transform") },
+        child_ids: unsafe { ax_dictionary_list(node, "child_ids") }
+            .map(|children| unsafe { ax_int_list(children.as_ptr()) })
+            .unwrap_or_default(),
+        actions: unsafe { ax_dictionary_list(node, "actions") }
+            .map(|actions| unsafe { ax_string_list(shared, actions.as_ptr()) })
+            .unwrap_or_default(),
+        attributes: unsafe { ax_dictionary_dictionary(node, "attributes") }
+            .map(|attributes| unsafe { ax_attributes(shared, attributes.as_ptr()) })
+            .unwrap_or_default(),
     }
+}
+
+/// The attributes the bridge reads. CEF serializes every Chromium attribute it
+/// can name; enumerating them needs the C string-list API, and nothing here
+/// mirrors an attribute it cannot map, so the known set is cheaper and keeps a
+/// page from flooding a node with a hundred keys.
+const AX_ATTRIBUTE_KEYS: &[&str] = &[
+    // Names and text.
+    "name",
+    "description",
+    "value",
+    "placeholder",
+    "url",
+    "tooltip",
+    "ariaValueText",
+    "doDefaultLabel",
+    // Element identity.
+    "htmlTag",
+    "inputType",
+    "role",
+    // State carried as attributes rather than `state` entries.
+    "checkedState",
+    "invalidState",
+    "ariaCurrentState",
+    "liveStatus",
+    "containerLiveStatus",
+    "hierarchicalLevel",
+    "nameFrom",
+    "descriptionFrom",
+    "setSize",
+    "posInSet",
+    "scrollX",
+    "scrollY",
+    "scrollXMax",
+    "scrollYMax",
+    "caretBounds",
+];
+
+unsafe fn ax_attributes(
+    shared: &RuntimeShared,
+    attributes: *mut cef150::_cef_dictionary_value_t,
+) -> BTreeMap<String, AxValue> {
+    if unsafe { attributes.as_ref() }.is_none() {
+        return BTreeMap::new();
+    }
+    let mut parsed = BTreeMap::new();
+    for key in AX_ATTRIBUTE_KEYS {
+        if parsed.len() >= MAX_AX_NODE_ATTRIBUTES {
+            break;
+        }
+        if let Some(value) = unsafe { ax_attribute(shared, attributes, key) } {
+            parsed.insert((*key).to_owned(), value);
+        }
+    }
+    parsed
+}
+
+unsafe fn ax_attribute(
+    shared: &RuntimeShared,
+    attributes: *mut cef150::_cef_dictionary_value_t,
+    key: &str,
+) -> Option<AxValue> {
+    let attributes_ref = unsafe { attributes.as_ref() }?;
+    let get_type = attributes_ref.get_type?;
+    let mut cef_key = Utf16::new(key);
+    let raw = cef_key.raw();
+    match unsafe { get_type(attributes, &raw) } {
+        cef150::cef_value_type_t_VTYPE_BOOL => {
+            unsafe { ax_dictionary_bool(attributes, key) }.map(AxValue::Bool)
+        }
+        cef150::cef_value_type_t_VTYPE_INT => Some(AxValue::Int(i64::from(unsafe {
+            ax_dictionary_int(attributes, key)
+        }))),
+        cef150::cef_value_type_t_VTYPE_DOUBLE => {
+            unsafe { ax_dictionary_double(attributes, key) }.map(AxValue::Float)
+        }
+        cef150::cef_value_type_t_VTYPE_STRING => {
+            unsafe { ax_dictionary_string(shared, attributes, key) }
+                .map(|text| AxValue::Text(ax_string(&text)))
+        }
+        cef150::cef_value_type_t_VTYPE_LIST => unsafe { ax_dictionary_list(attributes, key) }
+            .map(|list| AxValue::List(unsafe { ax_string_list(shared, list.as_ptr()) })),
+        _ => None,
+    }
+}
+
+/// One bounded string: a page name or URL must not be able to pin a megabyte.
+fn ax_string(text: &str) -> String {
+    crate::console::cap_utf8(text, MAX_AX_STRING_BYTES).to_owned()
+}
+
+unsafe fn ax_rect(location: *mut cef150::_cef_dictionary_value_t) -> AxRect {
+    let rect = AxRect {
+        x: unsafe { ax_dictionary_double(location, "x") }.unwrap_or(0.0),
+        y: unsafe { ax_dictionary_double(location, "y") }.unwrap_or(0.0),
+        width: unsafe { ax_dictionary_double(location, "width") }.unwrap_or(0.0),
+        height: unsafe { ax_dictionary_double(location, "height") }.unwrap_or(0.0),
+    };
+    if rect.is_finite() {
+        rect
+    } else {
+        AxRect::default()
+    }
+}
+
+unsafe fn ax_int_list(list: *mut cef150::_cef_list_value_t) -> Vec<i32> {
+    let Some(get_int) = (unsafe { list.as_ref() }).and_then(|list| list.get_int) else {
+        return Vec::new();
+    };
+    let mut values = Vec::new();
+    for index in 0..unsafe { ax_list_size(list) } {
+        let value = unsafe { get_int(list, index) };
+        if value != 0 {
+            values.push(value);
+        }
+    }
+    values
+}
+
+unsafe fn ax_string_list(
+    shared: &RuntimeShared,
+    list: *mut cef150::_cef_list_value_t,
+) -> Vec<String> {
+    let mut values = Vec::new();
+    for index in 0..unsafe { ax_list_size(list) } {
+        let Some(value) = (unsafe { ax_list_string(shared, list, index) }) else {
+            continue;
+        };
+        values.push(ax_string(&value));
+    }
+    values
+}
+
+unsafe fn ax_list_string(
+    shared: &RuntimeShared,
+    list: *mut cef150::_cef_list_value_t,
+    index: usize,
+) -> Option<String> {
+    let list_ref = unsafe { list.as_ref() }?;
+    let get_string = list_ref.get_string?;
+    let value = unsafe { get_string(list, index) };
+    if value.is_null() {
+        return None;
+    }
+    Some(unsafe { read_userfree_string(shared.free_userfree_string, value) })
+}
+
+unsafe fn ax_dictionary_double(
+    dictionary: *mut cef150::_cef_dictionary_value_t,
+    key: &str,
+) -> Option<f64> {
+    let dictionary_ref = unsafe { dictionary.as_ref() }?;
+    let get_double = dictionary_ref.get_double?;
+    let mut key = Utf16::new(key);
+    let raw = key.raw();
+    Some(unsafe { get_double(dictionary, &raw) })
+}
+
+unsafe fn ax_dictionary_bool(
+    dictionary: *mut cef150::_cef_dictionary_value_t,
+    key: &str,
+) -> Option<bool> {
+    let dictionary_ref = unsafe { dictionary.as_ref() }?;
+    let get_bool = dictionary_ref.get_bool?;
+    let mut key = Utf16::new(key);
+    let raw = key.raw();
+    Some(unsafe { get_bool(dictionary, &raw) } != 0)
+}
+
+/// An integer key CEF omits when it is unset; absence is `None`.
+unsafe fn ax_optional_int(
+    dictionary: *mut cef150::_cef_dictionary_value_t,
+    key: &str,
+) -> Option<i32> {
+    let dictionary_ref = unsafe { dictionary.as_ref() }?;
+    let has_key = dictionary_ref.has_key?;
+    let mut cef_key = Utf16::new(key);
+    let raw = cef_key.raw();
+    if unsafe { has_key(dictionary, &raw) } == 0 {
+        return None;
+    }
+    Some(unsafe { ax_dictionary_int(dictionary, key) })
 }
 
 unsafe fn ax_dictionary_string(
@@ -4946,7 +5207,6 @@ struct RuntimeCore {
     api: CefApi,
     shared: Arc<RuntimeShared>,
     application: NonNull<cef150::cef_app_t>,
-    client: NonNull<cef150::cef_client_t>,
     console_buffers: Arc<Mutex<HashMap<BrowserId, ConsoleBuffer>>>,
     host_windows: HashMap<HostWindowId, HostWindowAttachment>,
     browsers: HashMap<BrowserId, BrowserNative>,
@@ -5342,6 +5602,7 @@ fn release_closed_browsers(core: &mut RuntimeCore) {
     for id in closed {
         core.browsers.remove(&id);
         core.browser_host_windows.remove(&id);
+        core.shared.forget_ax(id);
     }
     retire_unused_in_memory_profiles(core);
 }
@@ -5891,8 +6152,6 @@ impl CefRuntime {
             }));
         let application = NonNull::new(new_cef_app(shared.clone()))
             .ok_or_else(|| CefError::Native("allocate CEF application callbacks".into()))?;
-        let client = NonNull::new(new_client(shared.clone()))
-            .ok_or_else(|| CefError::Native("allocate CEF browser callbacks".into()))?;
 
         let helper = paths.helper.to_string_lossy().into_owned();
         let framework_path = paths.framework.to_string_lossy().into_owned();
@@ -5950,7 +6209,6 @@ impl CefRuntime {
         if initialized == 0 {
             unsafe {
                 release_base(&mut (*application.as_ptr()).base);
-                release_base(&mut (*client.as_ptr()).base);
             }
             let _ = mtm;
             return Err(CefError::InitializationFailed);
@@ -5964,7 +6222,6 @@ impl CefRuntime {
                 api,
                 shared,
                 application,
-                client,
                 console_buffers,
                 host_windows: HashMap::new(),
                 browsers: HashMap::new(),
@@ -6104,16 +6361,19 @@ impl CefRuntime {
         browser_settings.size = core::mem::size_of::<cef150::cef_browser_settings_t>();
         let mut url = Utf16::new(url);
         let cef_url = url.raw();
-        // The C API takes ownership of one client reference for each browser
-        // request (including a rejected request). RuntimeCore keeps its own +1.
-        unsafe { app_add_child_ref(&mut (*core.client.as_ptr()).base) };
+        // One client per browser: the render handler CEF calls is the only way
+        // an accessibility payload can name the page it describes. The C API
+        // takes ownership of the client's initial reference for each browser
+        // request, including a rejected one.
+        let ax = Arc::new(AxTarget::default());
+        let client = new_client(core.shared.clone(), ax.clone());
         // The C API owns this extra context reference for the browser request;
         // RuntimeCore keeps the profile's original +1 until shutdown.
         unsafe { app_add_child_ref(&mut (*request_context).base.base) };
         let raw_browser = unsafe {
             (core.api.create_browser_sync)(
                 &window_info,
-                core.client.as_ptr(),
+                client,
                 &cef_url,
                 &browser_settings,
                 std::ptr::null_mut(),
@@ -6122,6 +6382,8 @@ impl CefRuntime {
         };
         let browser = OwnedCef::new(raw_browser).ok_or(CefError::BrowserCreationFailed)?;
         let id = browser_id(browser.as_ptr()).ok_or(CefError::BrowserCreationFailed)?;
+        let _ = ax.browser.set(id);
+        core.shared.register_ax_target(id, ax);
         register_browser_profile(
             &core.shared,
             &core.console_buffers,
@@ -6335,16 +6597,17 @@ impl CefRuntime {
         core.shared.set_pending_osr_viewport(Some(viewport));
         let mut url = Utf16::new(url);
         let cef_url = url.raw();
-        // The C API takes ownership of one client reference for each browser
-        // request (including a rejected request). RuntimeCore keeps its own +1.
-        unsafe { app_add_child_ref(&mut (*core.client.as_ptr()).base) };
+        // One client per browser, so an accessibility payload can name its page;
+        // the C API takes the client's initial reference for this request.
+        let ax = Arc::new(AxTarget::default());
+        let client = new_client(core.shared.clone(), ax.clone());
         // The C API owns this extra context reference for the browser request;
         // RuntimeCore keeps the profile's original +1 until shutdown.
         unsafe { app_add_child_ref(&mut (*request_context).base.base) };
         let raw_browser = unsafe {
             (core.api.create_browser_sync)(
                 &window_info,
-                core.client.as_ptr(),
+                client,
                 &cef_url,
                 &browser_settings,
                 std::ptr::null_mut(),
@@ -6359,6 +6622,8 @@ impl CefRuntime {
             core.shared.set_pending_osr_viewport(None);
             return Err(CefError::BrowserCreationFailed);
         };
+        let _ = ax.browser.set(id);
+        core.shared.register_ax_target(id, ax);
         core.browsers.insert(
             id,
             BrowserNative {
@@ -6828,17 +7093,21 @@ impl CefRuntime {
         Ok(())
     }
 
-    /// Enable CEF accessibility for one browser and start capturing bounded
-    /// tree-change summaries.
+    /// Enable CEF accessibility for one browser and start capturing its tree
+    /// updates.
     ///
     /// Windowless browsers switch to CEF's TreeOnly mode: renderer
     /// accessibility is computed, `CefAccessibilityHandler` receives the tree,
     /// and no platform accessibility objects are created. Capture stays off
-    /// until this is called, so an untouched runtime keeps CEF's default
-    /// platform accessibility implementation.
+    /// until this is called, and only for this browser, so windowed pages keep
+    /// CEF's default platform implementation.
     pub fn enable_accessibility(&mut self, browser: BrowserId) -> Result<(), CefError> {
         let _mtm = main_thread()?;
         let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        let target = core
+            .shared
+            .ax_target(browser)
+            .ok_or(CefError::UnknownBrowser(browser))?;
         let host = {
             let browser = core
                 .browsers
@@ -6858,22 +7127,61 @@ impl CefRuntime {
             ));
         };
         // Capture before enabling so the initial full tree update is recorded.
-        core.shared.ax_capture.store(true, Ordering::Release);
+        target.enabled.store(true, Ordering::Release);
         unsafe {
             set_accessibility_state(host.as_ptr(), cef150::cef_state_t_STATE_ENABLED);
         }
         Ok(())
     }
 
-    /// Take the bounded accessibility summaries captured since the last call.
+    /// Stop capturing one browser's accessibility tree and take CEF out of
+    /// TreeOnly mode for it. Updates already queued for it are dropped, so a
+    /// closed or re-navigated page cannot deliver a stale tree.
+    pub fn disable_accessibility(&mut self, browser: BrowserId) -> Result<(), CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        let Some(target) = core.shared.ax_target(browser) else {
+            return Ok(());
+        };
+        target.enabled.store(false, Ordering::Release);
+        core.shared.drop_ax_updates(browser);
+        let host = {
+            let browser = core
+                .browsers
+                .get(&browser)
+                .ok_or(CefError::UnknownBrowser(browser))?;
+            browser
+                .cef_browser
+                .as_ref()
+                .get_host
+                .map(|get_host| unsafe { get_host(browser.cef_browser.as_ptr()) })
+                .and_then(OwnedCef::new)
+        }
+        .ok_or_else(|| CefError::Native("CEF browser host is unavailable".into()))?;
+        let Some(set_accessibility_state) = host.as_ref().set_accessibility_state else {
+            return Err(CefError::Native(
+                "CEF browser host accessibility API is unavailable".into(),
+            ));
+        };
+        unsafe {
+            set_accessibility_state(host.as_ptr(), cef150::cef_state_t_STATE_DISABLED);
+        }
+        Ok(())
+    }
+
+    /// Take the accessibility tree updates captured since the last call, each
+    /// with the browser it describes.
     ///
-    /// Empty unless [`Self::enable_accessibility`] was called. Payloads are
-    /// capped at [`MAX_AX_CHANGES`] retained summaries, 20 nodes each, with
-    /// names truncated to [`MAX_AX_NAME_BYTES`].
-    pub fn take_accessibility_changes(&mut self) -> Vec<AxTreeChange> {
+    /// Empty unless [`Self::enable_accessibility`] was called. The queue keeps
+    /// the newest [`MAX_AX_QUEUED_UPDATES`] updates and at most
+    /// [`MAX_AX_QUEUED_NODES`] nodes, dropping the oldest first.
+    pub fn take_accessibility_updates(
+        &mut self,
+        browser: Option<BrowserId>,
+    ) -> Vec<(BrowserId, AxTreeUpdate)> {
         self.core
             .as_ref()
-            .map(|core| core.shared.take_ax_changes())
+            .map(|core| core.shared.take_ax_updates(browser))
             .unwrap_or_default()
     }
 
@@ -8332,7 +8640,6 @@ impl CefRuntime {
         core.initialized = false;
         unsafe {
             release_base(&mut (*core.application.as_ptr()).base);
-            release_base(&mut (*core.client.as_ptr()).base);
         }
         crate::macos_application::set_mainloop_waker(None);
         crate::macos_application::set_host_window_number(None);
@@ -10637,7 +10944,7 @@ mod tests {
         let _guard = DIALOG_TEST_LOCK.lock().unwrap();
         reset_dialog_counters();
         let shared = dialog_test_shared();
-        let client = new_client(shared.clone());
+        let client = new_client(shared.clone(), Arc::new(AxTarget::default()));
         assert!(
             unsafe { get_dialog_handler(client) }.is_null(),
             "an unarmed runtime keeps CEF's default, person-owned chooser"
@@ -10658,7 +10965,7 @@ mod tests {
             .unwrap();
         assert!(shared.osr_upload_armed());
 
-        let client = new_client(shared.clone());
+        let client = new_client(shared.clone(), Arc::new(AxTarget::default()));
         let handler = unsafe { get_dialog_handler(client) };
         assert!(!handler.is_null(), "an armed upload exposes the handler");
         unsafe { release_base(&mut (*handler).base) };
@@ -10679,7 +10986,7 @@ mod tests {
         shared
             .arm_osr_upload(BrowserId(41), PathBuf::from("/tmp/report.pdf"))
             .unwrap();
-        let client = new_client(shared.clone());
+        let client = new_client(shared.clone(), Arc::new(AxTarget::default()));
         let handler = unsafe { get_dialog_handler(client) };
         assert!(!handler.is_null());
         let result = unsafe {
@@ -10803,6 +11110,94 @@ mod tests {
         assert_eq!(
             shared.osr_upload_outcome(BrowserId(41)),
             Some(OsrUploadOutcome::Cancelled)
+        );
+    }
+
+    fn ax_update(browser_id: i32, nodes: usize) -> (BrowserId, AxTreeUpdate) {
+        let nodes = (0..nodes)
+            .map(|id| AxNodeData {
+                id: id as i32,
+                role: "genericContainer".into(),
+                ..Default::default()
+            })
+            .collect();
+        (
+            BrowserId(browser_id),
+            AxTreeUpdate {
+                ax_tree_id: "tree".into(),
+                root_id: Some(1),
+                nodes,
+                ..Default::default()
+            },
+        )
+    }
+
+    #[test]
+    fn ax_updates_keep_the_newest_and_name_the_browser() {
+        let shared = RuntimeShared::new(unused_console_string_free, None);
+        for index in 0..(MAX_AX_QUEUED_UPDATES as i32 + 5) {
+            shared.push_ax_update(BrowserId(index), ax_update(index, 1).1);
+        }
+        let updates = shared.take_ax_updates(None);
+        assert_eq!(updates.len(), MAX_AX_QUEUED_UPDATES);
+        assert_eq!(updates.first().map(|(id, _)| id.0), Some(5));
+        assert_eq!(
+            updates.last().map(|(id, _)| id.0),
+            Some(MAX_AX_QUEUED_UPDATES as i32 + 4)
+        );
+        assert!(shared.take_ax_updates(None).is_empty(), "take drains");
+    }
+
+    #[test]
+    fn ax_updates_drop_the_oldest_when_a_document_would_pin_memory() {
+        let shared = RuntimeShared::new(unused_console_string_free, None);
+        let node_count = MAX_AX_QUEUED_NODES / 2 + 1;
+        for index in 0..3 {
+            shared.push_ax_update(
+                BrowserId(index as i32),
+                ax_update(index as i32, node_count).1,
+            );
+        }
+        let updates = shared.take_ax_updates(None);
+        assert_eq!(
+            updates.len(),
+            1,
+            "two half-budget documents already exceed the node bound"
+        );
+        assert_eq!(updates[0].0, BrowserId(2), "the newest is the one kept");
+    }
+
+    #[test]
+    fn taking_one_browser_leaves_another_browser_untouched() {
+        let shared = RuntimeShared::new(unused_console_string_free, None);
+        shared.push_ax_update(BrowserId(7), ax_update(7, 1).1);
+        shared.push_ax_update(BrowserId(8), ax_update(8, 1).1);
+        let only_seven = shared.take_ax_updates(Some(BrowserId(7)));
+        assert_eq!(only_seven.len(), 1);
+        assert_eq!(only_seven[0].0, BrowserId(7));
+        let rest = shared.take_ax_updates(None);
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].0, BrowserId(8));
+    }
+
+    #[test]
+    fn dropping_one_browsers_updates_keeps_its_target_and_others_queue() {
+        let shared = RuntimeShared::new(unused_console_string_free, None);
+        shared.register_ax_target(BrowserId(7), Arc::new(AxTarget::default()));
+        shared.push_ax_update(BrowserId(7), ax_update(7, 1).1);
+        shared.push_ax_update(BrowserId(8), ax_update(8, 1).1);
+        shared.drop_ax_updates(BrowserId(7));
+        assert!(
+            shared.ax_target(BrowserId(7)).is_some(),
+            "a re-graft can capture again"
+        );
+        let rest = shared.take_ax_updates(None);
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].0, BrowserId(8));
+        shared.forget_ax(BrowserId(7));
+        assert!(
+            shared.ax_target(BrowserId(7)).is_none(),
+            "a closed browser is forgotten"
         );
     }
 }

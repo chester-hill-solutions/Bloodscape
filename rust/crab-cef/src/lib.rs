@@ -5,6 +5,10 @@ use std::path::{Path, PathBuf};
 #[cfg(all(target_os = "macos", feature = "native-host"))]
 pub mod auth;
 #[cfg(all(target_os = "macos", feature = "native-host"))]
+pub mod ax;
+#[cfg(all(target_os = "macos", feature = "native-host"))]
+pub use ax::{AxNodeData, AxRect, AxTreeData, AxTreeUpdate, AxValue};
+#[cfg(all(target_os = "macos", feature = "native-host"))]
 mod console;
 #[cfg(all(target_os = "macos", feature = "native-host"))]
 pub use console::{ConsoleEntry, ConsoleSnapshot};
@@ -12,6 +16,10 @@ pub use console::{ConsoleEntry, ConsoleSnapshot};
 mod cef150;
 #[cfg(all(target_os = "macos", feature = "native-host"))]
 pub mod downloads;
+#[cfg(target_os = "macos")]
+pub mod host_window;
+#[cfg(target_os = "macos")]
+pub use host_window::HostWindowId;
 #[cfg(target_os = "macos")]
 pub mod macos_accessibility;
 #[cfg(target_os = "macos")]
@@ -35,8 +43,6 @@ pub mod page_text;
 pub mod profiles;
 #[cfg(all(target_os = "macos", feature = "native-host"))]
 pub mod runtime;
-#[cfg(all(target_os = "macos", feature = "native-host"))]
-pub use runtime::HostWindowId;
 
 pub const STABLE_API_VERSION: i32 = 14_800;
 // Locked to the passed CEF 150 framework receipt in

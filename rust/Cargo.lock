@@ -684,6 +684,7 @@ dependencies = [
 name = "crab-app"
 version = "0.1.0"
 dependencies = [
+ "accesskit",
  "base64",
  "crab-agent",
  "crab-browser-core",
@@ -2718,7 +2719,7 @@ dependencies = [
 [[package]]
 name = "rune"
 version = "0.0.1"
-source = "git+https://github.com/wra-sol/rune.git?rev=2311ea42aabeb98069dfc52b21203db05b279c13#2311ea42aabeb98069dfc52b21203db05b279c13"
+source = "git+https://github.com/wra-sol/rune.git?rev=e58055e0f0deea19bf6cd41846ffffe3aea5ac8e#e58055e0f0deea19bf6cd41846ffffe3aea5ac8e"
 dependencies = [
  "accesskit",
  "accesskit_macos",
@@ -2799,7 +2800,7 @@ dependencies = [
 [[package]]
 name = "rune-highlights"
 version = "0.0.1"
-source = "git+https://github.com/wra-sol/rune.git?rev=2311ea42aabeb98069dfc52b21203db05b279c13#2311ea42aabeb98069dfc52b21203db05b279c13"
+source = "git+https://github.com/wra-sol/rune.git?rev=e58055e0f0deea19bf6cd41846ffffe3aea5ac8e#e58055e0f0deea19bf6cd41846ffffe3aea5ac8e"
 dependencies = [
  "unicode-ident",
  "wasmparser",
@@ -2808,7 +2809,7 @@ dependencies = [
 [[package]]
 name = "rune-kit"
 version = "0.0.1"
-source = "git+https://github.com/wra-sol/rune.git?rev=2311ea42aabeb98069dfc52b21203db05b279c13#2311ea42aabeb98069dfc52b21203db05b279c13"
+source = "git+https://github.com/wra-sol/rune.git?rev=e58055e0f0deea19bf6cd41846ffffe3aea5ac8e#e58055e0f0deea19bf6cd41846ffffe3aea5ac8e"
 dependencies = [
  "rune",
  "rune-highlights",
@@ -2819,12 +2820,12 @@ dependencies = [
 [[package]]
 name = "rune-motion"
 version = "0.1.0"
-source = "git+https://github.com/wra-sol/rune.git?rev=2311ea42aabeb98069dfc52b21203db05b279c13#2311ea42aabeb98069dfc52b21203db05b279c13"
+source = "git+https://github.com/wra-sol/rune.git?rev=e58055e0f0deea19bf6cd41846ffffe3aea5ac8e#e58055e0f0deea19bf6cd41846ffffe3aea5ac8e"
 
 [[package]]
 name = "rune-staging"
 version = "0.0.1"
-source = "git+https://github.com/wra-sol/rune.git?rev=2311ea42aabeb98069dfc52b21203db05b279c13#2311ea42aabeb98069dfc52b21203db05b279c13"
+source = "git+https://github.com/wra-sol/rune.git?rev=e58055e0f0deea19bf6cd41846ffffe3aea5ac8e#e58055e0f0deea19bf6cd41846ffffe3aea5ac8e"
 dependencies = [
  "wgpu",
 ]
@@ -2832,7 +2833,7 @@ dependencies = [
 [[package]]
 name = "rune-taffy"
 version = "0.0.1"
-source = "git+https://github.com/wra-sol/rune.git?rev=2311ea42aabeb98069dfc52b21203db05b279c13#2311ea42aabeb98069dfc52b21203db05b279c13"
+source = "git+https://github.com/wra-sol/rune.git?rev=e58055e0f0deea19bf6cd41846ffffe3aea5ac8e#e58055e0f0deea19bf6cd41846ffffe3aea5ac8e"
 dependencies = [
  "taffy",
 ]

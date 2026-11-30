@@ -15,6 +15,7 @@ mod library;
 mod lifecycle;
 mod native_flows;
 mod omnibox;
+mod osr_a11y;
 mod osr_actions;
 mod osr_ime;
 mod osr_input;
@@ -128,6 +129,9 @@ struct WindowUI {
     /// The open IME composition for the focused windowless page and the caret
     /// rect CEF last reported for its candidate window.
     osr_ime: osr_ime::ImeState,
+    /// The accessibility tree each windowless page grafts into its pane, and
+    /// the actions the platform adapter sends back.
+    osr_a11y: osr_a11y::OsrA11y,
     /// The last off-screen push error, so a later accepted frame can clear the
     /// notice it put in the toolbar.
     osr_notice: Option<String>,
@@ -216,6 +220,7 @@ impl WindowUI {
             osr_viewports: BTreeMap::new(),
             osr_focus: None,
             osr_ime: osr_ime::ImeState::default(),
+            osr_a11y: osr_a11y::OsrA11y::new(),
             osr_notice: None,
             waker: None,
             address,
@@ -1911,7 +1916,7 @@ fn poll(state: &mut State, _: f64, tx: &mut Tx) -> bool {
         state.ui.last_chrome_edit = dialogs::ReturnFocus::Address;
     }
     let engine = state.engine.clone();
-    let (closed, cancelled, pending, painted) = {
+    let (closed, cancelled, pending, painted, a11y) = {
         let mut slot = engine.borrow_mut();
         let Some(runtime) = slot.as_mut() else {
             return false;
@@ -1921,6 +1926,7 @@ fn poll(state: &mut State, _: f64, tx: &mut Tx) -> bool {
         }
         let painted = drain_osr_frames(state, runtime);
         osr_ime::poll(state, runtime);
+        let a11y = osr_a11y::poll(state, runtime, tx);
         let closed = state
             .ui
             .browsers
@@ -1952,9 +1958,11 @@ fn poll(state: &mut State, _: f64, tx: &mut Tx) -> bool {
                 })
                 .collect(),
             painted,
+            a11y,
         )
     };
     changed |= painted;
+    changed |= a11y;
     for id in cancelled {
         if let Some(item) = state
             .ui
