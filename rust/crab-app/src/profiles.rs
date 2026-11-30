@@ -951,6 +951,7 @@ fn delete_current_profile(state: &mut State, tx: &mut Tx) -> bool {
     for item in &removed_items {
         if let Some(browser) = state.ui.browsers.remove(item) {
             state.ui.observed_titles.remove(item);
+            state.ui.osr_surfaces.remove(item);
             browsers.push(browser);
         }
     }

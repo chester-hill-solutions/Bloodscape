@@ -15,6 +15,7 @@ mod library;
 mod lifecycle;
 mod native_flows;
 mod omnibox;
+mod osr_surface;
 mod page_surface;
 mod persistence;
 mod profiles;
@@ -112,6 +113,12 @@ struct WindowUI {
     space: SpaceID,
     /// The native view each tab paints in, for this window only.
     browsers: BTreeMap<SidebarItemID, BrowserId>,
+    /// The Rune surface each off-screen pane paints into. It has an entry only
+    /// for a tab whose browser was created windowless.
+    osr_surfaces: BTreeMap<SidebarItemID, osr_surface::OsrSurface>,
+    /// The waker Rune gave this window, so a surface created after `setup` can
+    /// wake it when CEF paints.
+    waker: Option<rune::Waker>,
     /// The omnibox text, its validation, and the composer draft.
     address: TextEdit,
     address_validation_error: Option<AddressValidationError>,
@@ -190,6 +197,8 @@ impl WindowUI {
             window,
             space,
             browsers: BTreeMap::new(),
+            osr_surfaces: BTreeMap::new(),
+            waker: None,
             address,
             address_validation_error: None,
             draft: TextEdit::default(),
@@ -371,11 +380,14 @@ impl State {
         if !runtime.context_ready() {
             return false;
         }
+        // Off-screen panes paint through Rune surfaces: they have no native view
+        // to show, hide or size, so the windowed calls below skip them.
+        let osr = osr_surface::requested();
         let mut changed = false;
         // Retain native resources for other spaces and other panes, but never
         // leave them visible: only the shown panes paint a page.
         for (item, browser) in self.ui.browsers.iter() {
-            if visible.contains(item) {
+            if visible.contains(item) || self.ui.osr_surfaces.contains_key(item) {
                 continue;
             }
             if let Err(error) = runtime.set_visible(*browser, false) {
@@ -399,23 +411,65 @@ impl State {
                 *id
             } else {
                 let default_zoom = self.app.borrow().settings.default_zoom;
-                match runtime.create_browser_in_window(
-                    self.ui.host_window,
-                    &profile,
-                    self.ui.viewport,
-                    tab.url.as_deref().unwrap_or("about:blank"),
-                ) {
+                let url = tab.url.as_deref().unwrap_or("about:blank");
+                // The pane's first layout pass has not run when the first browser
+                // is created, so an unlaid pane starts at the shell's viewport —
+                // the rectangle the windowed path also sizes a new browser to.
+                let (width, height) = self
+                    .ui
+                    .pane_rects
+                    .get(&tab.id)
+                    .map(|rect| (rect.width, rect.height))
+                    .unwrap_or((self.ui.viewport.width, self.ui.viewport.height));
+                let osr_viewport = if osr {
+                    match osr_surface::viewport_for(width, height, window_device_scale(self)) {
+                        Ok(viewport) => Some(viewport),
+                        Err(error) => {
+                            let message = format!("Off-screen viewport is invalid: {error}");
+                            changed |= self.ui.notice != message;
+                            self.ui.notice = message;
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
+                let created = match osr_viewport {
+                    Some(viewport) => runtime.create_windowless_browser(&profile, viewport, url),
+                    None => runtime.create_browser_in_window(
+                        self.ui.host_window,
+                        &profile,
+                        self.ui.viewport,
+                        url,
+                    ),
+                };
+                match created {
                     Ok(id) => {
                         eprintln!(
                             "RUST_BROWSER_CREATED item={} browser={id:?} profile={}",
                             tab.id.as_str(),
                             profile.id.as_str()
                         );
+                        if let Some(viewport) = osr_viewport {
+                            eprintln!(
+                                "RUST_BROWSER_OSR_CREATED item={} browser={id:?} viewport={}x{}@{}",
+                                tab.id.as_str(),
+                                viewport.width,
+                                viewport.height,
+                                viewport.device_scale
+                            );
+                        }
                         if let Err(error) = runtime.set_zoom_factor(id, default_zoom) {
                             self.ui.notice = error.to_string();
                         }
                         self.ui.browsers.insert(tab.id.clone(), id);
-                        if tab.is_active && chrome_owns_focus(self) {
+                        if osr_viewport.is_some() {
+                            let surface = osr_surface::OsrSurface::new();
+                            if let Some(waker) = &self.ui.waker {
+                                surface.set_waker(waker.clone());
+                            }
+                            self.ui.osr_surfaces.insert(tab.id.clone(), surface);
+                        } else if tab.is_active && chrome_owns_focus(self) {
                             let _ = runtime.focus(id, false);
                         }
                         if self.ui.notice.is_empty() || self.ui.notice == "Opening profile…" {
@@ -437,6 +491,9 @@ impl State {
                     }
                 }
             };
+            if self.ui.osr_surfaces.contains_key(&tab.id) {
+                continue;
+            }
             if let Err(error) = runtime.set_visible(
                 id,
                 visible.contains(&tab.id)
@@ -449,6 +506,37 @@ impl State {
             }
         }
         changed
+    }
+}
+
+/// Device pixels per Rune point for this window.
+///
+/// CEF's paint buffer is device pixels while the viewport and every pane
+/// rectangle are points, so a windowless view needs the window's scale or it
+/// paints a half-size page on a Retina display. A window that cannot report a
+/// placement yet (or a Wayland host that hides it) assumes unretinaed points.
+fn window_device_scale(state: &State) -> f64 {
+    let scale = state
+        .ui
+        .shell
+        .borrow()
+        .as_ref()
+        .and_then(|window| window.placement())
+        .map(|placement| placement.scale as f64);
+    osr_device_scale(scale)
+}
+
+/// Clamp a window scale to what `OsrViewport` accepts. A missing or non-finite
+/// scale is a best-effort 1.0; OSR-3 recreates the browser when the window
+/// reports a different scale later.
+fn osr_device_scale(scale: Option<f64>) -> f64 {
+    match scale {
+        Some(value) if value.is_finite() => value.clamp(0.1, 4.0),
+        Some(_) => 1.0,
+        None => {
+            eprintln!("crab-app: window scale unavailable; OSR assumes 1.0");
+            1.0
+        }
     }
 }
 
@@ -872,6 +960,7 @@ fn commit_closed_tab(state: &mut State, item: &SidebarItemID) {
             .background_browsers
             .remove(&browser);
     }
+    state.ui.osr_surfaces.remove(item);
     state.ui.observed_titles.remove(item);
     state.ui.recorded_visits.remove(item);
     state.ui.close_flow.closed(item);
@@ -1758,7 +1847,7 @@ fn poll(state: &mut State, _: f64, tx: &mut Tx) -> bool {
         state.ui.last_chrome_edit = dialogs::ReturnFocus::Address;
     }
     let engine = state.engine.clone();
-    let (closed, cancelled, pending) = {
+    let (closed, cancelled, pending, painted) = {
         let mut slot = engine.borrow_mut();
         let Some(runtime) = slot.as_mut() else {
             return false;
@@ -1766,6 +1855,7 @@ fn poll(state: &mut State, _: f64, tx: &mut Tx) -> bool {
         if let Err(error) = runtime.pump() {
             state.ui.notice = error.to_string();
         }
+        let painted = drain_osr_frames(state, runtime);
         let closed = state
             .ui
             .browsers
@@ -1796,8 +1886,10 @@ fn poll(state: &mut State, _: f64, tx: &mut Tx) -> bool {
                             })
                 })
                 .collect(),
+            painted,
         )
     };
+    changed |= painted;
     for id in cancelled {
         if let Some(item) = state
             .ui
@@ -2061,8 +2153,63 @@ fn setup(state: &mut State, waker: rune::Waker) {
     if let Some(runtime) = state.engine.borrow_mut().as_mut() {
         runtime.set_waker(waker.clone());
     }
+    // A pane created later hands this waker to its surface, so CEF's paint
+    // wakes the window instead of waiting for the next poll.
+    state.ui.waker = Some(waker.clone());
+    for surface in state.ui.osr_surfaces.values() {
+        surface.set_waker(waker.clone());
+    }
     state.ui.grab = Some(rune::ImageCache::new(waker).load(components::GRAB_PNG));
     open_restored_windows(state);
+}
+
+/// Move each windowless browser's newest BGRA frame into its pane surface.
+///
+/// `take_frame` is non-blocking and leaves the slot empty, so a pane that has
+/// not painted yet is skipped and a frame arriving between polls is never
+/// queued behind an older one. A push wakes the window through the surface's
+/// waker; the returned flag only notes that state changed for the poll's
+/// redraw decision.
+fn drain_osr_frames(state: &mut State, runtime: &mut CefRuntime) -> bool {
+    let mut painted = false;
+    for (item, browser) in &state.ui.browsers {
+        let Some(surface) = state.ui.osr_surfaces.get_mut(item) else {
+            continue;
+        };
+        // A completed Rune draw is the receipt that the pane itself painted the
+        // frame. It can land a poll after the push, so check before `take_frame`.
+        if let Some((submitted, completed)) = surface.first_draw() {
+            eprintln!(
+                "RUST_BROWSER_OSR_DRAWN item={} submitted={submitted} completed={completed}",
+                item.as_str()
+            );
+        }
+        let Some(frame) = runtime.take_frame(*browser) else {
+            continue;
+        };
+        match surface.push(&frame) {
+            Ok(id) => {
+                // One line per pane is the live proof that CEF painted into the
+                // surface; a per-frame log would be 30 lines a second.
+                if id == 1 {
+                    eprintln!(
+                        "RUST_BROWSER_OSR_FRAME item={} size={}x{} bytes={}",
+                        item.as_str(),
+                        frame.width,
+                        frame.height,
+                        frame.byte_len()
+                    );
+                }
+                painted = true;
+            }
+            Err(error) => {
+                if state.ui.notice != error {
+                    state.ui.notice = error;
+                }
+            }
+        }
+    }
+    painted
 }
 
 /// The split with `split_id` for the active space, plus the fraction it holds now.
@@ -2284,7 +2431,7 @@ fn pane_area(state: &State) -> El {
     let active = state.active_id();
     if panes.len() <= 1 {
         return match panes.first().map(|(_, item)| item.clone()).or(active) {
-            Some(item) => page_surface::pane_slot(item, true),
+            Some(item) => page_surface::pane_slot(state, item, true),
             None => el().w_full().h(0.0).grow(1.0),
         };
     }
@@ -2342,7 +2489,7 @@ fn pane_area(state: &State) -> El {
                     },
                 )
                 .child(pane_header(state, &item, focused))
-                .child(page_surface::pane_slot(item, focused)),
+                .child(page_surface::pane_slot(state, item, focused)),
         );
     }
     for split in &geometry.splits {
@@ -4765,6 +4912,19 @@ mod tests {
     }
 
     #[test]
+    fn closing_a_tab_drops_its_off_screen_surface() {
+        let mut state = initial_state();
+        let item = state.active_id().unwrap();
+        state.ui.browsers.insert(item.clone(), BrowserId(9));
+        state
+            .ui
+            .osr_surfaces
+            .insert(item.clone(), osr_surface::OsrSurface::new());
+        commit_closed_tab(&mut state, &item);
+        assert!(!state.ui.osr_surfaces.contains_key(&item));
+    }
+
+    #[test]
     fn command_shift_t_restores_archive_in_its_profile_space_and_plain_command_t_stays_new_tab() {
         let mut state = initial_state();
         let mut tx = Tx::default();
@@ -5165,5 +5325,15 @@ mod tests {
             .observed_titles
             .insert(item.clone(), "about:blank".into());
         assert_eq!(display_tab_title(&state, &item, "about:blank"), "New Tab");
+    }
+
+    #[test]
+    fn osr_device_scale_clamps_and_has_a_safe_fallback() {
+        assert_eq!(osr_device_scale(Some(2.0)), 2.0);
+        assert_eq!(osr_device_scale(Some(0.5)), 0.5);
+        assert_eq!(osr_device_scale(Some(500.0)), 4.0);
+        assert_eq!(osr_device_scale(Some(0.0)), 0.1);
+        assert_eq!(osr_device_scale(Some(f64::NAN)), 1.0);
+        assert_eq!(osr_device_scale(None), 1.0);
     }
 }
