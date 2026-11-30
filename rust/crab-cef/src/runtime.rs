@@ -17,8 +17,9 @@ use std::time::{Duration, Instant};
 
 pub use crate::ax::AxTreeUpdate;
 use crate::ax::{
-    AxNodeData, AxRect, AxTreeData, AxValue, MAX_AX_NODE_ATTRIBUTES, MAX_AX_QUEUED_NODES,
-    MAX_AX_QUEUED_UPDATES, MAX_AX_STRING_BYTES, MAX_AX_UPDATE_NODES,
+    AxLocationChange, AxNodeData, AxRect, AxTreeData, AxValue, MAX_AX_LOCATIONS,
+    MAX_AX_NODE_ATTRIBUTES, MAX_AX_QUEUED_LOCATIONS, MAX_AX_QUEUED_NODES, MAX_AX_QUEUED_UPDATES,
+    MAX_AX_STRING_BYTES, MAX_AX_UPDATE_NODES,
 };
 use crate::cef150;
 use crate::console::{ConsoleBuffer, ConsoleSnapshot};
@@ -1053,6 +1054,8 @@ struct RuntimeShared {
     ax_targets: Mutex<HashMap<BrowserId, Arc<AxTarget>>>,
     /// Captured updates, oldest first, already attributed to a browser.
     ax_updates: Mutex<std::collections::VecDeque<(BrowserId, AxTreeUpdate)>>,
+    /// Location-only changes, in the same shape.
+    ax_locations: Mutex<std::collections::VecDeque<(BrowserId, Vec<AxLocationChange>)>>,
 }
 
 /// One browser's accessibility opt-in and identity.
@@ -1106,6 +1109,7 @@ impl RuntimeShared {
             string_list_api: Mutex::new(None),
             ax_targets: Mutex::new(HashMap::new()),
             ax_updates: Mutex::new(std::collections::VecDeque::new()),
+            ax_locations: Mutex::new(std::collections::VecDeque::new()),
         }
     }
 
@@ -1367,6 +1371,10 @@ impl RuntimeShared {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .retain(|(owner, _)| *owner != id);
+        self.ax_locations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|(owner, _)| *owner != id);
     }
 
     /// Keep the newest updates; the oldest goes when either bound is reached, so
@@ -1405,6 +1413,42 @@ impl RuntimeShared {
             }
         }
         *updates = kept;
+        taken
+    }
+
+    /// Keep the newest location payloads; the oldest falls off at the bound.
+    fn push_ax_locations(&self, id: BrowserId, changes: Vec<AxLocationChange>) {
+        if changes.is_empty() {
+            return;
+        }
+        let mut queued = self
+            .ax_locations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        queued.push_back((id, changes));
+        while queued.len() > MAX_AX_QUEUED_LOCATIONS {
+            queued.pop_front();
+        }
+    }
+
+    fn take_ax_locations(
+        &self,
+        browser: Option<BrowserId>,
+    ) -> Vec<(BrowserId, Vec<AxLocationChange>)> {
+        let mut queued = self
+            .ax_locations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut kept = std::collections::VecDeque::with_capacity(queued.len());
+        let mut taken = Vec::new();
+        for entry in queued.drain(..) {
+            if browser.is_none_or(|id| entry.0 == id) {
+                taken.push(entry);
+            } else {
+                kept.push_back(entry);
+            }
+        }
+        *queued = kept;
         taken
     }
 
@@ -2894,7 +2938,7 @@ unsafe extern "C" fn on_accessibility_tree_change(
 
 unsafe extern "C" fn on_accessibility_location_change(
     self_: *mut cef150::_cef_accessibility_handler_t,
-    _value: *mut cef150::_cef_value_t,
+    value: *mut cef150::_cef_value_t,
 ) {
     let Some(owner) = (unsafe { self_.cast::<AccessibilityObject>().as_ref() }) else {
         return;
@@ -2902,6 +2946,48 @@ unsafe extern "C" fn on_accessibility_location_change(
     if !owner.ax.enabled.load(Ordering::Acquire) {
         return;
     }
+    let Some(browser) = owner.ax.browser.get().copied() else {
+        return;
+    };
+    let changes = unsafe { ax_location_changes(&owner.shared, value) };
+    owner.shared.push_ax_locations(browser, changes);
+}
+
+/// Parse `ParseAccessibilityLocationData`'s payload: a list of
+/// `{ "id", "ax_tree_id", "new_location": { "bounds", "offset_container_id"? } }`.
+unsafe fn ax_location_changes(
+    shared: &RuntimeShared,
+    value: *mut cef150::_cef_value_t,
+) -> Vec<AxLocationChange> {
+    let Some(value_ref) = (unsafe { value.as_ref() }) else {
+        return Vec::new();
+    };
+    let Some(get_list) = value_ref.get_list else {
+        return Vec::new();
+    };
+    let Some(list) = OwnedCef::new(unsafe { get_list(value) }) else {
+        return Vec::new();
+    };
+    let mut changes = Vec::new();
+    for index in 0..unsafe { ax_list_size(list.as_ptr()) }.min(MAX_AX_LOCATIONS) {
+        let Some(change) = (unsafe { ax_list_dictionary(list.as_ptr(), index) }) else {
+            continue;
+        };
+        let Some(location) = (unsafe { ax_dictionary_dictionary(change.as_ptr(), "new_location") })
+        else {
+            continue;
+        };
+        changes.push(AxLocationChange {
+            ax_tree_id: unsafe { ax_dictionary_string(shared, change.as_ptr(), "ax_tree_id") }
+                .unwrap_or_default(),
+            id: unsafe { ax_dictionary_int(change.as_ptr(), "id") },
+            bounds: unsafe { ax_rect(location.as_ptr()) },
+            offset_container_id: unsafe {
+                ax_optional_int(location.as_ptr(), "offset_container_id")
+            },
+        });
+    }
+    changes
 }
 
 /// Parse the payload CEF builds in `osr_accessibility_util.cc`:
@@ -7185,6 +7271,22 @@ impl CefRuntime {
             .unwrap_or_default()
     }
 
+    /// Take the location-only changes captured since the last call.
+    ///
+    /// Empty unless [`Self::enable_accessibility`] was called. Each payload is a
+    /// batch (a scroll moves many nodes at once) and keeps at most
+    /// [`MAX_AX_LOCATIONS`] entries; the queue keeps the newest
+    /// [`MAX_AX_QUEUED_LOCATIONS`] payloads.
+    pub fn take_accessibility_locations(
+        &mut self,
+        browser: Option<BrowserId>,
+    ) -> Vec<(BrowserId, Vec<AxLocationChange>)> {
+        self.core
+            .as_ref()
+            .map(|core| core.shared.take_ax_locations(browser))
+            .unwrap_or_default()
+    }
+
     /// Return the immutable profile assignment after a browser closes. Persistent
     /// assignments remain available for download history; private assignments
     /// are forgotten when their last browser and request context are retired.
@@ -11165,6 +11267,57 @@ mod tests {
             "two half-budget documents already exceed the node bound"
         );
         assert_eq!(updates[0].0, BrowserId(2), "the newest is the one kept");
+    }
+
+    #[test]
+    fn ax_locations_keep_the_newest_payloads() {
+        let shared = RuntimeShared::new(unused_console_string_free, None);
+        for index in 0..(MAX_AX_QUEUED_LOCATIONS as i32 + 3) {
+            shared.push_ax_locations(
+                BrowserId(index),
+                vec![AxLocationChange {
+                    id: index,
+                    bounds: AxRect {
+                        x: f64::from(index),
+                        y: 0.0,
+                        width: 1.0,
+                        height: 1.0,
+                    },
+                    ..Default::default()
+                }],
+            );
+        }
+        let taken = shared.take_ax_locations(None);
+        assert_eq!(taken.len(), MAX_AX_QUEUED_LOCATIONS);
+        assert_eq!(taken[0].0, BrowserId(3), "the oldest payloads fall off");
+    }
+
+    #[test]
+    fn forgetting_a_browser_drops_its_locations_too() {
+        let shared = RuntimeShared::new(unused_console_string_free, None);
+        shared.register_ax_target(BrowserId(4), Arc::new(AxTarget::default()));
+        shared.push_ax_locations(
+            BrowserId(4),
+            vec![AxLocationChange {
+                id: 9,
+                ..Default::default()
+            }],
+        );
+        shared.push_ax_locations(
+            BrowserId(5),
+            vec![AxLocationChange {
+                id: 10,
+                ..Default::default()
+            }],
+        );
+        shared.drop_ax_updates(BrowserId(4));
+        let rest = shared.take_ax_locations(None);
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].0, BrowserId(5));
+        assert!(
+            shared.ax_target(BrowserId(4)).is_some(),
+            "the target survives a re-graft"
+        );
     }
 
     #[test]

@@ -474,6 +474,15 @@ mod probe {
             );
         }
         updates.truncate(AX_MAX_CHANGES);
+        let locations = runtime.take_accessibility_locations(Some(browser));
+        println!(
+            "osr_probe: ax location payloads={} changes={}",
+            locations.len(),
+            locations
+                .iter()
+                .map(|(_, changes)| changes.len())
+                .sum::<usize>()
+        );
         if updates.is_empty() {
             return Err(format!(
                 "CEF delivered no accessibility tree update within {}s \

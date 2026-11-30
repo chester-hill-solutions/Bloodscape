@@ -168,3 +168,22 @@ impl AxRect {
         (rect.x + rect.width / 2.0, rect.y + rect.height / 2.0)
     }
 }
+
+/// Most location-only changes kept from one payload.
+pub const MAX_AX_LOCATIONS: usize = 512;
+/// Most location payloads retained between takes; the oldest falls off.
+pub const MAX_AX_QUEUED_LOCATIONS: usize = 16;
+
+/// One node whose position changed without its content changing.
+///
+/// CEF sends these from `AXLocationAndScrollUpdates` as a list of
+/// `{ "id", "ax_tree_id", "new_location": { "bounds", "offset_container_id"? } }`.
+/// A scroll is usually a batch of them. The host keeps each node's full data,
+/// because the accessibility adapter needs a whole node, not a rectangle.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AxLocationChange {
+    pub ax_tree_id: String,
+    pub id: i32,
+    pub bounds: AxRect,
+    pub offset_container_id: Option<i32>,
+}

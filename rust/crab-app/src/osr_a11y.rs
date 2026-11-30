@@ -63,6 +63,10 @@ struct Graft {
     /// Whether the adapter has the tree's root yet. Only the first update of a
     /// tree may carry `TreeInfo`.
     seeded: bool,
+    /// The tree's nodes as CEF last described them. Location-only payloads carry
+    /// a rectangle and nothing else, and the adapter takes whole nodes, so the
+    /// mirror is what lets a scroll update keep a node's role and name.
+    nodes: HashMap<NodeId, AxNodeData>,
 }
 
 impl OsrA11y {
@@ -133,10 +137,55 @@ impl OsrA11y {
             }
         }
 
+        for (browser, changes) in runtime.take_accessibility_locations(None) {
+            if self.apply_locations(browser, changes, tx) {
+                changed = true;
+            }
+        }
+
         if self.apply_actions(runtime) {
             changed = true;
         }
         changed
+    }
+
+    /// Patch the nodes a location-only payload moved and hand them to the
+    /// adapter again. Returns whether anything was sent.
+    fn apply_locations(
+        &mut self,
+        browser: BrowserId,
+        changes: Vec<crab_cef::AxLocationChange>,
+        tx: &mut Tx,
+    ) -> bool {
+        let Some(graft) = self.trees.get_mut(&browser) else {
+            return false;
+        };
+        let mut nodes = Vec::new();
+        for change in changes {
+            if change.ax_tree_id != graft.ax_tree_id || change.id == 0 {
+                continue;
+            }
+            let id = node_id(change.id);
+            let Some(data) = graft.nodes.get_mut(&id) else {
+                continue;
+            };
+            data.bounds = change.bounds;
+            data.offset_container_id = change.offset_container_id;
+            let data = data.clone();
+            let rect = absolute_bounds(&data, &graft.nodes);
+            graft.bounds.insert(id, rect);
+            nodes.push((id, build_node(&data, &graft.nodes)));
+        }
+        if nodes.is_empty() {
+            return false;
+        }
+        tx.a11y_subtree(TreeUpdate {
+            nodes,
+            tree: None,
+            tree_id: graft.tree,
+            focus: graft.focus,
+        });
+        true
     }
 
     /// Place or feed one page's tree. Returns whether the transaction changed.
@@ -176,6 +225,7 @@ impl OsrA11y {
                     focus: root,
                     bounds: HashMap::new(),
                     seeded: false,
+                    nodes: HashMap::new(),
                 },
             );
             self.by_tree.insert(tree, browser);
@@ -194,7 +244,21 @@ impl OsrA11y {
         {
             graft.focus = focus;
         }
-        let (converted, bounds) = convert(update, graft.tree, graft.focus);
+        if let Some(cleared) = update.node_id_to_clear {
+            prune_mirror(&mut graft.nodes, node_id(cleared));
+        }
+        for data in &update.nodes {
+            if data.id != 0 {
+                graft.nodes.insert(node_id(data.id), data.clone());
+            }
+        }
+        if graft.nodes.len() > MAX_MIRRORED_NODES {
+            // Tracking removals precisely is not worth it; the next full update
+            // refills the mirror, and until then bounds fall back to what CEF
+            // reported.
+            graft.nodes.clear();
+        }
+        let (converted, bounds) = convert(update, graft.tree, graft.focus, &graft.nodes);
         for (node, rect) in bounds {
             graft.bounds.insert(node, rect);
         }
@@ -253,6 +317,21 @@ impl OsrA11y {
             sent |= apply(runtime, browser, request.action, bounds);
         }
         sent
+    }
+}
+
+/// Drop a cleared node and everything below it from the mirror.
+fn prune_mirror(nodes: &mut HashMap<NodeId, AxNodeData>, cleared: NodeId) {
+    let mut stack = vec![cleared];
+    while let Some(id) = stack.pop() {
+        if let Some(data) = nodes.remove(&id) {
+            stack.extend(
+                data.child_ids
+                    .iter()
+                    .filter(|child| **child != 0)
+                    .map(|child| node_id(*child)),
+            );
+        }
     }
 }
 
@@ -320,19 +399,23 @@ pub(super) fn node_id(id: i32) -> NodeId {
     NodeId(((id << 1) ^ (id >> 63)) as u64)
 }
 
-/// One CEF update as an AccessKit update, with the bounds it reported.
+/// One CEF update as an AccessKit update, with the absolute bounds it implies.
+///
+/// `mirror` holds the tree's nodes so a node whose bounds are relative to an
+/// offset container can be resolved against its ancestors.
 pub(super) fn convert(
     update: &AxTreeUpdate,
     tree_id: TreeId,
     focus: NodeId,
+    mirror: &HashMap<NodeId, AxNodeData>,
 ) -> (TreeUpdate, Vec<(NodeId, AxRect)>) {
     let mut nodes = Vec::with_capacity(update.nodes.len());
     let mut bounds = Vec::with_capacity(update.nodes.len());
     for data in &update.nodes {
-        let Some((id, node)) = convert_node(data) else {
+        let Some((id, node)) = convert_node(data, mirror) else {
             continue;
         };
-        bounds.push((id, data.bounds.normalized()));
+        bounds.push((id, absolute_bounds(data, mirror)));
         nodes.push((id, node));
     }
     (
@@ -346,13 +429,54 @@ pub(super) fn convert(
     )
 }
 
+/// A node's bounds in the tree's own coordinate space.
+///
+/// Chromium reports a node relative to its `offset_container_id` when it has
+/// one; those offsets are summed up the chain so the adapter gets coordinates
+/// it can place under the pane. A missing ancestor, a cycle or a chain deeper
+/// than [`MAX_OFFSET_DEPTH`] stops the walk where it is: a best-effort position
+/// still beats dropping the node.
+pub(super) fn absolute_bounds(data: &AxNodeData, mirror: &HashMap<NodeId, AxNodeData>) -> AxRect {
+    let mut rect = data.bounds.normalized();
+    let mut container = data.offset_container_id;
+    for _ in 0..MAX_OFFSET_DEPTH {
+        let Some(container_id) = container else {
+            break;
+        };
+        let Some(parent) = mirror.get(&node_id(container_id)) else {
+            break;
+        };
+        let parent_bounds = parent.bounds.normalized();
+        rect.x += parent_bounds.x;
+        rect.y += parent_bounds.y;
+        container = parent.offset_container_id;
+    }
+    rect
+}
+
+/// How far an `offset_container_id` chain is followed before giving up.
+const MAX_OFFSET_DEPTH: usize = 64;
+
+/// Nodes kept per tree; past this the mirror is dropped and the next full
+/// update refills it, which is cheaper than tracking eviction precisely.
+pub(super) const MAX_MIRRORED_NODES: usize = 20_000;
+
 /// One CEF node as an AccessKit node, or `None` when CEF omitted its id (an
 /// unreferenced node nothing can address).
-pub(super) fn convert_node(data: &AxNodeData) -> Option<(NodeId, AkNode)> {
+pub(super) fn convert_node(
+    data: &AxNodeData,
+    mirror: &HashMap<NodeId, AxNodeData>,
+) -> Option<(NodeId, AkNode)> {
     if data.id == 0 {
         return None;
     }
     let id = node_id(data.id);
+    let node = build_node(data, mirror);
+    Some((id, node))
+}
+
+/// One CEF node as an AccessKit node, with its resolved bounds.
+fn build_node(data: &AxNodeData, mirror: &HashMap<NodeId, AxNodeData>) -> AkNode {
     let mut node = AkNode::new(role(&data.role));
     if let Some(name) = data.attribute("name").filter(|name| !name.is_empty()) {
         node.set_label(name);
@@ -418,7 +542,7 @@ pub(super) fn convert_node(data: &AxNodeData) -> Option<(NodeId, AkNode)> {
         node.set_children(children);
     }
     if data.bounds.is_finite() {
-        let rect = data.bounds.normalized();
+        let rect = absolute_bounds(data, mirror);
         node.set_bounds(Rect::new(
             rect.x,
             rect.y,
@@ -441,7 +565,7 @@ pub(super) fn convert_node(data: &AxNodeData) -> Option<(NodeId, AkNode)> {
         };
         node.add_action(action);
     }
-    Some((id, node))
+    node
 }
 
 /// Chromium's role string as an AccessKit role.
@@ -637,7 +761,13 @@ mod tests {
             ..Default::default()
         };
         let tree = TreeId(Uuid::from_u128(9));
-        let (converted, bounds) = convert(&update, tree, node_id(3));
+        let mirror = update
+            .nodes
+            .iter()
+            .filter(|node| node.id != 0)
+            .map(|node| (node_id(node.id), node.clone()))
+            .collect::<HashMap<_, _>>();
+        let (converted, bounds) = convert(&update, tree, node_id(3), &mirror);
         assert_eq!(converted.tree_id, tree);
         assert_eq!(converted.focus, node_id(3));
         assert_eq!(converted.nodes.len(), 3);
@@ -676,20 +806,72 @@ mod tests {
         hidden
             .attributes
             .insert("name".into(), crab_cef::AxValue::Text("off screen".into()));
-        let (_, checkbox_node) = convert_node(&checkbox).unwrap();
+        let (_, checkbox_node) = convert_node(&checkbox, &HashMap::new()).unwrap();
         assert_eq!(checkbox_node.role(), Role::CheckBox);
         assert_eq!(checkbox_node.toggled(), Some(Toggled::Mixed));
-        let (_, hidden_node) = convert_node(&hidden).unwrap();
+        let (_, hidden_node) = convert_node(&hidden, &HashMap::new()).unwrap();
         assert!(hidden_node.is_hidden());
     }
 
     #[test]
     fn a_node_cef_left_unidentified_is_dropped() {
-        assert!(convert_node(&node(0, "genericContainer")).is_none());
+        assert!(convert_node(&node(0, "genericContainer"), &HashMap::new()).is_none());
     }
 
     #[test]
-    fn unmapped_roles_stay_reachable_as_a_container() {
+    fn bounds_relative_to_an_offset_container_are_summed_up_the_chain() {
+        let mut root = node(1, "rootWebArea");
+        root.bounds = AxRect {
+            x: 0.0,
+            y: -120.0,
+            width: 800.0,
+            height: 600.0,
+        };
+        let mut scroller = node(2, "genericContainer");
+        scroller.bounds = AxRect {
+            x: 10.0,
+            y: 20.0,
+            width: 400.0,
+            height: 300.0,
+        };
+        scroller.offset_container_id = Some(1);
+        let mut child = node(3, "button");
+        child.bounds = AxRect {
+            x: 5.0,
+            y: 7.0,
+            width: 10.0,
+            height: 10.0,
+        };
+        child.offset_container_id = Some(2);
+        let mirror = [root, scroller, child]
+            .into_iter()
+            .map(|data| (node_id(data.id), data))
+            .collect::<HashMap<_, _>>();
+        let resolved = absolute_bounds(&mirror[&node_id(3)], &mirror);
+        assert_eq!(resolved.x, 15.0);
+        assert_eq!(
+            resolved.y, -93.0,
+            "the scroller and the scrolled root both add"
+        );
+    }
+
+    #[test]
+    fn a_cleared_node_takes_its_descendants_out_of_the_mirror() {
+        let mut parent = node(1, "genericContainer");
+        parent.child_ids = vec![2];
+        let mut child = node(2, "button");
+        child.child_ids = vec![3];
+        let leaf = node(3, "staticText");
+        let mut mirror = [parent, child, leaf]
+            .into_iter()
+            .map(|data| (node_id(data.id), data))
+            .collect::<HashMap<_, _>>();
+        prune_mirror(&mut mirror, node_id(1));
+        assert!(mirror.is_empty(), "the whole subtree goes");
+    }
+
+    #[test]
+    fn an_unmapped_role_stays_reachable_as_a_container() {
         assert_eq!(role("rootWebArea"), Role::Document);
         assert_eq!(role("textFieldWithComboBox"), Role::EditableComboBox);
         assert_eq!(role("madeUpRole"), Role::GenericContainer);

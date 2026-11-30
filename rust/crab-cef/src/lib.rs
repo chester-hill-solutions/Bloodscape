@@ -7,7 +7,7 @@ pub mod auth;
 #[cfg(all(target_os = "macos", feature = "native-host"))]
 pub mod ax;
 #[cfg(all(target_os = "macos", feature = "native-host"))]
-pub use ax::{AxNodeData, AxRect, AxTreeData, AxTreeUpdate, AxValue};
+pub use ax::{AxLocationChange, AxNodeData, AxRect, AxTreeData, AxTreeUpdate, AxValue};
 #[cfg(all(target_os = "macos", feature = "native-host"))]
 mod console;
 #[cfg(all(target_os = "macos", feature = "native-host"))]
