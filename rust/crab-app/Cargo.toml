@@ -10,8 +10,8 @@ name = "crabscape"
 path = "src/main.rs"
 
 [dependencies]
-rune = { git = "https://github.com/wra-sol/rune.git", rev = "e58055e0f0deea19bf6cd41846ffffe3aea5ac8e" }
-rune-kit = { git = "https://github.com/wra-sol/rune.git", rev = "e58055e0f0deea19bf6cd41846ffffe3aea5ac8e" }
+rune = { git = "https://github.com/wra-sol/rune.git", rev = "f70d070e69e43b89bfa4a86abd34d7c29fd0906b" }
+rune-kit = { git = "https://github.com/wra-sol/rune.git", rev = "f70d070e69e43b89bfa4a86abd34d7c29fd0906b" }
 accesskit = "=0.25.2"
 raw-window-handle = "=0.6.2"
 serde_json = "=1.0.154"

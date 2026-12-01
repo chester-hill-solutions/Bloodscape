@@ -2719,7 +2719,7 @@ dependencies = [
 [[package]]
 name = "rune"
 version = "0.0.1"
-source = "git+https://github.com/wra-sol/rune.git?rev=e58055e0f0deea19bf6cd41846ffffe3aea5ac8e#e58055e0f0deea19bf6cd41846ffffe3aea5ac8e"
+source = "git+https://github.com/wra-sol/rune.git?rev=f70d070e69e43b89bfa4a86abd34d7c29fd0906b#f70d070e69e43b89bfa4a86abd34d7c29fd0906b"
 dependencies = [
  "accesskit",
  "accesskit_macos",
@@ -2800,7 +2800,7 @@ dependencies = [
 [[package]]
 name = "rune-highlights"
 version = "0.0.1"
-source = "git+https://github.com/wra-sol/rune.git?rev=e58055e0f0deea19bf6cd41846ffffe3aea5ac8e#e58055e0f0deea19bf6cd41846ffffe3aea5ac8e"
+source = "git+https://github.com/wra-sol/rune.git?rev=f70d070e69e43b89bfa4a86abd34d7c29fd0906b#f70d070e69e43b89bfa4a86abd34d7c29fd0906b"
 dependencies = [
  "unicode-ident",
  "wasmparser",
@@ -2809,7 +2809,7 @@ dependencies = [
 [[package]]
 name = "rune-kit"
 version = "0.0.1"
-source = "git+https://github.com/wra-sol/rune.git?rev=e58055e0f0deea19bf6cd41846ffffe3aea5ac8e#e58055e0f0deea19bf6cd41846ffffe3aea5ac8e"
+source = "git+https://github.com/wra-sol/rune.git?rev=f70d070e69e43b89bfa4a86abd34d7c29fd0906b#f70d070e69e43b89bfa4a86abd34d7c29fd0906b"
 dependencies = [
  "rune",
  "rune-highlights",
@@ -2820,12 +2820,12 @@ dependencies = [
 [[package]]
 name = "rune-motion"
 version = "0.1.0"
-source = "git+https://github.com/wra-sol/rune.git?rev=e58055e0f0deea19bf6cd41846ffffe3aea5ac8e#e58055e0f0deea19bf6cd41846ffffe3aea5ac8e"
+source = "git+https://github.com/wra-sol/rune.git?rev=f70d070e69e43b89bfa4a86abd34d7c29fd0906b#f70d070e69e43b89bfa4a86abd34d7c29fd0906b"
 
 [[package]]
 name = "rune-staging"
 version = "0.0.1"
-source = "git+https://github.com/wra-sol/rune.git?rev=e58055e0f0deea19bf6cd41846ffffe3aea5ac8e#e58055e0f0deea19bf6cd41846ffffe3aea5ac8e"
+source = "git+https://github.com/wra-sol/rune.git?rev=f70d070e69e43b89bfa4a86abd34d7c29fd0906b#f70d070e69e43b89bfa4a86abd34d7c29fd0906b"
 dependencies = [
  "wgpu",
 ]
@@ -2833,7 +2833,7 @@ dependencies = [
 [[package]]
 name = "rune-taffy"
 version = "0.0.1"
-source = "git+https://github.com/wra-sol/rune.git?rev=e58055e0f0deea19bf6cd41846ffffe3aea5ac8e#e58055e0f0deea19bf6cd41846ffffe3aea5ac8e"
+source = "git+https://github.com/wra-sol/rune.git?rev=f70d070e69e43b89bfa4a86abd34d7c29fd0906b#f70d070e69e43b89bfa4a86abd34d7c29fd0906b"
 dependencies = [
  "taffy",
 ]

@@ -509,12 +509,14 @@ mod probe {
             );
             for node in update.nodes.iter().take(8) {
                 println!(
-                    "osr_probe: ax node id={} role={} name={:?} children={} states={:?}",
+                    "osr_probe: ax node id={} role={} name={:?} children={} states={:?} actions={:?} bounds={:?}",
                     node.id,
                     node.role,
                     node.attribute("name"),
                     node.child_ids.len(),
-                    node.states
+                    node.states,
+                    node.actions,
+                    node.bounds
                 );
             }
         }

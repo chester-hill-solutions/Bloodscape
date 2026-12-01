@@ -66,30 +66,57 @@
       "interpretation": "Rune built and sent its root tree once a client asked, and sent an incremental update after the graft. The adapter leg is active; what is still unproven is a client descending into the grafted child tree."
     },
     "ax_client_traversal": {
-      "date": "2026-11-30",
+      "date": "2026-12-01",
       "clients": [
         "System Events `UI elements` walk",
         "a raw AXUIElement walker (AXIsProcessTrusted true) following AXChildren from the application element"
       ],
-      "result": "Neither client yields the page's heading or button. The chrome, the address field (whose value is the data: URL) and the agent panel are all present; the page pane's subtree is not.",
+      "result": "PASS after the OSR-5b8 fixes: the page is in the platform tree. Roles and names observed: Heading 'Accessibility probe', AXStaticText 'Accessibility probe', AXButton 'Sign in', AXStaticText 'Sign in'.",
+      "log": "/tmp/axfix4.txt",
+      "log_sha256": "e03279bd442fc4891e13217ba9109fde6b980b509f9eb1b6bc2e9db7f7550fd2",
       "root_tree_size": {
-        "osr_run": 59,
-        "windowed_run": 57,
-        "receipts": [
-          "rune: a11y \"CrabScape\": activated",
-          "rune: a11y update: 59 nodes in 575 us (CRAB_CEF_OSR=1)",
-          "rune: a11y update: 57 nodes in 422 us (windowed)"
-        ],
-        "interpretation": "The OSR root tree carries two more nodes than the windowed one, consistent with the graft node being present, but this is indirect."
-      },
-      "conclusion": "The graft commands reach Rune and Rune's adapter activates, but the page's own tree is not exposed to an AX client. The page is invisible to assistive technology, so OSR-5 is not done.",
-      "next": "Dump Rune's root tree (Runtime::accessibility_json) after a graft to see whether the graft node carries a tree_id and whether the subtree update is released; then check the adapter side. A log line from the app cannot see this."
+        "osr_run": 56,
+        "note": "graft node present under rust-page-\u2026; page tree released as 12 nodes, then a 3-node delta"
+      }
+    },
+    "ax_action_round_trip": {
+      "date": "2026-12-01",
+      "page": "data:text/html,<h1>Accessibility probe</h1><button onclick=this.textContent=42>Sign in</button>",
+      "steps": [
+        "AXUIElementPerformAction(button, kAXPressAction) -> press=0",
+        "crab-app: a11y: heard Click on node 16 in tree c0abb000-\u2026",
+        "crab-app: a11y: click at (36, 77)",
+        "crab-app: a11y: action browser=1 node=16 Click delivered=true",
+        "AX tree afterwards: AXButton '42', AXStaticText '42'"
+      ],
+      "log": "/tmp/crab-fix8.log",
+      "log_sha256": "3b955be98dc3d6390e82ecca71c1d781bef123ad274435cee65c86a13e2e333f",
+      "ax_after": "/tmp/axt2.txt",
+      "ax_after_sha256": "ba573f2616f5f4105ba10ee42f4a3fb89d263b61166cdfd81946157f420d863e",
+      "result": "PASS: a press from an assistive client reached the page and changed it."
+    },
+    "graft_release": {
+      "log": "/tmp/crab-fix2.log",
+      "log_sha256": "ac9ed11864a02e1a503113d488132eb669600662a3de4dccd12748f2c788757c",
+      "receipts": [
+        "rune: a11y: graft TreeId(c0abb000-\u2026) under \"rust-page-\u2026\" as #4611686018427387904",
+        "rune: a11y update: 56 nodes in 423 us",
+        "rune: a11y: releasing grafted tree TreeId(c0abb000-\u2026) (12 nodes)",
+        "rune: a11y: releasing grafted tree TreeId(c0abb000-\u2026) (3 nodes)"
+      ]
     }
   },
   "limits": {
-    "assistive_client": "No assistive client consumed the page: both an AX client walk and the raw AX API return chrome only, so the page subtree is not exposed at all. This is worse than the earlier note (which said no client had tried) and is the current OSR-5 blocker.",
+    "assistive_client": "Resolved: an AX client now traverses and presses page content (see ax_client_traversal and ax_action_round_trip). VoiceOver speech itself was not listened to.",
     "actions": "No adapter action was delivered, so the click/scroll mapping has unit coverage only.",
     "cross_frame_bounds": "A child frame is its own ax_tree_id; offsets across frames are not resolved.",
     "platform_traversal": "System Events can query the app (1 window, its controls) and does activate Rune's adapter, but its `UI elements` walk stops at the window's top-level groups and never yields the page's heading/button, so it is not a substitute for an assistive client descending into the grafted child tree. VoiceOver remains the gate."
-  }
+  },
+  "fixes": [
+    "rune f70d070e: a host tree is kept for the client that has not arrived yet (a full update delivered before any adapter existed was dropped); activation seeds every graft from its last full tree; deactivate no longer clears hosts' queued updates",
+    "crab-app: static text carries its content in AccessKit `value`, not `label` (the consumer unwrapped a missing value and panicked)",
+    "crab-app: inlineTextBox maps to a transparent container - AccessKit text runs also need character lengths this mirror does not build",
+    "crab-app: a pressable role gets Click even though Chromium reports `actions=[]` for a button",
+    "crab-app: accessibility bounds are device pixels, so action points are divided by the viewport's device scale before going to CEF (mouse events take view DIP)"
+  ]
 }

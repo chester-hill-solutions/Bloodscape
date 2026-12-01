@@ -330,6 +330,12 @@ impl OsrA11y {
         self.handler_installed = true;
         let actions = Arc::clone(&self.actions);
         tx.a11y_action_handler(Box::new(move |tree, request| {
+            if log() {
+                eprintln!(
+                    "crab-app: a11y: heard {:?} on node {} in tree {:?}",
+                    request.action, request.target_node.0, tree.0
+                );
+            }
             actions
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -349,12 +355,26 @@ impl OsrA11y {
         let mut sent = false;
         for (tree, request) in queued {
             let Some(browser) = self.by_tree.get(&tree).copied() else {
+                if log() {
+                    eprintln!(
+                        "crab-app: a11y: action tree {:?} is not a live graft",
+                        tree.0
+                    );
+                }
                 continue;
             };
             let Some(graft) = self.trees.get(&browser) else {
                 continue;
             };
-            let bounds = graft.bounds.get(&request.target_node).copied();
+            // CEF reports accessibility bounds in device pixels; its mouse and wheel events
+            // take view DIP, which is what the pane lays out (CSS pixels at zoom 1).
+            let scale = runtime
+                .osr_viewport(browser)
+                .map_or(1.0, |viewport| viewport.device_scale);
+            let bounds = graft
+                .bounds
+                .get(&request.target_node)
+                .map(|rect| view_rect(rect, scale));
             let delivered = apply(runtime, browser, request.action, bounds);
             if log() {
                 eprintln!(
@@ -380,6 +400,19 @@ fn prune_mirror(nodes: &mut HashMap<NodeId, AxNodeData>, cleared: NodeId) {
                     .map(|child| node_id(*child)),
             );
         }
+    }
+}
+
+/// A rect from device pixels to view DIP, which is what CEF's input events take.
+fn view_rect(rect: &AxRect, scale: f64) -> AxRect {
+    if !(scale.is_finite() && scale > 0.0) || scale == 1.0 {
+        return *rect;
+    }
+    AxRect {
+        x: rect.x / scale,
+        y: rect.y / scale,
+        width: rect.width / scale,
+        height: rect.height / scale,
     }
 }
 
@@ -432,8 +465,14 @@ fn apply(
 fn click(runtime: &mut CefRuntime, browser: BrowserId, bounds: AxRect) -> bool {
     let (x, y) = bounds.center();
     let event = OsrMouseEvent::new(x.round() as i32, y.round() as i32);
+    if log() {
+        eprintln!("crab-app: a11y: click at ({}, {})", event.x, event.y);
+    }
+    // A press lands on whatever the page last hovered, so the pointer moves there first, as
+    // the agent path does.
     runtime
-        .osr_mouse_click(browser, event, OsrMouseButton::Left, false, 1)
+        .osr_mouse_move(browser, event, false)
+        .and_then(|_| runtime.osr_mouse_click(browser, event, OsrMouseButton::Left, false, 1))
         .and_then(|_| runtime.osr_mouse_click(browser, event, OsrMouseButton::Left, true, 1))
         .is_ok()
 }
@@ -525,8 +564,16 @@ pub(super) fn convert_node(
 
 /// One CEF node as an AccessKit node, with its resolved bounds.
 fn build_node(data: &AxNodeData, mirror: &HashMap<NodeId, AxNodeData>) -> AkNode {
-    let mut node = AkNode::new(role(&data.role));
-    if let Some(name) = data.attribute("name").filter(|name| !name.is_empty()) {
+    let role = role(&data.role);
+    let mut node = AkNode::new(role);
+    // AccessKit puts a text node's content in `value`; `label` is the accessible name, and a
+    // static text with only a label leaves the consumer with text it cannot measure.
+    let name = data.attribute("name").filter(|name| !name.is_empty());
+    if matches!(role, Role::Label | Role::TextRun) {
+        if let Some(text) = name {
+            node.set_value(text);
+        }
+    } else if let Some(name) = name {
         node.set_label(name);
     }
     if let Some(description) = data
@@ -598,6 +645,28 @@ fn build_node(data: &AxNodeData, mirror: &HashMap<NodeId, AxNodeData>) -> AkNode
             rect.y + rect.height,
         ));
     }
+    // Chromium does not list the actions a role implies: a button reports `actions=[]`, so an
+    // AT press would find nothing to do. Roles that are pressable by definition get Click,
+    // and a node Chromium marks clickable gets it too.
+    let implied_press = matches!(
+        role,
+        Role::Button
+            | Role::Link
+            | Role::CheckBox
+            | Role::RadioButton
+            | Role::Switch
+            | Role::MenuItem
+            | Role::MenuItemCheckBox
+            | Role::MenuItemRadio
+            | Role::MenuListOption
+            | Role::ListBoxOption
+            | Role::Tab
+            | Role::TreeItem
+            | Role::DisclosureTriangle
+    ) || data.bool_attribute("clickable") == Some(true);
+    if implied_press {
+        node.add_action(Action::Click);
+    }
     for action in &data.actions {
         let action = match action.as_str() {
             "click" | "doDefault" | "press" | "longClick" => Action::Click,
@@ -661,7 +730,10 @@ pub(super) fn role(cef: &str) -> Role {
         "iframePresentational" => Role::IframePresentational,
         "image" | "svgRoot" => Role::Image,
         "imeCandidate" => Role::ImeCandidate,
-        "inlineTextBox" => Role::TextRun,
+        // One box per line of a static text. Its text is the parent's `value`, and an
+        // AccessKit text run also needs character lengths this mirror does not build, so it
+        // stays a transparent container: nothing is read twice and no node is malformed.
+        "inlineTextBox" => Role::GenericContainer,
         "labelText" => Role::Label,
         "layoutTable" => Role::LayoutTable,
         "layoutTableCell" => Role::LayoutTableCell,
@@ -859,6 +931,63 @@ mod tests {
         assert_eq!(checkbox_node.toggled(), Some(Toggled::Mixed));
         let (_, hidden_node) = convert_node(&hidden, &HashMap::new()).unwrap();
         assert!(hidden_node.is_hidden());
+    }
+
+    #[test]
+    fn device_pixel_bounds_become_view_dip_for_input() {
+        let rect = AxRect {
+            x: 73.0,
+            y: 154.0,
+            width: 57.0,
+            height: 21.0,
+        };
+        let dip = view_rect(&rect, 2.0);
+        assert_eq!((dip.x, dip.y), (36.5, 77.0));
+        assert_eq!((dip.width, dip.height), (28.5, 10.5));
+        assert_eq!(view_rect(&rect, 1.0), rect, "scale 1 is a no-op");
+        assert_eq!(
+            view_rect(&rect, 0.0),
+            rect,
+            "a broken scale must not divide by zero"
+        );
+    }
+
+    #[test]
+    fn a_pressable_role_gets_click_even_when_cef_lists_no_actions() {
+        let mut button = node(7, "button");
+        button
+            .attributes
+            .insert("name".into(), crab_cef::AxValue::Text("Sign in".into()));
+        assert!(
+            button.actions.is_empty(),
+            "CEF reports no actions for a button"
+        );
+        let (_, converted) = convert_node(&button, &HashMap::new()).unwrap();
+        assert!(
+            converted.supports_action(Action::Click),
+            "a button is pressable by role"
+        );
+        let (_, text) = convert_node(&node(8, "staticText"), &HashMap::new()).unwrap();
+        assert!(!text.supports_action(Action::Click), "text is not");
+    }
+
+    #[test]
+    fn a_static_text_puts_its_text_in_value_not_label() {
+        let mut text = node(6, "staticText");
+        text.attributes
+            .insert("name".into(), crab_cef::AxValue::Text("Hello".into()));
+        let (_, converted) = convert_node(&text, &HashMap::new()).unwrap();
+        assert_eq!(converted.role(), Role::Label);
+        assert_eq!(
+            converted.value(),
+            Some("Hello"),
+            "text content belongs in value"
+        );
+        assert_eq!(
+            converted.label(),
+            None,
+            "a label here would be a second name"
+        );
     }
 
     #[test]
