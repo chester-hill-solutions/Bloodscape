@@ -17,8 +17,18 @@
       "updates": 1,
       "nodes": 16,
       "truncated": false,
-      "roles": ["rootWebArea", "genericContainer", "heading", "staticText", "inlineTextBox", "button"],
-      "names": ["Accessibility probe", "Sign in"],
+      "roles": [
+        "rootWebArea",
+        "genericContainer",
+        "heading",
+        "staticText",
+        "inlineTextBox",
+        "button"
+      ],
+      "names": [
+        "Accessibility probe",
+        "Sign in"
+      ],
       "negative_text_node_id": -1000000002,
       "png_bytes": 33997,
       "png": "/tmp/osr-ax.png"
@@ -42,11 +52,24 @@
       "crab_app": 169,
       "workspace": 525,
       "note": "cargo test --workspace --all-features --locked at the merge before this receipt"
+    },
+    "adapter_activation": {
+      "command": "osascript -e 'tell application \"System Events\" to tell process \"crabscape\" to get count of windows'",
+      "purpose": "the same AX query path VoiceOver uses; it is what makes Rune's macOS adapter ask for the tree",
+      "log": "/tmp/crab-osr-ax-app.log",
+      "log_sha256": "04577f8a1ed2e17a5800662d31a80f678d3e49acd7529a1caf1470055afc2c1a",
+      "receipts": [
+        "rune: a11y \"CrabScape\": activated",
+        "rune: a11y update: 59 nodes in 455 us",
+        "rune: a11y update: 1 nodes in 895 us"
+      ],
+      "interpretation": "Rune built and sent its root tree once a client asked, and sent an incremental update after the graft. The adapter leg is active; what is still unproven is a client descending into the grafted child tree."
     }
   },
   "limits": {
     "assistive_client": "No AT client consumed the tree in this run: the macOS adapter only sends updates while an assistive client listens, so the receipt ends at the graft and the app's subtree hand-over. Live VoiceOver traversal is still the OSR-5 gate.",
     "actions": "No adapter action was delivered, so the click/scroll mapping has unit coverage only.",
-    "cross_frame_bounds": "A child frame is its own ax_tree_id; offsets across frames are not resolved."
+    "cross_frame_bounds": "A child frame is its own ax_tree_id; offsets across frames are not resolved.",
+    "platform_traversal": "System Events can query the app (1 window, its controls) and does activate Rune's adapter, but its `UI elements` walk stops at the window's top-level groups and never yields the page's heading/button, so it is not a substitute for an assistive client descending into the grafted child tree. VoiceOver remains the gate."
   }
 }
