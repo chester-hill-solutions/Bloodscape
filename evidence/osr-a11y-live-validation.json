@@ -1,0 +1,52 @@
+{
+  "batch": "R10 OSR-5b accessibility live validation",
+  "date": "2026-11-30",
+  "scope": "CEF windowless accessibility tree captured per browser, converted to AccessKit, and grafted under the pane's Rune element in the packaged app",
+  "candidate": {
+    "cef": "150.0.9+g81b0088+chromium-150.0.7871.46",
+    "chromium": "150.0.7871.46",
+    "app_binary_sha256": "348aae2f12118bf55118b78d35ac536de776733c6ba6f43679b51afe45255d5c",
+    "probe_binary_sha256": "b2c15f1108f9d3a135e91b348e9c86a5787e5ae99ea7fad14696b444922e188e",
+    "note": "crabscape built from rust/crab-app with --all-features; copied into an APFS clone of dist/CrabScape-W3B.app so CEF's helper sandbox can read the framework"
+  },
+  "checks": {
+    "cef_full_tree_parse": {
+      "command": "osr_probe --ax --url 'data:text/html,<h1>Accessibility probe</h1><button>Sign in</button><p>body text</p><input aria-label=\"Email\" value=\"a@b.c\">'",
+      "log": "/tmp/osr-ax-probe.log",
+      "log_sha256": "bbabe454137cbc6a1fd055065209f7a53e192b76a2fed1cd804877bf6e5e67b",
+      "updates": 1,
+      "nodes": 16,
+      "truncated": false,
+      "roles": ["rootWebArea", "genericContainer", "heading", "staticText", "inlineTextBox", "button"],
+      "names": ["Accessibility probe", "Sign in"],
+      "negative_text_node_id": -1000000002,
+      "png_bytes": 33997,
+      "png": "/tmp/osr-ax.png"
+    },
+    "app_graft": {
+      "command": "CRAB_CEF_OSR=1 CRAB_OSR_A11Y_LOG=1 crabscape --disposable --support-dir /tmp/crab-osr-a11y-support",
+      "log": "/tmp/crab-osr-a11y.log",
+      "log_sha256": "b44207244c4eb314d27b5b47320116b778c8295375c9659d29a42ed6faaaef62",
+      "receipts": [
+        "RUST_BROWSER_OSR_CREATED browser=BrowserId(1) viewport=772x792@2",
+        "crab-app: a11y: graft item=00000000-0000-4000-8000-000000000005 browser=1 ax_tree_id=3105D231F14BA331AC3A9C7002FD0532 tree=c0abb000-0000-4000-8000-000000000001",
+        "crab-app: a11y: update item=rust-page-00000000-0000-4000-8000-000000000005 browser=1 nodes=12 labelled=5 root=2 seeded=true",
+        "RUST_BROWSER_OSR_FRAME size=1544x1584 bytes=9782784"
+      ],
+      "tree_nodes": 12,
+      "labelled_nodes": 5,
+      "tree_info_on_first_update": true
+    },
+    "unit_tests": {
+      "crab_cef": 141,
+      "crab_app": 169,
+      "workspace": 525,
+      "note": "cargo test --workspace --all-features --locked at the merge before this receipt"
+    }
+  },
+  "limits": {
+    "assistive_client": "No AT client consumed the tree in this run: the macOS adapter only sends updates while an assistive client listens, so the receipt ends at the graft and the app's subtree hand-over. Live VoiceOver traversal is still the OSR-5 gate.",
+    "actions": "No adapter action was delivered, so the click/scroll mapping has unit coverage only.",
+    "cross_frame_bounds": "A child frame is its own ax_tree_id; offsets across frames are not resolved."
+  }
+}

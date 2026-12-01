@@ -33,6 +33,15 @@ use crate::{SidebarItemID, State};
 /// How far one accessibility scroll action moves the page, in CSS pixels.
 const ACTION_SCROLL_STEP: f64 = 100.0;
 
+/// `CRAB_OSR_A11Y_LOG=1`: report grafts, updates and actions on stderr.
+///
+/// Rune's adapter only talks to the tree while an assistive client listens, so
+/// the app's own receipt is what proves a page reached the transaction.
+fn log() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("CRAB_OSR_A11Y_LOG").is_some_and(|value| value != "0"))
+}
+
 /// The grafted trees for one window, and the actions aimed at them.
 #[derive(Default)]
 pub(super) struct OsrA11y {
@@ -179,6 +188,13 @@ impl OsrA11y {
         if nodes.is_empty() {
             return false;
         }
+        if log() {
+            eprintln!(
+                "crab-app: a11y: location browser={} nodes={}",
+                browser.0,
+                nodes.len()
+            );
+        }
         tx.a11y_subtree(TreeUpdate {
             nodes,
             tree: None,
@@ -231,6 +247,15 @@ impl OsrA11y {
             self.by_tree.insert(tree, browser);
             tx.a11y_graft(&page_key(item), tree);
             self.install_handler(tx);
+            if log() {
+                eprintln!(
+                    "crab-app: a11y: graft item={} browser={} ax_tree_id={} tree={:?}",
+                    item.as_str(),
+                    browser.0,
+                    update.ax_tree_id,
+                    tree.0
+                );
+            }
         }
 
         let Some(graft) = self.trees.get_mut(&browser) else {
@@ -276,6 +301,22 @@ impl OsrA11y {
             }),
             ..converted
         };
+        if log() {
+            let labelled = converted
+                .nodes
+                .iter()
+                .filter(|(_, node)| node.label().is_some())
+                .count();
+            eprintln!(
+                "crab-app: a11y: update item={} browser={} nodes={} labelled={} root={} seeded={}",
+                page_key(item),
+                browser.0,
+                converted.nodes.len(),
+                labelled,
+                graft.root.0,
+                first
+            );
+        }
         tx.a11y_subtree(converted);
         true
     }
@@ -314,7 +355,14 @@ impl OsrA11y {
                 continue;
             };
             let bounds = graft.bounds.get(&request.target_node).copied();
-            sent |= apply(runtime, browser, request.action, bounds);
+            let delivered = apply(runtime, browser, request.action, bounds);
+            if log() {
+                eprintln!(
+                    "crab-app: a11y: action browser={} node={} {:?} delivered={delivered}",
+                    browser.0, request.target_node.0, request.action
+                );
+            }
+            sent |= delivered;
         }
         sent
     }
