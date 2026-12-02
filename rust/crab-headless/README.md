@@ -37,6 +37,44 @@ One-shot smoke (navigate, read text, write a PNG):
 crab-headless --once --url 'data:text/html,<h1>hello</h1>' --png shot.png
 ```
 
+## Headed mode and identity
+
+By default the service runs headless Chromium. `--headed` (or
+`CRAB_HEADLESS_HEADED=1`) runs a normal Chromium window instead. Bot protection
+treats headless and headed browsers differently, and headful is the common
+default for cloud browser infrastructure.
+
+The image includes Xvfb. The entrypoint starts a 1280x900 virtual display when
+the flag is present, so the container still needs no display server and no VNC:
+the agent reads pixels through CDP (`screenshot`) exactly as before. The
+emulated viewport stays 1280x800, so layout and screenshots are identical in
+both modes; only the window and the user agent change (`Chrome/...` instead of
+`HeadlessChrome/...`).
+
+The browser profile is the directory `<support>/chromium`. Keep `/data` on a
+volume to carry cookies and logins across restarts; a fresh support directory is
+a fresh identity. The launch-time identity flags keep one conversation
+consistent:
+
+| Flag | Environment | Meaning |
+|---|---|---|
+| `--locale BCP47` | `CRAB_LOCALE` | UI and `Accept-Language` language, e.g. `en-CA` |
+| `--timezone ZONE` | `CRAB_TIMEZONE` | IANA zone applied to every tab, e.g. `America/Toronto` |
+| `--user-agent UA` | `CRAB_USER_AGENT` | Explicit user agent, consistent across tabs |
+| `--proxy URL` | `CRAB_PROXY` | `http://`, `https://`, `socks4://` or `socks5://` egress proxy |
+
+These are consistent overrides, not evasion. They make a conversation's clock,
+language and address stable, which is what a site's session expects; they do not
+forge a fingerprint. `--proxy` does not accept inline credentials: use an
+IP-allowlisted proxy or a local relay that adds authentication. Identity flags
+are not secrets, but the proxy address is visible in the process command line.
+
+```sh
+docker run --rm -v "$PWD/agent-data:/data" \
+  -e CRAB_HEADLESS_HEADED=1 -e CRAB_TIMEZONE=America/Toronto \
+  crab-headless --agent --support-dir /data --chrome /usr/bin/chromium --url about:blank
+```
+
 Shared core journey (the same script the windowed CEF adapter runs):
 
 ```sh
@@ -61,6 +99,9 @@ Use `--chrome PATH` or `CRAB_CHROME` when Chromium is not at a default path.
 Remote access is loopback-only: `--tcp 127.0.0.1:7777` writes `tcp.json` and
 bridges the Unix MCP socket over loopback. Use an SSH tunnel from the client
 (`ssh -L 7777:127.0.0.1:7777 vm`); the bridge refuses a non-loopback bind.
+
+An MCP host reaches this endpoint through [`crab-mcp`](../crab-mcp/README.md),
+which proxies stdio to the Unix socket or to the authenticated TCP bridge.
 
 Sensitive origins are refused unless explicitly allowed at launch, for example
 `--allow-sensitive https://www.chase.com`. This is the headless approval

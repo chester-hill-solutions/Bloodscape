@@ -746,6 +746,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "crab-mcp"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "crab-protocol"
 version = "0.1.0"
 dependencies = [

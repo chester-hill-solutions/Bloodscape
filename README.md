@@ -29,6 +29,8 @@ Swift. [`MASTER-PLAN.md`](MASTER-PLAN.md) owns sequencing and acceptance;
   browser-state reads and tab actions executing today.
 - **Headless.** [`rust/crab-headless`](rust/crab-headless/README.md) runs the same protocol
   against headless Chromium for Linux, as a container ([`VM.md`](rust/crab-headless/VM.md)).
+  Opt-in `--headed` runs a real window on Xvfb, with per-conversation locale,
+  timezone, user agent and egress proxy.
 
 ## Build, run, test
 
@@ -83,6 +85,7 @@ channel — page content and approval/grant operations are deliberately outside 
 | CEF host, native views, helper | [`rust/crab-cef`](rust/crab-cef) |
 | Engine-agnostic browser surface and journey | [`rust/crab-browser-core`](rust/crab-browser-core), [`rust/crab-cef-core`](rust/crab-cef-core) |
 | Agent catalogue, policy, grants, endpoint | [`rust/crab-agent`](rust/crab-agent), [`rust/crab-protocol`](rust/crab-protocol) |
+| Stdio MCP client for a running endpoint | [`rust/crab-mcp`](rust/crab-mcp) |
 | Headless Chromium service | [`rust/crab-headless`](rust/crab-headless) |
 | Build and package tooling | [`scripts/`](scripts) |
 | Acceptance receipts | [`evidence/`](evidence/README.md) |

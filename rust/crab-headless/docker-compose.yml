@@ -17,6 +17,12 @@ services:
       # A uid without a passwd entry in the image still needs a home for
       # Chromium's support directories.
       HOME: /tmp
+      # Headed Chromium on the image's virtual display (Xvfb). Off by default.
+      CRAB_HEADLESS_HEADED: ${CRAB_HEADLESS_HEADED:-0}
+      # Stable per-conversation identity; leave unset for the image defaults.
+      # CRAB_LOCALE: en-CA
+      # CRAB_TIMEZONE: America/Toronto
+      # CRAB_PROXY: http://proxy.example:3128
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=512m
     mem_limit: ${CRAB_HEADLESS_MEMORY:-4g}

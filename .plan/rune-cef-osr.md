@@ -184,6 +184,39 @@ Confidence high on artifacts/packaging, medium on headless-ozone support in this
   OSR-9 forbids. This needs ~2–3 GB free on a Linux host; the current Mac is at 1.8 GB and
   cannot download the 668 MB standard archive safely.
 
+### 6.3 Accessibility bridge (OSR-5b)
+
+CEF side:
+- Enable accessibility only when a graft is registered; the windowed app keeps CEF's default
+  implementation.
+- Capture the full `AXTreeUpdate`, not the probe summaries: apply `node_id_to_clear`, merge
+  `updates[].nodes` per `ax_tree_id`, read names from `attributes.name`, bounds from
+  `location`, and treat negative node ids as valid text nodes.
+- Map Chromium role strings to AccessKit roles explicitly; unknown roles become generic
+  containers and are logged once.
+
+Rune side:
+- `a11y_graft(page_element_key, TreeId)` against the page node in the pane; derive the
+  TreeId from `ax_tree_id`.
+- `a11y_subtree(update)` for every CEF change; `a11y_action_handler` for non-ROOT actions.
+- On pane/tab close, ungraft; on navigation, clear the grafted tree and re-graft.
+
+Actions:
+- CEF's accessibility handler is one-way; it does not perform actions. The Rune action
+  handler translates AccessKit actions into OSR input: click/focus/scroll at the node's
+  reported bounds, text edits through the IME path. Unsupported actions log and no-op.
+- Focus and location changes are reconciled with the pane's focus ownership; a screen
+  reader must not steal keyboard focus from the page.
+
+Tests:
+- Fixture `AXTreeUpdate` → graft → Rune headless accessibility dump contains the expected
+  roles, names and tree id.
+- An action on a grafted button maps to a click at its bounds.
+- Live VoiceOver traversal is the M2 gate, after the graft pin.
+
+Risks: update volume (AX trees are event-heavy), role-map gaps, action coverage, and
+page-origin offsets in bounds.
+
 ## 7. Workstreams
 
 Sizes are relative (S ≤ a week, M ≤ three, L > three) and deliberately not dates.

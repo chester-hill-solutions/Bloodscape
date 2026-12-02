@@ -1,7 +1,9 @@
 # Running the headless browser on a VM
 
 The image in `Dockerfile` is the supported VM artifact. It runs Chromium headless
-as a non-root user and publishes the agent endpoint under `/data`.
+as a non-root user and publishes the agent endpoint under `/data`. Headed mode is
+opt-in (`--headed` or `CRAB_HEADLESS_HEADED=1`): the image ships Xvfb and the
+entrypoint starts a virtual display, so no physical display server is needed.
 
 ## Install
 
@@ -38,7 +40,11 @@ Override with `CRAB_HEADLESS_UID` / `CRAB_HEADLESS_GID`.
 
 Knobs: `CRAB_HEADLESS_IMAGE`, `CRAB_HEADLESS_DATA`, `CRAB_HEADLESS_NAME`,
 `CRAB_HEADLESS_MEMORY`, `CRAB_HEADLESS_CPUS`, `CRAB_HEADLESS_ARGS`
-(e.g. `"--allow-sensitive https://bank.example"`). `sh install.sh --uninstall`
+(e.g. `"--allow-sensitive https://bank.example"`). Headed browsing is
+`--headed` in `CRAB_HEADLESS_ARGS` or `CRAB_HEADLESS_HEADED=1`; identity is
+`CRAB_LOCALE`, `CRAB_TIMEZONE` and `CRAB_PROXY`. The profile is
+`/data/chromium`, so cookies and logins survive container replacement. Headed
+Chromium needs more memory than headless; keep the 4 GiB default or raise it. `sh install.sh --uninstall`
 removes the container and keeps the data.
 
 Agent mode keeps at least one tab open and reclaims **inactive** tabs after 30
@@ -75,6 +81,11 @@ docker run -d --name crab-headless \
 A source build takes minutes on a 4-core VM and needs the Rust toolchain inside
 the builder stage. CI publishes the same image from `main` and from `v*` tags,
 so production hosts should pull rather than build.
+
+On Docker Desktop for macOS the support directory is a virtiofs mount, and Unix
+sockets may be refused there. For a local headed test use the container's tmpfs
+(`--support-dir /tmp/crab`) and keep only the token on the mounted volume; a
+Linux VM volume does not have this limitation.
 
 `/data` holds the discovery file (`rust-agent-headless.json`), the audit log, the
 Chromium profile/cache, and `run-<pid>/read.sock`.

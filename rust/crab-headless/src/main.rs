@@ -11,6 +11,7 @@ mod provider;
 mod tcp;
 
 use crab_agent::{endpoint::ReadEndpoint, interaction::headless_grant};
+use crab_browser_core::{Identity, LaunchOptions};
 use crab_protocol::grant::{EngineProfileId, Transport};
 use provider::HeadlessProvider;
 use std::net::SocketAddr;
@@ -44,6 +45,13 @@ fn run() -> Result<(), String> {
     let mut journey = false;
     let mut png: Option<PathBuf> = None;
     let mut sandbox = false;
+    let mut headed = std::env::var("CRAB_HEADLESS_HEADED")
+        .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let mut locale = non_empty_env("CRAB_LOCALE");
+    let mut timezone = non_empty_env("CRAB_TIMEZONE");
+    let mut user_agent = non_empty_env("CRAB_USER_AGENT");
+    let mut proxy = non_empty_env("CRAB_PROXY");
     let mut allowed_sensitive: Vec<String> = Vec::new();
     let mut tcp_address: Option<SocketAddr> = None;
     let mut tcp_token_file: Option<PathBuf> = None;
@@ -72,6 +80,13 @@ fn run() -> Result<(), String> {
                 ))
             }
             "--sandbox" => sandbox = true,
+            "--headed" => headed = true,
+            "--locale" => locale = Some(arguments.next().ok_or("--locale needs a value")?),
+            "--timezone" => timezone = Some(arguments.next().ok_or("--timezone needs a value")?),
+            "--user-agent" => {
+                user_agent = Some(arguments.next().ok_or("--user-agent needs a value")?)
+            }
+            "--proxy" => proxy = Some(arguments.next().ok_or("--proxy needs a value")?),
             "--allow-sensitive" => allowed_sensitive.push(
                 arguments
                     .next()
@@ -101,9 +116,10 @@ fn run() -> Result<(), String> {
             "--tcp-allow-remote" => tcp_allow_remote = true,
             "--help" | "-h" => {
                 println!(
-                    "crab-headless [--agent] [--once] [--journey] [--check] [--probe] [--url URL] [--png FILE] [--support-dir DIR] [--chrome PATH] [--sandbox] [--idle-tab-secs N] [--tcp 127.0.0.1:PORT] [--tcp-token-file PATH] [--tcp-allow-remote] [--allow-sensitive ORIGIN]...\n\
+                    "crab-headless [--agent] [--once] [--journey] [--check] [--probe] [--url URL] [--png FILE] [--support-dir DIR] [--chrome PATH] [--sandbox] [--headed] [--locale BCP47] [--timezone ZONE] [--user-agent UA] [--proxy URL] [--idle-tab-secs N] [--tcp 127.0.0.1:PORT] [--tcp-token-file PATH] [--tcp-allow-remote] [--allow-sensitive ORIGIN]...\n\
 \n\
 Agent mode reclaims non-active tabs after 1800 seconds idle by default; --idle-tab-secs 0 disables it.\n\
+--headed runs a visible Chromium; in the container it needs Xvfb. Identity flags keep one conversation's locale, clock and egress stable; the profile persists under the support directory.\n\
 TCP is loopback-only by default. Token auth requires a private token file (mode 0600 or stricter, at least 16 bytes). Remote binding requires both --tcp-token-file and --tcp-allow-remote; provide a trusted network boundary or TLS."
                 );
                 return Ok(());
@@ -136,8 +152,21 @@ TCP is loopback-only by default. Token auth requires a private token file (mode 
         .ok_or("Chromium was not found; pass --chrome or CRAB_CHROME")?;
     std::fs::create_dir_all(&support).map_err(|error| error.to_string())?;
 
-    let mut provider =
-        HeadlessProvider::start(&chrome, &support, &url, sandbox, allowed_sensitive)?;
+    let launch = LaunchOptions {
+        sandbox,
+        headed,
+        identity: Identity {
+            locale: locale
+                .map(|value| single_line("--locale", &value, 64))
+                .transpose()?,
+            timezone: timezone.map(|value| zone_id(&value)).transpose()?,
+            user_agent: user_agent
+                .map(|value| single_line("--user-agent", &value, 512))
+                .transpose()?,
+            proxy: proxy.map(|value| proxy_url(&value)).transpose()?,
+        },
+    };
+    let mut provider = HeadlessProvider::start(&chrome, &support, &url, launch, allowed_sensitive)?;
     if journey {
         let url = if url == "about:blank" {
             crab_browser_core::journey::fixture_url()
@@ -301,6 +330,49 @@ fn probe_endpoint(support: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+}
+
+fn single_line(name: &str, value: &str, limit: usize) -> Result<String, String> {
+    let value = value.trim();
+    if value.is_empty() || value.len() > limit || value.chars().any(char::is_control) {
+        return Err(format!("{name} must be a single non-empty line"));
+    }
+    Ok(value.to_string())
+}
+
+fn zone_id(value: &str) -> Result<String, String> {
+    let zone = single_line("--timezone", value, 64)?;
+    let valid = zone == "UTC"
+        || zone.split('/').all(|part| {
+            !part.is_empty()
+                && part.chars().all(|character| {
+                    character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '+')
+                })
+        });
+    if !valid {
+        return Err(
+            "--timezone must be an IANA zone name such as America/Toronto, without spaces or control characters"
+                .into(),
+        );
+    }
+    Ok(zone)
+}
+
+fn proxy_url(value: &str) -> Result<String, String> {
+    let proxy = single_line("--proxy", value, 256)?;
+    let supported = ["http://", "https://", "socks4://", "socks5://"]
+        .iter()
+        .any(|scheme| proxy.starts_with(scheme));
+    if !supported {
+        return Err("--proxy must start with http://, https://, socks4:// or socks5://".into());
+    }
+    Ok(proxy)
+}
+
 fn default_chrome() -> Option<PathBuf> {
     [
         "/usr/bin/chromium",
@@ -311,4 +383,38 @@ fn default_chrome() -> Option<PathBuf> {
     .into_iter()
     .map(PathBuf::from)
     .find(|path| path.exists())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identity_values_reject_control_characters_and_overlong_input() {
+        assert_eq!(single_line("--locale", " en-CA ", 64).unwrap(), "en-CA");
+        assert!(single_line("--locale", "", 64).is_err());
+        assert!(single_line("--locale", "en\nCA", 64).is_err());
+        assert!(single_line("--locale", &"a".repeat(65), 64).is_err());
+    }
+
+    #[test]
+    fn timezone_accepts_zone_names_and_rejects_other_text() {
+        assert_eq!(zone_id("America/Toronto").unwrap(), "America/Toronto");
+        assert_eq!(zone_id("UTC").unwrap(), "UTC");
+        assert_eq!(zone_id("Etc/GMT+5").unwrap(), "Etc/GMT+5");
+        assert_eq!(zone_id(" America/Toronto ").unwrap(), "America/Toronto");
+        assert!(zone_id("America/Toronto;rm").is_err());
+        assert!(zone_id("America//Toronto").is_err());
+        assert!(zone_id("/Toronto").is_err());
+    }
+
+    #[test]
+    fn proxy_requires_a_supported_scheme() {
+        assert_eq!(
+            proxy_url("socks5://127.0.0.1:1080").unwrap(),
+            "socks5://127.0.0.1:1080"
+        );
+        assert!(proxy_url("127.0.0.1:8080").is_err());
+        assert!(proxy_url("ftp://proxy.example").is_err());
+    }
 }

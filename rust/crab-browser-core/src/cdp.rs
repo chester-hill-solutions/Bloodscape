@@ -24,10 +24,24 @@ pub struct Cdp {
     events: Vec<Value>,
 }
 
+/// Stable surfaces a browser presents to a page. They are launch-time and
+/// per-session overrides, not stealth patches: the point is a consistent
+/// identity (the same locale, clock and address across a conversation), not a
+/// forged one.
+#[derive(Clone, Debug, Default)]
+pub struct Identity {
+    pub locale: Option<String>,
+    pub timezone: Option<String>,
+    pub user_agent: Option<String>,
+    pub proxy: Option<String>,
+}
+
 impl Cdp {
     pub fn launch(
         chrome: &Path,
         user_data_dir: &Path,
+        headed: bool,
+        identity: &Identity,
         extra_args: &[String],
     ) -> Result<Self, String> {
         let (child_read, parent_write) = pipe()?;
@@ -40,7 +54,6 @@ impl Cdp {
             command.env("HOME", std::env::temp_dir());
         }
         command
-            .arg("--headless=new")
             .arg("--remote-debugging-pipe")
             .arg(format!("--user-data-dir={}", user_data_dir.display()))
             .arg("--no-first-run")
@@ -49,7 +62,14 @@ impl Cdp {
             .arg("--disable-sync")
             .arg("--disable-extensions")
             .arg("--disable-component-update")
-            .arg("--mute-audio")
+            .arg("--mute-audio");
+        for argument in mode_arguments(headed)
+            .into_iter()
+            .chain(identity_arguments(identity))
+        {
+            command.arg(argument);
+        }
+        command
             .arg("about:blank")
             .args(extra_args)
             .stdin(Stdio::null())
@@ -255,6 +275,34 @@ impl Drop for Cdp {
     }
 }
 
+fn mode_arguments(headed: bool) -> Vec<String> {
+    if headed {
+        // The window is only the host for the page; the 1280x800 emulated
+        // viewport keeps layout and screenshots identical between modes.
+        vec![
+            "--window-size=1280,900".into(),
+            "--window-position=0,0".into(),
+        ]
+    } else {
+        vec!["--headless=new".into()]
+    }
+}
+
+fn identity_arguments(identity: &Identity) -> Vec<String> {
+    let mut arguments = Vec::new();
+    if let Some(locale) = &identity.locale {
+        arguments.push(format!("--lang={locale}"));
+        arguments.push(format!("--accept-lang={locale}"));
+    }
+    if let Some(user_agent) = &identity.user_agent {
+        arguments.push(format!("--user-agent={user_agent}"));
+    }
+    if let Some(proxy) = &identity.proxy {
+        arguments.push(format!("--proxy-server={proxy}"));
+    }
+    arguments
+}
+
 fn pipe() -> Result<(RawFd, RawFd), String> {
     let mut fds = [0; 2];
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
@@ -283,4 +331,40 @@ fn set_nonblocking(file: &File) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn headed_mode_replaces_the_headless_switch_with_a_window() {
+        let headless = mode_arguments(false);
+        assert_eq!(headless, vec!["--headless=new".to_string()]);
+        let headed = mode_arguments(true);
+        assert!(!headed.iter().any(|argument| argument == "--headless=new"));
+        assert!(headed
+            .iter()
+            .any(|argument| argument == "--window-size=1280,900"));
+    }
+
+    #[test]
+    fn identity_arguments_are_launch_time_and_deterministic() {
+        let identity = Identity {
+            locale: Some("en-CA".into()),
+            timezone: Some("America/Toronto".into()),
+            user_agent: Some("CrabScape/1".into()),
+            proxy: Some("http://127.0.0.1:8080".into()),
+        };
+        assert_eq!(
+            identity_arguments(&identity),
+            vec![
+                "--lang=en-CA".to_string(),
+                "--accept-lang=en-CA".to_string(),
+                "--user-agent=CrabScape/1".to_string(),
+                "--proxy-server=http://127.0.0.1:8080".to_string(),
+            ]
+        );
+        assert!(identity_arguments(&Identity::default()).is_empty());
+    }
 }

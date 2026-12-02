@@ -1,6 +1,6 @@
-//! Own-tab browser provider backed by headless Chromium over CDP.
+//! Own-tab browser provider backed by Chromium over CDP (headless by default).
 
-use crate::cdp::Cdp;
+use crate::cdp::{Cdp, Identity};
 use crab_state::{EngineProfileID, PaneID, SidebarItemID, SpaceID, WindowID, WorkspaceDocument};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -62,6 +62,7 @@ struct TabState {
 
 pub struct HeadlessBrowser {
     cdp: Cdp,
+    identity: Identity,
     document: WorkspaceDocument,
     window: WindowID,
     space: SpaceID,
@@ -92,20 +93,37 @@ pub trait BrowserCore {
     fn reload(&mut self, tab: &str) -> CoreResult<()>;
 }
 
+/// Launch-time choices that shape how the browser presents itself. Identity
+/// values are consistent overrides, not evasion: the same locale, clock and
+/// address for the life of a conversation.
+#[derive(Clone, Debug, Default)]
+pub struct LaunchOptions {
+    pub sandbox: bool,
+    pub headed: bool,
+    pub identity: Identity,
+}
+
 impl HeadlessBrowser {
-    pub fn start(chrome: &Path, support: &Path, url: &str, sandbox: bool) -> Result<Self, String> {
+    pub fn start(
+        chrome: &Path,
+        support: &Path,
+        url: &str,
+        options: LaunchOptions,
+    ) -> Result<Self, String> {
         let cache = support.join("chromium");
         std::fs::create_dir_all(&cache).map_err(|error| error.to_string())?;
         let mut extra = vec![
             "--disable-dev-shm-usage".to_string(),
             "--disable-features=Translate,MediaRouter".to_string(),
-            "--disable-gpu".to_string(),
         ];
-        if !sandbox {
+        if !options.headed {
+            extra.push("--disable-gpu".into());
+        }
+        if !options.sandbox {
             extra.push("--no-sandbox".into());
             extra.push("--disable-setuid-sandbox".into());
         }
-        let cdp = Cdp::launch(chrome, &cache, &extra)?;
+        let cdp = Cdp::launch(chrome, &cache, options.headed, &options.identity, &extra)?;
         let download_dir = support.join("downloads");
         std::fs::create_dir_all(&download_dir).map_err(|error| error.to_string())?;
 
@@ -128,6 +146,7 @@ impl HeadlessBrowser {
 
         let mut provider = Self {
             cdp,
+            identity: options.identity,
             document,
             window: WindowID::new(WINDOW),
             space: SpaceID::new(SPACE),
@@ -276,6 +295,20 @@ impl HeadlessBrowser {
             }),
             Some(&session),
         )?;
+        if let Some(timezone) = self.identity.timezone.as_deref() {
+            let _ = self.cdp.call(
+                "Emulation.setTimezoneOverride",
+                json!({"timezoneId": timezone}),
+                Some(&session),
+            );
+        }
+        if let Some(locale) = self.identity.locale.as_deref() {
+            let _ = self.cdp.call(
+                "Emulation.setLocaleOverride",
+                json!({"locale": locale}),
+                Some(&session),
+            );
+        }
         let item_id = SidebarItemID::new(item.clone());
         self.tabs.insert(
             item,

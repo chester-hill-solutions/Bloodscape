@@ -42,6 +42,11 @@ VM can mount the same directory. The socket is never published on TCP in this sl
 
 - Chromium launch with `--headless=new`, a fixed 1280×800 DPR-1 viewport and a white
   background override; real PNG capture verified locally (1280×800 source, downscaled).
+- Opt-in headed mode (`--headed` / `CRAB_HEADLESS_HEADED`): the image ships Xvfb and
+  the entrypoint starts a 1280×900 virtual display, so a container runs a real window
+  with no display server. Launch-time identity (`--locale`, `--timezone`,
+  `--user-agent`, `--proxy`) keeps one conversation's clock, language and egress
+  stable; the Chromium profile persists under the support directory.
 - `capabilities` reports 28 capabilities-filtered tools (27 implemented plus
   `capabilities`).
 - `get_active_context`, `get_page_text`, `open_tab`, `navigate`, `wait_for_navigation`,

@@ -5,7 +5,7 @@ use crab_agent::{
     provider::{BrowserProvider, ProviderCall, ProviderError, ProviderResult, ProviderStart},
     reads::{self, LiveTab, ReadContext},
 };
-use crab_browser_core::{CoreError, HeadlessBrowser, Request};
+use crab_browser_core::{CoreError, HeadlessBrowser, LaunchOptions, Request};
 use crab_protocol::tool::{ToolProvenance, ToolResult};
 use crab_state::SidebarItemID;
 use serde_json::{json, Value};
@@ -41,11 +41,11 @@ impl HeadlessProvider {
         chrome: &Path,
         support: &Path,
         url: &str,
-        sandbox: bool,
+        launch: LaunchOptions,
         allowed_sensitive: Vec<String>,
     ) -> Result<Self, String> {
         Ok(Self {
-            browser: HeadlessBrowser::start(chrome, support, url, sandbox)?,
+            browser: HeadlessBrowser::start(chrome, support, url, launch)?,
             waits: BTreeMap::new(),
             next_wait: 1,
             allowed_sensitive: allowed_sensitive

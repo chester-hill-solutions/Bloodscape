@@ -8,4 +8,7 @@ pub mod cdp;
 pub mod journey;
 mod provider;
 
-pub use provider::{BrowserCore, CoreError, CoreResult, HeadlessBrowser, Request, TabInfo};
+pub use cdp::Identity;
+pub use provider::{
+    BrowserCore, CoreError, CoreResult, HeadlessBrowser, LaunchOptions, Request, TabInfo,
+};

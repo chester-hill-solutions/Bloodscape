@@ -17,6 +17,11 @@
 #   CRAB_HEADLESS_UID     uid the container runs as (default: you, or 10001 as root)
 #   CRAB_HEADLESS_GID     gid the container runs as (default: your group, or 10001 as root)
 #   CRAB_HEADLESS_ARGS    extra arguments for crab-headless (e.g. "--allow-sensitive https://bank.example")
+#   CRAB_HEADLESS_HEADED  "1" runs headed Chromium on the image's Xvfb display
+#   CRAB_LOCALE           stable BCP47 locale for the browser (e.g. en-CA)
+#   CRAB_TIMEZONE         stable IANA timezone (e.g. America/Toronto)
+#   CRAB_USER_AGENT       explicit user agent
+#   CRAB_PROXY            egress proxy (http/https/socks4/socks5)
 set -eu
 
 IMAGE=${CRAB_HEADLESS_IMAGE:-ghcr.io/chester-hill-solutions/crab-headless:latest}
@@ -78,6 +83,11 @@ docker run -d --name "$NAME" \
     --memory "$MEMORY" --cpus "$CPUS" --pids-limit 512 \
     --read-only --tmpfs /tmp:rw,noexec,nosuid,size=512m \
     -e HOME=/tmp \
+    -e CRAB_HEADLESS_HEADED="${CRAB_HEADLESS_HEADED:-0}" \
+    -e CRAB_LOCALE="${CRAB_LOCALE:-}" \
+    -e CRAB_TIMEZONE="${CRAB_TIMEZONE:-}" \
+    -e CRAB_USER_AGENT="${CRAB_USER_AGENT:-}" \
+    -e CRAB_PROXY="${CRAB_PROXY:-}" \
     -v "$DATA:/data" \
     "$IMAGE" --agent --support-dir /data --chrome /usr/bin/chromium --url about:blank $ARGS \
     >/dev/null

@@ -21,16 +21,18 @@ RUN cargo build --release -p crab-headless --locked
 
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        chromium ca-certificates fonts-liberation fonts-dejavu-core \
+        chromium xvfb ca-certificates fonts-liberation fonts-dejavu-core \
         fonts-noto-color-emoji fonts-noto-cjk && \
     rm -rf /var/lib/apt/lists/* /var/cache/apt
 RUN useradd --system --uid 10001 --home-dir /data --shell /usr/sbin/nologin crab && \
     mkdir -p /data && chown crab:crab /data
 COPY --from=build /src/rust/target/release/crab-headless /usr/local/bin/crab-headless
+COPY rust/crab-headless/entrypoint.sh /usr/local/bin/crab-entrypoint
+RUN chmod 0755 /usr/local/bin/crab-entrypoint
 USER crab
 WORKDIR /data
 VOLUME ["/data"]
 HEALTHCHECK --interval=10s --timeout=3s --start-period=15s \
     CMD ["crab-headless", "--check", "--support-dir", "/data"]
-ENTRYPOINT ["crab-headless"]
+ENTRYPOINT ["/usr/local/bin/crab-entrypoint", "crab-headless"]
 CMD ["--agent", "--support-dir", "/data", "--chrome", "/usr/bin/chromium", "--url", "about:blank"]
