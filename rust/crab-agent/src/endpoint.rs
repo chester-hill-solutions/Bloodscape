@@ -217,6 +217,13 @@ fn failure(code: &str, message: &str, missing: Option<&str>) -> Value {
     if let Some(value) = missing {
         detail["missing_capability"] = json!(value);
     }
+    // The negotiated outputSchema applies to every tool result, including an
+    // error. Keep the required ToolResult fields so a strict MCP client does not
+    // replace the real failure with an output-schema error.
+    let data = detail.to_string();
+    detail["tool"] = json!("error");
+    detail["provenance"] = json!("appState");
+    detail["data"] = json!(data);
     json!({"content":[{"type":"text","text":message}],"isError":true,"structuredContent":detail})
 }
 fn result(value: &ToolResult) -> Value {
@@ -710,6 +717,7 @@ impl ReadEndpoint {
                             let name = capability_name(missing);
                             let text=format!("Denied: {reason} This session does not hold '{name}'. It has to be on the grant before the call is made (`AGENT-SURFACE.md` §6) — an approval granted after the fact is not an authorization.");
                             let mut value = failure("denied", &text, Some(&name));
+                            value["structuredContent"]["tool"] = json!(call.tool);
                             self.audit_answer(
                                 &call,
                                 &mut value,
@@ -996,6 +1004,7 @@ impl ReadEndpoint {
             }
             Err(failed) => {
                 let mut answer = failure(&failed.code, &failed.message, None);
+                answer["structuredContent"]["tool"] = json!(call.tool);
                 answer["structuredContent"]["retryable"] = json!(failed.retryable);
                 if let Some(target) = failed.target {
                     answer["structuredContent"]["target"] = json!(target);

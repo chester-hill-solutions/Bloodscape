@@ -196,6 +196,17 @@ fn tool_envelope(response: &Value) -> Value {
     serde_json::from_str(text).expect("decode ToolResult envelope")
 }
 
+fn assert_error_envelope(response: &Value) {
+    let structured = &response["result"]["structuredContent"];
+    for key in ["tool", "provenance", "data"] {
+        assert!(structured.get(key).is_some(), "missing {key}: {structured}");
+    }
+    assert!(
+        structured["data"].is_string(),
+        "error data must be a string"
+    );
+}
+
 fn poll_until_disconnected(endpoint: &mut ReadEndpoint, fixture: &Fixture) {
     let deadline = Instant::now() + Duration::from_secs(2);
     while endpoint.connection_count() != 0 && Instant::now() < deadline {
@@ -292,6 +303,7 @@ fn read_endpoint_serves_live_tab_and_audits_denied_writer_without_raw_url() {
         unknown["result"]["structuredContent"]["code"],
         "unknown_tool"
     );
+    assert_error_envelope(&unknown);
 
     let after_unknown = call(
         &mut endpoint,
@@ -313,6 +325,7 @@ fn read_endpoint_serves_live_tab_and_audits_denied_writer_without_raw_url() {
     );
     assert_eq!(denied["result"]["isError"], true);
     assert_eq!(denied["result"]["structuredContent"]["code"], "denied");
+    assert_error_envelope(&denied);
     drop(stream);
     poll_until_disconnected(&mut endpoint, &fixture);
 
@@ -354,6 +367,7 @@ fn oversized_live_get_tab_is_a_classified_tool_failure_not_disconnect() {
         response["result"]["structuredContent"]["code"],
         "reply_too_large"
     );
+    assert_error_envelope(&response);
     let next = call(
         &mut endpoint,
         &fixture,
