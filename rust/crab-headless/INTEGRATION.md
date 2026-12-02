@@ -1,8 +1,8 @@
 # Attaching a harness to CrabScape
 
 For a harness that provisions one browser per conversation: what to run, what
-it may assume, and what it must not do. Written against `main` @ `61826cd0` and
-the receipts in "Measured receipt".
+it may assume, and what it must not do. Written against the `v0.1.0` cut and the
+receipts in "Measured receipt".
 
 `crab-headless` is the browser service. `crab-mcp` is the stdio MCP client the
 harness spawns. They share one wire contract; neither stores page content.
@@ -11,9 +11,18 @@ harness spawns. They share one wire contract; neither stores page content.
 
 | Artifact | Status |
 |---|---|
-| `ghcr.io/chester-hill-solutions/crab-headless` | Built and pushed on each `main` push and `v*` tag (`:latest`, `:sha-…`, tag). **Package visibility is currently private** (anonymous pull answers `401`); R8 still lists making it public as open work. Pin by digest, not `:latest`. |
-| `crab-mcp` binary | **No published release asset yet.** Build from source (`cargo build --release -p crab-mcp --locked`, or `cargo install --path rust/crab-mcp`). `crab-mcp --version` reports `0.1.0`. A source build from the same commit as the image is the supported pairing today. |
+| `ghcr.io/chester-hill-solutions/crab-headless` | Private; the organization disables public packages. `crab-browser` has Admin and `cf-opencode` has Read through Manage Actions access, so `cf-opencode` workflows pull with their `GITHUB_TOKEN` (`permissions: packages: read`). Other hosts use a `read:packages` token. Built on each `main` push and `v*` tag (`:latest`, `:sha-…`, tag); `v0.1.0` is the first cut. Pin by digest, not `:latest`. |
+| `crab-mcp` binary | `v0.1.0` publishes `crab-mcp-0.1.0-linux-amd64.tar.gz` and a `.sha256` on the GitHub release. `crab-mcp --version` reports `0.1.0`. Release assets follow repository access, so a private-repo checkout needs org credentials; otherwise build from source (`cargo build --release -p crab-mcp --locked`). |
 | Discovery contract | `protocol_version: 1`; `scope: headless-agent-browser`; `socket`; `pid`. `crab-mcp` relays and does **not** enforce the version. |
+
+```sh
+# A workflow in cf-opencode (package Read): its GITHUB_TOKEN needs packages: read.
+docker pull ghcr.io/chester-hill-solutions/crab-headless:v0.1.0
+
+# Any other host: a token with read:packages.
+echo "$GHCR_TOKEN" | docker login ghcr.io -u <github-user> --password-stdin
+docker pull ghcr.io/chester-hill-solutions/crab-headless:v0.1.0
+```
 
 Catalogue check for a version pin: `tools/list` advertises **70 descriptors**;
 `capabilities` reports the **28 executable** tools and their names. Compare the
@@ -76,9 +85,12 @@ python3 rust/crab-headless/integration_receipt.py --headed   # headed
 
 ## Answers
 
-**1. Is `crab-mcp` a release binary?** Not yet. Source build today; see
-"Artifacts". Pin the same commit as the image and record `crab-mcp --version`
-plus the `capabilities` tool list.
+**1. Is `crab-mcp` a release binary?** Yes for the `v0.1.0` cut:
+`crab-mcp-0.1.0-linux-amd64.tar.gz` plus its `.sha256` on the GitHub release.
+Release assets follow repository access (the source repo is private), so a
+same-org checkout can download them; otherwise build from source. Pin the same
+commit as the image and record `crab-mcp --version` plus the `capabilities`
+tool list.
 
 **2. Does `--headed` work in the published image?** Yes. The image installs
 Xvfb; the entrypoint starts `Xvfb :99` for `--headed` or

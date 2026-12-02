@@ -10,7 +10,17 @@ This is the Rust replacement for the retired Swift `Sources/CrabMCP` proxy. The
 wire contract is unchanged: the host sees the browser's own MCP server, with the
 same discovery record, tool catalogue, errors and audit.
 
-Install it from the workspace when it is not already on `PATH`:
+Install it from the `v0.1.0` release asset when the source checkout is not
+wanted:
+
+```sh
+curl -fLO https://github.com/chester-hill-solutions/crab-browser/releases/download/v0.1.0/crab-mcp-0.1.0-linux-amd64.tar.gz
+curl -fLO https://github.com/chester-hill-solutions/crab-browser/releases/download/v0.1.0/crab-mcp-0.1.0-linux-amd64.tar.gz.sha256
+sha256sum -c crab-mcp-0.1.0-linux-amd64.tar.gz.sha256
+tar -xzf crab-mcp-0.1.0-linux-amd64.tar.gz
+```
+
+Or install from the workspace:
 
 ```sh
 cargo install --path rust/crab-mcp

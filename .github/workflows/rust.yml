@@ -3,6 +3,7 @@ name: rust
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
@@ -139,3 +140,37 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  # The harness needs a versioned binary, not just a source path. Tags publish
+  # the client beside the image; the commit and crate version travel with it.
+  release-mcp:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: 1.99.1
+      - name: Build crab-mcp
+        run: cargo build --manifest-path rust/Cargo.toml --release -p crab-mcp --locked
+      - name: Package and checksum
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          asset="crab-mcp-${version}-linux-amd64"
+          tar -czf "${asset}.tar.gz" -C rust/target/release crab-mcp
+          sha256sum "${asset}.tar.gz" > "${asset}.tar.gz.sha256"
+          ./rust/target/release/crab-mcp --version
+          git rev-parse HEAD
+      - name: Publish release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 ||
+            gh release create "$GITHUB_REF_NAME" \
+              --title "CrabScape $GITHUB_REF_NAME" --generate-notes
+          gh release upload "$GITHUB_REF_NAME" \
+            crab-mcp-*-linux-amd64.tar.gz \
+            crab-mcp-*-linux-amd64.tar.gz.sha256 --clobber

@@ -2,6 +2,11 @@
 .cache
 dist
 rust/target
+.worktrees
+.board
+.plan
+evidence
+FIELD-NOTES*.md
 spike
 hillclimb
 **/__pycache__

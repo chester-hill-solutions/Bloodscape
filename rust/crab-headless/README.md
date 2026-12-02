@@ -7,9 +7,13 @@ the binary is Linux-first but runs on macOS for development.
 
 ## Run it
 
-On a Linux host the published image is the supported install:
+On a Linux host the published image is the supported install. It is private on
+GHCR: a repository with package access (for example `cf-opencode`) pulls with
+its `GITHUB_TOKEN`, and any other host logs in with a `read:packages` token.
+Pin a digest or release tag for anything long-lived:
 
 ```sh
+docker pull ghcr.io/chester-hill-solutions/crab-headless:v0.1.0
 CRAB_HEADLESS_DATA=/srv/crab-data sh rust/crab-headless/install.sh
 ```
 

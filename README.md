@@ -28,9 +28,10 @@ Swift. [`MASTER-PLAN.md`](MASTER-PLAN.md) owns sequencing and acceptance;
   [`AGENT-SURFACE.md`](AGENT-SURFACE.md) is the contract: 69 descriptors, with the
   browser-state reads and tab actions executing today.
 - **Headless.** [`rust/crab-headless`](rust/crab-headless/README.md) runs the same protocol
-  against headless Chromium for Linux, as a container ([`VM.md`](rust/crab-headless/VM.md)).
-  Opt-in `--headed` runs a real window on Xvfb, with per-conversation locale,
-  timezone, user agent and egress proxy.
+  against headless Chromium for Linux, as an org container
+  (`ghcr.io/chester-hill-solutions/crab-headless:v0.1.0`, pin the digest;
+  [`VM.md`](rust/crab-headless/VM.md)). Opt-in `--headed` runs a real window on
+  Xvfb, with per-conversation locale, timezone, user agent and egress proxy.
 
 ## Build, run, test
 

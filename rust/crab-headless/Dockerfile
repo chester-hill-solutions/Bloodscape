@@ -26,6 +26,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     rm -rf /var/lib/apt/lists/* /var/cache/apt
 RUN useradd --system --uid 10001 --home-dir /data --shell /usr/sbin/nologin crab && \
     mkdir -p /data && chown crab:crab /data
+LABEL org.opencontainers.image.title="crab-headless" \
+      org.opencontainers.image.description="Display-less Chromium with the CrabScape agent surface: 28 MCP tools, optional Xvfb-headed mode, 0600 socket or authenticated TCP." \
+      org.opencontainers.image.licenses="NOASSERTION"
 COPY --from=build /src/rust/target/release/crab-headless /usr/local/bin/crab-headless
 COPY rust/crab-headless/entrypoint.sh /usr/local/bin/crab-entrypoint
 RUN chmod 0755 /usr/local/bin/crab-entrypoint
