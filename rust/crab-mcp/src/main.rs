@@ -37,6 +37,7 @@ Options:
   --tcp ADDR          Connect to a TCP bridge instead (e.g. 127.0.0.1:7777)
   --token-file PATH   Bearer token for a --tcp bridge that requires AUTH
   --check             Report whether an endpoint is reachable, then exit
+  -V, --version       Print the client version
   -h, --help          Print this help
 
 The host speaks MCP over stdin/stdout; this process is the only bridge. Remote
@@ -102,6 +103,10 @@ fn parse(arguments: impl Iterator<Item = String>) -> Result<Options, String> {
             "--tcp" => options.tcp = Some(value("--tcp")?),
             "--token-file" => options.token_file = Some(PathBuf::from(value("--token-file")?)),
             "--check" => options.check = true,
+            "--version" | "-V" => {
+                println!("crab-mcp {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
             "--help" | "-h" => {
                 println!("{USAGE}");
                 std::process::exit(0);
@@ -141,9 +146,18 @@ fn resolve(options: &Options) -> Result<Endpoint, String> {
         return Ok(Endpoint::Unix(path.clone()));
     }
 
-    let discovery = match &options.discovery {
-        Some(path) => path.clone(),
-        None => discovery_in(&support_dir(options)?)?,
+    let (discovery, mounted_support) = match &options.discovery {
+        Some(path) => (
+            path.clone(),
+            path.parent()
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf(),
+        ),
+        None => {
+            let support = support_dir(options)?;
+            let discovery = discovery_in(&support)?;
+            (discovery, support)
+        }
     };
     let contents = fs::read(&discovery).map_err(|error| {
         format!(
@@ -159,7 +173,33 @@ fn resolve(options: &Options) -> Result<Endpoint, String> {
         .get("socket")
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| format!("discovery {} has no socket", discovery.display()))?;
-    Ok(Endpoint::Unix(PathBuf::from(socket)))
+    Ok(Endpoint::Unix(resolve_socket(socket, &mounted_support)))
+}
+
+/// A discovery record carries the publisher's absolute socket path. When the
+/// support directory is mounted at a different path (a separate container),
+/// reconstruct the `run-<pid>/read.sock` tail under our mount. Anything that
+/// is not that shape is left alone, so an explicit path is never rewritten.
+fn resolve_socket(recorded: &str, support: &Path) -> PathBuf {
+    let path = PathBuf::from(recorded);
+    if path.exists() {
+        return path;
+    }
+    let Some(run_dir) = path.parent().and_then(Path::file_name) else {
+        return path;
+    };
+    let Some(file) = path.file_name() else {
+        return path;
+    };
+    if !run_dir.to_string_lossy().starts_with("run-") {
+        return path;
+    }
+    let candidate = support.join(run_dir).join(file);
+    if candidate.exists() {
+        candidate
+    } else {
+        path
+    }
 }
 
 fn support_dir(options: &Options) -> Result<PathBuf, String> {
@@ -434,6 +474,25 @@ mod tests {
         assert!(resolve(&options(&temp.0))
             .unwrap_err()
             .contains("no socket"));
+    }
+
+    #[test]
+    fn a_mounted_support_dir_rebuilds_the_publisher_socket_tail() {
+        let temp = TempDir::new();
+        fs::create_dir_all(temp.0.join("run-42")).unwrap();
+        fs::write(temp.0.join("run-42/read.sock"), b"").unwrap();
+        assert_eq!(
+            resolve_socket("/data/run-42/read.sock", &temp.0),
+            temp.0.join("run-42/read.sock")
+        );
+        assert_eq!(
+            resolve_socket("/data/other/read.sock", &temp.0),
+            PathBuf::from("/data/other/read.sock")
+        );
+        assert_eq!(
+            resolve_socket("/data/run-99/read.sock", &temp.0),
+            PathBuf::from("/data/run-99/read.sock")
+        );
     }
 
     #[test]

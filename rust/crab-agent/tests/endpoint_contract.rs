@@ -12,7 +12,7 @@ use std::{
     collections::BTreeMap,
     fs,
     io::{Read, Write},
-    os::unix::net::UnixStream,
+    os::unix::net::{UnixListener, UnixStream},
     path::{Path, PathBuf},
     sync::Mutex,
     thread,
@@ -467,6 +467,71 @@ fn setup_conflict_cleans_only_its_socket_and_drop_removes_owned_discovery() {
     assert!(!socket.exists());
     assert!(!owned_directory.exists());
     fs::remove_dir_all(support).unwrap();
+}
+
+#[test]
+fn a_discovery_whose_socket_no_longer_accepts_is_replaced() {
+    let _guard = TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // A short path: macOS sockaddr_un requires less than SUN_LEN.
+    let support = PathBuf::from(format!("/tmp/crab-stale-{}", std::process::id()));
+    fs::create_dir_all(&support).unwrap();
+    let stale_dir = support.join("run-4242");
+    fs::create_dir_all(&stale_dir).unwrap();
+    let stale_socket = stale_dir.join("read.sock");
+    let listener = UnixListener::bind(&stale_socket).unwrap();
+    drop(listener);
+    assert!(stale_socket.exists(), "a dropped listener leaves the file");
+
+    let discovery = support.join("rust-agent-read.json");
+    fs::write(
+        &discovery,
+        json!({"protocol_version": 1, "pid": 4242, "socket": stale_socket}).to_string(),
+    )
+    .unwrap();
+
+    let endpoint = start(&support);
+    assert!(
+        discovery.exists(),
+        "the new endpoint publishes its own file"
+    );
+    assert!(!stale_socket.exists(), "the stale socket file is removed");
+    assert!(!stale_dir.exists(), "the stale run directory is removed");
+
+    drop(endpoint);
+    fs::remove_dir_all(support).unwrap();
+}
+
+#[test]
+fn stale_cleanup_never_removes_a_socket_outside_the_support_directory() {
+    let _guard = TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let support = PathBuf::from(format!("/tmp/crab-stale-support-{}", std::process::id()));
+    fs::create_dir_all(&support).unwrap();
+    let outside = PathBuf::from(format!("/tmp/crab-outside-{}", std::process::id()));
+    fs::create_dir_all(&outside).unwrap();
+    let outside_socket = outside.join("read.sock");
+    let listener = UnixListener::bind(&outside_socket).unwrap();
+    drop(listener);
+
+    let discovery = support.join("rust-agent-read.json");
+    fs::write(
+        &discovery,
+        json!({"protocol_version": 1, "socket": outside_socket}).to_string(),
+    )
+    .unwrap();
+
+    let endpoint = start(&support);
+    assert!(
+        outside_socket.exists(),
+        "cleanup must not delete a path outside the support directory"
+    );
+
+    drop(endpoint);
+    fs::remove_dir_all(support).unwrap();
+    fs::remove_dir_all(outside).unwrap();
 }
 
 #[test]

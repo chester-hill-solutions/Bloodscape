@@ -52,6 +52,17 @@ fn binary() -> &'static str {
 }
 
 #[test]
+fn version_reports_the_crate_version_and_nothing_else() {
+    let output = Command::new(binary()).arg("--version").output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        concat!("crab-mcp ", env!("CARGO_PKG_VERSION"))
+    );
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
 fn proxies_a_json_rpc_line_in_each_direction() {
     let temp = TempDir::new();
     let (listener, _) = endpoint(&temp.0);

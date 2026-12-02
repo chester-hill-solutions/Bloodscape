@@ -58,11 +58,12 @@ enum Command {
 }
 
 /// A bounded local provider, deliberately separate from production discovery/daemon transports.
-/// Whether a discovery file is a leftover whose socket no longer exists.
+/// Whether a discovery file is a leftover whose socket no longer accepts.
 ///
-/// Only our own support directory is ever read here, and only a missing socket
-/// makes the file stale; anything else is treated as somebody else's and left
-/// alone.
+/// Only our own support directory is ever read here. A socket file survives a
+/// killed process, so existence is not liveness: a live listener answers a
+/// connection, and a leftover one refuses it. Anything that does not parse is
+/// treated as somebody else's and left alone.
 fn stale_discovery(path: &Path) -> bool {
     fs::read_to_string(path)
         .ok()
@@ -71,9 +72,36 @@ fn stale_discovery(path: &Path) -> bool {
             value
                 .get("socket")
                 .and_then(Value::as_str)
-                .map(|socket| !Path::new(socket).exists())
+                .map(|socket| UnixStream::connect(socket).is_err())
         })
         .unwrap_or(false)
+}
+
+/// Remove the files a stale discovery names, but only inside our support
+/// directory: the discovery is ours (mode 0600) and its socket refused a
+/// connection, so it cannot belong to a live endpoint.
+fn clear_stale_discovery(discovery: &Path, support: &Path) {
+    if let Ok(text) = fs::read_to_string(discovery) {
+        if let Ok(value) = serde_json::from_str::<Value>(&text) {
+            if let Some(socket) = value.get("socket").and_then(Value::as_str) {
+                let socket = Path::new(socket);
+                if socket.starts_with(support) {
+                    let _ = fs::remove_file(socket);
+                    if let Some(parent) = socket.parent() {
+                        if parent != support
+                            && parent
+                                .file_name()
+                                .and_then(|name| name.to_str())
+                                .is_some_and(|name| name.starts_with("run-"))
+                        {
+                            let _ = fs::remove_dir(parent);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let _ = fs::remove_file(discovery);
 }
 
 pub struct ReadEndpoint {
@@ -305,7 +333,7 @@ impl ReadEndpoint {
             Err(error)
                 if error.kind() == io::ErrorKind::AlreadyExists && stale_discovery(&discovery) =>
             {
-                fs::remove_file(&discovery)?;
+                clear_stale_discovery(&discovery, support);
                 OpenOptions::new()
                     .write(true)
                     .create_new(true)
