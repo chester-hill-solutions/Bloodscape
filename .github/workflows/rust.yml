@@ -63,6 +63,15 @@ jobs:
             -v "$RUNNER_TEMP/headless-data:/data" crab-headless:ci \
             --once --url 'data:text/html,<h1>headless-ci</h1>' --png /data/shot.png
           python3 -c "import os,pathlib; b=(pathlib.Path(os.environ['RUNNER_TEMP'])/'headless-data/shot.png').read_bytes(); assert b[:8]==b'\x89PNG\r\n\x1a\n', b[:8]; print('headless PNG', len(b), 'bytes')"
+      - name: Smoke headed Chromium on Xvfb
+        run: |
+          # Mixed case proves the CLI and entrypoint parse CRAB_HEADLESS_HEADED
+          # the same way; the PNG proves Xvfb, the window and CDP all came up.
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+            -e CRAB_HEADLESS_HEADED=True \
+            -v "$RUNNER_TEMP/headless-data:/data" crab-headless:ci \
+            --once --url 'data:text/html,<h1>headed-ci</h1>' --png /data/headed.png
+          python3 -c "import os,pathlib; b=(pathlib.Path(os.environ['RUNNER_TEMP'])/'headless-data/headed.png').read_bytes(); assert b[:8]==b'\x89PNG\r\n\x1a\n', b[:8]; print('headed PNG', len(b), 'bytes')"
 
   # Publish the qualified image so a VM installs with `docker pull` +
   # `install.sh` instead of a 10-minute source build. `main` moves `:latest`;

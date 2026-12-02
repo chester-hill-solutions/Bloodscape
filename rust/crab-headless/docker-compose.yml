@@ -22,6 +22,7 @@ services:
       # Stable per-conversation identity; leave unset for the image defaults.
       # CRAB_LOCALE: en-CA
       # CRAB_TIMEZONE: America/Toronto
+      # CRAB_USER_AGENT: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 ..."
       # CRAB_PROXY: http://proxy.example:3128
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=512m

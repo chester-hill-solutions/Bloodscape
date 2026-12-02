@@ -44,6 +44,7 @@ impl Cdp {
         identity: &Identity,
         extra_args: &[String],
     ) -> Result<Self, String> {
+        clear_stale_profile_lock(user_data_dir)?;
         let (child_read, parent_write) = pipe()?;
         let (parent_read, child_write) = pipe()?;
         let mut command = Command::new(chrome);
@@ -270,9 +271,87 @@ impl Cdp {
 
 impl Drop for Cdp {
     fn drop(&mut self) {
+        // Ask Chromium to close so it removes its profile singleton lock. A
+        // kill leaves the lock behind, and the next host that opens a
+        // persistent profile then refuses to start.
+        self.next_id += 1;
+        let _ = self.send_only(&json!({"id": self.next_id, "method": "Browser.close"}));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                _ => break,
+            }
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// Chromium records a `SingletonLock` symlink as `<hostname>-<pid>`. A lock
+/// from another host is treated as live forever, which breaks the documented
+/// case of a persistent profile reused by a replacement container (a new
+/// hostname). The support directory is exclusive to one browser by contract,
+/// so a lock from another host is stale. A same-host lock is stale only when
+/// its pid is gone; a live one refuses the launch instead of risking the
+/// profile.
+fn clear_stale_profile_lock(user_data_dir: &Path) -> Result<(), String> {
+    let lock = user_data_dir.join("SingletonLock");
+    let Ok(target) = std::fs::read_link(&lock) else {
+        return Ok(());
+    };
+    let target = target.to_string_lossy();
+    let live = target
+        .rsplit_once('-')
+        .and_then(|(host, pid)| pid.parse::<i32>().ok().map(|pid| (host, pid)))
+        .is_some_and(|(host, pid)| host == hostname() && process_is_alive(pid));
+    if live {
+        return Err(format!(
+            "another Chromium is using the profile at {}",
+            user_data_dir.display()
+        ));
+    }
+    for name in ["SingletonLock", "SingletonCookie", "SingletonSocket"] {
+        let path = user_data_dir.join(name);
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "could not remove stale {}: {error}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn hostname() -> String {
+    let mut buffer = [0u8; 256];
+    // SAFETY: buffer is a valid, writable array of the length passed.
+    if unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) } != 0 {
+        return String::new();
+    }
+    let end = buffer
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(buffer.len());
+    String::from_utf8_lossy(&buffer[..end]).into_owned()
+}
+
+fn process_is_alive(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: signal 0 only checks whether the process exists.
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 fn mode_arguments(headed: bool) -> Vec<String> {
@@ -336,6 +415,74 @@ fn set_nonblocking(file: &File) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "crab-cdp-{}-{}",
+                std::process::id(),
+                NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_lock(dir: &Path, target: &str) {
+        symlink(target, dir.join("SingletonLock")).unwrap();
+        symlink("cookie", dir.join("SingletonCookie")).unwrap();
+        symlink("socket", dir.join("SingletonSocket")).unwrap();
+    }
+
+    /// The locks are symlinks whose targets do not exist, so `exists()` would
+    /// follow them and answer about the target.
+    fn link_exists(path: &Path) -> bool {
+        std::fs::symlink_metadata(path).is_ok()
+    }
+
+    #[test]
+    fn a_lock_from_another_host_is_stale_and_is_removed() {
+        let temp = TempDir::new();
+        write_lock(&temp.0, "old-container-1");
+        clear_stale_profile_lock(&temp.0).unwrap();
+        assert!(!link_exists(&temp.0.join("SingletonLock")));
+        assert!(!link_exists(&temp.0.join("SingletonCookie")));
+        assert!(!link_exists(&temp.0.join("SingletonSocket")));
+    }
+
+    #[test]
+    fn a_live_lock_on_this_host_refuses_the_launch() {
+        let temp = TempDir::new();
+        write_lock(&temp.0, &format!("{}-{}", hostname(), std::process::id()));
+        let error = clear_stale_profile_lock(&temp.0).unwrap_err();
+        assert!(error.contains("another Chromium"), "{error}");
+        assert!(link_exists(&temp.0.join("SingletonLock")));
+    }
+
+    #[test]
+    fn a_dead_or_unreadable_lock_on_this_host_is_removed() {
+        let temp = TempDir::new();
+        write_lock(&temp.0, &format!("{}-{}", hostname(), i32::MAX));
+        clear_stale_profile_lock(&temp.0).unwrap();
+        assert!(!link_exists(&temp.0.join("SingletonLock")));
+
+        write_lock(&temp.0, "not-a-lock");
+        clear_stale_profile_lock(&temp.0).unwrap();
+        assert!(!link_exists(&temp.0.join("SingletonLock")));
+    }
 
     #[test]
     fn headed_mode_replaces_the_headless_switch_with_a_window() {

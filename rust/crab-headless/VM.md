@@ -42,8 +42,10 @@ Knobs: `CRAB_HEADLESS_IMAGE`, `CRAB_HEADLESS_DATA`, `CRAB_HEADLESS_NAME`,
 `CRAB_HEADLESS_MEMORY`, `CRAB_HEADLESS_CPUS`, `CRAB_HEADLESS_ARGS`
 (e.g. `"--allow-sensitive https://bank.example"`). Headed browsing is
 `--headed` in `CRAB_HEADLESS_ARGS` or `CRAB_HEADLESS_HEADED=1`; identity is
-`CRAB_LOCALE`, `CRAB_TIMEZONE` and `CRAB_PROXY`. The profile is
-`/data/chromium`, so cookies and logins survive container replacement. Headed
+`CRAB_LOCALE`, `CRAB_TIMEZONE`, `CRAB_USER_AGENT` and `CRAB_PROXY`. The profile is
+`/data/chromium`, so cookies and logins survive container replacement. A stale
+Chromium singleton lock left by a killed container is cleared on the next start;
+a lock held by a live Chromium on the same host refuses the launch. Headed
 Chromium needs more memory than headless; keep the 4 GiB default or raise it. `sh install.sh --uninstall`
 removes the container and keeps the data.
 
