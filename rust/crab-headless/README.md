@@ -101,7 +101,10 @@ bridges the Unix MCP socket over loopback. Use an SSH tunnel from the client
 (`ssh -L 7777:127.0.0.1:7777 vm`); the bridge refuses a non-loopback bind.
 
 An MCP host reaches this endpoint through [`crab-mcp`](../crab-mcp/README.md),
-which proxies stdio to the Unix socket or to the authenticated TCP bridge.
+which proxies stdio to the Unix socket or to the authenticated TCP bridge. A
+harness that provisions one browser per conversation should read
+[`INTEGRATION.md`](INTEGRATION.md) for the uid, artifact, TCP and teardown
+contract.
 
 Sensitive origins are refused unless explicitly allowed at launch, for example
 `--allow-sensitive https://www.chase.com`. This is the headless approval

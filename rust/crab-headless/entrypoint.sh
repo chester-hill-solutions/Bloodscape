@@ -41,9 +41,24 @@ fi
 
 "$@" &
 child=$!
-forward() { kill -TERM "$child" 2>/dev/null || true; }
+stopping=0
+forward() { stopping=1; kill -TERM "$child" 2>/dev/null || true; }
 trap forward TERM INT
+# A trapped signal interrupts wait() with 128+signal even though the child is
+# still running. Keep waiting until it is reaped, so its cleanup (discovery,
+# socket, Chromium) finishes before PID 1 exits and Docker kills the rest.
 status=0
-wait "$child" || status=$?
-if [ -n "${xvfb:-}" ]; then kill "$xvfb" 2>/dev/null || true; fi
+while :; do
+  status=0
+  wait "$child" || status=$?
+  kill -0 "$child" 2>/dev/null || break
+done
+if [ -n "${xvfb:-}" ]; then
+  kill "$xvfb" 2>/dev/null || true
+  wait "$xvfb" 2>/dev/null || true
+fi
+# A requested stop is a clean exit, not the interrupted wait's 143.
+if [ "$stopping" = 1 ] && [ "$status" = 143 ]; then
+  status=0
+fi
 exit "$status"
