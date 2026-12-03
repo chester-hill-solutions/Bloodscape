@@ -65,6 +65,18 @@ class PackageBoundaryTests(unittest.TestCase):
             values = plistlib.loads(plist.read_bytes())
             self.assertEqual(values["LSEnvironment"]["CRAB_RUST_LOG"], "/tmp/runtime.log")
 
+    def test_plists_declare_privacy_usage_descriptions(self):
+        with tempfile.TemporaryDirectory() as temp:
+            for helper in (False, True):
+                plist = Path(temp) / ("helper.plist" if helper else "app.plist")
+                package.write_plist(plist, "CrabScape", "crabscape", "test.bundle",
+                                    helper=helper)
+                values = plistlib.loads(plist.read_bytes())
+                for key in ("NSCameraUsageDescription", "NSMicrophoneUsageDescription",
+                            "NSLocationUsageDescription",
+                            "NSBluetoothAlwaysUsageDescription"):
+                    self.assertIsInstance(values.get(key), str, key)
+
     def test_build_verification_binds_sources_compiler_receipt_binaries_and_cef(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

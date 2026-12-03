@@ -40,6 +40,7 @@ def write_plist(path, bundle_name, executable, identifier, *, helper=False,
         "NSCameraUsageDescription": "Websites you approve can request video capture.",
         "NSMicrophoneUsageDescription": "Websites you approve can request audio capture.",
         "NSLocationUsageDescription": "Websites you approve can request your location.",
+        "NSBluetoothAlwaysUsageDescription": "Websites you approve can request Bluetooth devices.",
     }
     if helper:
         values["LSUIElement"] = True
