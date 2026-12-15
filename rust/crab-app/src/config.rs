@@ -142,6 +142,10 @@ impl Command {
                 )));
             }
         }
+        // No explicit choice: every launch offers the read-only endpoint over
+        // the dedicated agent profile. Journey and Interaction stay explicit
+        // per-session upgrades.
+        let agent_mode = Some(agent_mode.unwrap_or(AgentMode::ReadOnly));
 
         let framework = framework
             .or_else(|| bundle_framework(&env::current_exe().ok()?))
@@ -243,7 +247,7 @@ Options:\n\
   --profiles                Accepted as a no-op; profiles are always enabled\n\
   --private-profiles        Open a session-only private space at launch\n\
   --agent-read              Enable the read-only agent endpoint\n\
-  --agent-journey           Enable the owned-tab agent preview\n\
+  --agent-journey           Enable the owned-tab agent mode\n\
   --agent-interaction       Enable bounded own-tab page interaction\n\
   --fake-media              Use disposable fake media devices\n\
   --components              Open the component kit page\n\
@@ -329,7 +333,8 @@ mod tests {
                 .support_dir
                 .ends_with("Library/Application Support/CrabScape Rust")
         );
-        assert!(!config.private_profiles && config.agent_mode.is_none());
+        assert!(!config.private_profiles);
+        assert_eq!(config.agent_mode, Some(AgentMode::ReadOnly));
     }
 
     #[test]
@@ -365,6 +370,9 @@ mod tests {
             disposable.safe_storage,
             SafeStoragePolicy::DisposableMockKeychain
         );
+        // Disposable storage keeps the same always-on read-only offer.
+        assert_eq!(normal.agent_mode, Some(AgentMode::ReadOnly));
+        assert_eq!(disposable.agent_mode, Some(AgentMode::ReadOnly));
         assert_ne!(normal.support_dir, disposable.support_dir);
         assert!(
             disposable

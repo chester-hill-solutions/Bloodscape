@@ -33,6 +33,16 @@ fn rename_edit(state: &mut State) -> &mut TextEdit {
     &mut state.ui.spaces.rename
 }
 
+/// The rename error, shown only while its row is still being renamed.
+fn rename_error(state: &State) -> Option<&str> {
+    state
+        .ui
+        .spaces
+        .error
+        .as_deref()
+        .filter(|_| state.ui.spaces.target.is_some())
+}
+
 fn blocked(state: &State) -> bool {
     state.app.borrow().shutdown
         || state.ui.close_flow.window_closing()
@@ -158,7 +168,7 @@ pub(super) fn space_section(state: &State) -> ui::SidebarSection {
     if spaces.is_empty() {
         return ui::SidebarSection::new("Spaces");
     }
-    let rows = spaces
+    let mut rows = spaces
         .iter()
         .filter(|space| !agent_profiles.contains(space.profile_id.as_str()))
         .map(|space| {
@@ -170,14 +180,16 @@ pub(super) fn space_section(state: &State) -> ui::SidebarSection {
             let mut row = ui::SidebarRow::new(space.title.clone())
                 .icon(&icons::DOC)
                 .selected(selected)
+                // The pencil shares the row's end and appears under the pointer, so
+                // the title keeps the width. Double-click still starts the same rename.
                 .trailing(
-                    ui::Button::new("Rename")
-                        .variant(ui::ButtonVariant::Ghost)
-                        .size(ui::ButtonSize::Xs)
-                        .width(46.0)
-                        .build()
-                        .key(format!("rust-space-rename-{}", id.as_str()))
+                    rune_kit::IconButton::new(&icons::RENAME)
+                        .variant(rune_kit::IconButtonVariant::GhostMuted)
+                        .control_size(rune_kit::ControlSize::Mini)
                         .label(format!("Rename {}", space.title))
+                        .build(harbour::kit())
+                        .key(format!("rust-space-rename-{}", id.as_str()))
+                        .group_opacity(0.0, 1.0)
                         .on_press_tx(move |state: &mut State, _tx: &mut Tx| {
                             begin_rename_space(state, rename_button_id.clone());
                         }),
@@ -211,6 +223,14 @@ pub(super) fn space_section(state: &State) -> ui::SidebarSection {
                 .w_full(),
         ))
         .collect::<Vec<_>>();
+    if let Some(error) = rename_error(state) {
+        rows.push(
+            text(error.to_owned())
+                .color(harbour::palette().error)
+                .w_full()
+                .wrap(),
+        );
+    }
     ui::SidebarSection::new("Spaces").rows(rows)
 }
 
@@ -221,13 +241,13 @@ pub(super) fn folder_row(state: &State, id: &SidebarItemID, title: &str, count: 
         .icon(&icons::DOC)
         .detail(count.to_string())
         .trailing(
-            ui::Button::new("Rename")
-                .variant(ui::ButtonVariant::Ghost)
-                .size(ui::ButtonSize::Xs)
-                .width(46.0)
-                .build()
-                .key(format!("rust-folder-rename-{}", id.as_str()))
+            rune_kit::IconButton::new(&icons::RENAME)
+                .variant(rune_kit::IconButtonVariant::GhostMuted)
+                .control_size(rune_kit::ControlSize::Mini)
                 .label(format!("Rename {title}"))
+                .build(harbour::kit())
+                .key(format!("rust-folder-rename-{}", id.as_str()))
+                .group_opacity(0.0, 1.0)
                 .on_press_tx(move |state: &mut State, _tx: &mut Tx| {
                     begin_rename_folder(state, rename_button_id.clone());
                 }),
@@ -439,8 +459,10 @@ mod tests {
         commit_rename(&mut state, &mut tx);
         assert!(state.ui.spaces.target.is_some());
         assert!(state.ui.spaces.error.is_some());
+        assert!(rename_error(&state).is_some());
         cancel_rename(&mut state, &mut tx);
         assert!(state.ui.spaces.target.is_none());
+        assert!(rename_error(&state).is_none());
     }
 
     #[test]

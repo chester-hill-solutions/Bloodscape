@@ -1,0 +1,11 @@
+{
+  "name": "split pane geometry",
+  "steps": [
+    {"op": "state", "expect": {"ok": true, "panes": {"gte": 1}}},
+    {"op": "split", "args": {"axis": "column"}, "expect": {"ok": true, "panes": {"gte": 2}}},
+    {"op": "state", "expect": {"split": {"exists": true}}},
+    {"op": "resize_split", "args": {"split": {"from": "split"}, "fraction": 0.35}, "expect": {"ok": true}},
+    {"op": "equalize_panes", "expect": {"ok": true}},
+    {"op": "rotate_panes", "expect": {"ok": true, "panes": {"gte": 2}}}
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "name": "shell smoke (fresh launch)",
+  "steps": [
+    {"op": "state", "expect": {"ok": true, "tabs": {"gte": 1}, "settings_open": false, "library_open": false}},
+    {"op": "open_library", "expect": {"ok": true, "library_open": true}},
+    {"op": "close_library", "expect": {"ok": true, "library_open": false}},
+    {"op": "open_settings", "expect": {"ok": true, "settings_open": true}},
+    {"op": "close_settings", "expect": {"ok": true, "settings_open": false}},
+    {"op": "split", "args": {"axis": "column"}, "expect": {"ok": true, "panes": {"gte": 2}}},
+    {"op": "toggle_sidebar", "expect": {"ok": true, "sidebar_collapsed": true}},
+    {"op": "toggle_sidebar", "expect": {"ok": true, "sidebar_collapsed": false}}
+  ]
+}

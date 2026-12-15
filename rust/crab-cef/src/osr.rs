@@ -503,6 +503,29 @@ impl OsrFrame {
     pub fn byte_len(&self) -> usize {
         self.bgra.len()
     }
+
+    /// Copy `src` over this frame with its upper-left at `(x, y)`, clipping.
+    ///
+    /// Both frames are tightly packed BGRA. The popup a windowless browser
+    /// paints is a separate buffer anchored inside the view, so composition is
+    /// this one blit; coordinates outside either frame are simply skipped.
+    pub fn overlay(&mut self, src: &OsrFrame, x: i32, y: i32) {
+        let left = i64::from(x).max(0);
+        let top = i64::from(y).max(0);
+        let right = (i64::from(x) + i64::from(src.width)).min(i64::from(self.width));
+        let bottom = (i64::from(y) + i64::from(src.height)).min(i64::from(self.height));
+        if right <= left || bottom <= top {
+            return;
+        }
+        let copy = (right - left) as usize * BYTES_PER_PIXEL;
+        for row in top..bottom {
+            let dst = row as usize * self.stride + left as usize * BYTES_PER_PIXEL;
+            let src_row = (row - i64::from(y)) as usize;
+            let src_col = (left - i64::from(x)) as usize;
+            let src_offset = src_row * src.stride + src_col * BYTES_PER_PIXEL;
+            self.bgra[dst..dst + copy].copy_from_slice(&src.bgra[src_offset..src_offset + copy]);
+        }
+    }
 }
 
 /// Expected paint buffer size, in bytes, for one viewport.
@@ -799,6 +822,39 @@ mod tests {
             );
             assert_eq!(frame.bgra, vec![1; 16]);
         }
+    }
+
+    #[test]
+    fn overlay_pastes_a_popup_frame_and_clips_at_every_edge() {
+        let mut view = OsrFrame::allocate(4, 3).unwrap();
+        let popup = OsrFrame::from_bgra(2, 2, &[9; 2 * 2 * BYTES_PER_PIXEL]).unwrap();
+
+        // Interior placement replaces exactly the popup's rectangle.
+        view.overlay(&popup, 1, 1);
+        for y in 0..3 {
+            for x in 0..4 {
+                let offset = (y * view.stride + x * BYTES_PER_PIXEL) as usize;
+                let expected = if (1..3).contains(&x) && (1..3).contains(&y) {
+                    9
+                } else {
+                    0
+                };
+                assert_eq!(view.bgra[offset], expected, "pixel ({x}, {y})");
+            }
+        }
+
+        // A negative origin keeps only the overlapping corner.
+        let mut clipped = OsrFrame::allocate(4, 3).unwrap();
+        clipped.overlay(&popup, -1, -1);
+        assert_eq!(clipped.bgra[0], 9);
+        assert_eq!(clipped.bgra[BYTES_PER_PIXEL], 0);
+        assert_eq!(clipped.bgra[(clipped.stride + BYTES_PER_PIXEL) as usize], 0);
+
+        // A popup entirely outside the view changes nothing.
+        let mut outside = OsrFrame::allocate(4, 3).unwrap();
+        outside.overlay(&popup, 10, 10);
+        outside.overlay(&popup, -5, 0);
+        assert!(outside.bgra.iter().all(|byte| *byte == 0));
     }
 
     #[test]

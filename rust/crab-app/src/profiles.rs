@@ -1110,8 +1110,8 @@ pub(super) fn sidebar(state: &State) -> El {
         );
     col()
         .key("rust-context")
-        .w(300.0)
-        .min_w(300.0)
+        .w(CONTEXT_WIDTH)
+        .min_w(CONTEXT_WIDTH)
         .h_full()
         .padding(10.0)
         .gap(8.0)

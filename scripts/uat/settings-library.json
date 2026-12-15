@@ -1,0 +1,10 @@
+{
+  "name": "settings and library open/close",
+  "steps": [
+    {"op": "state", "expect": {"ok": true, "settings_open": false, "library_open": false}},
+    {"op": "open_settings", "expect": {"ok": true, "settings_open": true}},
+    {"op": "close_settings", "expect": {"ok": true, "settings_open": false}},
+    {"op": "open_library", "expect": {"ok": true, "library_open": true}},
+    {"op": "close_library", "expect": {"ok": true, "library_open": false}}
+  ]
+}

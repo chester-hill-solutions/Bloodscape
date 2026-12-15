@@ -1,0 +1,8 @@
+{
+  "name": "profile switcher open/close",
+  "steps": [
+    {"op": "state", "expect": {"ok": true, "switcher_open": false}},
+    {"op": "open_profiles", "expect": {"ok": true, "switcher_open": true}},
+    {"op": "close_profiles", "expect": {"ok": true, "switcher_open": false}}
+  ]
+}

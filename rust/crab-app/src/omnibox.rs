@@ -260,7 +260,8 @@ fn address_error(query: &str) -> Option<&'static str> {
         return None;
     }
     let resolved = resolve_address(query.trim())?;
-    (!address_allowed(&resolved.url)).then_some("This address type is unavailable in the preview.")
+    (!address_allowed(&resolved.url))
+        .then_some("Only http, https, file and about:blank addresses open here.")
 }
 
 fn match_score(
@@ -905,7 +906,7 @@ mod tests {
         assert!(rows.is_empty());
         assert_eq!(
             address_error("javascript:alert(1)"),
-            Some("This address type is unavailable in the preview.")
+            Some("Only http, https, file and about:blank addresses open here.")
         );
         assert!(address_allowed("https://example.test/"));
         assert!(address_allowed("about:blank"));

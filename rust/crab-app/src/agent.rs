@@ -16,16 +16,13 @@ pub(super) fn configure(
     support: &Path,
     mode: AgentMode,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    state.app.borrow_mut().agent_support = Some(support.to_path_buf());
-    state.app.borrow_mut().agent_mode = Some(mode);
     let profile =
         profiles::agent_profile_id(state).ok_or("The dedicated agent profile is not configured")?;
     let profile = EngineProfileId {
         raw_value: profile.into(),
     };
-    state.app.borrow_mut().journey.enabled = mode != AgentMode::ReadOnly;
-    state.app.borrow_mut().journey.interaction_enabled = mode == AgentMode::Interaction;
-    state.app.borrow_mut().agent = Some(match mode {
+    // Start first: a failed endpoint leaves no half-configured "paused" state.
+    let endpoint = match mode {
         AgentMode::ReadOnly => {
             ReadEndpoint::start(support, read_only_grant(profile, Transport::Stdio))?
         }
@@ -36,7 +33,15 @@ pub(super) fn configure(
         AgentMode::Interaction => {
             ReadEndpoint::start_interaction(support, interaction_grant(profile, Transport::Stdio))?
         }
-    });
+    };
+    {
+        let mut app = state.app.borrow_mut();
+        app.agent_support = Some(support.to_path_buf());
+        app.agent_mode = Some(mode);
+        app.journey.enabled = mode != AgentMode::ReadOnly;
+        app.journey.interaction_enabled = mode == AgentMode::Interaction;
+        app.agent = Some(endpoint);
+    }
     let (journey_enabled, interaction_enabled) = {
         let app = state.app.borrow();
         (app.journey.enabled, app.journey.interaction_enabled)

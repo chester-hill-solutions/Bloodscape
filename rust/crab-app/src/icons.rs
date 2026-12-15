@@ -90,6 +90,13 @@ pub static PIN: Icon = Icon {
     body: r#"<g fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 1.8v3.4"/><path d="M4.9 5.2h6.2l-.9 3.4H5.8z"/><path d="M8 8.6v5.6"/></g>"#,
 };
 
+/// A pencil: rename in place.
+pub static RENAME: Icon = Icon {
+    name: "rename",
+    view: 16.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10.8 2.7a1.6 1.6 0 0 1 2.5 2.5L5.4 13.1l-3 .7.7-3z"/></g>"#,
+};
+
 pub static MORE: Icon = Icon {
     name: "more",
     view: 16.0,

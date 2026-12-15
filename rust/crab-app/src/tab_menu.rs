@@ -6,7 +6,7 @@
 //! save button and no separate panel; the row is the whole surface.
 
 use super::*;
-use rune_kit::{ControlSize, IconButtonVariant, Menu, MenuItem, Placement};
+use rune_kit::{Menu, MenuItem, Placement};
 
 /// Where the tab being renamed lives, so a stale rename cannot reach another space's tab.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -354,18 +354,4 @@ pub(super) fn row_menu(
             },
         ))
         .build(harbour::kit(), layer)
-}
-
-/// The ellipsis at a row's end: opens the same menu the secondary press does.
-pub(super) fn ellipsis(item: &SidebarItemID) -> El {
-    let pressed = item.clone();
-    rune_kit::IconButton::new(&icons::MORE)
-        .variant(IconButtonVariant::GhostMuted)
-        .control_size(ControlSize::Small)
-        .label("Tab actions")
-        .build(harbour::kit())
-        .key(format!("rust-tab-more-{}", item.as_str()))
-        .on_press_tx(move |state: &mut State, _tx: &mut Tx| {
-            open_menu(state, pressed.clone(), None);
-        })
 }

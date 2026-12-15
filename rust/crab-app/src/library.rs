@@ -60,6 +60,9 @@ pub(super) fn open(state: &mut State, _tx: &mut Tx) {
     if blocked(state) {
         return;
     }
+    // One context column at a time: Settings would otherwise stay open behind
+    // the Library and reappear when the Library closes.
+    settings::close(state);
     state.ui.library.open = true;
     state.ui.library.confirm_clear = false;
     state.ui.library.focus_pending = true;
@@ -203,14 +206,36 @@ fn rows(state: &State, profile: &EngineProfileID) -> Vec<Row> {
             .map(|download| Row {
                 id: download.id.clone(),
                 title: download.display_name(),
-                detail: match download.state {
-                    crab_state::DownloadState::Completed => "Completed".to_owned(),
-                    crab_state::DownloadState::Failed => "Failed".to_owned(),
-                    crab_state::DownloadState::Canceled => "Cancelled".to_owned(),
-                },
+                detail: download_detail(&download),
                 url: String::new(),
             })
             .collect(),
+    }
+}
+
+/// What a download row says: its outcome, why it failed when it did, and where
+/// the file went. A download has no in-app open action, so the row is a record,
+/// not a link.
+fn download_detail(download: &crab_state::Download) -> String {
+    let outcome = match download.state {
+        crab_state::DownloadState::Completed => "Completed",
+        crab_state::DownloadState::Failed => "Failed",
+        crab_state::DownloadState::Canceled => "Cancelled",
+    };
+    if let Some(reason) = download
+        .extra
+        .get("failureReason")
+        .and_then(serde_json::Value::as_str)
+    {
+        return format!("{outcome} · {reason}");
+    }
+    match download.state {
+        crab_state::DownloadState::Completed => download
+            .destination
+            .as_deref()
+            .map(|path| format!("{outcome} · {path}"))
+            .unwrap_or_else(|| format!("{outcome} · file unavailable")),
+        _ => outcome.to_owned(),
     }
 }
 
@@ -224,12 +249,15 @@ fn remove_row(state: &mut State, row: &Row) {
     match state.ui.library.tab {
         Tab::History => {
             state.app.borrow_mut().history.remove_id(&row.id);
+            state.ui.notice = "Removed from history".into();
         }
         Tab::Bookmarks => {
             state.app.borrow_mut().bookmarks.remove_url(&row.url);
+            state.ui.notice = "Bookmark removed".into();
         }
         Tab::Downloads => {
             state.app.borrow_mut().downloads.remove_id(&row.id);
+            state.ui.notice = "Download record removed".into();
         }
     }
 }
@@ -328,13 +356,17 @@ pub(super) fn sidebar(state: &State) -> El {
                 detail: entry.detail.clone(),
                 url: entry.url.clone(),
             };
-            let row = ui::SidebarRow::new(entry.title)
-                .subtitle(entry.detail)
-                .on_select(move |state: &mut State, tx: &mut Tx| {
-                    if !url.is_empty() {
-                        open_url(state, url.clone(), tx);
-                    }
+            // A row with no address is a record (a download), not a link: it stays
+            // out of the Tab order instead of pretending a press will open something.
+            let row = ui::SidebarRow::new(entry.title).subtitle(entry.detail);
+            let row = if entry.url.is_empty() {
+                row.select_only()
+            } else {
+                row.on_select(move |state: &mut State, tx: &mut Tx| {
+                    open_url(state, url.clone(), tx)
                 })
+            };
+            let row = row
                 .on_close(move |state: &mut State, _tx: &mut Tx| remove_row(state, &remove))
                 .build(k)
                 .key(format!("rust-library-row-{}", id));
@@ -380,8 +412,8 @@ pub(super) fn sidebar(state: &State) -> El {
         .footer(clear)
         .build(k)
         .key("rust-context")
-        .w(154.0)
-        .min_w(154.0)
+        .w(CONTEXT_WIDTH)
+        .min_w(CONTEXT_WIDTH)
         .h_full()
         .fill(p.sidebar)
 }
@@ -455,5 +487,90 @@ mod tests {
         };
         assert!(key(&mut state, &escape, &mut tx));
         assert!(!is_open(&state));
+    }
+
+    #[test]
+    fn opening_the_library_leaves_no_settings_surface_behind_it() {
+        let mut state = fresh();
+        let mut tx = Tx::default();
+        settings::open(&mut state);
+        assert!(settings::is_open(&state));
+        open(&mut state, &mut tx);
+        assert!(is_open(&state));
+        assert!(!settings::is_open(&state));
+    }
+
+    #[test]
+    fn removing_a_row_says_what_was_removed() {
+        let mut state = fresh();
+        let profile = current_profile(&state).unwrap();
+        state.app.borrow_mut().bookmarks.add(
+            "https://saved.example/",
+            "Saved",
+            Some(&profile),
+            1.0,
+        );
+        state.ui.library.tab = Tab::Bookmarks;
+        let row = Row {
+            id: "ignored".into(),
+            title: "Saved".into(),
+            detail: "https://saved.example/".into(),
+            url: "https://saved.example/".into(),
+        };
+        remove_row(&mut state, &row);
+        assert!(
+            !state
+                .app
+                .borrow()
+                .bookmarks
+                .contains("https://saved.example/")
+        );
+        assert_eq!(state.ui.notice, "Bookmark removed");
+    }
+
+    fn sample_download() -> crab_state::Download {
+        crab_state::Download {
+            id: "dl_1".into(),
+            file_name: "report.pdf".into(),
+            source_url: Some("https://example.test/report.pdf".into()),
+            destination: Some("/tmp/report.pdf".into()),
+            received_bytes: 12,
+            total_bytes: 12,
+            state: crab_state::DownloadState::Completed,
+            started_at: 1.0,
+            profile_id: None,
+            extra: serde_json::Map::new(),
+        }
+    }
+
+    #[test]
+    fn a_download_row_is_a_record_not_a_link() {
+        let mut state = fresh();
+        let profile = current_profile(&state).unwrap();
+        let mut download = sample_download();
+        download.profile_id = Some(profile.clone());
+        state.app.borrow_mut().downloads.record(download);
+        open(&mut state, &mut Tx::default());
+        state.ui.library.tab = Tab::Downloads;
+        let rows = rows(&state, &profile);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].url.is_empty());
+        assert_eq!(rows[0].detail, "Completed · /tmp/report.pdf");
+    }
+
+    #[test]
+    fn a_failed_download_names_its_reason() {
+        let mut download = sample_download();
+        download.state = crab_state::DownloadState::Failed;
+        download.destination = None;
+        download.extra.insert(
+            "failureReason".into(),
+            serde_json::json!("the network failed"),
+        );
+        assert_eq!(download_detail(&download), "Failed · the network failed");
+
+        download.state = crab_state::DownloadState::Canceled;
+        download.extra.clear();
+        assert_eq!(download_detail(&download), "Cancelled");
     }
 }

@@ -239,6 +239,11 @@ fn run_op(state: &mut State, tx: &mut Tx, op: &str, request: &Value) -> Value {
         }
         "toggle_sidebar" => state.ui.context_collapsed = !state.ui.context_collapsed,
         "open_settings" => settings::open(state),
+        "close_settings" => settings::close(state),
+        "open_library" => library::open(state, tx),
+        "close_library" => library::close(state, tx),
+        "open_profiles" => profiles::open_switcher(state, tx),
+        "close_profiles" => profiles::close_switcher(state, tx),
         "quit" => request_app_quit(state, tx),
         other => return json!({"ok": false, "error": format!("unknown op {other}")}),
     }
@@ -287,8 +292,91 @@ fn snapshot(state: &State) -> Value {
             crab_state::PaneLayout::Split { id, .. } => Some(id),
             _ => None,
         });
+    let (window, space, space_title, profile) = {
+        let app = state.app.borrow();
+        let window = state.ui.window.clone();
+        let space = state.ui.space.clone();
+        let current = app
+            .document
+            .workspace()
+            .window(&window)
+            .and_then(|window| window.space(&space));
+        (
+            window.as_str().to_owned(),
+            space.as_str().to_owned(),
+            current.map(|space| space.title.clone()).unwrap_or_default(),
+            current
+                .map(|space| space.profile_id.as_str().to_owned())
+                .unwrap_or_default(),
+        )
+    };
+    let private = profiles::is_private_active(state);
+    let agent_active = profiles::is_agent_active(state);
+    let agent_status = agent::status(state);
+    let (agent_mode, agent_paused, agent_clients, activity, approvals, pending_dialogs, page_error) = {
+        let app = state.app.borrow();
+        (
+            app.agent_mode.as_ref().map(|mode| match mode {
+                config::AgentMode::ReadOnly => "read",
+                config::AgentMode::Journey => "journey",
+                config::AgentMode::Interaction => "interaction",
+            }),
+            app.agent.is_none() && app.agent_support.is_some(),
+            app.agent_clients,
+            app.agent_activity
+                .iter()
+                .map(|entry| {
+                    json!({
+                        "at": &entry.at,
+                        "tool": &entry.tool,
+                        "outcome": entry.outcome,
+                        "target": &entry.target,
+                    })
+                })
+                .collect::<Vec<_>>(),
+            state
+                .ui
+                .approvals
+                .iter()
+                .map(|request| {
+                    json!({
+                        "id": request.id,
+                        "tool": &request.tool,
+                        "capability": &request.capability,
+                        "origin": &request.origin,
+                        "title": &request.title,
+                        "reason": &request.reason,
+                        "expires_in_seconds": request.expires_in_seconds,
+                    })
+                })
+                .collect::<Vec<_>>(),
+            state.ui.pending_dialogs.len(),
+            state.ui.page_error.clone(),
+        )
+    };
     let app = state.app.borrow();
     json!({
+        "window": window,
+        "space": space,
+        "space_title": space_title,
+        "profile": profile,
+        "private": private,
+        "agent_active": agent_active,
+        "agent_mode": agent_mode,
+        "agent_paused": agent_paused,
+        "agent_clients": agent_clients,
+        "agent_status": agent_status,
+        "agent_activity": activity,
+        "approvals": approvals,
+        "pending_dialogs": pending_dialogs,
+        "page_error": page_error,
+        "find_open": state.ui.find.open,
+        "find_query": state.ui.find.query.text,
+        "address_focused": state.ui.address.focused,
+        "loading": state.ui.loading,
+        "can_back": state.ui.can_back,
+        "can_forward": state.ui.can_forward,
+        "switcher_open": profiles::switcher_open(state),
         "active_tab": state.active_id().map(|item| item.as_str().to_owned()),
         "active_pane": app.document
             .workspace()
@@ -327,6 +415,82 @@ mod tests {
         let state = state();
         let snapshot = snapshot(&state);
         assert_eq!(snapshot["tabs"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn snapshot_reports_the_agent_and_approval_state_uat_checks() {
+        let mut state = state();
+        state
+            .app
+            .borrow_mut()
+            .agent_activity
+            .push(crab_agent::endpoint::AgentActivity {
+                at: "2026-12-04T10:00:00Z".into(),
+                tool: "click".into(),
+                outcome: "allowed",
+                target: Some("tab-1".into()),
+            });
+        state
+            .ui
+            .approvals
+            .push(crab_agent::endpoint::ApprovalRequest {
+                id: 7,
+                tool: "fill".into(),
+                capability: "act:page".into(),
+                origin: Some("https://example.test/".into()),
+                title: None,
+                reason: "Type into the page".into(),
+                created_at: "2026-12-04T10:00:00Z".into(),
+                expires_in_seconds: 120,
+            });
+        let snapshot = snapshot(&state);
+        assert_eq!(snapshot["agent_clients"], 0);
+        assert_eq!(snapshot["agent_activity"][0]["tool"], "click");
+        assert_eq!(snapshot["agent_activity"][0]["outcome"], "allowed");
+        assert_eq!(snapshot["approvals"][0]["id"], 7);
+        assert_eq!(snapshot["approvals"][0]["capability"], "act:page");
+        assert_eq!(snapshot["find_open"], false);
+        assert!(snapshot["loading"].is_boolean());
+        assert!(
+            snapshot["profile"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty())
+        );
+    }
+
+    #[test]
+    fn overlay_control_ops_open_and_close_the_surfaces() {
+        let mut state = state();
+        let mut tx = Tx::default();
+        run_op(
+            &mut state,
+            &mut tx,
+            "open_library",
+            &json!({"op": "open_library"}),
+        );
+        assert!(library::is_open(&state));
+        run_op(
+            &mut state,
+            &mut tx,
+            "close_library",
+            &json!({"op": "close_library"}),
+        );
+        assert!(!library::is_open(&state));
+
+        run_op(
+            &mut state,
+            &mut tx,
+            "open_settings",
+            &json!({"op": "open_settings"}),
+        );
+        assert!(settings::is_open(&state));
+        run_op(
+            &mut state,
+            &mut tx,
+            "close_settings",
+            &json!({"op": "close_settings"}),
+        );
+        assert!(!settings::is_open(&state));
     }
 
     #[test]

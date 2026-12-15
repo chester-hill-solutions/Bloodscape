@@ -660,7 +660,7 @@ impl JourneyProvider<'_> {
         if action && self.state.active_id().as_ref() == Some(&item) {
             return Err(failed(
                 "foreign_item",
-                "This preview does not navigate a foreground tab. Use a background tab opened by this connection.",
+                "This agent session does not navigate a foreground tab. Use a background tab opened by this connection.",
             ));
         }
         let browser = *self.state.ui.browsers.get(&item).ok_or_else(|| {
@@ -819,7 +819,7 @@ impl JourneyProvider<'_> {
                 {
                     return Err(failed(
                         "foreign_item",
-                        "This preview opens only in its dedicated agent space.",
+                        "This agent opens only in its dedicated agent space.",
                     ));
                 }
                 let own_space_is_valid = {
@@ -1016,7 +1016,7 @@ impl JourneyProvider<'_> {
                 if frame_id.is_some() {
                     return Err(failed(
                         "unavailable",
-                        "This preview reads the top document only.",
+                        "This agent reads the top document only.",
                     ));
                 }
                 let (item, browser) = self.owned(call, &tab_id, false)?;

@@ -209,12 +209,19 @@ pub(super) fn refresh(state: &mut State, tx: &mut Tx) -> bool {
         {
             continue;
         }
-        let download_state = match snapshot.phase {
-            DownloadPhase::Complete => crab_state::DownloadState::Completed,
-            DownloadPhase::Canceled => crab_state::DownloadState::Canceled,
-            DownloadPhase::Interrupted { .. } => crab_state::DownloadState::Failed,
+        let (download_state, failure_reason) = match snapshot.phase {
+            DownloadPhase::Complete => (crab_state::DownloadState::Completed, None),
+            DownloadPhase::Canceled => (crab_state::DownloadState::Canceled, None),
+            DownloadPhase::Interrupted { reason } => (
+                crab_state::DownloadState::Failed,
+                Some(interrupt_reason_copy(reason)),
+            ),
             _ => continue,
         };
+        let mut extra = serde_json::Map::new();
+        if let Some(reason) = failure_reason {
+            extra.insert("failureReason".into(), serde_json::Value::String(reason));
+        }
         state
             .app
             .borrow_mut()
@@ -232,7 +239,7 @@ pub(super) fn refresh(state: &mut State, tx: &mut Tx) -> bool {
                 state: download_state,
                 started_at: super::seconds_since_2001(),
                 profile_id: Some(crab_state::EngineProfileID::new(profile.id.as_str())),
-                extra: serde_json::Map::new(),
+                extra,
             });
     }
     if profile_changed {
@@ -1014,6 +1021,32 @@ mod tests {
     }
 }
 
+/// CEF's download interrupt reasons, in the person's words.
+fn interrupt_reason_copy(reason: i32) -> String {
+    match reason {
+        1 => "the file could not be written",
+        2 => "access to the file was denied",
+        3 => "there is no disk space",
+        4 => "the file name is too long",
+        5 => "the file is too large",
+        6 => "the file failed a virus scan",
+        8 => "the file was blocked",
+        12 => "the network failed",
+        13 => "the network timed out",
+        14 => "the network disconnected",
+        15 => "the server went down",
+        17 => "the server failed",
+        20 => "the server refused the request",
+        22 => "the server forbade the download",
+        23 => "the server was unreachable",
+        26 => "it was cancelled",
+        27 => "the browser shut down",
+        28 => "the browser crashed",
+        _ => "the download was interrupted",
+    }
+    .to_owned()
+}
+
 fn download_status(snapshot: &DownloadSnapshot) -> String {
     let bytes = match snapshot.total_bytes.filter(|total| *total > 0) {
         Some(total) => format!("{} of {total} bytes", snapshot.received_bytes),
@@ -1054,7 +1087,7 @@ pub(super) fn panel(state: &State) -> El {
     if let Some(error) = &state.ui.native_flows.download_error {
         panel = panel.child(
             text(format!(
-                "Downloads unavailable: {error}. Restart the preview to try again."
+                "Downloads unavailable: {error}. Restart CrabScape to try again."
             ))
             .role("status")
             .w_full()
@@ -1205,7 +1238,7 @@ pub(super) fn panel(state: &State) -> El {
         if request.kind != PermissionKind::Geolocation {
             if state.ui.native_flows.fake_media {
                 panel = panel.child(
-                    text("Simulated camera and microphone data in this preview.")
+                    text("Simulated camera and microphone data.")
                         .wrap()
                         .color(harbour::palette().secondary),
                 );

@@ -1036,6 +1036,8 @@ struct RuntimeShared {
     osr_pending_viewport: Mutex<Option<crate::osr::OsrViewport>>,
     osr_browsers: Mutex<std::collections::HashSet<BrowserId>>,
     osr_frames: Mutex<HashMap<BrowserId, crate::osr::OsrFrame>>,
+    /// The popup widget each windowless browser is showing, if any.
+    osr_popups: Mutex<HashMap<BrowserId, OsrPopup>>,
     /// The newest `OnImeCompositionRangeChanged` per windowless browser.
     osr_ime_ranges: Mutex<HashMap<BrowserId, crate::osr::OsrImeRange>>,
     /// One-shot file-dialog arms for windowless agent uploads. A browser has an
@@ -1056,6 +1058,19 @@ struct RuntimeShared {
     ax_updates: Mutex<std::collections::VecDeque<(BrowserId, AxTreeUpdate)>>,
     /// Location-only changes, in the same shape.
     ax_locations: Mutex<std::collections::VecDeque<(BrowserId, Vec<AxLocationChange>)>>,
+}
+
+/// One windowless popup widget: where CEF put it and what it last painted.
+///
+/// `rect` is view DIP from `OnPopupSize`; `frame` is device pixels from
+/// `OnPaint(PET_POPUP)`. CEF already routes mouse input into the popup: its
+/// OSR view hit-tests `popup_position_` in `SendMouseEvent` and offsets the
+/// event before forwarding it, so composing the paint is the whole client-side
+/// job. No click forwarding or coordinate offset belongs here.
+#[derive(Clone, Debug, Default)]
+struct OsrPopup {
+    rect: Option<crate::osr::OsrRect>,
+    frame: Option<crate::osr::OsrFrame>,
 }
 
 /// One browser's accessibility opt-in and identity.
@@ -1103,6 +1118,7 @@ impl RuntimeShared {
             osr_pending_viewport: Mutex::new(None),
             osr_browsers: Mutex::new(std::collections::HashSet::new()),
             osr_frames: Mutex::new(HashMap::new()),
+            osr_popups: Mutex::new(HashMap::new()),
             osr_ime_ranges: Mutex::new(HashMap::new()),
             osr_uploads: Mutex::new(HashMap::new()),
             osr_upload_results: Mutex::new(HashMap::new()),
@@ -1275,6 +1291,10 @@ impl RuntimeShared {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&id);
+        self.osr_popups
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&id);
         self.osr_ime_ranges
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1310,11 +1330,91 @@ impl RuntimeShared {
         }
     }
 
+    /// Record a popup widget's visibility. Showing starts a new popup, so a
+    /// frame left from the previous one cannot reappear before CEF paints it.
+    fn set_osr_popup_shown(&self, id: BrowserId, shown: bool) {
+        if !self.is_osr_browser(id) {
+            return;
+        }
+        let mut popups = self
+            .osr_popups
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if shown {
+            popups.insert(id, OsrPopup::default());
+        } else {
+            popups.remove(&id);
+        }
+    }
+
+    /// Record the popup widget's rectangle, in view DIP.
+    fn store_osr_popup_size(&self, id: BrowserId, rect: crate::osr::OsrRect) {
+        if !self.is_osr_browser(id) {
+            return;
+        }
+        let mut popups = self
+            .osr_popups
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(popup) = popups.get_mut(&id) {
+            popup.rect = Some(rect);
+        }
+    }
+
+    /// Keep the newest popup paint, in device pixels.
+    fn store_osr_popup_frame(&self, id: BrowserId, width: i32, height: i32, source: &[u8]) {
+        if !self.is_osr_browser(id) {
+            return;
+        }
+        let Ok(expected) = crate::osr::frame_bytes(width, height) else {
+            return;
+        };
+        if source.len() != expected {
+            return;
+        }
+        let Ok(frame) = crate::osr::OsrFrame::from_bgra(width, height, source) else {
+            return;
+        };
+        let mut popups = self
+            .osr_popups
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(popup) = popups.get_mut(&id) {
+            popup.frame = Some(frame);
+        }
+    }
+
+    /// Take the newest view frame with any popup widget composed over it.
+    ///
+    /// The popup rect is view DIP and its paint is device pixels, so placement
+    /// scales the rect origin the same way `GetScreenInfo` scales the view.
+    /// Composition happens on take rather than on paint, which keeps it
+    /// correct whichever of the two paints arrives last.
     fn take_osr_frame(&self, id: BrowserId) -> Option<crate::osr::OsrFrame> {
-        self.osr_frames
+        let mut frame = self
+            .osr_frames
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&id)
+            .remove(&id)?;
+        let popup = self
+            .osr_popups
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&id)
+            .cloned();
+        if let Some(OsrPopup {
+            rect: Some(rect),
+            frame: Some(popup_frame),
+        }) = popup
+        {
+            let scale = self
+                .osr_viewport(id)
+                .map_or(1.0, |viewport| viewport.device_scale);
+            let x = (f64::from(rect.x) * scale).round() as i32;
+            let y = (f64::from(rect.y) * scale).round() as i32;
+            frame.overlay(&popup_frame, x, y);
+        }
+        Some(frame)
     }
 
     /// Latest-wins: CEF reports a composition range each time it changes, and
@@ -2318,6 +2418,8 @@ fn new_client(shared: Arc<RuntimeShared>, ax: Arc<AxTarget>) -> *mut cef150::cef
     // Software off-screen paint: no shared-texture or accelerated path.
     render.interface.get_view_rect = Some(on_get_view_rect);
     render.interface.get_screen_info = Some(on_get_screen_info);
+    render.interface.on_popup_show = Some(on_popup_show);
+    render.interface.on_popup_size = Some(on_popup_size);
     render.interface.on_paint = Some(on_paint);
     render.interface.on_ime_composition_range_changed = Some(on_ime_composition_range_changed);
     render.interface.get_accessibility_handler = Some(get_accessibility_handler);
@@ -2810,11 +2912,52 @@ unsafe extern "C" fn on_get_screen_info(
     1
 }
 
-/// Copy one software BGRA paint of the view into the browser's frame slot.
-///
-/// Popup paints are ignored; OSR-6 owns popup composition. CEF only calls this
-/// when `shared_texture_enabled` is 0, which is how every windowless browser is
-/// created here.
+/// Record a popup widget's visibility for a windowless browser.
+unsafe extern "C" fn on_popup_show(
+    self_: *mut cef150::_cef_render_handler_t,
+    browser_ptr: *mut cef150::cef_browser_t,
+    show: core::ffi::c_int,
+) {
+    let Some(owner) = (unsafe { self_.cast::<RenderObject>().as_ref() }) else {
+        return;
+    };
+    let Some(browser) = OwnedCef::new(browser_ptr) else {
+        return;
+    };
+    let Some(id) = browser_id(browser.as_ptr()) else {
+        return;
+    };
+    owner.shared.set_osr_popup_shown(id, show != 0);
+}
+
+/// Record where CEF put the popup widget, in view DIP.
+unsafe extern "C" fn on_popup_size(
+    self_: *mut cef150::_cef_render_handler_t,
+    browser_ptr: *mut cef150::cef_browser_t,
+    rect_ptr: *const cef150::cef_rect_t,
+) {
+    let Some(owner) = (unsafe { self_.cast::<RenderObject>().as_ref() }) else {
+        return;
+    };
+    let Some(rect) = (unsafe { rect_ptr.as_ref() }) else {
+        return;
+    };
+    let Some(browser) = OwnedCef::new(browser_ptr) else {
+        return;
+    };
+    let Some(id) = browser_id(browser.as_ptr()) else {
+        return;
+    };
+    owner.shared.store_osr_popup_size(
+        id,
+        crate::osr::OsrRect::new(rect.x, rect.y, rect.width, rect.height),
+    );
+}
+
+/// Copy one software BGRA paint into the browser's slot: the view frame, or
+/// the popup widget's own buffer, which `take_osr_frame` later composes over
+/// it. CEF only calls this when `shared_texture_enabled` is 0, which is how
+/// every windowless browser is created here.
 unsafe extern "C" fn on_paint(
     self_: *mut cef150::_cef_render_handler_t,
     browser_ptr: *mut cef150::cef_browser_t,
@@ -2828,7 +2971,8 @@ unsafe extern "C" fn on_paint(
     let Some(owner) = (unsafe { self_.cast::<RenderObject>().as_ref() }) else {
         return;
     };
-    if paint_element != cef150::cef_paint_element_type_t_PET_VIEW {
+    let popup = paint_element == cef150::cef_paint_element_type_t_PET_POPUP;
+    if !popup && paint_element != cef150::cef_paint_element_type_t_PET_VIEW {
         return;
     }
     if buffer.is_null() {
@@ -2843,10 +2987,16 @@ unsafe extern "C" fn on_paint(
     let Some(id) = browser_id(browser.as_ptr()) else {
         return;
     };
-    // SAFETY: for `PET_VIEW`, CEF guarantees |buffer| points at exactly
+    // SAFETY: for both paint types, CEF guarantees |buffer| points at exactly
     // width*height*4 bytes of BGRA for the duration of this callback.
     let source = unsafe { std::slice::from_raw_parts(buffer.cast::<u8>(), byte_len) };
-    owner.shared.store_osr_frame(id, width, height, source);
+    if popup {
+        owner
+            .shared
+            .store_osr_popup_frame(id, width, height, source);
+    } else {
+        owner.shared.store_osr_frame(id, width, height, source);
+    }
 }
 
 /// Record the newest IME composition range for a windowless browser.
@@ -10066,6 +10216,38 @@ mod tests {
         assert!(shared.take_osr_frame(browser).is_none());
         assert_eq!(shared.osr_viewport(browser), None);
         assert!(!shared.is_osr_browser(browser));
+    }
+
+    #[test]
+    fn osr_popup_paint_is_composed_over_the_view_and_dropped_on_hide() {
+        let shared = RuntimeShared::new(unused_console_string_free, None);
+        let viewport = OsrViewport::new(4, 2, 2.0).unwrap();
+        let browser = BrowserId(79);
+        shared.register_osr_browser(browser, viewport);
+
+        // The popup rect is view DIP (1, 0, 2, 2); at 2x it lands at pixel
+        // (2, 0) and its 4x4 paint covers columns 2..6 of the 8x4 view.
+        shared.set_osr_popup_shown(browser, true);
+        shared.store_osr_popup_size(browser, crate::osr::OsrRect::new(1, 0, 2, 2));
+        shared.store_osr_popup_frame(browser, 4, 4, &[9; 64]);
+        shared.store_osr_frame(browser, 8, 4, &[1; 128]);
+        let frame = shared.take_osr_frame(browser).expect("composed frame");
+        for y in 0..4usize {
+            for x in 0..8usize {
+                let expected = if (2..6).contains(&x) { 9 } else { 1 };
+                assert_eq!(
+                    frame.bgra[y * frame.stride + x * 4],
+                    expected,
+                    "pixel ({x}, {y})"
+                );
+            }
+        }
+
+        // Hiding drops the popup, so the next view paint stays untouched.
+        shared.set_osr_popup_shown(browser, false);
+        shared.store_osr_frame(browser, 8, 4, &[2; 128]);
+        let frame = shared.take_osr_frame(browser).expect("plain frame");
+        assert!(frame.bgra.iter().all(|byte| *byte == 2));
     }
 
     #[test]

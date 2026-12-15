@@ -112,14 +112,6 @@ pub fn kit() -> &'static rune_kit::Kit {
         k.c.text_invert_strong = p.page;
         k.c.icon_weaker = p.secondary;
         k.c.std_border = p.line;
-        // Gumdrop chrome: controls 10, cards 14, sheets 18 (was 2/4/6/8/10).
-        k.radius = Radius {
-            xs: 3.0,
-            sm: 6.0,
-            md: 10.0,
-            lg: 14.0,
-            xl: 18.0,
-        };
         k.c.std_icon = p.secondary;
         k.c.std_icon_invert = p.page;
         k.c.std_icon_strong = p.text;

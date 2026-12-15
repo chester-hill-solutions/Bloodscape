@@ -13,6 +13,7 @@ mod harbour;
 mod icons;
 mod library;
 mod lifecycle;
+mod mcp_clients;
 mod native_flows;
 mod omnibox;
 mod osr_a11y;
@@ -70,7 +71,9 @@ impl AddressValidationError {
         match self {
             Self::Empty => "Enter an address.",
             Self::Invalid => "Enter a valid address.",
-            Self::UnsupportedScheme => "This address type is unavailable in the preview.",
+            Self::UnsupportedScheme => {
+                "Only http, https, file and about:blank addresses open here."
+            }
         }
     }
 }
@@ -170,6 +173,10 @@ struct WindowUI {
     can_forward: bool,
     chrome_focused: bool,
     notice: String,
+    /// The notice text last seen, and when it appeared, so short-lived messages
+    /// leave on their own instead of waiting for the next event.
+    notice_seen: String,
+    notice_since: f64,
     /// The last main-frame load failure, so a notice can be cleared when a reload succeeds.
     page_error: Option<String>,
     observed_titles: BTreeMap<SidebarItemID, String>,
@@ -248,6 +255,8 @@ impl WindowUI {
             can_forward: false,
             chrome_focused: false,
             notice: String::new(),
+            notice_seen: String::new(),
+            notice_since: 0.0,
             page_error: None,
             observed_titles: BTreeMap::new(),
             recorded_visits: BTreeMap::new(),
@@ -312,7 +321,7 @@ impl State {
         let space = SpaceID::new("00000000-0000-4000-8000-000000000002");
         let document = WorkspaceDocument::bootstrap_single_tab(
             EngineProfileID::new("00000000-0000-4000-8000-000000000003"),
-            "Internal preview",
+            "CrabScape",
             "rust-browser-disposable",
             window.clone(),
             space.clone(),
@@ -1714,6 +1723,9 @@ fn key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if profiles::key(state, event, tx) {
         return true;
     }
+    if settings::key(state, event, tx) {
+        return true;
+    }
     if event.key == Key::Escape {
         if state.ui.pane_menu.take().is_some() {
             return true;
@@ -1889,11 +1901,38 @@ fn sync_selected_space(state: &mut State) -> bool {
     true
 }
 
-fn poll(state: &mut State, _: f64, tx: &mut Tx) -> bool {
+/// Whether the status line has nothing the person needs to read.
+fn quiet_status(status: &str) -> bool {
+    matches!(status, "Ready" | "Loading")
+}
+
+/// How long a toolbar notice stays before it leaves on its own.
+const NOTICE_TTL: f64 = 5.0;
+
+/// Dismiss a notice after [`NOTICE_TTL`]. A new notice schedules the wake that
+/// brings `poll` back; the notice clears when it ages out.
+fn expire_notice(state: &mut State, now: f64, tx: &mut Tx) -> bool {
+    if state.ui.notice != state.ui.notice_seen {
+        state.ui.notice_seen = state.ui.notice.clone();
+        state.ui.notice_since = now;
+        if !state.ui.notice.is_empty() {
+            tx.wake_after(Duration::from_secs_f64(NOTICE_TTL));
+        }
+        return false;
+    }
+    if state.ui.notice.is_empty() || now - state.ui.notice_since < NOTICE_TTL {
+        return false;
+    }
+    state.ui.notice.clear();
+    true
+}
+
+fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     if state.app.borrow().shutdown && !state.ui.close_flow.window_closing() {
         request_close(state, tx);
     }
     let mut changed = sync_selected_space(state);
+    changed |= expire_notice(state, now, tx);
     if crab_cef::macos_application::take_quit_request() {
         request_app_quit(state, tx);
     }
@@ -1977,6 +2016,7 @@ fn poll(state: &mut State, _: f64, tx: &mut Tx) -> bool {
     changed |= state.sync_browsers();
     changed |= profiles::poll(state, tx);
     changed |= library::poll(state, tx);
+    changed |= settings::poll(state, tx);
     changed |= persistence::poll(state, tx);
     changed |= find_ui::poll(state, tx);
     changed |= auth_flows::refresh(state, tx);
@@ -2367,8 +2407,9 @@ fn pane_items(state: &State) -> Vec<(PaneID, SidebarItemID)> {
 
 /// Rail and agent column are fixed; the page keeps at least this much room.
 const RAIL_WIDTH: f32 = 44.0;
-/// The tab column's width in logical points.
-const TAB_COLUMN_WIDTH: f32 = 168.0;
+/// The context column's width in logical points: the tab column and every
+/// surface that replaces it (Library, Settings, the profile switcher).
+const CONTEXT_WIDTH: f32 = 154.0;
 const CHAT_WIDTH: f32 = 296.0;
 const PAGE_MIN_WIDTH: f32 = 600.0;
 
@@ -2383,6 +2424,12 @@ fn context_visible(width: f32, context_width: f32, collapsed: bool, forced: bool
         return true;
     }
     !collapsed && width - RAIL_WIDTH - CHAT_WIDTH - context_width >= PAGE_MIN_WIDTH
+}
+
+/// Whether the agent column is drawn. It yields before the page drops under
+/// [`PAGE_MIN_WIDTH`], including while a forced context surface is open.
+fn chat_visible(width: f32, context_width: f32) -> bool {
+    width - RAIL_WIDTH - context_width - CHAT_WIDTH >= PAGE_MIN_WIDTH
 }
 
 /// A split pane's own header: its title, a way to focus it, and a close action.
@@ -2617,18 +2664,16 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         ui::RailItem::new(icon, label).selected(selected).build()
     };
     let switcher_open = profiles::switcher_open(state);
-    // The tab column carries the row's own controls (pin, menu, close), so it is a
-    // little wider than the rail's other lists: the title has to read.
-    let context_width = if switcher_open {
-        300.0
-    } else {
-        TAB_COLUMN_WIDTH
-    };
+    let context_width = CONTEXT_WIDTH;
     let show_context = context_visible(
         state.ui.window_width,
         context_width,
         state.ui.context_collapsed,
         switcher_open || settings::is_open(state) || library::is_open(state),
+    );
+    let show_chat = chat_visible(
+        state.ui.window_width,
+        if show_context { context_width } else { 0.0 },
     );
     let rail = col()
         .key("rust-rail")
@@ -2638,7 +2683,7 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         .gap(4.0)
         .padding(6.0)
         .fill(rune::Color::WHITE.alpha(0.035))
-        .child(el().h(38.0))
+        .child(el().h(6.0))
         .child(
             el().h(24.0)
                 .w_full()
@@ -2738,19 +2783,14 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                     .h(18.0)
                     .radius(4.0)
                     .center()
-                    .fill(if active {
-                        rune::Color::WHITE.alpha(0.2)
-                    } else {
-                        p.rail
-                    })
+                    .fill(if active { p.blue } else { p.rail })
                     .child(text(letter).color(if active {
                         rune::Color::WHITE
                     } else {
                         p.secondary
                     }));
                 // The pin shares the avatar's slot and appears under the pointer, so it
-                // costs the title nothing. The ellipsis is always there, and a secondary
-                // press anywhere on the row opens the same menu.
+                // costs the title nothing.
                 let pin_item = item.clone();
                 let pin = rune_kit::IconButton::new(&icons::PIN)
                     .variant(rune_kit::IconButtonVariant::GhostMuted)
@@ -2764,22 +2804,28 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                         tab_menu::toggle_pin(state, pin_item.clone());
                     });
                 // The avatar gives way to the pin under the pointer: one slot, so the
-                // title keeps its width.
-                let lead = el()
-                    .w(18.0)
-                    .h(18.0)
-                    .child(avatar.absolute(0.0, 0.0).group_opacity(1.0, 0.0))
-                    .child(pin);
+                // title keeps its width. A tab inside a folder cannot be pinned on its
+                // own, so that slot keeps the avatar instead of a pin that would do
+                // nothing.
+                let lead = if depth == 0 {
+                    el().w(18.0)
+                        .h(18.0)
+                        .child(avatar.absolute(0.0, 0.0).group_opacity(1.0, 0.0))
+                        .child(pin)
+                } else {
+                    el().w(18.0).h(18.0).child(avatar)
+                };
+                // No standing ellipsis: a secondary press anywhere on the row opens the
+                // same menu, and the zero-size trigger keeps the menu's anchor.
                 let more = tab_menu::row_menu(
                     state,
                     &item,
-                    tab_menu::ellipsis(&item),
+                    el().w(0.0).h(0.0),
                     RAIL_WIDTH + context_width,
                     &mut layer,
                 );
                 let select_item = item.clone();
                 let rename_item = item.clone();
-                let close_item = item.clone();
                 let close_status_item = item.clone();
                 let drag_item = item.clone();
                 let drop_item = item.clone();
@@ -2794,18 +2840,16 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                     })
                     .on_double_click(move |state: &mut State, _tx: &mut Tx| {
                         tab_menu::begin_rename(state, rename_item.clone());
-                    })
-                    .on_close(move |state: &mut State, tx: &mut Tx| {
-                        close_tab_item(state, close_item.clone(), tx)
                     });
-                // Every row carries its close button, as a browser tab does, rather than
-                // hiding it in a footer corner.
+                // The close button waits at the row's end and shows under the pointer or
+                // on the selected tab, so an unselected title keeps its width.
                 let close = rune_kit::IconButton::new(&icons::CLOSE)
                     .variant(rune_kit::IconButtonVariant::GhostMuted)
                     .control_size(rune_kit::ControlSize::Mini)
                     .label("Close tab")
                     .build(harbour::kit())
                     .key(format!("rust-tab-close-{}", item.as_str()))
+                    .group_opacity(if active { 1.0 } else { 0.0 }, 1.0)
                     .on_press_tx(move |state: &mut State, tx: &mut Tx| {
                         close_tab_item(state, close_status_item.clone(), tx)
                     });
@@ -2911,7 +2955,9 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                 Some(if highlight {
                     row.fill(p.blue.alpha(0.22))
                 } else if active {
-                    row.fill(p.blue)
+                    // A selected surface, not the action blue: the kit's selected ink
+                    // reads on it, and the blue avatar keeps the active cue.
+                    row.fill(p.selected)
                 } else {
                     row
                 })
@@ -2996,8 +3042,8 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
             .footer(footer)
             .build(harbour::kit())
             .key("rust-context")
-            .w(TAB_COLUMN_WIDTH)
-            .min_w(TAB_COLUMN_WIDTH)
+            .w(CONTEXT_WIDTH)
+            .min_w(CONTEXT_WIDTH)
             .h_full()
             .fill(rune::Color::WHITE.alpha(0.045))
     };
@@ -3069,7 +3115,17 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                 .build(harbour::kit())
                 .key("rust-forward"),
         )
-        .child(
+        .child(if state.ui.loading && available {
+            el().w(28.0)
+                .center()
+                .child(
+                    rune_kit::Spinner::new()
+                        .size(16.0)
+                        .color(p.text)
+                        .build(harbour::kit()),
+                )
+                .key("rust-loading")
+        } else {
             rune_kit::IconButton::new(&icons::RELOAD)
                 .variant(rune_kit::IconButtonVariant::Ghost)
                 .control_size(rune_kit::ControlSize::Regular)
@@ -3088,8 +3144,8 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                     }
                 })
                 .build(harbour::kit())
-                .key("rust-reload"),
-        )
+                .key("rust-reload")
+        })
         .child(address)
         .child({
             let page = state
@@ -3102,29 +3158,23 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                 .as_deref()
                 .is_some_and(|url| state.app.borrow().bookmarks.contains(url));
             let bookmarkable = page.as_deref().is_some_and(Bookmarks::is_bookmarkable);
-            rune_kit::IconButton::new(&icons::STAR)
-                .variant(rune_kit::IconButtonVariant::Ghost)
-                .control_size(rune_kit::ControlSize::Regular)
-                .label(if bookmarked {
-                    "Remove bookmark"
-                } else {
-                    "Save bookmark"
-                })
-                .disabled(!(available && bookmarkable))
-                .on_press_tx(|state: &mut State, _tx| toggle_bookmark(state))
-                .build(harbour::kit())
-                .key("rust-bookmark")
+            rune_kit::IconButton::new(if bookmarked {
+                &rune_kit::glyphs::STAR_FILLED
+            } else {
+                &icons::STAR
+            })
+            .variant(rune_kit::IconButtonVariant::Ghost)
+            .control_size(rune_kit::ControlSize::Regular)
+            .label(if bookmarked {
+                "Remove bookmark"
+            } else {
+                "Save bookmark"
+            })
+            .disabled(!(available && bookmarkable))
+            .on_press_tx(|state: &mut State, _tx| toggle_bookmark(state))
+            .build(harbour::kit())
+            .key("rust-bookmark")
         })
-        .child(
-            ui::Button::new("Snip")
-                .icon(&icons::CLAW)
-                .variant(ui::ButtonVariant::Ghost)
-                .size(ui::ButtonSize::Xs)
-                .enabled(false)
-                .width(70.0)
-                .build()
-                .key("rust-snip"),
-        )
         .build()
         .key("rust-toolbar")
         .min_w(0.0);
@@ -3165,15 +3215,16 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         .child(toolbar)
         .child(omnibox::view(state))
         .child(find_ui::view(state))
-        .child(if status == "Ready" {
-            el().h(0.0)
-        } else {
+        // The line keeps its height even when quiet, so a notice never pushes the
+        // page up or down when it appears.
+        .child({
+            let quiet = quiet_status(&status);
             row()
                 .key("rust-status")
                 .h(26.0)
                 .gap(6.0)
                 .center_y()
-                .child(if state.ui.loading && available {
+                .child(if state.ui.loading && available && !quiet {
                     rune_kit::Spinner::new()
                         .size(14.0)
                         .color(p.text)
@@ -3181,13 +3232,17 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                 } else {
                     el().w(0.0)
                 })
-                .child(text(status).role("status").color(if status_error {
-                    p.error
-                } else if state.ui.loading && available {
-                    p.text
-                } else {
-                    p.secondary
-                }))
+                .child(
+                    text(if quiet { String::new() } else { status })
+                        .role("status")
+                        .color(if status_error {
+                            p.error
+                        } else if state.ui.loading && available {
+                            p.text
+                        } else {
+                            p.secondary
+                        }),
+                )
         })
         .child(if approvals::pending(state) {
             approvals::view(state)
@@ -3205,12 +3260,30 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         .build(harbour::kit())
         .key("rust-draft")
         .h(104.0);
-    let (connected, agent_ready, agent_available) = {
+    let (connected, agent_ready, agent_available, agent_hint) = {
         let app = state.app.borrow();
+        let hint = match (&app.agent_support, app.agent_mode) {
+            (Some(support), Some(mode)) => {
+                let discovery = match mode {
+                    config::AgentMode::ReadOnly => "rust-agent-read.json",
+                    config::AgentMode::Journey => "rust-agent-journey.json",
+                    config::AgentMode::Interaction => "rust-agent-interaction.json",
+                };
+                format!(
+                    "An MCP client can connect through {}.",
+                    support.join(discovery).display()
+                )
+            }
+            _ => {
+                "Agent access is off for this run. Relaunch CrabScape to offer a connection again."
+                    .to_owned()
+            }
+        };
         (
             app.agent_clients > 0,
             app.agent.is_some(),
             app.agent_support.is_some(),
+            hint,
         )
     };
     let agent_activity = state.app.borrow().agent_activity.clone();
@@ -3218,8 +3291,10 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         "Connected"
     } else if agent_ready {
         "Ready"
+    } else if agent_available {
+        "Paused"
     } else {
-        "No agent"
+        "Off"
     };
     let chat = col()
         .key("rust-chat")
@@ -3235,9 +3310,11 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                 .px(12.0)
                 .gap(7.0)
                 .center_y()
-                .child(text("Codex").font(type_::TITLE).color(p.text))
+                .child(text("Agent").font(type_::TITLE).color(p.text))
                 .child(el().w(6.0).h(6.0).radius(3.0).fill(if connected {
                     harbour::kit().c.success.fg
+                } else if agent_ready {
+                    p.focus
                 } else {
                     p.line
                 }))
@@ -3252,16 +3329,15 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                         .grow(1.0)
                         .min_w(0.0),
                 )
-                .child(
+                .child(if agent_available {
                     ui::Button::new(if agent_ready { "Pause" } else { "Resume" })
                         .variant(ui::ButtonVariant::Ghost)
                         .size(ui::ButtonSize::Xs)
                         .width(56.0)
-                        .enabled(agent_available)
                         .build()
                         .key("rust-agent-toggle")
                         .label(if agent_ready {
-                            "Pause the connected agent"
+                            "Pause the agent endpoint"
                         } else {
                             "Resume the agent endpoint"
                         })
@@ -3271,9 +3347,11 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                             } else {
                                 agent::resume(state);
                             }
-                        }),
-                )
-                .child(if agent_ready {
+                        })
+                } else {
+                    el().w(0.0)
+                })
+                .child(if agent_available {
                     ui::Button::new("End")
                         .variant(ui::ButtonVariant::Ghost)
                         .size(ui::ButtonSize::Xs)
@@ -3302,15 +3380,23 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                     stick_bottom: false,
                 })
                 .child(if agent_activity.is_empty() {
-                    ui::Empty::new(if connected {
+                    ui::Empty::new(if !agent_available {
+                        "Agent endpoint off"
+                    } else if connected {
                         "No activity yet"
-                    } else {
+                    } else if agent_ready {
                         "No agent connected"
-                    })
-                    .description(if connected {
-                        "Tool calls from the connected agent appear here."
                     } else {
-                        "Connect an agent to ask about this page."
+                        "Agent endpoint paused"
+                    })
+                    .description(if !agent_available {
+                        agent_hint.as_str()
+                    } else if connected {
+                        "Tool calls from the connected agent appear here."
+                    } else if agent_ready {
+                        agent_hint.as_str()
+                    } else {
+                        "Resume to offer a connection again."
                     })
                     .build()
                 } else {
@@ -3396,6 +3482,8 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
             }
         })
         .child(wall)
+        // The traffic lights sit over this band: it is the window's drag handle.
+        .child(row().key("rust-titlebar").w_full().h(26.0).window_drag())
         .child(
             row()
                 .w_full()
@@ -3405,7 +3493,7 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                 .child(rail)
                 .child(if show_context { context } else { el().w(0.0) })
                 .child(page)
-                .child(chat),
+                .child(if show_chat { chat } else { el().w(0.0) }),
         );
     rune_kit::root(base, layer)
 }
@@ -3491,7 +3579,7 @@ fn window_app(state: State) -> App<State> {
             }
         })
         .chrome(Chrome {
-            full_size_content: false,
+            full_size_content: true,
             ..Chrome::DEFAULT
         })
         .on_close(native_close)
@@ -3910,7 +3998,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     persistence::attach_downloads(&mut startup_state, downloads_store)?;
     startup_state.ui.components.open = config.components;
     if let Some(agent_mode) = config.agent_mode {
-        agent::configure(&mut startup_state, &support, agent_mode)?;
+        // The endpoint is an offer, never a reason to refuse the browser.
+        if let Err(error) = agent::configure(&mut startup_state, &support, agent_mode) {
+            eprintln!("RUST_AGENT_ENDPOINT_UNAVAILABLE {error}");
+            startup_state.ui.notice = format!("Agent endpoint unavailable: {error}");
+        }
     }
     crab_cef::macos_application::install_cef_application()?;
     let runtime = CefRuntime::initialize(CefPaths {
@@ -3968,6 +4060,18 @@ mod tests {
             drop_side(rect, (300.0, 60.0), true),
             crab_state::PaneDropPosition::Bottom
         );
+    }
+
+    #[test]
+    fn a_notice_leaves_after_its_ttl() {
+        let mut state = initial_state();
+        let mut tx = Tx::default();
+        state.ui.notice = "Bookmark saved".into();
+        assert!(!expire_notice(&mut state, 0.0, &mut tx));
+        assert_eq!(state.ui.notice, "Bookmark saved");
+        assert!(!expire_notice(&mut state, NOTICE_TTL - 0.1, &mut tx));
+        assert!(expire_notice(&mut state, NOTICE_TTL, &mut tx));
+        assert!(state.ui.notice.is_empty());
     }
 
     #[test]
@@ -4795,21 +4899,39 @@ mod tests {
 
     #[test]
     fn the_context_sidebar_yields_before_the_page_does() {
-        // 44 + 168 + 296 = 508 of chrome; 1,280 leaves 772 for the page.
-        assert!(context_visible(1_280.0, TAB_COLUMN_WIDTH, false, false));
-        // The budget is 508 + 600 = 1,108, so the sidebar goes just under it.
-        assert!(context_visible(1_120.0, TAB_COLUMN_WIDTH, false, false));
-        assert!(!context_visible(1_100.0, TAB_COLUMN_WIDTH, false, false));
-        // The profile switcher is wider, so it needs more room.
-        assert!(!context_visible(1_200.0, 300.0, false, false));
-        assert!(context_visible(1_400.0, 300.0, false, false));
+        // 44 + 154 + 296 = 494 of chrome; 1,280 leaves 786 for the page.
+        assert!(context_visible(1_280.0, CONTEXT_WIDTH, false, false));
+        // The budget is 494 + 600 = 1,094, so the sidebar goes just under it.
+        assert!(context_visible(1_100.0, CONTEXT_WIDTH, false, false));
+        assert!(!context_visible(1_090.0, CONTEXT_WIDTH, false, false));
+    }
+
+    #[test]
+    fn the_agent_column_yields_before_the_page_does() {
+        assert!(chat_visible(1_094.0, CONTEXT_WIDTH));
+        assert!(!chat_visible(1_090.0, CONTEXT_WIDTH));
+        // A forced context surface keeps its column and drops chat instead.
+        assert!(!chat_visible(900.0, CONTEXT_WIDTH));
+        assert!(chat_visible(1_280.0, CONTEXT_WIDTH));
+        // With the context column hidden, chat has more room.
+        assert!(chat_visible(1_000.0, 0.0));
+        assert!(!chat_visible(900.0, 0.0));
+    }
+
+    #[test]
+    fn quietly_reading_statuses_keep_the_line_empty() {
+        assert!(quiet_status("Ready"));
+        assert!(quiet_status("Loading"));
+        assert!(!quiet_status("Starting browser"));
+        assert!(!quiet_status("Bookmark saved"));
+        assert!(!quiet_status("ERR_FAILED"));
     }
 
     #[test]
     fn a_person_collapse_wins_but_a_sidebar_surface_reveals_it() {
-        assert!(!context_visible(1_600.0, TAB_COLUMN_WIDTH, true, false));
-        assert!(context_visible(1_600.0, TAB_COLUMN_WIDTH, true, true));
-        assert!(context_visible(900.0, TAB_COLUMN_WIDTH, false, true));
+        assert!(!context_visible(1_600.0, CONTEXT_WIDTH, true, false));
+        assert!(context_visible(1_600.0, CONTEXT_WIDTH, true, true));
+        assert!(context_visible(900.0, CONTEXT_WIDTH, false, true));
     }
 
     #[test]
@@ -4914,12 +5036,63 @@ mod tests {
         agent::end_session(&mut state);
         assert!(state.app.borrow_mut().agent.is_none());
         assert!(state.app.borrow_mut().agent_mode.is_none());
+        assert!(state.app.borrow_mut().agent_support.is_none());
         assert!(!root.join("rust-agent-read.json").exists());
         agent::resume(&mut state);
         assert!(
             state.app.borrow_mut().agent.is_none(),
             "End must not be undone by Resume"
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_stale_discovery_from_a_crash_is_replaced() {
+        let mut state = initial_state();
+        profiles::configure_product(&mut state, false, true).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "crab-agent-stale-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let dead = root.join("run-dead").join("read.sock");
+        std::fs::write(
+            root.join("rust-agent-read.json"),
+            serde_json::json!({"socket": dead.display().to_string()}).to_string(),
+        )
+        .unwrap();
+        agent::configure(&mut state, &root, config::AgentMode::ReadOnly).unwrap();
+        assert!(state.app.borrow().agent.is_some());
+        let discovery = std::fs::read_to_string(root.join("rust-agent-read.json")).unwrap();
+        assert!(discovery.contains("read.sock"));
+        assert!(!discovery.contains("run-dead"));
+        agent::end_session(&mut state);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_failed_endpoint_start_leaves_no_paused_state() {
+        let mut state = initial_state();
+        profiles::configure_product(&mut state, false, true).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "crab-agent-fail-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        // A directory where the discovery file belongs is not ours to clear.
+        std::fs::create_dir(root.join("rust-agent-read.json")).unwrap();
+        assert!(agent::configure(&mut state, &root, config::AgentMode::ReadOnly).is_err());
+        assert!(state.app.borrow().agent.is_none());
+        assert!(state.app.borrow().agent_support.is_none());
+        assert!(state.app.borrow().agent_mode.is_none());
         std::fs::remove_dir_all(root).unwrap();
     }
 
