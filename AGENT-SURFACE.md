@@ -1,8 +1,9 @@
 # crab-browser — agent surface
 
 > **Reconciliation status (2026-11-23):** [MASTER-PLAN.md](MASTER-PLAN.md) is the only
-> working plan. This document is the **target behavioral and wire contract** for the 69-tool
-> catalogue. Many "as built" sections below were written against the retired Swift server
+> working plan. This document is the **target behavioral and wire contract** for the
+> catalogue; the Blood rewrite now ships 74 descriptors (see README.md and
+> blood/protocol/catalog.blood). Many "as built" sections below were written against the retired Swift server
 > (`d790af88`) and name deleted Swift paths/scripts. **Live Rust reality (`main` @ `bd66ab95`):**
 > `rust/crab-agent` advertises all **69 descriptors**; desktop `crabscape` executes **20**
 > tools over a `0600` Unix socket (with immutable grants, 120 s approval parking, Pause/Resume/End,

@@ -30,3 +30,6 @@ __pycache__/
 /.repl/
 
 /.cache/
+
+# Blood store and package cache
+/.blood/

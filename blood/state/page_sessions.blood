@@ -1,0 +1,154 @@
+namespace crab.state
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct PageTurnContext {
+    pub url: str = ""
+    pub title: str = ""
+    pub text: str = ""
+    pub selected_text: str = ""
+    pub document_version: u64 = 0
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct PageTurn {
+    pub id: str
+    pub question: str
+    pub context: PageTurnContext = PageTurnContext {}
+    pub answer_mode: str = "full_answer"
+    pub state: str = "pending"
+    pub answer: str = ""
+    @std.Json(omit_empty)
+    pub revision_of: Option<str> = .None
+    @std.Json(omit_empty)
+    pub target_quote: Option<str> = .None
+    @std.Json(rename: "startUTF16")
+    pub start_utf16: u64 = 0
+    @std.Json(rename: "lengthUTF16")
+    pub length_utf16: u64 = 0
+    pub source_quotes: Vec<str> = []
+    pub created_at: f64 = 0.0
+    pub updated_at: f64 = 0.0
+    pub answered_at: f64 = 0.0
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct SharedPageContext {
+    pub id: str
+    pub tab_id: str
+    pub url: str = ""
+    pub title: str = ""
+    pub text: str = ""
+    pub document_version: u64 = 0
+    pub stale: bool = false
+    pub created_at: f64 = 0.0
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct PageSessionRecord {
+    pub id: str
+    pub tab_id: str
+    pub profile_id: str
+    pub title: str = ""
+    pub url: str = ""
+    pub is_private: bool = false
+    pub turns: Vec<PageTurn> = []
+    pub shared_contexts: Vec<SharedPageContext> = []
+    pub last_active_at: f64 = 0.0
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct PageSessionsFile {
+    pub sessions: Vec<PageSessionRecord> = []
+}
+
+pub fn page_session_id_for_tab(tab_id: str) -> str {
+    let out = "ps_"
+    out.push(tab_id.clone())
+    out
+}
+
+pub fn PageSessionsFile.ensure_session(mut s: PageSessionsFile, id: str, tab_id: str, profile_id: str, title: str, url: str, is_private: bool, now: f64) -> PageSessionRecord {
+    for i in 0..s.sessions.len() {
+        if s.sessions[i].id == id {
+            s.sessions[i].tab_id = tab_id.clone()
+            if !title.is_empty() { s.sessions[i].title = title.clone() }
+            if !url.is_empty() { s.sessions[i].url = url.clone() }
+            s.sessions[i].last_active_at = now
+            return s.sessions[i].clone()
+        }
+    }
+    let rec = PageSessionRecord {
+        id: id.clone(),
+        tab_id: tab_id.clone(),
+        profile_id: profile_id.clone(),
+        title: title.clone(),
+        url: url.clone(),
+        is_private: is_private,
+        turns: [],
+        shared_contexts: [],
+        last_active_at: now,
+    }
+    s.sessions.push(rec.clone())
+    if s.sessions.len() > 100 {
+        s.sessions = s.sessions.slice(s.sessions.len() - 100, s.sessions.len())
+    }
+    rec
+}
+
+pub fn load_page_sessions(path: str, limit: u64) -> PageSessionsFile needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(std.sys.Fs.exists(path.clone()) ?? false) { return PageSessionsFile { sessions: [] } }
+    let text_res: Option<str> = try { .Some(std.sys.Fs.read_text(path.clone())?) } catch { _ => .None }
+    let text = match text_res {
+        .Some(t) => t
+        .None => { preserve_corrupt_store(path.clone()); return PageSessionsFile { sessions: [] } }
+    }
+    let decoded: Result<PageSessionsFile, ()> = try { .Ok(std.json.decode<PageSessionsFile>(text)?) } catch { _ => .Err(()) }
+    let snap = match decoded {
+        .Ok(s) => s
+        .Err(_) => { preserve_corrupt_store(path); return PageSessionsFile { sessions: [] } }
+    }
+    let keep = if limit > 0 && snap.sessions.len() > limit { snap.sessions.slice(snap.sessions.len() - limit, snap.sessions.len()) } else { snap.sessions }
+    PageSessionsFile { sessions: keep }
+}
+
+pub fn save_page_sessions(path: str, snap: PageSessionsFile) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sessions = if snap.sessions.len() > 100 { snap.sessions.slice(snap.sessions.len() - 100, snap.sessions.len()) } else { snap.sessions.clone() }
+    let total: u64 = 0
+    for s in sessions { total += s.turns.len() }
+    let kept: Vec<PageSessionRecord> = []
+    let remaining = if total > 100 { total - 100 } else { 0 }
+    let drop_left = remaining
+    for s in sessions {
+        let rec = s.clone()
+        if drop_left > 0 && rec.turns.len() > 0 {
+            let drop_n = std.num.min(drop_left, rec.turns.len())
+            rec.turns = if drop_n < rec.turns.len() { rec.turns.slice(drop_n, rec.turns.len()) } else { [] }
+            drop_left -= drop_n
+        }
+        if !rec.turns.is_empty() || rec.shared_contexts.len() > 0 { kept.push(rec) }
+    }
+    let saved = PageSessionsFile { sessions: kept }
+    let _ = write_text_atomic(path, std.json.encode(saved))?;
+    true
+}
+
+pub fn find_page_session(snap: PageSessionsFile, id: str) -> Option<PageSessionRecord> {
+    for s in snap.sessions {
+        if s.id == id { return .Some(s.clone()) }
+    }
+    .None
+}
+
+pub fn find_turn_site(snap: PageSessionsFile, turn_id: str) -> Option<(str, PageTurn)> {
+    for s in snap.sessions {
+        for t in s.turns {
+            if t.id == turn_id { return .Some((s.id.clone(), t.clone())) }
+        }
+    }
+    .None
+}

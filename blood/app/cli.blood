@@ -1,0 +1,1986 @@
+namespace crab.app
+
+pub fn pf_id(raw: str) -> crab.protocol.StableId {
+    crab.protocol.id(raw)
+}
+
+pub fn default_workspace() -> crab.state.Workspace {
+    let personal_item = crab.state.make_tab_item(pf_id("si_personal"), .Some("New Tab"), .Some("about:blank"))
+    let agent_item = crab.state.make_tab_item(pf_id("si_agent"), .Some("Agent tab"), .Some("about:blank"))
+    let ppane = crab.state.ContentPane { id: pf_id("pn_personal"), item_id: pf_id("si_personal"), width_mode: .Contain, custom_width: .None, share: .None }
+    let apane = crab.state.ContentPane { id: pf_id("pn_agent"), item_id: pf_id("si_agent"), width_mode: .Contain, custom_width: .None, share: .None }
+    let pspace = crab.state.Space { id: pf_id("sp_personal"), title: "Personal", profile_id: pf_id("pf_personal"), theme: crab.state.SpaceTheme { identifier: "default", accent_hex: .None }, top_apps: [], pinned: [], unpinned: [personal_item], folders: [], content: [ppane], active_pane_id: .Some(pf_id("pn_personal")), arrangement: .Row, pane_layout: .None }
+    let aspace = crab.state.Space { id: pf_id("sp_agent"), title: "Agent", profile_id: pf_id("pf_agent"), theme: crab.state.SpaceTheme { identifier: "default", accent_hex: .None }, top_apps: [], pinned: [], unpinned: [agent_item], folders: [], content: [apane], active_pane_id: .Some(pf_id("pn_agent")), arrangement: .Row, pane_layout: .None }
+    let win = crab.state.Window { id: pf_id("ws_1"), mode: .Normal, spaces: [pspace, aspace], active_space_id: .Some(pf_id("sp_personal")) }
+    crab.state.Workspace {
+        profiles: [
+            crab.state.Profile { id: pf_id("pf_personal"), storage_id: "personal", name: "Personal", is_incognito: false, is_agent_profile: false },
+            crab.state.Profile { id: pf_id("pf_agent"), storage_id: "agent", name: "Agent", is_incognito: false, is_agent_profile: true },
+        ],
+        windows: [win],
+        archive: [],
+        work_items: [],
+        retained_agent_tab_ids: [],
+    }
+}
+
+pub fn workspace_path(support: str) -> str {
+    std.path.join(support, "workspace.json")
+}
+
+pub fn ensure_support(support: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(support.clone())? { std.sys.Fs.make_dir_all(support)? }
+}
+
+pub fn load_or_init_workspace(support: str) -> crab.state.Workspace needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, crab.state.StateError } {
+    ensure_support(support.clone())?
+    let path = workspace_path(support)
+    match crab.state.load_workspace(path.clone())? {
+        .Some(w) => w
+        .None => {
+            let w = default_workspace()
+            let _ = crab.state.save_workspace(path, w.clone())?
+            w
+        }
+    }
+}
+
+pub fn load_workspace_or_report(support: str) -> Option<crab.state.Workspace> needs { std.sys.Fs, std.sys.Stdio } {
+    let res: Result<crab.state.Workspace, crab.state.StateError> = try {
+        .Ok(load_or_init_workspace(support.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .Err(crab.state.StateError.InvalidDocument { message: "could not read workspace.json" })
+        std.Malformed { .. } => .Err(crab.state.StateError.InvalidDocument { message: "workspace.json is not valid text" })
+        e => .Err(e)
+    }
+    match res {
+        .Ok(w) => .Some(w)
+        .Err(e) => {
+            let msg = "crab: could not load workspace.json: "
+            msg.push(crab.state.err_message(e))
+            std.sys.Stdio.eprintln(msg)
+            .None
+        }
+    }
+}
+
+pub fn support_from_args(args: Vec<str>) -> (str, Vec<str>) needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let support = match std.sys.Env.var("CRAB_SUPPORT_DIR") {
+        .Some(v) => v
+        .None => {
+            match std.sys.Env.var("HOME") {
+                .Some(h) => std.path.join(h, ".crab-blood")
+                .None => ".crab-blood"
+            }
+        }
+    }
+    let chosen = support
+    let i = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--support" && i + 1 < args.len() {
+            chosen = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if a.starts_with("--support=") {
+            chosen = a[10..a.len()].clone()
+            i += 1
+            continue
+        }
+        out.push(a)
+        i += 1
+    }
+    (chosen, out)
+}
+
+pub fn tabs_json(w: crab.state.Workspace, window_id: crab.protocol.StableId, space_id: crab.protocol.StableId) -> str {
+    let rows = crab.state.tabs(w, window_id, space_id) ?? []
+    let out = "["
+    for i in 0..rows.len() {
+        if i > 0 { out.push(",") }
+        let t = rows[i].clone()
+        out.push("{\"id\":")
+        out.push(std.json.encode(t.id.raw_value.clone()))
+        out.push(",\"title\":")
+        out.push(std.json.encode(t.title.clone()))
+        out.push(",\"url\":")
+        match t.url { .Some(u) => out.push(std.json.encode(u)), .None => out.push("null") }
+        out.push(",\"is_active\":")
+        out.push(if t.is_active { "true" } else { "false" })
+        out.push(",\"is_pinned\":")
+        out.push(if t.is_pinned { "true" } else { "false" })
+        out.push("}")
+    }
+    out.push("]")
+    out
+}
+
+pub fn snapshot_json(w: crab.state.Workspace) -> str {
+    let out = "{\"ok\":true,\"profiles\":["
+    for i in 0..w.profiles.len() {
+        if i > 0 { out.push(",") }
+        let p = w.profiles[i].clone()
+        out.push("{\"id\":")
+        out.push(std.json.encode(p.id.raw_value.clone()))
+        out.push(",\"name\":")
+        out.push(std.json.encode(p.name.clone()))
+        out.push(",\"is_agent_profile\":")
+        out.push(if p.is_agent_profile { "true" } else { "false" })
+        out.push("}")
+    }
+    out.push("],\"windows\":[")
+    for wi in 0..w.windows.len() {
+        if wi > 0 { out.push(",") }
+        let win = w.windows[wi].clone()
+        out.push("{\"id\":")
+        out.push(std.json.encode(win.id.raw_value.clone()))
+        out.push(",\"spaces\":[")
+        for si in 0..win.spaces.len() {
+            if si > 0 { out.push(",") }
+            let sp = win.spaces[si].clone()
+            let active_idx = crab.state.active_space_index(win.clone())
+            let is_active = match active_idx { .Some(ai) => ai == si, .None => false }
+            out.push("{\"id\":")
+            out.push(std.json.encode(sp.id.raw_value.clone()))
+            out.push(",\"title\":")
+            out.push(std.json.encode(sp.title.clone()))
+            out.push(",\"profile_id\":")
+            out.push(std.json.encode(sp.profile_id.raw_value.clone()))
+            out.push(",\"is_active\":")
+            out.push(if is_active { "true" } else { "false" })
+            out.push(",\"tabs\":")
+            out.push(tabs_json(w.clone(), win.id.clone(), sp.id.clone()))
+            out.push("}")
+        }
+        out.push("]}")
+    }
+    out.push("],\"active_tab\":")
+    if w.windows.is_empty() {
+        out.push("null,\"url\":null}")
+        return out
+    }
+    match crab.state.active_item(w.clone(), w.windows[0].id.clone()) {
+        .Some(item) => {
+            out.push(std.json.encode(item.id.raw_value.clone()))
+            out.push(",\"url\":")
+            match item.url() {
+                .Some(u) => out.push(std.json.encode(u))
+                .None => out.push("null")
+            }
+            out.push("}")
+            out
+        }
+        .None => {
+            out.push("null,\"url\":null}")
+            out
+        }
+    }
+}
+
+pub fn active_personal_space(w: crab.state.Workspace) -> Option<(u64, u64)> {
+    if w.windows.is_empty() { return .None }
+    let si = match crab.state.active_space_index(w.windows[0].clone()) {
+        .Some(i) => i
+        .None => return .None
+    }
+    .Some((0, si))
+}
+
+pub fn make_provider(support: str) -> LocalProvider needs { std.sys.Fs, std.sys.Env, std.sys.Clock, kit.Native } fails { std.sys.IoError, std.Malformed, crab.state.StateError } {
+    let ws = load_or_init_workspace(support.clone())?
+    let p = LocalProvider.new(ws)
+    p.support_dir = support.clone()
+    let proxy_args = "{\"socket\":"
+    proxy_args.push(std.json.encode(std.path.join(support.clone(), "agent-tab.sock")))
+    proxy_args.push(",\"tokenFile\":")
+    proxy_args.push(std.json.encode(std.path.join(support.clone(), "agent-tab.token")))
+    proxy_args.push("}")
+    let _ = kit.call("preview_set_proxy", proxy_args)
+    p.engine.permission_store = std.path.join(support.clone(), "web-permissions.json")
+    let agent_storage = "agent"
+    for prof in p.workspace.profiles.clone() {
+        if prof.is_agent_profile { agent_storage = prof.storage_id.clone() }
+    }
+    p.engine.permission_scope = crab.browser.native_profile_uuid(agent_storage)
+    let out_root = std.path.join(support.clone(), "agent-out")
+    if std.sys.Fs.exists(out_root.clone()) ?? false {
+        let swept: Option<()> = try { .Some(std.sys.Fs.remove_tree(out_root.clone())?) } catch { _ => .None }
+        let _ = swept
+    }
+    crab.agent.prune(support.clone())
+    let history_path = std.path.join(support.clone(), "history.json")
+    let bookmarks_path = std.path.join(support.clone(), "bookmarks.json")
+    let downloads_path = std.path.join(support.clone(), "downloads.json")
+    let settings_path = std.path.join(support.clone(), "settings.json")
+    let hr: Result<crab.state.History, ()> = try { .Ok(crab.state.load_history(history_path, 5000)?) } catch { _ => .Err(()) }
+    match hr { .Ok(h) => { p.history = h }, .Err(_) => {} }
+    let br: Result<crab.state.Bookmarks, ()> = try { .Ok(crab.state.load_bookmarks(bookmarks_path, 5000)?) } catch { _ => .Err(()) }
+    match br { .Ok(b) => { p.bookmarks = b }, .Err(_) => {} }
+    let dr: Result<crab.state.Downloads, ()> = try { .Ok(crab.state.load_downloads(downloads_path, 1000)?) } catch { _ => .Err(()) }
+    match dr { .Ok(d) => { p.downloads = d }, .Err(_) => {} }
+    let sr: Result<crab.state.Settings, ()> = try { .Ok(crab.state.load_settings(settings_path)?) } catch { _ => .Err(()) }
+    match sr { .Ok(s) => { p.settings = s }, .Err(_) => {} }
+    let audit_path = std.path.join(support, "audit.jsonl")
+    let opened: Result<crab.agent.AuditLog, ()> = try { .Ok(crab.agent.AuditLog.open(audit_path, 200)?) } catch { _ => .Err(()) }
+    match opened {
+        .Ok(a) => { p.audit = a }
+        .Err(_) => {}
+    }
+    p
+}
+
+pub fn save_provider(p: LocalProvider, support: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = crab.state.save_workspace(workspace_path(support), p.workspace.clone())?
+    true
+}
+
+pub fn record_history(support: str, url: str, title: str, profile: Option<crab.protocol.StableId>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let path = std.path.join(support, "history.json")
+    let h: Option<crab.state.History> = try { .Some(crab.state.load_history(path.clone(), 5000)?) } catch { _ => .None }
+    match h {
+        .Some(hist) => {
+            let secs = std.time.wall_ns().to_f64() / 1000000000.0
+            let _ = hist.record(url, title, profile, secs)
+            let saved: Option<bool> = try { .Some(crab.state.save_history(path.clone(), hist)?) } catch { _ => .None }
+            let _ = saved
+        }
+        .None => {}
+    }
+}
+
+pub fn cmd_tool(support: str, rest: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, kit.Native, std.sys.Clock, crab.ui.Ui } {
+    let ask = false
+    let person = false
+    let cleaned: Vec<str> = []
+    for x in rest {
+        if x == "--ask" { ask = true } else if x == "--person" { person = true } else { cleaned.push(x.clone()) }
+    }
+    if cleaned.is_empty() {
+        std.sys.Stdio.eprintln("crab: tool needs a name")
+        return 2
+    }
+    let name = cleaned[0].clone()
+    let args_json = if cleaned.len() > 1 { cleaned[1].clone() } else { "{}" }
+    let provider_res: Result<LocalProvider, ()> = try { .Ok(make_provider(support.clone())?) } catch { _ => .Err(()) }
+    let p = match provider_res {
+        .Ok(p) => p,
+        .Err(_) => {
+            if load_workspace_or_report(support.clone()) is .None { return 1 }
+            std.sys.Stdio.eprintln("crab: could not load workspace")
+            return 1
+        }
+    }
+    let grant = if person { person_agent_grant() } else { local_agent_grant() }
+    let call = CallContext { session_id: "cli", grant: grant, call_id: "call_cli_1", tool: name.clone(), arguments: args_json.clone() }
+    let result = p.execute(call)
+    match result {
+        .Ok(tr) => {
+            let saved: Option<bool> = try { .Some(save_provider(p.clone(), support.clone())?) } catch { _ => .None }
+            let _ = saved
+            let msg = std.json.encode(tr)
+            msg.push("\n")
+            let ser: Option<()> = try { .Some(std.sys.Stdio.write_out(msg.clone())?) } catch { _ => .None }
+            let _ = ser
+            0
+        }
+        .Err(e) => {
+            if ask && e.code == "confirmation_required" {
+                let id = approval_id_from_target(e.target.clone()) ?? 0
+                if id > 0 {
+                    let title_bytes = std.bytes.of_str("CrabScape approval")
+                    let detail = name.clone()
+                    detail.push(": ")
+                    detail.push(e.message.clone())
+                    let detail_bytes = std.bytes.of_str(detail.clone())
+                    let answer = crab.ui.Ui.confirm(title_bytes, detail_bytes)
+                    let decision: ApprovalDecision = if answer == 1 { .AllowOnce } else if answer == 2 { .AllowSession } else { .Deny }
+                    match p.resolve_approval(id, decision) {
+                        .Ok(opt) => {
+                            let saved: Option<bool> = try { .Some(save_provider(p.clone(), support.clone())?) } catch { _ => .None }
+                            let _ = saved
+                            match opt {
+                                .Some(tr) => {
+                                    let msg = std.json.encode(tr)
+                                    msg.push("\n")
+                                    let _ = try { std.sys.Stdio.write_out(msg.clone())? } catch { _ => () }
+                                    0
+                                }
+                                .None => 0
+                            }
+                        }
+                        .Err(e2) => {
+                            let out = "{\"error\":{\"code\":"
+                            out.push(std.json.encode(e2.code.clone()))
+                            out.push(",\"message\":")
+                            out.push(std.json.encode(e2.message.clone()))
+                            match e2.target.clone() {
+                                .Some(t) => {
+                                    out.push(",\"target\":")
+                                    out.push(std.json.encode(t))
+                                }
+                                .None => {}
+                            }
+                            out.push("}}")
+                            let _ = try { std.sys.Stdio.write_out(out.clone())? } catch { _ => () }
+                            let _ = try { std.sys.Stdio.write_out("\n")? } catch { _ => () }
+                            1
+                        }
+                    }
+                } else {
+                    1
+                }
+            } else {
+                let out = "{\"error\":{\"code\":"
+                out.push(std.json.encode(e.code.clone()))
+                out.push(",\"message\":")
+                out.push(std.json.encode(e.message.clone()))
+                out.push(",\"retryable\":")
+                out.push(if e.retryable { "true" } else { "false" })
+                match e.target.clone() {
+                    .Some(t) => {
+                        out.push(",\"target\":")
+                        out.push(std.json.encode(t))
+                    }
+                    .None => {}
+                }
+                out.push("}}")
+                let _ = try { std.sys.Stdio.write_out(out.clone())? } catch { _ => () }
+                let _ = try { std.sys.Stdio.write_out("\n")? } catch { _ => () }
+                1
+            }
+        }
+    }
+}
+
+pub fn cmd_state(support: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, kit.Native } {
+    match load_workspace_or_report(support) {
+        .Some(w) => {
+            let s = snapshot_json(w)
+            let _ = try { std.sys.Stdio.write_out(s)? } catch { _ => () }
+            let _ = try { std.sys.Stdio.write_out("\n")? } catch { _ => () }
+            0
+        }
+        .None => 1
+    }
+}
+
+pub fn next_ws_id(w: crab.state.Workspace, prefix: str) -> str {
+    let n: u64 = 1
+    loop {
+        let s = prefix.clone()
+        s.push("_")
+        std.text.push_u64(mut s, n)
+        if !crab.state.stable_id_is_in_use(w.clone(), crab.protocol.id(s.clone())) { break s }
+        n += 1
+    }
+}
+
+pub fn cmd_new_tab(support: str, url: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, kit.Native, std.sys.Clock } {
+    let w = match load_workspace_or_report(support.clone()) { .Some(x) => x, .None => return 1 }
+    let loc = match active_personal_space(w.clone()) { .Some(l) => l, .None => return 1 }
+    let wi = loc.0
+    let si = loc.1
+    let wid = w.windows[wi].id.clone()
+    let sid = w.windows[wi].spaces[si].id.clone()
+    let iid = next_ws_id(w.clone(), "si")
+    let pid = next_ws_id(w.clone(), "pn")
+    let r: Result<bool, ()> = try { .Ok(crab.state.open_tab(mut w, wid, sid, pf_id(pid.clone()), pf_id(iid.clone()), .None, .Some(url.clone()), true)?) } catch { _ => .Err(()) }
+    match r {
+        .Ok(_) => {}
+        .Err(_) => return 1
+    }
+    let _saved_1: Option<bool> = try { .Some(crab.state.save_workspace(workspace_path(support.clone()), w.clone())?) } catch { _ => .None }
+    record_history(support, url.clone(), "", .Some(pf_id("pf_personal")))
+    let _ = try { std.sys.Stdio.write_out("ok\n")? } catch { _ => () }
+    0
+}
+
+pub fn cmd_navigate(support: str, url: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, kit.Native, std.sys.Clock } {
+    let w = match load_workspace_or_report(support.clone()) { .Some(x) => x, .None => return 1 }
+    let loc = match active_personal_space(w.clone()) { .Some(l) => l, .None => return 1 }
+    let sp = w.windows[loc.0].spaces[loc.1].clone()
+    let pi = match crab.state.active_pane_index(sp.clone()) { .Some(i) => i, .None => return 1 }
+    let iid = sp.content[pi].item_id.clone()
+    let _r: Result<bool, ()> = try { .Ok(crab.state.update_tab_url(mut w, iid, .Some(url.clone()))?) } catch { _ => .Err(()) }
+    let _saved_2: Option<bool> = try { .Some(crab.state.save_workspace(workspace_path(support.clone()), w.clone())?) } catch { _ => .None }
+    record_history(support, url.clone(), "", .Some(pf_id("pf_personal")))
+    let _ = try { std.sys.Stdio.write_out("ok\n")? } catch { _ => () }
+    0
+}
+
+pub fn cmd_close_tab(support: str, tab: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, kit.Native } {
+    let w = match load_workspace_or_report(support.clone()) { .Some(x) => x, .None => return 1 }
+    let loc = match active_personal_space(w.clone()) { .Some(l) => l, .None => return 1 }
+    let wid = w.windows[loc.0].id.clone()
+    let sid = w.windows[loc.0].spaces[loc.1].id.clone()
+    let iid = tab.clone()
+    if iid.is_empty() {
+        let sp = w.windows[loc.0].spaces[loc.1].clone()
+        let pi = match crab.state.active_pane_index(sp.clone()) { .Some(i) => i, .None => return 1 }
+        iid = sp.content[pi].item_id.raw_value.clone()
+    }
+    let r: Result<bool, ()> = try { .Ok(crab.state.close_tab(mut w, wid, sid, pf_id(iid), true, 0.0)?) } catch { _ => .Err(()) }
+    match r { .Ok(_) => {}, .Err(_) => return 1 }
+    let _saved: Option<bool> = try { .Some(crab.state.save_workspace(workspace_path(support.clone()), w.clone())?) } catch { _ => .None }
+    let _ = try { std.sys.Stdio.write_out("ok\n")? } catch { _ => () }
+    0
+}
+
+pub fn cmd_select_tab(support: str, tab: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, kit.Native } {
+    let w = match load_workspace_or_report(support.clone()) { .Some(x) => x, .None => return 1 }
+    let loc = match active_personal_space(w.clone()) { .Some(l) => l, .None => return 1 }
+    let wid = w.windows[loc.0].id.clone()
+    let sid = w.windows[loc.0].spaces[loc.1].id.clone()
+    let r: Result<bool, ()> = try { .Ok(crab.state.select_item(mut w, wid, sid, pf_id(tab.clone()))?) } catch { _ => .Err(()) }
+    match r { .Ok(_) => {}, .Err(_) => return 1 }
+    let _saved_3: Option<bool> = try { .Some(crab.state.save_workspace(workspace_path(support.clone()), w.clone())?) } catch { _ => .None }
+    let _ = try { std.sys.Stdio.write_out("ok\n")? } catch { _ => () }
+    0
+}
+
+pub fn cmd_split(support: str, arrangement: crab.state.PaneArrangement) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, kit.Native } {
+    let w = match load_workspace_or_report(support.clone()) { .Some(x) => x, .None => return 1 }
+    let loc = match active_personal_space(w.clone()) { .Some(l) => l, .None => return 1 }
+    let wid = w.windows[loc.0].id.clone()
+    let sid = w.windows[loc.0].spaces[loc.1].id.clone()
+    let sp = w.windows[loc.0].spaces[loc.1].clone()
+    let pi = match crab.state.active_pane_index(sp.clone()) { .Some(i) => i, .None => return 1 }
+    let source_pane = sp.content[pi].id.clone()
+    let iid = next_ws_id(w.clone(), "si")
+    let pid = next_ws_id(w.clone(), "pn")
+    let r: Result<bool, ()> = try { .Ok(crab.state.split_pane(mut w, wid, sid, source_pane, pf_id(pid), pf_id(iid), .None, .Some("about:blank"), arrangement, false)?) } catch { _ => .Err(()) }
+    match r { .Ok(_) => {}, .Err(_) => return 1 }
+    let _saved_4: Option<bool> = try { .Some(crab.state.save_workspace(workspace_path(support.clone()), w.clone())?) } catch { _ => .None }
+    let _ = try { std.sys.Stdio.write_out("ok\n")? } catch { _ => () }
+    0
+}
+
+pub fn cmd_rotate(support: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, kit.Native } {
+    let w = match load_workspace_or_report(support.clone()) { .Some(x) => x, .None => return 1 }
+    let loc = match active_personal_space(w.clone()) { .Some(l) => l, .None => return 1 }
+    let wid = w.windows[loc.0].id.clone()
+    let sid = w.windows[loc.0].spaces[loc.1].id.clone()
+    let sp = w.windows[loc.0].spaces[loc.1].clone()
+    let pi = match crab.state.active_pane_index(sp.clone()) { .Some(i) => i, .None => return 1 }
+    let pane_id = sp.content[pi].id.clone()
+    let r: Result<bool, ()> = try { .Ok(crab.state.toggle_pane_orientation(mut w, wid, sid, pane_id)?) } catch { _ => .Err(()) }
+    match r { .Ok(_) => {}, .Err(_) => return 1 }
+    let _saved_5: Option<bool> = try { .Some(crab.state.save_workspace(workspace_path(support.clone()), w.clone())?) } catch { _ => .None }
+    let _ = try { std.sys.Stdio.write_out("ok\n")? } catch { _ => () }
+    0
+}
+
+pub fn cmd_equalize(support: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, kit.Native } {
+    let w = match load_workspace_or_report(support.clone()) { .Some(x) => x, .None => return 1 }
+    let loc = match active_personal_space(w.clone()) { .Some(l) => l, .None => return 1 }
+    let wid = w.windows[loc.0].id.clone()
+    let sid = w.windows[loc.0].spaces[loc.1].id.clone()
+    let r: Result<bool, ()> = try { .Ok(crab.state.equalize_panes(mut w, wid, sid)?) } catch { _ => .Err(()) }
+    match r { .Ok(_) => {}, .Err(_) => return 1 }
+    let _saved_6: Option<bool> = try { .Some(crab.state.save_workspace(workspace_path(support.clone()), w.clone())?) } catch { _ => .None }
+    let _ = try { std.sys.Stdio.write_out("ok\n")? } catch { _ => () }
+    0
+}
+
+pub fn cmd_move_tab(support: str, dir_text: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, kit.Native } {
+    let w = match load_workspace_or_report(support.clone()) { .Some(x) => x, .None => return 1 }
+    let loc = match active_personal_space(w.clone()) { .Some(l) => l, .None => return 1 }
+    let wid = w.windows[loc.0].id.clone()
+    let sid = w.windows[loc.0].spaces[loc.1].id.clone()
+    let sp = w.windows[loc.0].spaces[loc.1].clone()
+    let pi = match crab.state.active_pane_index(sp.clone()) { .Some(i) => i, .None => return 1 }
+    let iid = sp.content[pi].item_id.clone()
+    let dir: crab.state.TabMove = if dir_text == "later" { .Later } else { .Earlier }
+    let r: Result<bool, ()> = try { .Ok(crab.state.move_tab(mut w, wid, sid, iid, dir)?) } catch { _ => .Err(()) }
+    match r { .Ok(_) => {}, .Err(_) => return 1 }
+    let _saved_7: Option<bool> = try { .Some(crab.state.save_workspace(workspace_path(support.clone()), w.clone())?) } catch { _ => .None }
+    let _ = try { std.sys.Stdio.write_out("ok\n")? } catch { _ => () }
+    0
+}
+
+pub fn cmd_fetch(support: str, url: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, kit.Native } {
+    if !crab.state.is_http_url(url.clone()) {
+        std.sys.Stdio.eprintln("crab: fetch needs an http or https URL")
+        return 2
+    }
+    let engine = crab.browser.Engine.new()
+    let open_res: Result<crab.browser.TabState, crab.browser.EngineError> = try { .Ok(engine.open_tab("fetch", url.clone(), .None)?) } catch { e => .Err(e) }
+    match open_res {
+        .Err(e) => { std.sys.Stdio.eprintln(crab.browser.EngineError.message(e)); 1 }
+        .Ok(_) => {
+            let page_res: Result<crab.browser.PageText, crab.browser.EngineError> = try { .Ok(engine.page_text("fetch")?) } catch { e => .Err(e) }
+            let _ = engine.close_tab("fetch")
+            match page_res {
+                .Err(e) => { std.sys.Stdio.eprintln(crab.browser.EngineError.message(e)); 1 }
+                .Ok(page) => {
+                    let out = "{\"url\":"
+                    out.push(std.json.encode(page.url.clone()))
+                    out.push(",\"title\":")
+                    out.push(std.json.encode(page.title.clone()))
+                    out.push(",\"text\":")
+                    out.push(std.json.encode(page.text.clone()))
+                    out.push("}")
+                    let _ = try { std.sys.Stdio.write_out(out)? } catch { _ => () }
+                    let _ = try { std.sys.Stdio.write_out("\n")? } catch { _ => () }
+                    0
+                }
+            }
+        }
+    }
+}
+
+priv fn text_error(resp: str) -> Option<str> {
+    let c = std.json.Cursor.new(std.bytes.of_str(resp))
+    try { c.opt_str("error")? } catch { std.json.Bad { .. } => Option.None }
+}
+
+priv fn own_json_value(v: std.json.Value) -> std.json.Value {
+    std.json.decode<std.json.Value>(std.json.encode(v)) ?? std.json.Value.Null
+}
+
+priv fn obj_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let ks = std.buf.view_of(keys)
+            let vs = std.buf.view_of(values)
+            for i in 0..ks.len() {
+                if ks[i] == key { return .Some(own_json_value(vs[i])) }
+            }
+        }
+        _ => {}
+    }
+    .None
+}
+
+priv fn ui_space_location(w: crab.state.Workspace, sid: str) -> Option<(u64, u64)> {
+    for wi in 0..w.windows.len() {
+        for si in 0..w.windows[wi].spaces.len() {
+            if w.windows[wi].spaces[si].id.raw_value == sid { return .Some((wi, si)) }
+        }
+    }
+    .None
+}
+
+priv fn ui_reorder_items(items: Vec<crab.state.SidebarItem>, order: Vec<str>) -> Vec<crab.state.SidebarItem> {
+    let out: Vec<crab.state.SidebarItem> = []
+    let used: Vec<str> = []
+    for oid in order {
+        for it in items.clone() {
+            if it.id.raw_value == oid && !used.contains(oid.clone()) {
+                out.push(it.clone())
+                used.push(oid.clone())
+                break
+            }
+        }
+    }
+    for it in items {
+        if !used.contains(it.id.raw_value.clone()) { out.push(it.clone()) }
+    }
+    out
+}
+
+priv fn ui_str_list(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    match v {
+        .List { items } => {
+            let arr = std.buf.view_of(items)
+            for i in 0..arr.len() {
+                match arr[i] {
+                    .Str { value } => out.push(value.clone())
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn ui_obj_str(v: std.json.Value, key: str) -> Option<str> {
+    match obj_get(v, key) {
+        .Some(.Str { value }) => .Some(value.clone())
+        _ => .None
+    }
+}
+
+priv fn ui_profile_incognito(w: crab.state.Workspace, pid: str) -> bool {
+    for p in w.profiles.clone() {
+        if p.id.raw_value == pid { return p.is_incognito }
+    }
+    false
+}
+
+priv fn ui_obj_u64(v: std.json.Value, key: str) -> u64 {
+    match obj_get(v, key) {
+        .Some(x) => x.as_u64() ?? 0
+        .None => 0
+    }
+}
+
+priv fn ui_obj_f64(v: std.json.Value, key: str, fallback: f64) -> f64 {
+    match obj_get(v, key) {
+        .Some(x) => x.as_f64() ?? fallback
+        .None => fallback
+    }
+}
+
+priv fn strip_incognito_profiles(mut w: crab.state.Workspace) {
+    let removed: Vec<str> = []
+    let keep_profiles: Vec<crab.state.Profile> = []
+    for p in w.profiles.clone() {
+        if p.is_incognito { removed.push(p.id.raw_value.clone()) } else { keep_profiles.push(p.clone()) }
+    }
+    if removed.is_empty() { return () }
+    w.profiles = keep_profiles
+    for wi in 0..w.windows.len() {
+        let keep_spaces: Vec<crab.state.Space> = []
+        for sp in w.windows[wi].spaces.clone() {
+            if !removed.contains(sp.profile_id.raw_value.clone()) { keep_spaces.push(sp.clone()) }
+        }
+        w.windows[wi].spaces = keep_spaces
+        match w.windows[wi].active_space_id.clone() {
+            .Some(cur) => {
+                if removed.contains(cur.raw_value.clone()) { w.windows[wi].active_space_id = .None }
+            }
+            .None => {}
+        }
+    }
+}
+
+priv fn apply_ui_ops(mut w: crab.state.Workspace, root: std.json.Value, support: str) needs { std.sys.Fs, std.sys.Clock } {
+    let raw = match obj_get(root, "ops") {
+        .Some(.List { items }) => items,
+        _ => return ()
+    }
+    let entries = std.buf.view_of(raw)
+    for i in 0..entries.len() {
+        let entry = own_json_value(entries[i])
+        let kind = ui_obj_str(entry.clone(), "kind") ?? ""
+        if kind == "tab_title" {
+            let id_raw = ui_obj_str(entry.clone(), "tab_id") ?? ""
+            let title = ui_obj_str(entry.clone(), "title") ?? ""
+            if !id_raw.is_empty() {
+                match crab.state.item_location(w.clone(), id_raw.clone()) {
+                    .Some(loc) => {
+                        let wid = w.windows[loc.0].id.clone()
+                        let sid = w.windows[loc.0].spaces[loc.1].id.clone()
+                        let prev = w.windows[loc.0].active_space_id.clone()
+                        w.windows[loc.0].active_space_id = .Some(sid.clone())
+                        let res: Result<bool, ()> = try { .Ok(crab.state.rename_tab(mut w, wid, sid, crab.protocol.id(id_raw.clone()), .Some(title))?) } catch { _ => .Err(()) }
+                        let _ = res
+                        w.windows[loc.0].active_space_id = prev
+                    }
+                    .None => {}
+                }
+            }
+        }
+        if kind == "tab_pin" {
+            let id_raw = ui_obj_str(entry.clone(), "tab_id") ?? ""
+            let pinned = match obj_get(entry.clone(), "pinned") { .Some(v) => v.as_bool() ?? false, .None => false }
+            if !id_raw.is_empty() {
+                match crab.state.item_location(w.clone(), id_raw.clone()) {
+                    .Some(loc) => {
+                        let wid = w.windows[loc.0].id.clone()
+                        let sid = w.windows[loc.0].spaces[loc.1].id.clone()
+                        let prev = w.windows[loc.0].active_space_id.clone()
+                        w.windows[loc.0].active_space_id = .Some(sid.clone())
+                        let res: Result<bool, ()> = try { .Ok(crab.state.set_tab_pinned(mut w, wid, sid, crab.protocol.id(id_raw.clone()), pinned)?) } catch { _ => .Err(()) }
+                        let _ = res
+                        w.windows[loc.0].active_space_id = prev
+                    }
+                    .None => {}
+                }
+            }
+        }
+        if kind == "new_space" {
+            let pid = ui_obj_str(entry.clone(), "profile_id") ?? ""
+            let sid = ui_obj_str(entry.clone(), "space_id") ?? ""
+            let title = (ui_obj_str(entry.clone(), "title") ?? "").trim()
+            let have_profile = false
+            for p in w.profiles.clone() { if p.id.raw_value == pid { have_profile = true } }
+            if !wid_empty(w.clone()) && have_profile && !sid.is_empty() && !title.is_empty() && !crab.state.stable_id_is_in_use(w.clone(), crab.protocol.id(sid.clone())) {
+                let space = crab.state.Space { id: crab.protocol.id(sid), title: title.clone(), profile_id: crab.protocol.id(pid), theme: crab.state.SpaceTheme { identifier: "default", accent_hex: .None }, top_apps: [], pinned: [], unpinned: [], folders: [], content: [], active_pane_id: .None, arrangement: .Row, pane_layout: .None }
+                w.windows[0].spaces.push(space)
+            }
+        }
+        if kind == "new_profile" {
+            let pid = ui_obj_str(entry.clone(), "profile_id") ?? ""
+            let storage = ui_obj_str(entry.clone(), "storage_id") ?? ""
+            let raw_name = ui_obj_str(entry.clone(), "name") ?? ""
+            let sid = ui_obj_str(entry.clone(), "space_id") ?? ""
+            let space_title = ui_obj_str(entry.clone(), "space_title") ?? "Personal"
+            let incognito = match obj_get(entry.clone(), "incognito") { .Some(v) => v.as_bool() ?? false, .None => false }
+            let clean: str = try { crab.state.validated_name(raw_name)? } catch { _ => "" }
+            let ok = !wid_empty(w.clone()) && !pid.is_empty() && !storage.is_empty() && clean.len() > 0 && !sid.is_empty()
+            if ok && crab.state.is_safe_storage_id(storage.clone()) && !crab.state.name_in_use(w.profiles.clone(), clean.clone(), .None) && !crab.state.stable_id_is_in_use(w.clone(), crab.protocol.id(pid.clone())) && !crab.state.stable_id_is_in_use(w.clone(), crab.protocol.id(sid.clone())) {
+                let storage_used = false
+                for p in w.profiles.clone() { if p.storage_id == storage { storage_used = true } }
+                if !storage_used {
+                    let profile = crab.state.Profile { id: crab.protocol.id(pid.clone()), storage_id: storage, name: clean.clone(), is_incognito: incognito, is_agent_profile: false }
+                    w.profiles.push(profile)
+                    let space = crab.state.Space { id: crab.protocol.id(sid), title: space_title.trim(), profile_id: crab.protocol.id(pid), theme: crab.state.SpaceTheme { identifier: "default", accent_hex: .None }, top_apps: [], pinned: [], unpinned: [], folders: [], content: [], active_pane_id: .None, arrangement: .Row, pane_layout: .None }
+                    w.windows[0].spaces.push(space)
+                }
+            }
+        }
+        if kind == "rename_space" {
+            let sid = ui_obj_str(entry.clone(), "space_id") ?? ""
+            let title = ui_obj_str(entry.clone(), "title") ?? ""
+            match ui_space_location(w.clone(), sid.clone()) {
+                .Some(loc) => {
+                    let wid = w.windows[loc.0].id.clone()
+                    let res: Result<bool, ()> = try { .Ok(crab.state.rename_space(mut w, wid, crab.protocol.id(sid), title)?) } catch { _ => .Err(()) }
+                    let _ = res
+                }
+                .None => {}
+            }
+        }
+        if kind == "rename_profile" {
+            let pid = ui_obj_str(entry.clone(), "profile_id") ?? ""
+            let name = ui_obj_str(entry.clone(), "name") ?? ""
+            let res: Result<bool, ()> = try { .Ok(crab.state.rename_profile(mut w, crab.protocol.id(pid), name)?) } catch { _ => .Err(()) }
+            let _ = res
+        }
+        if kind == "delete_profile" {
+            let pid = ui_obj_str(entry.clone(), "profile_id") ?? ""
+            let res: Result<Vec<crab.protocol.StableId>, ()> = try { .Ok(crab.state.delete_profile(mut w, crab.protocol.id(pid))?) } catch { _ => .Err(()) }
+            let _ = res
+        }
+        if kind == "bookmark_add" {
+            let url = ui_obj_str(entry.clone(), "url") ?? ""
+            let title = ui_obj_str(entry.clone(), "title") ?? ""
+            let pid = ui_obj_str(entry.clone(), "profile_id") ?? ""
+            if ui_profile_incognito(w.clone(), pid.clone()) { continue }
+            let at = match obj_get(entry.clone(), "at") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+            let prof: Option<crab.protocol.StableId> = if pid.is_empty() { .None } else { .Some(crab.protocol.id(pid)) }
+            let bpath = std.path.join(support.clone(), "bookmarks.json")
+            let loaded: Result<crab.state.Bookmarks, ()> = try { .Ok(crab.state.load_bookmarks(bpath.clone(), 5000)?) } catch { _ => .Err(()) }
+            let b = match loaded { .Ok(x) => x, .Err(_) => crab.state.Bookmarks.new(5000) }
+            if crab.state.Bookmarks.add(mut b, url, title, prof, at) {
+                let saved: Option<bool> = try { .Some(crab.state.save_bookmarks(bpath.clone(), b)?) } catch { _ => .None }
+                let _ = saved
+            }
+        }
+        if kind == "bookmark_remove" {
+            let id_raw = ui_obj_str(entry.clone(), "id") ?? ""
+            let url = ui_obj_str(entry.clone(), "url") ?? ""
+            let bpid = ui_obj_str(entry.clone(), "profile_id") ?? ""
+            if ui_profile_incognito(w.clone(), bpid.clone()) { continue }
+            let bpath = std.path.join(support.clone(), "bookmarks.json")
+            let loaded: Result<crab.state.Bookmarks, ()> = try { .Ok(crab.state.load_bookmarks(bpath.clone(), 5000)?) } catch { _ => .Err(()) }
+            let b = match loaded { .Ok(x) => x, .Err(_) => crab.state.Bookmarks.new(5000) }
+            let changed = if !id_raw.is_empty() {
+                if crab.state.Bookmarks.remove_id(mut b, id_raw.clone()) { true } else { crab.state.Bookmarks.remove_url(mut b, url.clone()) }
+            } else {
+                crab.state.Bookmarks.remove_url(mut b, url.clone())
+            }
+            if changed {
+                let saved: Option<bool> = try { .Some(crab.state.save_bookmarks(bpath.clone(), b)?) } catch { _ => .None }
+                let _ = saved
+            }
+        }
+        if kind == "history_add" {
+            let url = ui_obj_str(entry.clone(), "url") ?? ""
+            let title = ui_obj_str(entry.clone(), "title") ?? ""
+            let pid = ui_obj_str(entry.clone(), "profile_id") ?? ""
+            if ui_profile_incognito(w.clone(), pid.clone()) { continue }
+            let at = match obj_get(entry.clone(), "at") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+            let prof: Option<crab.protocol.StableId> = if pid.is_empty() { .None } else { .Some(crab.protocol.id(pid)) }
+            let hpath = std.path.join(support.clone(), "history.json")
+            let loaded: Result<crab.state.History, ()> = try { .Ok(crab.state.load_history(hpath.clone(), 5000)?) } catch { _ => .Err(()) }
+            let h = match loaded { .Ok(x) => x, .Err(_) => crab.state.History.new(5000) }
+            if crab.state.History.record(mut h, url, title, prof, at) {
+                let saved: Option<bool> = try { .Some(crab.state.save_history(hpath.clone(), h)?) } catch { _ => .None }
+                let _ = saved
+            }
+        }
+        if kind == "history_remove" {
+            let id_raw = ui_obj_str(entry.clone(), "id") ?? ""
+            let hpid = ui_obj_str(entry.clone(), "profile_id") ?? ""
+            if ui_profile_incognito(w.clone(), hpid.clone()) { continue }
+            let hpath = std.path.join(support.clone(), "history.json")
+            let loaded: Result<crab.state.History, ()> = try { .Ok(crab.state.load_history(hpath.clone(), 5000)?) } catch { _ => .Err(()) }
+            let h = match loaded { .Ok(x) => x, .Err(_) => crab.state.History.new(5000) }
+            if crab.state.History.remove_id(mut h, id_raw) {
+                let saved: Option<bool> = try { .Some(crab.state.save_history(hpath.clone(), h)?) } catch { _ => .None }
+                let _ = saved
+            }
+        }
+        if kind == "history_clear" {
+            let pid = ui_obj_str(entry.clone(), "profile_id") ?? ""
+            if ui_profile_incognito(w.clone(), pid.clone()) { continue }
+            let hpath = std.path.join(support.clone(), "history.json")
+            let loaded: Result<crab.state.History, ()> = try { .Ok(crab.state.load_history(hpath.clone(), 5000)?) } catch { _ => .Err(()) }
+            let h = match loaded { .Ok(x) => x, .Err(_) => crab.state.History.new(5000) }
+            let _ = if pid.is_empty() { crab.state.History.remove_all(mut h) } else { crab.state.History.remove_profile(mut h, crab.protocol.id(pid)); true }
+            let saved: Option<bool> = try { .Some(crab.state.save_history(hpath.clone(), h)?) } catch { _ => .None }
+            let _ = saved
+        }
+        if kind == "download_record" {
+            let pid = ui_obj_str(entry.clone(), "profile_id") ?? ""
+            if ui_profile_incognito(w.clone(), pid.clone()) { continue }
+            let id_raw = ui_obj_str(entry.clone(), "id") ?? ""
+            if id_raw.is_empty() { continue }
+            let file_name = ui_obj_str(entry.clone(), "file_name") ?? "Download"
+            let source_url = ui_obj_str(entry.clone(), "source_url") ?? ""
+            let destination = ui_obj_str(entry.clone(), "destination") ?? ""
+            let state_raw = ui_obj_str(entry.clone(), "state") ?? "completed"
+            let state: crab.state.DownloadState = if state_raw == "failed" { .Failed } else if state_raw == "canceled" { .Canceled } else { .Completed }
+            let received = ui_obj_u64(entry.clone(), "received_bytes")
+            let total = ui_obj_u64(entry.clone(), "total_bytes")
+            let started_at = ui_obj_f64(entry.clone(), "started_at", ui_obj_f64(entry.clone(), "at", 0.0))
+            let prof: Option<crab.protocol.StableId> = if pid.is_empty() { .None } else { .Some(crab.protocol.id(pid)) }
+            let row = crab.state.Download {
+                id: id_raw,
+                file_name: file_name,
+                source_url: if source_url.is_empty() { .None } else { .Some(source_url) },
+                destination: if destination.is_empty() { .None } else { .Some(destination) },
+                received_bytes: received,
+                total_bytes: total,
+                state: state,
+                started_at: started_at,
+                profile_id: prof
+            }
+            let dpath = std.path.join(support.clone(), "downloads.json")
+            let loaded: Result<crab.state.Downloads, ()> = try { .Ok(crab.state.load_downloads(dpath.clone(), 1000)?) } catch { _ => .Err(()) }
+            let d = match loaded { .Ok(x) => x, .Err(_) => crab.state.Downloads.new(1000) }
+            if crab.state.Downloads.record(mut d, row) {
+                let saved: Option<bool> = try { .Some(crab.state.save_downloads(dpath.clone(), d)?) } catch { _ => .None }
+                let _ = saved
+            }
+        }
+        if kind == "downloads_remove" {
+            let id_raw = ui_obj_str(entry.clone(), "id") ?? ""
+            let dpid = ui_obj_str(entry.clone(), "profile_id") ?? ""
+            if ui_profile_incognito(w.clone(), dpid.clone()) { continue }
+            let dpath = std.path.join(support.clone(), "downloads.json")
+            let loaded: Result<crab.state.Downloads, ()> = try { .Ok(crab.state.load_downloads(dpath.clone(), 1000)?) } catch { _ => .Err(()) }
+            let d = match loaded { .Ok(x) => x, .Err(_) => crab.state.Downloads.new(1000) }
+            if crab.state.Downloads.remove_id(mut d, id_raw) {
+                let saved: Option<bool> = try { .Some(crab.state.save_downloads(dpath.clone(), d)?) } catch { _ => .None }
+                let _ = saved
+            }
+        }
+        if kind == "work_review" {
+            let wid = ui_obj_str(entry.clone(), "id") ?? ""
+            let decision = ui_obj_str(entry.clone(), "decision") ?? ""
+            let note_raw = ui_obj_str(entry.clone(), "note") ?? ""
+            let note_opt: Option<str> = if note_raw.is_empty() { Option.None } else { Option.Some(note_raw.clone()) }
+            match w.find_work(wid.clone()) {
+                .Some(idx) => {
+                    let item = w.work_items[idx].clone()
+                    let now = std.time.wall_ns().to_f64() / 1000000000.0
+                    if item.person_review(decision.clone(), note_opt, now) {
+                        w.work_items[idx] = item.clone()
+                        let text = "Work review: $wid is now $decision"
+                        let extra = ",\"work_id\":"
+                        extra.push(std.json.encode(wid.clone()))
+                        append_work_chat(support.clone(), "work", text, extra)
+                    }
+                }
+                .None => {}
+            }
+        }
+        if kind == "settings_update" {
+            let spath = std.path.join(support.clone(), "settings.json")
+            let loaded: Result<crab.state.Settings, ()> = try { .Ok(crab.state.load_settings(spath.clone())?) } catch { _ => .Err(()) }
+            let s = match loaded { .Ok(x) => x, .Err(_) => crab.state.Settings.default() }
+            let ok = true
+            match ui_obj_str(entry.clone(), "searchTemplate") {
+                .Some(t) => {
+                    let res: Result<bool, ()> = try { .Ok(crab.state.Settings.set_search_template(mut s, t)?) } catch { _ => .Err(()) }
+                    if res is .Err(_) { ok = false }
+                }
+                .None => {}
+            }
+            match obj_get(entry.clone(), "defaultZoom") {
+                .Some(v) => {
+                    let z = v.as_f64() ?? 1.0
+                    let res: Result<bool, ()> = try { .Ok(crab.state.Settings.set_default_zoom(mut s, z)?) } catch { _ => .Err(()) }
+                    if res is .Err(_) { ok = false }
+                }
+                .None => {}
+            }
+            let dir_val = ui_obj_str(entry.clone(), "downloadDir") ?? ""
+            let dres: Result<bool, ()> = try { .Ok(crab.state.Settings.set_download_dir(mut s, if dir_val.is_empty() { Option.None } else { Option.Some(dir_val.clone()) })?) } catch { _ => .Err(()) }
+            if dres is .Err(_) { ok = false }
+            match obj_get(entry.clone(), "restoreSessionOnLaunch") {
+                .Some(v) => { let _ = crab.state.Settings.set_restore_session_on_launch(mut s, v.as_bool() ?? true) }
+                .None => {}
+            }
+            if ok {
+                let saved: Option<bool> = try { .Some(crab.state.save_settings(spath.clone(), s)?) } catch { _ => .None }
+                let _ = saved
+            }
+        }
+    }
+}
+
+priv fn wid_empty(w: crab.state.Workspace) -> bool {
+    w.windows.is_empty()
+}
+
+priv fn apply_ui_patch(mut w: crab.state.Workspace, patch_text: str, window_id: crab.protocol.StableId, space_id: crab.protocol.StableId, support: str) needs { std.sys.Fs, std.sys.Clock } {
+    let root_res: Option<std.json.Value> = try { .Some(std.json.decode<std.json.Value>(patch_text)?) } catch { _ => .None }
+    let root = match root_res { .Some(v) => v, .None => return () }
+    apply_ui_ops(mut w, root.clone(), support)
+    match obj_get(root.clone(), "spaces") {
+        .Some(.Object { keys, values }) => {
+            let ks = std.buf.view_of(keys)
+            let vs = std.buf.view_of(values)
+            for idx in 0..ks.len() {
+                let sid_patch = ks[idx].clone()
+                let sp_root = own_json_value(vs[idx])
+                let loc = match ui_space_location(w.clone(), sid_patch) { .Some(l) => l, .None => continue }
+                let wi = loc.0
+                let si = loc.1
+                let wid = w.windows[wi].id.clone()
+                let sid = w.windows[wi].spaces[si].id.clone()
+                // Closed tabs
+                match obj_get(sp_root.clone(), "closed") {
+                    .Some(v) => {
+                        for id_raw in ui_str_list(v) {
+                            match crab.state.item_location(w.clone(), id_raw.clone()) {
+                                .Some(cloc) => {
+                                    let cwid = w.windows[cloc.0].id.clone()
+                                    let csid = w.windows[cloc.0].spaces[cloc.1].id.clone()
+                                    let res: Result<bool, crab.state.StateError> = try { .Ok(crab.state.close_tab(mut w, cwid, csid, crab.protocol.id(id_raw), false, 0.0)?) } catch { e => .Err(e) }
+                                    let _ = res
+                                }
+                                .None => {}
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+                // URL updates
+                match obj_get(sp_root.clone(), "urls") {
+                    .Some(.Object { keys: ukeys, values: uvals }) => {
+                        let uks = std.buf.view_of(ukeys)
+                        let uvs = std.buf.view_of(uvals)
+                        for i in 0..uks.len() {
+                            match uvs[i] {
+                                .Str { value } => {
+                                    if crab.state.item_location(w.clone(), uks[i].clone()) is .Some(_) {
+                                        let res: Result<bool, crab.state.StateError> = try { .Ok(crab.state.update_tab_url(mut w, crab.protocol.id(uks[i].clone()), .Some(value.clone()))?) } catch { e => .Err(e) }
+                                        let _ = res
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                // New tabs
+                match obj_get(sp_root.clone(), "new_tabs") {
+                    .Some(v) => {
+                        match v {
+                            .List { items } => {
+                                let arr = std.buf.view_of(items)
+                                for i in 0..arr.len() {
+                                    let entry = own_json_value(arr[i])
+                                    let id_raw = match ui_obj_str(entry.clone(), "id") { .Some(s) => s, .None => continue }
+                                    if crab.state.item_location(w.clone(), id_raw.clone()) is .Some(_) { continue }
+                                    let url = ui_obj_str(entry.clone(), "url") ?? "about:blank"
+                                    let title: Option<str> = match ui_obj_str(entry.clone(), "title") { .Some(t) => if t.is_empty() { .None } else { .Some(t) }, .None => .None }
+                                    let pane_raw = "pn_"
+                                    pane_raw.push(id_raw.clone())
+                                    let res: Result<bool, crab.state.StateError> = try { .Ok(crab.state.open_tab(mut w, wid.clone(), sid.clone(), crab.protocol.id(pane_raw), crab.protocol.id(id_raw), title, .Some(url), false)?) } catch { e => .Err(e) }
+                                    let _ = res
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    .None => {}
+                }
+                // Order
+                match obj_get(sp_root.clone(), "order") {
+                    .Some(v) => {
+                        let order = ui_str_list(v)
+                        if !order.is_empty() {
+                            let space = w.windows[wi].spaces[si].clone()
+                            w.windows[wi].spaces[si].top_apps = ui_reorder_items(space.top_apps.clone(), order.clone())
+                            w.windows[wi].spaces[si].pinned = ui_reorder_items(space.pinned.clone(), order.clone())
+                            w.windows[wi].spaces[si].unpinned = ui_reorder_items(space.unpinned.clone(), order.clone())
+                        }
+                    }
+                    .None => {}
+                }
+                // Panes and layout
+                let panes_val = obj_get(sp_root.clone(), "panes")
+                match obj_get(sp_root.clone(), "layout") {
+                    .Some(layout_val) => {
+                        match crab.state.layout_from_value(layout_val.clone()) {
+                            .Some(layout) => {
+                                let pane_ids = crab.state.PaneLayout.pane_ids(layout)
+                                let old_content = w.windows[wi].spaces[si].content.clone()
+                                let new_content: Vec<crab.state.ContentPane> = []
+                                for pid in pane_ids {
+                                    let item_raw = match panes_val.clone() {
+                                        .Some(pv) => match ui_obj_str(pv, pid.clone()) { .Some(x) => x, .None => continue }
+                                        .None => continue
+                                    }
+                                    if crab.state.item_location(w.clone(), item_raw.clone()) is .None { continue }
+                                    let cp = crab.state.ContentPane { id: crab.protocol.id(pid.clone()), item_id: crab.protocol.id(item_raw), width_mode: .Contain, custom_width: .None, share: .None }
+                                    for old in old_content.clone() {
+                                        if old.id.raw_value == pid {
+                                            cp.width_mode = old.width_mode
+                                            cp.custom_width = old.custom_width
+                                            cp.share = old.share
+                                        }
+                                    }
+                                    new_content.push(cp)
+                                }
+                                if !new_content.is_empty() {
+                                    w.windows[wi].spaces[si].content = new_content
+                                    w.windows[wi].spaces[si].pane_layout = .Some(layout_val)
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+                match ui_obj_str(sp_root.clone(), "active_pane") {
+                    .Some(ap) => {
+                        if !ap.is_empty() {
+                            let found = false
+                            for cp in w.windows[wi].spaces[si].content.clone() {
+                                if cp.id.raw_value == ap { found = true }
+                            }
+                            if found { w.windows[wi].spaces[si].active_pane_id = .Some(crab.protocol.id(ap)) }
+                        }
+                    }
+                    .None => {}
+                }
+                // Active tab
+                match ui_obj_str(sp_root, "active") {
+                    .Some(active) => {
+                        if !active.is_empty() && crab.state.item_location(w.clone(), active.clone()) is .Some(_) {
+                            let res: Result<bool, crab.state.StateError> = try { .Ok(crab.state.select_item(mut w, wid.clone(), sid.clone(), crab.protocol.id(active))?) } catch { e => .Err(e) }
+                            let _ = res
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    match ui_obj_str(root, "active_space") {
+        .Some(active_sid) => {
+            match ui_space_location(w.clone(), active_sid.clone()) {
+                .Some(loc) => {
+                    let wid = w.windows[loc.0].id.clone()
+                    let sid = w.windows[loc.0].spaces[loc.1].id.clone()
+                    w.windows[loc.0].active_space_id = .Some(sid)
+                    let _ = wid
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn ui_open_tab(tab_id: str, url: str, profile_uuid: str, support: str) -> bool needs { kit.Native } {
+    let args = "{\"url\":"
+    args.push(std.json.encode(url.clone()))
+    args.push(",\"tabId\":")
+    args.push(std.json.encode(tab_id.clone()))
+    args.push(",\"offscreen\":true,\"width\":1024,\"height\":768")
+    if !profile_uuid.is_empty() {
+        args.push(",\"profile\":")
+        args.push(std.json.encode(profile_uuid.clone()))
+    }
+    args.push(",\"permissionStore\":")
+    args.push(std.json.encode(std.path.join(support.clone(), "web-permissions.json")))
+    args.push(",\"permissionScope\":")
+    args.push(std.json.encode(if profile_uuid.is_empty() { "private" } else { profile_uuid.clone() }))
+    args.push("}")
+    let resp = kit.call("preview_open", args)
+    text_error(resp) is .None
+}
+
+priv fn close_native_tab(id: str) needs { kit.Native } {
+    let a = "{\"tabId\":"
+    a.push(std.json.encode(id.clone()))
+    a.push("}")
+    let _ = kit.call("preview_close", a)
+}
+
+pub fn cmd_ui(support: str, url_override: str, shell_control: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, kit.Native, crab.ui.Ui } fails { std.sys.IoError } {
+    let w = match load_workspace_or_report(support.clone()) { .Some(x) => x, .None => return 1 }
+    if w.windows.is_empty() {
+        std.sys.Stdio.eprintln("crab: workspace has no window")
+        return 1
+    }
+    let wi = 0
+    let win0 = w.windows[wi].clone()
+    let active_sp = crab.state.active_space_index(win0.clone()) ?? 0
+    let initial_sid = ""
+    let initial_pid = ""
+    let initial_puuid = ""
+    let chosen = false
+    if !win0.spaces.is_empty() {
+        let active_space_row = win0.spaces[active_sp].clone()
+        let apid = active_space_row.profile_id.raw_value.clone()
+        for p in w.profiles.clone() {
+            if p.id.raw_value == apid && !p.is_agent_profile {
+                initial_sid = active_space_row.id.raw_value.clone()
+                initial_pid = p.id.raw_value.clone()
+                initial_puuid = if p.is_incognito { "" } else { crab.browser.native_profile_uuid(p.storage_id.clone()) }
+                chosen = true
+            }
+        }
+    }
+    if !chosen {
+        for p in w.profiles.clone() {
+            if p.is_agent_profile { continue }
+            for s in win0.spaces.clone() {
+                if s.profile_id.raw_value == p.id.raw_value {
+                    initial_sid = s.id.raw_value.clone()
+                    initial_pid = p.id.raw_value.clone()
+                    initial_puuid = if p.is_incognito { "" } else { crab.browser.native_profile_uuid(p.storage_id.clone()) }
+                    chosen = true
+                    break
+                }
+            }
+            if chosen { break }
+        }
+    }
+    if !chosen {
+        std.sys.Stdio.eprintln("crab: no personal profile space is available")
+        return 1
+    }
+    if !url_override.is_empty() && url_override != "about:blank" {
+        match ui_space_location(w.clone(), initial_sid.clone()) {
+            .Some(loc) => {
+                let sp = w.windows[loc.0].spaces[loc.1].clone()
+                let pi = crab.state.active_pane_index(sp.clone()) ?? 0
+                if !sp.content.is_empty() {
+                    let iid = sp.content[pi].item_id.raw_value.clone()
+                    let res: Result<bool, crab.state.StateError> = try { .Ok(crab.state.update_tab_url(mut w, crab.protocol.id(iid), .Some(url_override.clone()))?) } catch { e => .Err(e) }
+                    let _ = res
+                }
+            }
+            .None => {}
+        }
+    }
+    let patch_path = std.path.join(support.clone(), "ui-patch.json")
+    if std.sys.Fs.exists(patch_path.clone())? { std.sys.Fs.remove(patch_path.clone())? }
+    let opened_ids: Vec<str> = []
+    let profiles_json = "["
+    let pcount: u64 = 0
+    for p in w.profiles.clone() {
+        if p.is_agent_profile { continue }
+        let puuid = if p.is_incognito { "" } else { crab.browser.native_profile_uuid(p.storage_id.clone()) }
+        let spaces_json = "["
+        let scount: u64 = 0
+        for si in 0..w.windows[wi].spaces.len() {
+            let space = w.windows[wi].spaces[si].clone()
+            if space.profile_id.raw_value != p.id.raw_value { continue }
+            let is_initial = space.id.raw_value == initial_sid
+            let tabs_json = "["
+            let tab_count: u64 = 0
+            let tiers: Vec<(u64, Vec<crab.state.SidebarItem>)> = [(0, space.top_apps.clone()), (1, space.pinned.clone()), (2, space.unpinned.clone())]
+            for pair in tiers {
+                let pinned = pair.0 == 1
+                for it in pair.1 {
+                    if !(it.content.kind is .Tab) { continue }
+                    let url = it.url() ?? "about:blank"
+                    let tid = it.id.raw_value.clone()
+                    if is_initial {
+                        if ui_open_tab(tid.clone(), url.clone(), puuid.clone(), support.clone()) { opened_ids.push(tid.clone()) }
+                    }
+                    if tab_count > 0 { tabs_json.push(",") }
+                    tab_count += 1
+                    tabs_json.push("{\"id\":")
+                    tabs_json.push(std.json.encode(tid.clone()))
+                    tabs_json.push(",\"title\":")
+                    tabs_json.push(std.json.encode(it.title()))
+                    tabs_json.push(",\"url\":")
+                    tabs_json.push(std.json.encode(url.clone()))
+                    tabs_json.push(",\"pinned\":")
+                    tabs_json.push(if pinned { "true" } else { "false" })
+                    tabs_json.push("}")
+                }
+            }
+            tabs_json.push("]")
+            let active_pi = crab.state.active_pane_index(space.clone()) ?? 0
+            let active_item = if space.content.is_empty() { "" } else { space.content[active_pi].item_id.raw_value.clone() }
+            let active_pane = if space.content.is_empty() { "" } else { space.content[active_pi].id.raw_value.clone() }
+            let panes_json = "{"
+            let pn_count: u64 = 0
+            for pane in space.content.clone() {
+                if pn_count > 0 { panes_json.push(",") }
+                pn_count += 1
+                panes_json.push(std.json.encode(pane.id.raw_value.clone()))
+                panes_json.push(":")
+                panes_json.push(std.json.encode(pane.item_id.raw_value.clone()))
+            }
+            panes_json.push("}")
+            let layout_json = match space.effective_pane_layout() {
+                .Some(l) => crab.state.PaneLayout.to_json(l)
+                .None => {
+                    let lf = "{\"kind\":\"pane\",\"paneID\":"
+                    lf.push(std.json.encode(if active_pane.is_empty() { "pn_main" } else { active_pane.clone() }))
+                    lf.push("}")
+                    lf
+                }
+            }
+            if scount > 0 { spaces_json.push(",") }
+            scount += 1
+            spaces_json.push("{\"id\":")
+            spaces_json.push(std.json.encode(space.id.raw_value.clone()))
+            spaces_json.push(",\"title\":")
+            spaces_json.push(std.json.encode(space.title.clone()))
+            spaces_json.push(",\"profileId\":")
+            spaces_json.push(std.json.encode(p.id.raw_value.clone()))
+            spaces_json.push(",\"profileUUID\":")
+            spaces_json.push(std.json.encode(puuid.clone()))
+            spaces_json.push(",\"active\":")
+            spaces_json.push(std.json.encode(active_item.clone()))
+            spaces_json.push(",\"activePane\":")
+            spaces_json.push(std.json.encode(active_pane.clone()))
+            spaces_json.push(",\"tabs\":")
+            spaces_json.push(tabs_json)
+            spaces_json.push(",\"panes\":")
+            spaces_json.push(panes_json)
+            spaces_json.push(",\"layout\":")
+            spaces_json.push(layout_json)
+            spaces_json.push("}")
+        }
+        spaces_json.push("]")
+        if scount == 0 { continue }
+        if pcount > 0 { profiles_json.push(",") }
+        pcount += 1
+        profiles_json.push("{\"id\":")
+        profiles_json.push(std.json.encode(p.id.raw_value.clone()))
+        profiles_json.push(",\"name\":")
+        profiles_json.push(std.json.encode(p.name.clone()))
+        profiles_json.push(",\"storageID\":")
+        profiles_json.push(std.json.encode(p.storage_id.clone()))
+        profiles_json.push(",\"isIncognito\":")
+        profiles_json.push(if p.is_incognito { "true" } else { "false" })
+        profiles_json.push(",\"isAgent\":false,\"uuid\":")
+        profiles_json.push(std.json.encode(puuid.clone()))
+        profiles_json.push(",\"spaces\":")
+        profiles_json.push(spaces_json.clone())
+        profiles_json.push("}")
+    }
+    profiles_json.push("]")
+    let initial_title = ""
+    for si in 0..w.windows[wi].spaces.len() {
+        if w.windows[wi].spaces[si].id.raw_value == initial_sid { initial_title = w.windows[wi].spaces[si].title.clone() }
+    }
+    let history_json = "[]"
+    let h_res: Result<crab.state.History, ()> = try { .Ok(crab.state.load_history(std.path.join(support.clone(), "history.json"), 5000)?) } catch { _ => .Err(()) }
+    match h_res {
+        .Ok(h) => {
+            let n = std.num.min(500, h.entries.len())
+            if n > 0 { history_json = std.json.encode(h.entries.slice(0, n)) }
+        }
+        .Err(_) => {}
+    }
+    let bookmarks_json = "[]"
+    let b_res: Result<crab.state.Bookmarks, ()> = try { .Ok(crab.state.load_bookmarks(std.path.join(support.clone(), "bookmarks.json"), 5000)?) } catch { _ => .Err(()) }
+    match b_res {
+        .Ok(b) => {
+            let n = std.num.min(500, b.rows.len())
+            if n > 0 { bookmarks_json = std.json.encode(b.rows.slice(0, n)) }
+        }
+        .Err(_) => {}
+    }
+    let downloads_json = "[]"
+    let d_res: Result<crab.state.Downloads, ()> = try { .Ok(crab.state.load_downloads(std.path.join(support.clone(), "downloads.json"), 1000)?) } catch { _ => .Err(()) }
+    match d_res {
+        .Ok(d) => {
+            let n = std.num.min(500, d.rows.len())
+            if n > 0 { downloads_json = std.json.encode(d.rows.slice(0, n)) }
+        }
+        .Err(_) => {}
+    }
+    let loaded_settings: Result<crab.state.Settings, ()> = try { .Ok(crab.state.load_settings(std.path.join(support.clone(), "settings.json"))?) } catch { _ => .Err(()) }
+    let settings = match loaded_settings { .Ok(s) => s, .Err(_) => crab.state.Settings.default() }
+    let settings_json = std.json.encode(settings)
+    let state_json = "{\"spaceTitle\":"
+    state_json.push(std.json.encode(initial_title.clone()))
+    state_json.push(",\"title\":\"CrabScape\",\"profileUUID\":")
+    state_json.push(std.json.encode(initial_puuid.clone()))
+    state_json.push(",\"activeProfile\":")
+    state_json.push(std.json.encode(initial_pid.clone()))
+    state_json.push(",\"activeSpace\":")
+    state_json.push(std.json.encode(initial_sid.clone()))
+    state_json.push(",\"patch\":")
+    state_json.push(std.json.encode(patch_path.clone()))
+    state_json.push(",\"support\":")
+    state_json.push(std.json.encode(support.clone()))
+    state_json.push(",\"profiles\":")
+    state_json.push(profiles_json.clone())
+    state_json.push(",\"history\":")
+    state_json.push(history_json)
+    state_json.push(",\"bookmarks\":")
+    state_json.push(bookmarks_json)
+    state_json.push(",\"downloads\":")
+    state_json.push(downloads_json)
+    state_json.push(",\"settings\":")
+    state_json.push(settings_json)
+    state_json.push(",\"workItems\":")
+    state_json.push(std.json.encode(w.work_items))
+    state_json.push(",\"shellControl\":")
+    state_json.push(if shell_control { "true" } else { "false" })
+    state_json.push("}")
+    let state_bytes = std.bytes.of_str(state_json)
+    let opened = crab.ui.Ui.open_workspace(state_bytes)
+    if opened == 0 {
+        for id in opened_ids { close_native_tab(id) }
+        std.sys.Stdio.eprintln("crab: could not open workspace window")
+        return 1
+    }
+    crab.ui.Ui.run()
+    if std.sys.Fs.exists(patch_path.clone())? {
+        let patch_text = std.sys.Fs.read_text(patch_path.clone()) ?? ""
+        let wid = w.windows[wi].id.clone()
+        let sid = crab.protocol.id(initial_sid.clone())
+        apply_ui_patch(mut w, patch_text, wid, sid, support.clone())
+        strip_incognito_profiles(mut w)
+        let res: Option<bool> = try { .Some(crab.state.save_workspace(workspace_path(support.clone()), w.clone())?) } catch { _ => .None }
+        let _ = res
+    }
+    for id in opened_ids { close_native_tab(id) }
+    0
+}
+
+priv fn append_work_chat(support: str, role: str, text: str, extra_json: str) needs { std.sys.Fs } {
+    let path = std.path.join(support.clone(), "chat.jsonl")
+    let line = "{\"role\":"
+    line.push(std.json.encode(role.clone()))
+    line.push(",\"text\":")
+    line.push(std.json.encode(text.clone()))
+    if !extra_json.is_empty() { line.push(extra_json.clone()) }
+    line.push("}")
+    line.push("\n")
+    let fd_res: Result<std.os.Fd, ()> = try { .Ok(std.sys.Fs.open(path, .Append)?) } catch { _ => .Err(()) }
+    match fd_res {
+        .Ok(fd) => {
+            let _ = try { std.sys.Fs.write_all(fd, std.bytes.of_str(line.clone()))? } catch { _ => () }
+            std.sys.Fs.close_quiet(move fd)
+        }
+        .Err(_) => {}
+    }
+}
+
+pub fn cmd_work(support: str, rest: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let w = match load_workspace_or_report(support.clone()) { .Some(x) => x, .None => return 1 }
+    if rest.is_empty() || rest[0] == "list" {
+        let line = std.json.encode(w.work_items)
+        line.push("\n")
+        let _ = try { std.sys.Stdio.write_out(line)? } catch { _ => () }
+        return 0
+    }
+    if rest[0] == "show" && rest.len() >= 2 {
+        match w.find_work(rest[1].clone()) {
+            .Some(idx) => {
+                let line = std.json.encode(w.work_items[idx].clone())
+                line.push("\n")
+                let _ = try { std.sys.Stdio.write_out(line)? } catch { _ => () }
+                return 0
+            }
+            .None => { std.sys.Stdio.eprintln("crab: no work item with that id"); return 2 }
+        }
+    }
+    if rest[0] == "review" && rest.len() >= 3 {
+        let id = rest[1].clone()
+        let decision = crab.state.lower_ascii(rest[2].clone())
+        let to = if decision == "approve" || decision == "approved" { "approved" } else if decision == "changes" || decision == "changes-requested" || decision == "changes_requested" { "changesRequested" } else if decision == "discard" || decision == "discarded" { "discarded" } else if decision == "done" { "done" } else { "" }
+        if to.is_empty() {
+            std.sys.Stdio.eprintln("crab: review decision must be approve, changes, discard or done")
+            return 2
+        }
+        let note: Option<str> = .None
+        let i: u64 = 3
+        while i + 1 < rest.len() {
+            if rest[i] == "--note" { note = .Some(rest[i + 1].clone()); i += 2; continue }
+            i += 1
+        }
+        match w.find_work(id.clone()) {
+            .Some(idx) => {
+                let item = w.work_items[idx].clone()
+                let now = std.time.wall_ns().to_f64() / 1000000000.0
+                if !item.person_review(to.clone(), note.clone(), now) {
+                    std.sys.Stdio.eprintln("crab: that review decision is not allowed from state ${item.state}")
+                    return 2
+                }
+                w.work_items[idx] = item.clone()
+                let saved: Result<bool, ()> = try { .Ok(crab.state.save_workspace(workspace_path(support.clone()), w.clone())?) } catch { _ => .Err(()) }
+                match saved {
+                    .Ok(_) => {}
+                    .Err(_) => { std.sys.Stdio.eprintln("crab: could not write workspace.json"); return 1 }
+                }
+                let chat_text = "Work review: $id is now $to"
+                let extra = ",\"work_id\":"
+                extra.push(std.json.encode(id.clone()))
+                append_work_chat(support.clone(), "work", chat_text, extra)
+                let line = std.json.encode(item)
+                line.push("\n")
+                let _ = try { std.sys.Stdio.write_out(line)? } catch { _ => () }
+                return 0
+            }
+            .None => { std.sys.Stdio.eprintln("crab: no work item with that id"); return 2 }
+        }
+    }
+    std.sys.Stdio.eprintln("usage: crab [--support DIR] work [list | show ID | review ID approve|changes|discard|done [--note TEXT]]")
+    2
+}
+
+pub fn setup_config(support: str, client: str) -> Option<str> needs { std.sys.Env } {
+    let bin = match std.sys.Env.var("CRAB_BIN") {
+        .Some(v) => v
+        .None => "crab"
+    }
+    let support_json = std.json.encode(support.clone())
+    let bin_json = std.json.encode(bin.clone())
+    let args_json = "[\"--support\","
+    args_json.push(support_json.clone())
+    args_json.push(",\"mcp\"]")
+    if client == "codex" {
+        let out = "[mcp_servers.crab]\ncommand = "
+        out.push(bin_json.clone())
+        out.push("\nargs = [\"--support\", ")
+        out.push(support_json.clone())
+        out.push(", \"mcp\"]\n")
+        return .Some(out)
+    }
+    if client == "claude" || client == "cursor" || client == "generic" {
+        let out = "{\n  \"mcpServers\": {\n    \"crab\": {\n"
+        if client == "cursor" {
+            out.push("      \"type\": \"stdio\",\n")
+        }
+        out.push("      \"command\": ")
+        out.push(bin_json.clone())
+        out.push(",\n      \"args\": ")
+        out.push(args_json.clone())
+        out.push("\n    }\n  }\n}\n")
+        return .Some(out)
+    }
+    .None
+}
+
+pub fn cmd_settings(support: str, rest: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let path = std.path.join(support.clone(), "settings.json")
+    let loaded: Result<crab.state.Settings, ()> = try { .Ok(crab.state.load_settings(path.clone())?) } catch { _ => .Err(()) }
+    let s = match loaded { .Ok(x) => x, .Err(_) => crab.state.Settings.default() }
+    if rest.is_empty() || rest[0] == "get" {
+        let line = std.json.encode(s)
+        line.push("\n")
+        let _ = try { std.sys.Stdio.write_out(line)? } catch { _ => () }
+        return 0
+    }
+    if rest[0] == "reset" {
+        let fresh = crab.state.Settings.default()
+        let saved: Result<bool, ()> = try { .Ok(crab.state.save_settings(path, fresh)?) } catch { _ => .Err(()) }
+        match saved {
+            .Ok(_) => { std.sys.Stdio.write_out("settings reset\n") ?? (); return 0 }
+            .Err(_) => { std.sys.Stdio.eprintln("crab: could not write settings.json"); return 1 }
+        }
+    }
+    if rest[0] == "set" && rest.len() >= 3 {
+        let key = rest[1].clone()
+        let value = rest[2].clone()
+        let ok = true
+        if key == "search-template" {
+            let res: Result<bool, ()> = try { .Ok(crab.state.Settings.set_search_template(mut s, value.clone())?) } catch { _ => .Err(()) }
+            if res is .Err(_) {
+                std.sys.Stdio.eprintln("crab: search template needs an http(s) URL containing %s")
+                return 2
+            }
+        } else if key == "default-zoom" {
+            let parsed: Result<f64, ()> = try { .Ok(std.num.parse_f64(value.clone())?) } catch { _ => .Err(()) }
+            match parsed {
+                .Ok(z) => {
+                    let zr: Result<bool, ()> = try { .Ok(crab.state.Settings.set_default_zoom(mut s, z)?) } catch { _ => .Err(()) }
+                    if zr is .Err(_) {
+                        std.sys.Stdio.eprintln("crab: default-zoom must be a number in 0.25..5.0")
+                        return 2
+                    }
+                }
+                .Err(_) => { std.sys.Stdio.eprintln("crab: default-zoom must be a number in 0.25..5.0"); return 2 }
+            }
+        } else if key == "download-dir" {
+            if value.is_empty() || value == "none" {
+                let nr: Result<bool, ()> = try { .Ok(crab.state.Settings.set_download_dir(mut s, Option.None)?) } catch { _ => .Err(()) }
+                let _ = nr
+            } else {
+                let res: Result<bool, ()> = try { .Ok(crab.state.Settings.set_download_dir(mut s, Option.Some(value.clone()))?) } catch { _ => .Err(()) }
+                if res is .Err(_) {
+                    std.sys.Stdio.eprintln("crab: download-dir must be an absolute directory path or none")
+                    return 2
+                }
+            }
+        } else if key == "restore-session-on-launch" {
+            let v = crab.state.lower_ascii(value.clone())
+            if v == "true" || v == "1" || v == "yes" { let _ = crab.state.Settings.set_restore_session_on_launch(mut s, true) }
+            else if v == "false" || v == "0" || v == "no" { let _ = crab.state.Settings.set_restore_session_on_launch(mut s, false) }
+            else { std.sys.Stdio.eprintln("crab: restore-session-on-launch must be true or false"); return 2 }
+        } else {
+            std.sys.Stdio.eprintln("crab: unknown settings key $key")
+            return 2
+        }
+        let saved: Result<bool, ()> = try { .Ok(crab.state.save_settings(path.clone(), s.clone())?) } catch { _ => .Err(()) }
+        match saved {
+            .Ok(_) => {
+                let line = std.json.encode(s)
+                line.push("\n")
+                let _ = try { std.sys.Stdio.write_out(line)? } catch { _ => () }
+                let _ = ok
+                return 0
+            }
+            .Err(_) => { std.sys.Stdio.eprintln("crab: could not write settings.json"); return 1 }
+        }
+    }
+    std.sys.Stdio.eprintln("usage: crab [--support DIR] settings [get | reset | set KEY VALUE]")
+    2
+}
+
+pub fn cmd_cooperate(support: str, rest: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let path = std.path.join(support.clone(), "cooperation.json")
+    let coop = crab.state.load_cooperation(path.clone())
+    if rest.is_empty() || rest[0] == "list" {
+        let line = std.json.encode(coop)
+        line.push("\n")
+        let _ = try { std.sys.Stdio.write_out(line)? } catch { _ => () }
+        return 0
+    }
+    let op = rest[0].clone()
+    let now = std.time.wall_ns().to_f64() / 1000000000.0
+    if op == "share" && rest.len() >= 3 {
+        let tab_id = rest[1].clone()
+        let session_id = rest[2].clone()
+        let w = match load_workspace_or_report(support.clone()) { .Some(x) => x, .None => return 1 }
+        let profile_id = match crab.state.item_location(w.clone(), tab_id.clone()) {
+            .Some(loc) => w.windows[loc.0].spaces[loc.1].profile_id.raw_value.clone(),
+            .None => { std.sys.Stdio.eprintln("crab: no tab with that id"); return 2 }
+        }
+        let mut_incognito = false
+        for p in w.profiles.clone() {
+            if p.id.raw_value == profile_id && p.is_incognito { mut_incognito = true }
+        }
+        if mut_incognito { std.sys.Stdio.eprintln("crab: private-profile tabs cannot be shared"); return 2 }
+        let share = coop.share(tab_id, profile_id, session_id, now)
+        if !crab.state.save_cooperation(path.clone(), coop.clone()) { std.sys.Stdio.eprintln("crab: could not write cooperation.json"); return 1 }
+        let line = std.json.encode(share)
+        line.push("\n")
+        let _ = try { std.sys.Stdio.write_out(line)? } catch { _ => () }
+        return 0
+    }
+    if (op == "takeover" || op == "stop") && rest.len() >= 2 {
+        let removed = coop.remove_share(rest[1].clone())
+        if !crab.state.save_cooperation(path.clone(), coop.clone()) { std.sys.Stdio.eprintln("crab: could not write cooperation.json"); return 1 }
+        let line = "{\"removed\":"
+        line.push(if removed { "true" } else { "false" })
+        line.push("}\n")
+        let _ = try { std.sys.Stdio.write_out(line)? } catch { _ => () }
+        return 0
+    }
+    if op == "handback" && rest.len() >= 2 {
+        let note: Option<str> = .None
+        let i = 2
+        while i < rest.len() {
+            if rest[i] == "--note" && i + 1 < rest.len() {
+                let raw = rest[i + 1].clone()
+                if !raw.is_empty() { note = .Some(raw) }
+                i += 2
+                continue
+            }
+            i += 1
+        }
+        if !coop.handback(rest[1].clone(), note.clone(), now) { std.sys.Stdio.eprintln("crab: no shared tab with that id"); return 2 }
+        if !crab.state.save_cooperation(path.clone(), coop.clone()) { std.sys.Stdio.eprintln("crab: could not write cooperation.json"); return 1 }
+        let line = std.json.encode(coop)
+        line.push("\n")
+        let _ = try { std.sys.Stdio.write_out(line)? } catch { _ => () }
+        return 0
+    }
+    if op == "pause" || op == "resume" {
+        let next = crab.state.CooperationFile { schema_version: 1, paused: op == "pause", shares: coop.shares.clone() }
+        if !crab.state.save_cooperation(path.clone(), next.clone()) { std.sys.Stdio.eprintln("crab: could not write cooperation.json"); return 1 }
+        let line = std.json.encode(next)
+        line.push("\n")
+        let _ = try { std.sys.Stdio.write_out(line)? } catch { _ => () }
+        return 0
+    }
+    std.sys.Stdio.eprintln("usage: crab [--support DIR] cooperate [list | share TAB_ID SESSION_ID | takeover TAB_ID | stop TAB_ID | handback TAB_ID [--note TEXT] | pause | resume]")
+    2
+}
+
+priv fn credential_profile_id(support: str, requested: str) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    if !requested.is_empty() { return requested.clone() }
+    match load_workspace_or_report(support.clone()) {
+        .Some(w) => {
+            for p in w.profiles.clone() {
+                if !p.is_agent_profile && !p.is_incognito { return p.id.raw_value.clone() }
+            }
+        }
+        .None => {}
+    }
+    "pf_personal"
+}
+
+priv fn read_credential_value() -> Option<str> needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = try { std.sys.Stdio.read_in(mut buf)? } catch { _ => break }
+        if n == 0 { break }
+    }
+    let text = buf.to_str() ?? ""
+    let end = text.len()
+    while end > 0 {
+        let b = text.byte(end - 1)
+        if b != 10 && b != 13 { break }
+        end -= 1
+    }
+    if end == 0 { return .None }
+    .Some(text[..end].clone())
+}
+
+pub fn cmd_credentials(support: str, rest: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, kit.Native } {
+    let mut_profile = ""
+    let mut_presence = false
+    let positional: Vec<str> = []
+    let i = 0
+    while i < rest.len() {
+        let arg = rest[i].clone()
+        if arg == "--profile" && i + 1 < rest.len() {
+            mut_profile = rest[i + 1].clone()
+            i += 2
+            continue
+        }
+        if arg == "--user-presence" {
+            mut_presence = true
+            i += 1
+            continue
+        }
+        positional.push(arg)
+        i += 1
+    }
+    if positional.is_empty() {
+        std.sys.Stdio.eprintln("usage: crab [--support DIR] credentials [list | set ORIGIN USERNAME --password-stdin [--user-presence] | delete ORIGIN USERNAME] [--profile PF_ID]")
+        return 2
+    }
+    let profile = credential_profile_id(support.clone(), mut_profile.clone())
+    let service = "com.crabscape.agent-secrets.v1."
+    service.push(profile.clone())
+    let op = positional[0].clone()
+    if op == "list" {
+        let args = "{\"service\":"
+        args.push(std.json.encode(service.clone()))
+        args.push("}")
+        let resp = kit.call("preview_secret_list", args)
+        match text_error(resp.clone()) {
+            .Some(e) => { std.sys.Stdio.eprintln("crab: $e"); return 1 }
+            .None => {}
+        }
+        let parsed: Option<std.json.Value> = try { .Some(std.json.decode<std.json.Value>(resp.clone())?) } catch { _ => .None }
+        let root = match parsed { .Some(v) => v, .None => { std.sys.Stdio.eprintln("crab: unreadable keychain index"); return 1 } }
+        match obj_get(root, "accounts") {
+            .Some(.List { items }) => {
+                let arr = std.buf.view_of(items)
+                for j in 0..arr.len() {
+                    let account = match arr[j] { .Str { value } => value.clone(), _ => "" }
+                    let parsed_acct: Option<std.json.Value> = try { .Some(std.json.decode<std.json.Value>(account.clone())?) } catch { _ => .None }
+                    match parsed_acct {
+                        .Some(.List { items: parts }) => {
+                            let pv = std.buf.view_of(parts)
+                            if pv.len() >= 2 {
+                                let origin = match pv[0] { .Str { value } => value.clone(), _ => "" }
+                                let username = match pv[1] { .Str { value } => value.clone(), _ => "" }
+                                let line = "{\"origin\":"
+                                line.push(std.json.encode(origin))
+                                line.push(",\"username\":")
+                                line.push(std.json.encode(username))
+                                line.push("}")
+                                let _ = try { std.sys.Stdio.write_out(line)? } catch { _ => () }
+                                let _ = try { std.sys.Stdio.write_out("\n")? } catch { _ => () }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        return 0
+    }
+    if op == "set" && positional.len() >= 3 {
+        let origin = positional[1].clone()
+        let username = positional[2].clone()
+        let value = match read_credential_value() { .Some(v) => v, .None => { std.sys.Stdio.eprintln("crab: no password on stdin (pipe the value to credentials set)"); return 2 } }
+        let account = "["
+        account.push(std.json.encode(origin.clone()))
+        account.push(",")
+        account.push(std.json.encode(username.clone()))
+        account.push("]")
+        let args = "{\"service\":"
+        args.push(std.json.encode(service.clone()))
+        args.push(",\"account\":")
+        args.push(std.json.encode(account.clone()))
+        args.push(",\"value\":")
+        args.push(std.json.encode(value.clone()))
+        if mut_presence { args.push(",\"userPresence\":true") }
+        args.push("}")
+        let resp = kit.call("preview_secret_set", args)
+        match text_error(resp.clone()) {
+            .Some(e) => { std.sys.Stdio.eprintln("crab: $e"); return 1 }
+            .None => {}
+        }
+        let out = "{\"stored\":true,\"profile\":"
+        out.push(std.json.encode(profile.clone()))
+        out.push(",\"origin\":")
+        out.push(std.json.encode(origin))
+        out.push(",\"username\":")
+        out.push(std.json.encode(username))
+        out.push("}")
+        let _ = try { std.sys.Stdio.write_out(out)? } catch { _ => () }
+        let _ = try { std.sys.Stdio.write_out("\n")? } catch { _ => () }
+        return 0
+    }
+    if op == "delete" && positional.len() >= 3 {
+        let origin = positional[1].clone()
+        let username = positional[2].clone()
+        let account = "["
+        account.push(std.json.encode(origin.clone()))
+        account.push(",")
+        account.push(std.json.encode(username.clone()))
+        account.push("]")
+        let args = "{\"service\":"
+        args.push(std.json.encode(service.clone()))
+        args.push(",\"account\":")
+        args.push(std.json.encode(account.clone()))
+        args.push("}")
+        let resp = kit.call("preview_secret_delete", args)
+        match text_error(resp.clone()) {
+            .Some(e) => { std.sys.Stdio.eprintln("crab: $e"); return 1 }
+            .None => {}
+        }
+        let out = "{\"deleted\":true,\"profile\":"
+        out.push(std.json.encode(profile.clone()))
+        out.push(",\"origin\":")
+        out.push(std.json.encode(origin))
+        out.push(",\"username\":")
+        out.push(std.json.encode(username))
+        out.push("}")
+        let _ = try { std.sys.Stdio.write_out(out)? } catch { _ => () }
+        let _ = try { std.sys.Stdio.write_out("\n")? } catch { _ => () }
+        return 0
+    }
+    std.sys.Stdio.eprintln("usage: crab [--support DIR] credentials [list | set ORIGIN USERNAME --password-stdin [--user-presence] | delete ORIGIN USERNAME] [--profile PF_ID]")
+    2
+}
+
+pub fn cmd_conversations(support: str, rest: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let path = std.path.join(support.clone(), "conversations.json")
+    let max_bytes = crab.state.conversation_max_bytes()
+    let loaded = crab.state.load_conversations(path.clone(), max_bytes)
+    match loaded.status {
+        .Corrupt => { std.sys.Stdio.eprintln("crab: conversations.json is corrupt and was preserved; archive left untouched"); return 1 }
+        .Unsupported => { std.sys.Stdio.eprintln("crab: conversations.json uses an unsupported format and was preserved; archive left untouched"); return 1 }
+        _ => {}
+    }
+    if rest.is_empty() || rest[0] == "list" {
+        let line = std.json.encode(loaded.snap.threads)
+        line.push("\n")
+        let _ = try { std.sys.Stdio.write_out(line)? } catch { _ => () }
+        return 0
+    }
+    if rest[0] == "show" && rest.len() >= 2 {
+        match crab.state.find_conversation(loaded.snap.clone(), rest[1].clone()) {
+            .Some(t) => {
+                let line = std.json.encode(t)
+                line.push("\n")
+                let _ = try { std.sys.Stdio.write_out(line)? } catch { _ => () }
+                return 0
+            }
+            .None => { std.sys.Stdio.eprintln("crab: no saved conversation with that id"); return 1 }
+        }
+    }
+    if rest[0] == "stop" && rest.len() >= 2 {
+        let snap = loaded.snap.clone()
+        if !crab.state.remove_conversation(mut snap, rest[1].clone()) {
+            std.sys.Stdio.eprintln("crab: no saved conversation with that id")
+            return 1
+        }
+        let saved: Result<bool, ()> = try { .Ok(crab.state.save_conversations(path.clone(), snap.clone(), max_bytes)?) } catch { _ => .Err(()) }
+        match saved {
+            .Ok(true) => {
+                let _ = try { std.sys.Stdio.write_out("{\"removed\":true}\n")? } catch { _ => () }
+                return 0
+            }
+            _ => { std.sys.Stdio.eprintln("crab: could not write conversations.json"); return 1 }
+        }
+    }
+    std.sys.Stdio.eprintln("usage: crab [--support DIR] conversations [list | show ID | stop ID]")
+    2
+}
+
+pub fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Signals, kit.Native, std.sys.Clock, crab.ui.Ui } fails { std.sys.IoError, std.Malformed, crab.state.StateError, std.json.Bad, ProviderError, std.NotFound } {
+    let raw = std.os.args()
+    let pair = support_from_args(raw)
+    let support = pair.0
+    let rest = pair.1
+    if rest.is_empty() || rest[0] == "help" || rest[0] == "--help" || rest[0] == "-h" {
+        let help = "crab - CrabScape in Blood\n\nUsage: crab [--support DIR] COMMAND\n\nCommands:\n  init                         Create the workspace\n  state                        Print workspace snapshot JSON\n  new-tab [url]                Open a new tab in the active space\n  navigate URL                 Navigate the active tab\n  select-tab ID                Select a tab\n  close-tab [ID]               Close and archive a tab\n  split [row|column]           Split the active pane\n  rotate-panes                 Toggle the active pane orientation\n  equalize-panes               Equalize pane splits\n  move-tab earlier|later       Move the active tab\n  tabs                         List active-space tabs JSON\n  tool NAME [JSON]             Call an agent tool through the policy provider\n  capabilities                 Print the implemented capability envelope\n  fetch URL                    Fetch a page and print title/text JSON\n  settings [get|reset|set KEY VALUE]  Read or update settings.json\n  setup [--client codex|claude|cursor|generic]  Print MCP client configuration\n  work [list|show ID|review ID DECISION [--note TEXT]]  Review agent work\n  conversations [list|show ID|stop ID]  Inspect or stop saving conversations\n  credentials [list|set|delete]  Manage Keychain-saved credentials (write-only)\n  cooperate [list|share|takeover|stop|handback|pause|resume]  Share one tab with one session\n  ui [--agent-ui] [url]        Open a native CrabScape WebKit window\n  serve [--socket PATH] [--tcp ADDR] [--token-file FILE] [--tcp-allow-remote] [--person]\n  mcp [--person|--read-only]   Serve MCP JSON-RPC on stdin/stdout\n  audit                        Print recent audit entries\n"
+        std.sys.Stdio.write_out(help)?
+        return 0
+    }
+    let cmd = rest[0].clone()
+    if cmd == "--support" {
+        std.sys.Stdio.eprintln("crab: --support needs a directory")
+        return 2
+    }
+    if cmd == "version" || cmd == "--version" {
+        std.sys.Stdio.write_out("crab 0.1.0 (Blood 0.0.22)\n")?
+        return 0
+    }
+    if cmd == "init" {
+        if load_workspace_or_report(support.clone()) is .None { return 1 }
+        std.sys.Stdio.write_out("initialized ") ?
+        std.sys.Stdio.write_out(workspace_path(support.clone()))?
+        std.sys.Stdio.write_out("\n")?
+        return 0
+    }
+    if cmd == "state" {
+        return cmd_state(support)
+    }
+    if cmd == "new-tab" {
+        let url = if rest.len() > 1 { rest[1].clone() } else { "about:blank" }
+        return cmd_new_tab(support, url)
+    }
+    if cmd == "navigate" || cmd == "open" {
+        if rest.len() < 2 { std.sys.Stdio.eprintln("crab: navigate needs a URL"); return 2 }
+        return cmd_navigate(support, rest[1].clone())
+    }
+    if cmd == "select-tab" || cmd == "focus-page" {
+        if rest.len() < 2 { std.sys.Stdio.eprintln("crab: select-tab needs an id"); return 2 }
+        return cmd_select_tab(support, rest[1].clone())
+    }
+    if cmd == "close-tab" {
+        let id = if rest.len() > 1 { rest[1].clone() } else { "" }
+        return cmd_close_tab(support, id)
+    }
+    if cmd == "split" {
+        let arr: crab.state.PaneArrangement = if rest.len() > 1 && rest[1] == "column" { .Column } else { .Row }
+        return cmd_split(support, arr)
+    }
+    if cmd == "rotate-panes" { return cmd_rotate(support) }
+    if cmd == "equalize-panes" { return cmd_equalize(support) }
+    if cmd == "move-tab" {
+        let dir = if rest.len() > 1 { rest[1].clone() } else { "earlier" }
+        return cmd_move_tab(support, dir)
+    }
+    if cmd == "tabs" {
+        let w = match load_workspace_or_report(support.clone()) { .Some(x) => x, .None => return 1 }
+        let loc = match active_personal_space(w.clone()) { .Some(l) => l, .None => { std.sys.Stdio.eprintln("crab: workspace has no active window/space"); return 1 } }
+        let wid = w.windows[loc.0].id.clone()
+        let sid = w.windows[loc.0].spaces[loc.1].id.clone()
+        let out = tabs_json(w, wid, sid)
+        std.sys.Stdio.write_out(out)?
+        std.sys.Stdio.write_out("\n")?
+        return 0
+    }
+    if cmd == "profiles" {
+        let w = match load_workspace_or_report(support.clone()) { .Some(x) => x, .None => return 1 }
+        let out = snapshot_json(w)
+        std.sys.Stdio.write_out(out)?
+        std.sys.Stdio.write_out("\n")?
+        return 0
+    }
+    if cmd == "tool" {
+        let tail = rest.slice(1, rest.len())
+        return cmd_tool(support, tail)
+    }
+    if cmd == "capabilities" {
+        let tail: Vec<str> = ["capabilities"]
+        return cmd_tool(support, tail)
+    }
+    if cmd == "fetch" {
+        if rest.len() < 2 { std.sys.Stdio.eprintln("crab: fetch needs a URL"); return 2 }
+        return cmd_fetch(support, rest[1].clone())
+    }
+    if cmd == "audit" {
+        let p = make_provider(support.clone())?
+        let recent = crab.agent.AuditLog.recent(p.audit, 20)
+        for e in recent {
+            std.sys.Stdio.write_out(std.json.encode(e.clone()))?
+            std.sys.Stdio.write_out("\n")?
+        }
+        return 0
+    }
+    if cmd == "work" {
+        let tail = rest.slice(1, rest.len())
+        return cmd_work(support, tail)
+    }
+    if cmd == "conversations" {
+        let tail = rest.slice(1, rest.len())
+        return cmd_conversations(support, tail)
+    }
+    if cmd == "credentials" {
+        let tail = rest.slice(1, rest.len())
+        return cmd_credentials(support, tail)
+    }
+    if cmd == "cooperate" {
+        let tail = rest.slice(1, rest.len())
+        return cmd_cooperate(support, tail)
+    }
+    if cmd == "settings" {
+        let tail = rest.slice(1, rest.len())
+        return cmd_settings(support, tail)
+    }
+    if cmd == "setup" {
+        let client = "generic"
+        let i = 1
+        while i < rest.len() {
+            if rest[i] == "--client" && i + 1 < rest.len() {
+                client = rest[i + 1].clone()
+                i += 2
+                continue
+            }
+            i += 1
+        }
+        match setup_config(support.clone(), client.clone()) {
+            .Some(text) => { std.sys.Stdio.write_out(text)?; return 0 }
+            .None => { std.sys.Stdio.eprintln("crab: unknown client $client (use codex, claude, cursor or generic)"); return 2 }
+        }
+    }
+    if cmd == "ui" {
+        let url = "about:blank"
+        let shell_control = match std.sys.Env.var("CRAB_AGENT_UI") {
+            .Some(v) => v == "1" || v == "true",
+            .None => match std.sys.Env.var("CRAB_RUST_AGENT_UI") {
+                .Some(v) => v == "1" || v == "true",
+                .None => false
+            }
+        }
+        let i = 1
+        while i < rest.len() {
+            if rest[i] == "--agent-ui" { shell_control = true }
+            else if !rest[i].starts_with("--") { url = rest[i].clone() }
+            i += 1
+        }
+        return cmd_ui(support, url, shell_control)?
+    }
+    if cmd == "serve" {
+        let tail = rest.slice(1, rest.len())
+        return cmd_serve(support, tail)?
+    }
+    if cmd == "mcp" {
+        let tail = rest.slice(1, rest.len())
+        return crab.app.mcp_serve(support, tail)
+    }
+    std.sys.Stdio.eprintln("crab: unknown command $cmd")
+    2
+}

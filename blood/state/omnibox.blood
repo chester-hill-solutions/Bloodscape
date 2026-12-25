@@ -1,0 +1,112 @@
+namespace crab.state
+
+@derive(std.Eq, std.Show, Copy)
+pub enum AddressKind {
+    Url
+    Search
+}
+
+@derive(std.Eq, std.Show)
+pub struct ResolvedAddress {
+    pub url: str
+    pub kind: AddressKind
+}
+
+priv fn is_known_scheme(s: str) -> bool {
+    let l = lower_ascii(s)
+    l == "http" || l == "https" || l == "file" || l == "about" || l == "data" || l == "blob" ||
+    l == "mailto" || l == "ftp" || l == "ws" || l == "wss" || l == "chrome" ||
+    l == "chrome-extension" || l == "view-source" || l == "javascript" || l == "cefswift" || l == "crab"
+}
+
+priv fn explicit_scheme(s: str) -> bool {
+    match scheme_of(s) {
+        .Some(sc) => {
+            let colon = sc.len()
+            let rest_slash = colon + 1 < s.len() && s.byte(colon + 1) == '/'
+            rest_slash || is_known_scheme(sc)
+        }
+        .None => false
+    }
+}
+
+priv fn hostpart(s: str) -> str {
+    let end = s.len()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '/' || c == '?' || c == '#' { return s[0..i].clone() }
+    }
+    s[0..end].clone()
+}
+
+priv fn namepart(host: str) -> str {
+    if host.starts_with("[") { return host.clone() }
+    for i in 0..host.len() {
+        if host.byte(i) == ':' { return host[0..i].clone() }
+    }
+    host.clone()
+}
+
+priv fn is_loopback(s: str) -> bool {
+    let name = lower_ascii(namepart(hostpart(s)))
+    name == "localhost" || name == "127.0.0.1" || name == "::1" || name == "[::1]" || name.ends_with(".local")
+}
+
+priv fn looks_like_host(s: str) -> bool {
+    let name = namepart(hostpart(s))
+    if !name.contains(".") || name.starts_with(".") || name.ends_with(".") { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c == ' ' || c == 9 || c == 10 || c == 13 { return false }
+    }
+    let last = name.len() - 1
+    let start = 0
+    for i in 0..name.len() {
+        if name.byte(i) == '.' {
+            if i == last { start = i + 1; break }
+            start = i + 1
+        }
+    }
+    if start > last { return false }
+    for i in start..name.len() {
+        let c = name.byte(i)
+        let alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if !alpha { return false }
+    }
+    true
+}
+
+priv fn make_search(q: str) -> ResolvedAddress {
+    let enc = ""
+    std.url.encode_component(mut enc, q)
+    let url = "https://duckduckgo.com/?q="
+    url.push(enc)
+    ResolvedAddress { url, kind: .Search }
+}
+
+pub fn resolve_address(input: str) -> Option<ResolvedAddress> {
+    let trimmed = input.trim()
+    if trimmed.is_empty() { return .None }
+    if explicit_scheme(trimmed) {
+        let url = parse_href(trimmed) ?? trimmed.clone()
+        return .Some(ResolvedAddress { url, kind: .Url })
+    }
+    if trimmed.contains(" ") { return .Some(make_search(trimmed.clone())) }
+    if is_loopback(trimmed) {
+        let candidate = "http://"
+        candidate.push(trimmed)
+        match parse_href(candidate.clone()) {
+            .Some(u) => return .Some(ResolvedAddress { url: u, kind: .Url })
+            .None => {}
+        }
+    }
+    if looks_like_host(trimmed) {
+        let candidate = "https://"
+        candidate.push(trimmed)
+        match parse_href(candidate.clone()) {
+            .Some(u) => return .Some(ResolvedAddress { url: u, kind: .Url })
+            .None => {}
+        }
+    }
+    .Some(make_search(trimmed.clone()))
+}

@@ -1,0 +1,73 @@
+namespace crab.agent
+
+pub fn tools_list_json(revision: str) -> str {
+    tools_list_json_mode(revision, false)
+}
+
+pub fn tools_list_json_mode(revision: str, read_only: bool) -> str {
+    let out = "{\"tools\":["
+    let source = crab.protocol.catalog()
+    let all: Vec<crab.protocol.ToolDescriptor> = []
+    for d in source {
+        if read_only {
+            match crab.protocol.capability_for_tool(d.name.clone()) {
+                .Some(c) => if !crab.protocol.is_mutating(c) { all.push(d.clone()) }
+                .None => {}
+            }
+        } else { all.push(d.clone()) }
+    }
+    for i in 0..all.len() {
+        let d = all[i].clone()
+        if i > 0 { out.push(",") }
+        out.push("{\"name\":")
+        out.push(std.json.encode(d.name.clone()))
+        out.push(",\"description\":")
+        out.push(std.json.encode(d.summary.clone()))
+        out.push(",\"inputSchema\":")
+        out.push(d.input_schema.clone())
+        if revision >= "2025-06-18" {
+            out.push(",\"title\":")
+            out.push(std.json.encode(d.title.clone()))
+        }
+        if crab.protocol.is_core_name(d.name.clone()) {
+            out.push(",\"_meta\":{\"anthropic/alwaysLoad\":true}")
+        }
+        if revision >= "2025-03-26" {
+            let read_only = match crab.protocol.capability_for_tool(d.name.clone()) {
+                .Some(c) => (c is .ReadSidebar || c is .ReadPage) && d.name != "run"
+                .None => false
+            }
+            let destructive = d.name == "close_tab" || d.name == "close_tabs" || d.name == "close_split"
+            let open_world = d.name == "open_tab" || d.name == "navigate" || d.name == "run"
+            out.push(",\"annotations\":{\"readOnlyHint\":")
+            out.push(if read_only { "true" } else { "false" })
+            out.push(",\"idempotentHint\":")
+            out.push(if read_only { "true" } else { "false" })
+            out.push(",\"destructiveHint\":")
+            out.push(if destructive { "true" } else { "false" })
+            out.push(",\"openWorldHint\":")
+            out.push(if open_world { "true" } else { "false" })
+            out.push("}")
+        }
+        if revision >= "2025-06-18" {
+            out.push(",\"outputSchema\":")
+            out.push(crab.protocol.OUTPUT_SCHEMA)
+        }
+        out.push("}")
+    }
+    out.push("]}")
+    out
+}
+
+pub fn success_json(envelope: crab.protocol.ToolResult, revision: str) -> str {
+    let text = std.json.encode(envelope.clone())
+    let out = "{\"content\":[{\"type\":\"text\",\"text\":"
+    out.push(std.json.encode(text))
+    out.push("}]")
+    if revision >= "2025-06-18" {
+        out.push(",\"structuredContent\":")
+        out.push(std.json.encode(envelope))
+    }
+    out.push("}")
+    out
+}

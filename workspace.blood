@@ -1,0 +1,16 @@
+Workspace {
+    members: [
+        "blood/protocol",
+        "blood/state",
+        "blood/agent",
+        "blood/browser",
+        "blood/app",
+        "blood/ui",
+        "blood/native-kit/contract",
+        "blood/native-kit/web",
+        "blood/native-kit/media",
+        "blood/native-kit/registry",
+        "blood/native-kit/runtime",
+    ]
+    toolchain: "0.0.22"
+}

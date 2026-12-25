@@ -1,0 +1,61 @@
+namespace crab.state
+
+@derive(std.Show, std.Eq)
+pub enum SettingsError {
+    InvalidZoom
+    InvalidSearchTemplate { reason: str }
+    InvalidDownloadDir
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Settings {
+    pub search_template: str = "https://duckduckgo.com/?q=%s"
+    pub default_zoom: f64 = 1.0
+    @std.Json(omit_empty)
+    pub download_dir: Option<str> = .None
+    pub restore_session_on_launch: bool = true
+}
+
+pub fn Settings.default() -> Settings {
+    Settings { search_template: "https://duckduckgo.com/?q=%s", default_zoom: 1.0, download_dir: .None, restore_session_on_launch: true }
+}
+
+pub fn Settings.validate(s: Settings) -> bool fails { SettingsError } {
+    if !(s.default_zoom == s.default_zoom) || s.default_zoom < 0.25 || s.default_zoom > 5.0 { fail .InvalidZoom }
+    if !s.search_template.contains("%s") { fail .InvalidSearchTemplate { reason: "search template needs %s" } }
+    let sample = s.search_template.replace("%s", "test")
+    if !is_http_url(sample) { fail .InvalidSearchTemplate { reason: "search template needs an http(s) URL with a host" } }
+    true
+}
+
+pub fn Settings.set_search_template(mut s: Settings, t: str) -> bool fails { SettingsError } {
+    let candidate = Settings { search_template: t.clone(), default_zoom: s.default_zoom, download_dir: s.download_dir.clone(), restore_session_on_launch: s.restore_session_on_launch }
+    let _ = Settings.validate(candidate)?
+    s.search_template = t.clone()
+    true
+}
+
+pub fn Settings.set_default_zoom(mut s: Settings, z: f64) -> bool fails { SettingsError } {
+    if !(z == z) { fail .InvalidZoom }
+    if z < 0.25 { s.default_zoom = 0.25 }
+    else if z > 5.0 { s.default_zoom = 5.0 }
+    else { s.default_zoom = z }
+    true
+}
+
+pub fn Settings.set_download_dir(mut s: Settings, dir: Option<str>) -> bool fails { SettingsError } {
+    match dir {
+        .Some(d) => {
+            if d.is_empty() || !d.starts_with("/") { fail .InvalidDownloadDir }
+            s.download_dir = .Some(d.clone())
+        }
+        .None => { s.download_dir = .None }
+    }
+    true
+}
+
+pub fn Settings.set_restore_session_on_launch(mut s: Settings, enabled: bool) -> bool {
+    s.restore_session_on_launch = enabled
+    true
+}

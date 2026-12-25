@@ -1,0 +1,266 @@
+namespace crab.protocol
+
+/// A stable identifier object in the workspace wire format: {"rawValue":"..."}.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct StableId {
+    pub raw_value: str
+}
+
+pub fn id(raw: str) -> StableId {
+    StableId { raw_value: raw.clone() }
+}
+
+pub fn StableId.raw(s: StableId) -> str {
+    s.raw_value.clone()
+}
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub enum Capability {
+    @std.Json(rename: "read:sidebar")
+    ReadSidebar
+    @std.Json(rename: "read:page")
+    ReadPage
+    @std.Json(rename: "act:tabs(own)")
+    ActTabsOwn
+    @std.Json(rename: "act:page")
+    ActPage
+    @std.Json(rename: "ask:user")
+    AskUser
+    @std.Json(rename: "act:profile")
+    ActProfile
+    @std.Json(rename: "navigate:file")
+    NavigateFile
+    @std.Json(rename: "execute:javascript")
+    ExecuteScript
+    @std.Json(rename: "use:secret")
+    UseSecret
+    @std.Json(rename: "upload:file")
+    UploadFile
+    @std.Json(rename: "use:media")
+    UseMedia
+}
+
+pub fn capability_wire(c: Capability) -> str {
+    match c {
+        .ReadSidebar => "read:sidebar"
+        .ReadPage => "read:page"
+        .ActTabsOwn => "act:tabs(own)"
+        .ActPage => "act:page"
+        .AskUser => "ask:user"
+        .ActProfile => "act:profile"
+        .NavigateFile => "navigate:file"
+        .ExecuteScript => "execute:javascript"
+        .UseSecret => "use:secret"
+        .UploadFile => "upload:file"
+        .UseMedia => "use:media"
+    }
+}
+
+pub fn capability_from_wire(raw: str) -> Option<Capability> {
+    match raw {
+        "read:sidebar" => .Some(.ReadSidebar)
+        "read:page" => .Some(.ReadPage)
+        "act:tabs(own)" => .Some(.ActTabsOwn)
+        "act:page" => .Some(.ActPage)
+        "ask:user" => .Some(.AskUser)
+        "act:profile" => .Some(.ActProfile)
+        "navigate:file" => .Some(.NavigateFile)
+        "execute:javascript" => .Some(.ExecuteScript)
+        "use:secret" => .Some(.UseSecret)
+        "upload:file" => .Some(.UploadFile)
+        "use:media" => .Some(.UseMedia)
+        _ => .None
+    }
+}
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub enum Transport {
+    @std.Json(rename: "stdio")
+    Stdio
+    @std.Json(rename: "http")
+    Http
+    @std.Json(rename: "person")
+    Person
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct SessionGrant {
+    pub capabilities: Vec<Capability>
+    @std.Json(rename: "profileID")
+    pub profile_id: StableId
+    pub transport: Transport
+}
+
+pub fn grant_normalized(move grant: SessionGrant) -> SessionGrant {
+    let caps: Vec<Capability> = []
+    for c in grant.capabilities {
+        if !caps.contains(c) { caps.push(c) }
+    }
+    SessionGrant { capabilities: caps, profile_id: grant.profile_id.clone(), transport: grant.transport }
+}
+
+pub fn grant_permits(g: SessionGrant, c: Capability) -> bool {
+    g.capabilities.contains(c)
+}
+
+pub fn grant_of(move caps: Vec<Capability>, profile_id: StableId, transport: Transport) -> SessionGrant {
+    grant_normalized(SessionGrant { capabilities: caps, profile_id: profile_id.clone(), transport })
+}
+
+pub fn read_only_grant(profile_id: StableId, transport: Transport) -> SessionGrant {
+    grant_of([.ReadSidebar], profile_id.clone(), transport)
+}
+
+pub fn observer_grant(profile_id: StableId, transport: Transport) -> SessionGrant {
+    grant_of([.ReadSidebar, .ReadPage], profile_id.clone(), transport)
+}
+
+pub fn acting_grant(profile_id: StableId, transport: Transport) -> SessionGrant {
+    grant_of([.ReadSidebar, .ReadPage, .ActTabsOwn, .ActPage, .AskUser], profile_id.clone(), transport)
+}
+
+pub fn journey_grant(profile_id: StableId, transport: Transport) -> SessionGrant {
+    grant_of([.ReadSidebar, .ReadPage, .ActTabsOwn], profile_id.clone(), transport)
+}
+
+pub fn interaction_grant(profile_id: StableId, transport: Transport) -> SessionGrant {
+    grant_of([.ReadSidebar, .ReadPage, .ActTabsOwn, .ActPage, .UploadFile], profile_id.clone(), transport)
+}
+
+pub fn is_read_only(g: SessionGrant) -> bool {
+    for c in g.capabilities {
+        if !(c is .ReadSidebar || c is .ReadPage) { return false }
+    }
+    true
+}
+
+pub fn is_mutating(c: Capability) -> bool {
+    !(c is .ReadSidebar || c is .ReadPage)
+}
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub enum ToolProvenance {
+    @std.Json(rename: "appState")
+    AppState
+    @std.Json(rename: "pageContent")
+    PageContent
+    @std.Json(rename: "agentAuthored")
+    AgentAuthored
+}
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub enum Verification {
+    @std.Json(rename: "none")
+    None
+    @std.Json(rename: "dom")
+    Dom
+    @std.Json(rename: "server")
+    Server
+    @std.Json(rename: "navigation")
+    Navigation
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct ToolDescriptor {
+    pub name: str
+    pub title: str
+    pub summary: str
+    @std.Json(rename: "inputSchema")
+    pub input_schema: str
+    pub returns_page_content: bool
+}
+
+@derive(std.Json, std.Show)
+pub struct ToolResult {
+    pub tool: str
+    pub provenance: ToolProvenance
+    pub data: str
+    @std.Json(omit_empty)
+    pub note: Option<str> = .None
+    @std.Json(omit_empty)
+    pub call_id: Option<str> = .None
+    @std.Json(rename: "provenanceClasses", omit_empty)
+    pub provenance_classes: Option<Vec<ToolProvenance>> = .None
+    @std.Json(rename: "injection_signal", omit_empty)
+    pub injection_signal: Option<InjectionSignal> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "snake_case")
+pub struct PageChangeEntry {
+    pub role: str
+    pub name: str
+    pub handle: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "snake_case")
+pub struct PageChange {
+    pub url_changed: bool
+    pub title_changed: bool
+    pub document_changed: bool
+    pub added: Vec<PageChangeEntry>
+    pub removed: Vec<PageChangeEntry>
+    pub truncated: bool
+    pub settled_ms: i64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ToolCallOutcome {
+    pub delivered: bool
+    pub changed: bool
+    pub verified: Verification
+    pub evidence: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "snake_case")
+pub struct InjectionSignal {
+    pub level: str
+    pub pattern_ids: Vec<str>
+}
+
+pub const NEWEST_REVISION: str = "2025-11-25"
+pub const FLOOR_REVISION: str = "2024-11-05"
+
+pub fn supported_revisions() -> Vec<str> {
+    ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+}
+
+pub fn core_names() -> Vec<str> {
+    ["get_cooperation", "list_tabs", "get_page_text", "get_element_handles", "click"]
+}
+
+pub fn is_core_name(name: str) -> bool {
+    core_names().contains(name)
+}
+
+pub const OUTPUT_SCHEMA: str = "{\"type\":\"object\",\"properties\":{\"tool\":{\"type\":\"string\"},\"provenance\":{\"type\":\"string\"},\"data\":{\"type\":\"string\"},\"note\":{\"type\":\"string\"},\"call_id\":{\"type\":\"string\"}},\"required\":[\"tool\",\"provenance\",\"data\"],\"additionalProperties\":true}"
+
+pub fn is_dated_revision(s: str) -> bool {
+    if s.len() != 10 { return false }
+    for i in 0..10 {
+        let c = s.byte(i)
+        if i == 4 || i == 7 {
+            if c != '-' { return false }
+        } else if c < '0' || c > '9' {
+            return false
+        }
+    }
+    true
+}
+
+pub fn negotiate_revision(requested: Option<str>) -> str {
+    let req = match requested {
+        .Some(v) => v
+        .None => return FLOOR_REVISION
+    }
+    if req.is_empty() || !is_dated_revision(req) { return FLOOR_REVISION }
+    for s in supported_revisions() {
+        if s == req || s < req { return s.clone() }
+    }
+    FLOOR_REVISION
+}

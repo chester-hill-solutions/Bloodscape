@@ -1,97 +1,102 @@
-# crab-browser
+# crab-browser — CrabScape in Blood
 
 **The application is called CrabScape.** The repository remains `crab-browser`.
 
-A macOS browser built so that **agents can drive it safely** — not a browser with an
-automation bolt-on, but one where the agent surface and the safety boundary were designed
-into the structure before the first feature.
+This repository has been rewritten from scratch in [Blood](https://github.com/anomalyco/blood).
+The Blood workspace lives at the root:
 
-Status: the product is the Rust application in [`rust/`](rust/README.md) — Rune/Harbour UI
-over CEF/Chromium, one workspace document and one writer, with the agent surface as part of
-the browser rather than a driver beside it. The Swift application that proved the engine and
-the boundary came first and is **retired**: it is no longer in the tree (it remains in git
-history at `897c114e`), and nothing in the build, test, package or release path depends on
-Swift. [`MASTER-PLAN.md`](MASTER-PLAN.md) owns sequencing and acceptance;
-[`ARCHITECTURE.md`](ARCHITECTURE.md) records why the pieces are shaped this way.
+- [`workspace.blood`](workspace.blood) — workspace members and toolchain pin
+- [`blood/`](blood/README.md) — the CrabScape packages, vendored Blood Native Kit runtime, tests and notes
+- `rust/` — the previous Rust implementation, kept as reference only
 
-## What it does
+## What runs today
 
-- **Browsing.** Tabs in a sidebar, spaces per profile, panes that split right or down and
-  rearrange by drag, the address bar with validation, Find, downloads, history and
-  bookmarks per profile.
-- **Profiles.** First run mints one durable "Personal" profile. `Profile · <name>` creates,
-  switches, renames and deletes person profiles and opens one session-only private space.
-  Each profile has its own CEF request context; private profiles are never written to disk.
-- **Agent surface.** A bound set of tools over the browser's own model — windows, spaces,
-  tabs, pages — with immutable per-session grants bound to a dedicated Agent profile,
-  approval parking for sensitive origins, digest-only audit, and pause/resume/end.
-  [`AGENT-SURFACE.md`](AGENT-SURFACE.md) is the contract: 69 descriptors, with the
-  browser-state reads and tab actions executing today.
-- **Headless.** [`rust/crab-headless`](rust/crab-headless/README.md) runs the same protocol
-  against headless Chromium for Linux, as an org container
-  (`ghcr.io/chester-hill-solutions/crab-headless:v0.1.0`, pin the digest;
-  [`VM.md`](rust/crab-headless/VM.md)). Opt-in `--headed` runs a real window on
-  Xvfb, with per-conversation locale, timezone, user agent and egress proxy.
+`crab` is an own-tab browser and agent surface built in Blood on embedded WebKit
+through our [Blood Native Kit fork](https://github.com/wra-sol/native-kit) — **no Chromium, CEF or Electron**.
 
-## Build, run, test
+- **Workspace model** — profiles, spaces, panes, split layout, tabs, folders,
+  pin/reorder, archive/restore, v7 JSON envelope, history/bookmarks/downloads,
+  settings and omnibox.
+- **Native browser engine** — background `WKWebView` tabs, enriched DOM/ARIA
+  snapshots (id/name/href/class/value/editable/in-viewport), real clicks/typing/
+  keys/select/scroll, back/forward/reload/stop, zoom, evaluate, capture and
+  bounded `preview_text` page text.
+- **Native window UI** — `crab ui [url]` opens a workspace window with a dark
+  drag-reorder tab sidebar (inset selected pill, clean ellipsis, profile/space
+  management menu), tab rename/pin/close context actions, address bar, SF-Symbol
+  toolbar, loading/error status pills, zoom, bookmark star, interactive Library
+  (History/Bookmarks/Downloads/Work/Saved with search, open/restore, remove,
+  clear, live download progress/Cancel/Reveal, work review decisions, and
+  session-only Check Result observations), chat Save/Stop Saving with autosave,
+  restored drafts/answers/revision metadata, page-thread panel with unread tab
+  badge and waiting-request cancellation, Find in page, Split Right/Down pane creation
+  moved to the File menu and tab right-click menu, camera/microphone permission
+  prompts with per-profile site memory, rounded split panes with
+  active-pane outline, Handoff/Cookies, a session-only private space (New
+  Private Space…), and a responsive Agent chat pane. Tab order, URLs, documents,
+  pins, renames, profile/space changes and split layout are patched back across
+  opened spaces on close.
+- **Media tools** — `media_probe`, `film_frames`, `media_transcode` and
+  `image_thumbnails` are mapped into the tool catalogue under `use:media`.
+- **Agent surface** — 74-tool catalogue with a dispatchable implementation for
+  every descriptor: page capture/text/table/grep/form/upload/waits, tab and
+  split-pane operations, pinned/moved tabs, pane widths and restore-last-closed,
+  plus immutable grants, policy evaluation, session registry, SHA-256 digest
+  audit, profile-scoped reads, and approval parking (native NSAlert UI +
+  `crab/approvals/list|resolve` MCP methods + `crab tool --ask`). Person channel:
+  the Agent chat pane and file-backed prompt channel back `ask_user`,
+  `report_activity`, `send_feedback`, `submit_work`, `request_permission` and
+  `fill_secret` (use `crab tool ... --person`, `crab mcp --person` or
+  `crab serve --person` for an explicit person-capable grant). Approvals honor
+  the sensitive-site gate and 120s expiry; `request_permission` blocks for a
+  person decision and extends that session's grant; `get_journal` reads a 0600
+  per-session redacted journal; page-content envelopes carry `injection_signal`
+  and `provenanceClasses`; read-only observer sockets, corrupt-store recovery
+  copies, native page dialog/file/auth surfaces, settings/setup utilities and
+  per-page person-request threads (`page-sessions.json`, `get_person_turns`,
+  `answer_turn`, page-thread UI with unread badge and cancellation), explicit
+  shared page-context snapshots with stale/remove UI and
+  person audit rows, reviewable work items (`crab work review`), the
+  opt-in bounded `conversations.json` archive (`crab conversations`),
+  camera/microphone permission surfaces/site memory, Keychain-backed write-only
+  credentials (`crab credentials`), explicit shared-tab cooperation over the
+  authenticated UI IPC proxy, and the `--agent-ui` `shell-control.sock` are present.
+- **Endpoints** — `crab mcp` over stdio; `crab serve` over Unix socket and TCP
+  with token auth, 0600 discovery files and MCP `approvals` methods.
 
-Use macOS arm64, Xcode command-line tools, Python 3.10+, and Rust 1.99.1 with rustfmt.
-Rune and its matching `wgpu-hal` fork are pinned to a Git revision; CEF is acquired
-separately and checked by hash. Nothing else is required.
+## Build, test, run
+
+Requires Blood 0.0.22 on macOS 14+ Apple Silicon with Xcode Command Line Tools and
+a logged-in GUI session for WebKit (see [blood/README.md](blood/README.md)):
 
 ```sh
-rustup toolchain install 1.99.1 --component rustfmt
+blood pkg lock && blood check && blood test && blood lint
+blood build crab.app.main -o ./crab
 
-cargo +1.99.1 test --manifest-path rust/Cargo.toml --workspace --all-features --locked
-cargo +1.99.1 fmt --manifest-path rust/Cargo.toml --all -- --check
-
-python3 scripts/build-rust-app.py --profile dev --receipt .cache/crab-rust/build.json
-python3 scripts/package-rust-app.py \
-  --build-receipt .cache/crab-rust/build.json \
-  --output dist/CrabScape.app
-open dist/CrabScape.app
+./crab --support /tmp/crab-support init
+./crab --support /tmp/crab-support fetch https://example.com
+./crab --support /tmp/crab-support open https://example.com
+./crab --support /tmp/crab-support ui https://example.com
+./crab --support /tmp/crab-support settings set default-zoom 1.2
+./crab --support /tmp/crab-support setup --client codex
+./crab --support /tmp/crab-support work list
+./crab --support /tmp/crab-support tool media_probe '{"path":"/abs/file.png"}'
+./crab --support /tmp/crab-support tool navigate '{"tab_id":"si_agent","url":"file:///tmp/a"}' --ask
+./crab --support /tmp/crab-support serve --socket /tmp/crab.sock
+./crab --support /tmp/crab-support mcp
 ```
 
-`build-rust-app.py` fetches and verifies the pinned CEF SDK, builds `crabscape` and the CEF
-helper, and records source and binary hashes; `package-rust-app.py` re-checks them, embeds
-the framework and helper aliases, and ad-hoc signs the bundle. This is a development
-package: distribution signing, notarization, installation/update and real-profile acceptance
-remain open.
+## Scope and remaining work
 
-Disposable runs never touch the personal support directory or the keychain:
-
-```sh
-python3 scripts/package-rust-app.py \
-  --build-receipt .cache/crab-rust/build.json \
-  --output dist/CrabScape-Disposable.app --disposable
-```
-
-CI runs the same checks plus the package boundary tests in
-[`rust.yml`](.github/workflows/rust.yml) and the headless build in the same workflow.
-
-## Driving it without focus
-
-The shell can be driven, inspected and rearranged while it stays in the background: launch
-with `--agent-ui` and it opens a person-level socket under the support directory (mode
-`0600`, no TCP). `scripts/shell-control.py --support <dir> state|navigate|new_tab|select_tab|
-split|rotate_panes|move_tab|equalize_panes|…` is the reference client. It is a person's
-channel — page content and approval/grant operations are deliberately outside it.
-
-## Where things live
-
-| Area | Path |
-|---|---|
-| Application, Rune UI, shell view | [`rust/crab-app`](rust/crab-app) |
-| Workspace model, transitions, stores | [`rust/crab-state`](rust/crab-state) |
-| CEF host, native views, helper | [`rust/crab-cef`](rust/crab-cef) |
-| Engine-agnostic browser surface and journey | [`rust/crab-browser-core`](rust/crab-browser-core), [`rust/crab-cef-core`](rust/crab-cef-core) |
-| Agent catalogue, policy, grants, endpoint | [`rust/crab-agent`](rust/crab-agent), [`rust/crab-protocol`](rust/crab-protocol) |
-| Stdio MCP client for a running endpoint | [`rust/crab-mcp`](rust/crab-mcp) |
-| Headless Chromium service | [`rust/crab-headless`](rust/crab-headless) |
-| Build and package tooling | [`scripts/`](scripts) |
-| Acceptance receipts | [`evidence/`](evidence/README.md) |
-| Designs and dated decisions | [`.plan/`](.plan) |
-
-`CRAB_*` environment names and the workspace schema/IDs are compatibility surface while the
-Swift-era entrypoints are gone: a workspace written by either reads here, and unsupported or
-corrupt data is refused with the file preserved.
+The Blood rewrite covers the product layers, native WebKit pages, a multi-tab/
+split-pane AppKit window with handoff/cookie controls, chat pane and person
+prompt channel, profile/space management with session-only private space, live
+download progress/cancel/reveal, interactive Library/bookmarks/Find, all 74
+catalogue tool descriptors, approval parking/UI, and Unix/TCP MCP endpoints
+including the `--person` opt-in, sensitive-site approvals, session grants,
+redacted journal and prompt-injection signals. Remaining gaps reconciled against
+the original ADRs/docs/plans are tracked in
+[blood/RECONCILIATION.md](blood/RECONCILIATION.md): request-addressed notifications,
+geolocation/clear-permission UI, MCP notifications/SSE, full cooperation state
+lookups, multi-window and settings/chrome parity, download pause/resume,
+full-page screenshot stitching, and distribution signing/notarization/real-profile acceptance.

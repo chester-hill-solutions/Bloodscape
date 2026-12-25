@@ -1,0 +1,5 @@
+Package {
+    name: "crab-state"
+    version: "0.1.0"
+    deps: [Dep { name: "crab-protocol" }]
+}

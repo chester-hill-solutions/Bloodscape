@@ -1,0 +1,91 @@
+namespace crab.browser
+
+priv fn inject(tab_id: str) needs { kit.Native } {
+    let html = "<h1>Heading</h1><p>Hello &amp; welcome</p><a id='go' href='about:blank'>Go link</a><button id='btn' disabled>Disabled</button><input name='q'><textarea name='note'>Note</textarea>"
+    let expr = "(() => { document.title = 'Journey page'; document.body.innerHTML = "
+    expr.push(std.json.encode(html))
+    expr.push("; return 1; })()")
+    let args = "{\"tabId\":"
+    args.push(std.json.encode(tab_id.clone()))
+    args.push(",\"expression\":")
+    args.push(std.json.encode(expr))
+    args.push("}")
+    let resp = kit.call("preview_evaluate", args)
+    let _ = resp
+}
+
+test "native WebKit page engine" {
+    provide { kit.Native } {
+        let e = Engine.new()
+        let tab = Engine.open_tab(mut e, "si_1", "about:blank", .None)?
+        assert tab.item_id == "si_1"
+        inject("si_1")
+        let value = Engine.evaluate_value(e.clone(), "si_1", "6 * 7")?
+        assert value.as_u64() == .Some(42)
+        let page = Engine.page_text(mut e, "si_1")?
+        assert page.title == "Journey page"
+        assert page.text.contains("Hello & welcome")
+        let by_id = Engine.elements(e.clone(), "si_1", .Some("#go"), 10)?
+        assert by_id.len() == 1 && by_id[0].id == "go" && by_id[0].href == .Some("about:blank")
+        let links = Engine.elements(e.clone(), "si_1", .Some("a"), 10)?
+        assert links.len() == 1
+        let els = Engine.elements(e.clone(), "si_1", .None, 200)?
+        assert els.len() >= 3
+        let link_handle = ""
+        let input_handle = ""
+        for el in els.clone() {
+            if el.role == "link" { link_handle = el.handle.clone() }
+            if el.role == "textbox" && input_handle.is_empty() {
+                assert el.name == "q" && el.editable && el.in_viewport && el.tag == "input"
+                input_handle = el.handle.clone()
+            }
+        }
+        assert !link_handle.is_empty() && !input_handle.is_empty()
+        let filled = Engine.fill(mut e, "si_1", input_handle.clone(), "query")?
+        assert filled.item_id == "si_1"
+        let bad = try { let _ = Engine.fill(mut e, "si_1", link_handle.clone(), "x")?; false } catch { _ => true }
+        assert bad
+        let outline = Engine.dom_outline_json(e.clone(), "si_1")?
+        assert outline.contains("Journey page")
+        assert outline.contains("Heading")
+        let clicked = Engine.click(mut e, "si_1", link_handle.clone())?
+        assert clicked.url == "about:blank"
+        let console = Engine.console_entries(e.clone(), "si_1")?
+        assert console.is_array()
+        let zoomed = Engine.set_zoom(mut e, "si_1", 1.5)?
+        assert zoomed.zoom > 1.49 && zoomed.zoom < 1.51
+        let stopped = Engine.stop(mut e, "si_1")?
+        assert !stopped.loading
+        let cap = Engine.capture(e.clone(), "si_1")?
+        assert cap.contains("screenshot")
+        let missing = try { let _ = Engine.elements(e.clone(), "nope", .None, 10)?; false } catch { _ => true }
+        assert missing
+        assert Engine.close_tab(mut e, "si_1")
+        assert e.tabs.is_empty()
+    }
+}
+
+test "select_option matches labels and supports accumulate on multi-select" {
+    provide { kit.Native } {
+        let e = Engine.new()
+        let _ = Engine.open_tab(mut e, "si_sel", "about:blank", .None)?
+        let html = "<select id='multi' multiple><option value='one'>One</option><option value='two'>Two</option><option value='three'>Three</option></select>"
+        let expr = "(() => { document.body.innerHTML = "
+        expr.push(std.json.encode(html))
+        expr.push("; return 1; })()")
+        let _ = Engine.evaluate_value(e.clone(), "si_sel", expr)?
+        let els = Engine.elements(e.clone(), "si_sel", .Some("#multi"), 10)?
+        assert els.len() == 1
+        let h = els[0].handle.clone()
+        let _ = Engine.select_option(mut e, "si_sel", h.clone(), "one", false, false)?
+        let v1 = Engine.evaluate_value(e.clone(), "si_sel", "[...document.querySelector('#multi').selectedOptions].map(o=>o.value).join(',')")?
+        assert v1.as_str() == .Some("one")
+        let _ = Engine.select_option(mut e, "si_sel", h.clone(), "Two", true, true)?
+        let v2 = Engine.evaluate_value(e.clone(), "si_sel", "[...document.querySelector('#multi').selectedOptions].map(o=>o.value).join(',')")?
+        assert v2.as_str() == .Some("one,two")
+        let _ = Engine.select_option(mut e, "si_sel", h.clone(), "three", false, false)?
+        let v3 = Engine.evaluate_value(e.clone(), "si_sel", "[...document.querySelector('#multi').selectedOptions].map(o=>o.value).join(',')")?
+        assert v3.as_str() == .Some("three")
+        assert Engine.close_tab(mut e, "si_sel")
+    }
+}

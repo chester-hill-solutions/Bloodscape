@@ -1,0 +1,190 @@
+namespace crab.agent
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub enum AuditOutcome {
+    @std.Json(rename: "allowed")
+    Allowed
+    @std.Json(rename: "denied")
+    Denied
+    @std.Json(rename: "failed")
+    Failed
+}
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub enum AuditInitiator {
+    @std.Json(rename: "agent")
+    Agent
+    @std.Json(rename: "person")
+    Person
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct AuditEntry {
+    pub timestamp: str
+    pub transport: crab.protocol.Transport
+    pub tool: str
+    @std.Json(rename: "argumentsDigest")
+    pub arguments_digest: str
+    @std.Json(rename: "targetIDs")
+    pub target_ids: Vec<str> = []
+    pub outcome: AuditOutcome
+    pub initiator: AuditInitiator = .Agent
+    @std.Json(omit_empty)
+    pub call_id: Option<str> = .None
+    @std.Json(rename: "derivedFromPage", omit_empty)
+    pub derived_from_page: Option<bool> = .None
+    @std.Json(rename: "targetSelector", omit_empty)
+    pub target_selector: Option<str> = .None
+    @std.Json(rename: "valueDigest", omit_empty)
+    pub value_digest: Option<str> = .None
+}
+
+priv fn sha256_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    std.enc.hex_str(digest)
+}
+
+pub fn digest_arguments(tool: str, args: Vec<(str, str)>) -> str {
+    let sorted = args.clone()
+    for i in 1..sorted.len() {
+        let j = i
+        while j > 0 {
+            if sorted[j - 1].0 > sorted[j].0 {
+                let tmp = sorted[j - 1].clone()
+                sorted[j - 1] = sorted[j].clone()
+                sorted[j] = tmp
+                j -= 1
+            } else {
+                break
+            }
+        }
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("crab-audit-v1")
+    buf.push_byte(0)
+    buf.push_str(tool)
+    buf.push_byte(0)
+    for i in 0..sorted.len() {
+        if i > 0 { buf.push_byte(0) }
+        buf.push_str(sorted[i].0.clone())
+        buf.push_str("=")
+        buf.push_str(sorted[i].1.clone())
+    }
+    sha256_hex(buf.view_of())
+}
+
+pub fn digest_value(value: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("crab-audit-value-v1")
+    buf.push_byte(0)
+    buf.push_str(value)
+    sha256_hex(buf.view_of())
+}
+
+pub fn audit_tool_known(tool: str) -> bool {
+    tool == "person_turn" || tool == "share_page_context" || tool == "remove_page_context" ||
+        tool == "invalidate_page_context" || crab.protocol.capability_for_tool(tool) is .Some(_)
+}
+
+pub fn AuditEntry.from_call(timestamp: str, transport: crab.protocol.Transport, tool: str, arguments: Vec<(str, str)>, known_ids: Vec<str>, outcome: AuditOutcome, call_id: Option<str>) -> Option<AuditEntry> {
+    if !audit_tool_known(tool) { return .None }
+    let id_args: Vec<(str, str)> = []
+    for pair in arguments.clone() {
+        if pair.0.ends_with("_id") { id_args.push((pair.0.clone(), pair.1.clone())) }
+    }
+    for i in 1..id_args.len() {
+        let j = i
+        while j > 0 {
+            if id_args[j - 1].0 > id_args[j].0 {
+                let tmp = id_args[j - 1].clone()
+                id_args[j - 1] = id_args[j].clone()
+                id_args[j] = tmp
+                j -= 1
+            } else {
+                break
+            }
+        }
+    }
+    let target_ids: Vec<str> = []
+    for pair in id_args {
+        let known = false
+        for k in known_ids.clone() { if k == pair.1 { known = true } }
+        if known {
+            target_ids.push(pair.1.clone())
+        } else {
+            let redacted = "redacted:"
+            redacted.push(digest_arguments("audit_target_id", [("field", pair.0.clone()), ("value", pair.1.clone())]))
+            target_ids.push(redacted)
+        }
+    }
+    .Some(AuditEntry {
+        timestamp: timestamp.clone(),
+        transport,
+        tool: tool.clone(),
+        arguments_digest: digest_arguments(tool.clone(), arguments),
+        target_ids,
+        outcome,
+        initiator: .Agent,
+        call_id: call_id.clone(),
+        derived_from_page: .None,
+        target_selector: .None,
+        value_digest: .None,
+    })
+}
+
+pub struct AuditLog {
+    pub path: Option<str>
+    pub limit: u64
+    pub entries: Vec<AuditEntry>
+}
+
+pub fn AuditLog.memory(limit: u64) -> AuditLog {
+    AuditLog { path: .None, limit, entries: [] }
+}
+
+pub fn AuditLog.open(path: str, limit: u64) -> AuditLog needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let entries: Vec<AuditEntry> = []
+    if std.sys.Fs.exists(path.clone())? {
+        let text = std.sys.Fs.read_text(path.clone())?
+        for line in text.lines() {
+            if line.trim().is_empty() { continue }
+            let decoded: Option<AuditEntry> = try { .Some(std.json.decode<AuditEntry>(line.clone())?) } catch { std.json.Bad { .. } => .None }
+            match decoded {
+                .Some(e) => entries.push(e)
+                .None => {}
+            }
+        }
+    }
+    if entries.len() > limit {
+        let start = entries.len() - limit
+        let tail = entries.slice(start, entries.len())
+        AuditLog { path: .Some(path.clone()), limit, entries: tail }
+    } else {
+        AuditLog { path: .Some(path.clone()), limit, entries }
+    }
+}
+
+pub fn AuditLog.record(mut log: AuditLog, entry: AuditEntry) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !audit_tool_known(entry.tool.clone()) { return false }
+    match log.path {
+        .Some(path) => {
+            let line = std.json.encode(entry.clone())
+            let fd = std.sys.Fs.open(path, .Append)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let payload = line
+            payload.push("\n")
+            let bytes = std.bytes.of_str(payload)
+            std.sys.Fs.write_all(fd, bytes)?
+        }
+        .None => {}
+    }
+    let next: Vec<AuditEntry> = [entry.clone()]
+    for e in log.entries.clone() { next.push(e.clone()) }
+    log.entries = next
+    if log.entries.len() > log.limit { log.entries = log.entries.slice(0, log.limit) }
+    true
+}
+
+pub fn AuditLog.recent(log: AuditLog, limit: u64) -> Vec<AuditEntry> {
+    log.entries.slice(0, std.num.min(limit, log.entries.len()))
+}

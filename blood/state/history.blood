@@ -1,0 +1,199 @@
+namespace crab.state
+
+pub const DEFAULT_HISTORY_LIMIT: u64 = 5000
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct HistoryEntry {
+    pub id: str
+    pub url: str
+    pub title: str = ""
+    pub visited_at: f64 = 0.0
+    pub visit_count: u64 = 1
+    @std.Json(rename: "profileID", omit_empty)
+    pub profile_id: Option<crab.protocol.StableId> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct HistorySnapshot {
+    pub entries: Vec<HistoryEntry> = []
+}
+
+pub struct History {
+    pub limit: u64
+    pub entries: Vec<HistoryEntry>
+}
+
+pub fn History.new(limit: u64) -> History {
+    History { limit, entries: [] }
+}
+
+pub fn fresh_id(prefix: str, at: f64) -> str {
+    let s = prefix.clone()
+    s.push("-")
+    if at > 0.0 { std.text.push_u64(mut s, at.to_u64()) } else { s.push("0") }
+    s
+}
+
+pub fn is_recordable(url: str) -> bool {
+    is_http_url(url)
+}
+
+pub fn History.record(mut h: History, url: str, title: str, profile: Option<crab.protocol.StableId>, at: f64) -> bool {
+    if !is_http_url(url) { return false }
+    let idx = history_find(h.entries, url, profile)
+    match idx {
+        .Some(i) => {
+            let row = h.entries[i].clone()
+            h.entries[i].visited_at = at
+            h.entries[i].visit_count = row.visit_count + 1
+            if !title.is_empty() { h.entries[i].title = title.clone() }
+        }
+        .None => {
+            let base = fresh_id("h", at)
+            let id = base.clone()
+            let seq: u64 = 1
+            loop {
+                let exists = false
+                for e in h.entries.clone() {
+                    if e.id == id { exists = true; break }
+                }
+                if !exists { break }
+                id = base.clone()
+                id.push("-")
+                std.text.push_u64(mut id, seq)
+                seq += 1
+            }
+            let row = HistoryEntry {
+                id: id,
+                url: url.clone(),
+                title: title.clone(),
+                visited_at: at,
+                visit_count: 1,
+                profile_id: profile.clone(),
+            }
+            let next: Vec<HistoryEntry> = [row]
+            for e in h.entries.clone() { next.push(e.clone()) }
+            h.entries = next
+        }
+    }
+    if h.entries.len() > h.limit {
+        let cut = h.entries.slice(0, h.limit)
+        h.entries = cut
+    }
+    true
+}
+
+priv fn history_find(entries: Vec<HistoryEntry>, url: str, profile: Option<crab.protocol.StableId>) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].url != url { continue }
+        let same = match (entries[i].profile_id.clone(), profile.clone()) {
+            (.None, .None) => true
+            (.Some(a), .Some(b)) => a.raw_value == b.raw_value
+            _ => false
+        }
+        if same { return .Some(i) }
+    }
+    .None
+}
+
+pub fn History.remove_all(mut h: History) -> bool {
+    h.entries = []
+    true
+}
+
+pub fn History.remove_id(mut h: History, id: str) -> bool {
+    let keep: Vec<HistoryEntry> = []
+    let found = false
+    for e in h.entries {
+        if e.id == id { found = true } else { keep.push(e.clone()) }
+    }
+    h.entries = keep
+    found
+}
+
+pub fn History.remove_profile(mut h: History, profile: crab.protocol.StableId) -> u64 {
+    let keep: Vec<HistoryEntry> = []
+    let removed: u64 = 0
+    for e in h.entries {
+        let drop = false
+        match e.profile_id {
+            .Some(p) => { if p.raw_value == profile.raw_value { drop = true } }
+            .None => {}
+        }
+        if drop { removed += 1 } else { keep.push(e.clone()) }
+    }
+    h.entries = keep
+    removed
+}
+
+pub fn History.recent(h: History, limit: u64) -> Vec<HistoryEntry> {
+    let n = std.num.min(limit, h.entries.len())
+    h.entries.slice(0, n)
+}
+
+pub fn History.recent_in_profile(h: History, profile: crab.protocol.StableId, limit: u64) -> Vec<HistoryEntry> {
+    let out: Vec<HistoryEntry> = []
+    for e in h.entries {
+        if out.len() >= limit { break }
+        match e.profile_id {
+            .Some(p) => { if p.raw_value == profile.raw_value { out.push(e.clone()) } }
+            .None => {}
+        }
+    }
+    out
+}
+
+pub fn History.search(h: History, query: str, limit: u64) -> Vec<HistoryEntry> {
+    history_search(h.entries, query, limit)
+}
+
+pub fn History.search_in_profile(h: History, profile: crab.protocol.StableId, query: str, limit: u64) -> Vec<HistoryEntry> {
+    let filtered: Vec<HistoryEntry> = []
+    for e in h.entries {
+        match e.profile_id {
+            .Some(p) => { if p.raw_value == profile.raw_value { filtered.push(e.clone()) } }
+            .None => {}
+        }
+    }
+    history_search(filtered, query, limit)
+}
+
+priv fn history_score(e: HistoryEntry, needle: str) -> u64 {
+    let t = lower_ascii(e.title)
+    let u = lower_ascii(e.url)
+    if t.starts_with(needle) { return 400 }
+    if t.contains(needle) { return 300 }
+    if u.starts_with(needle) { return 200 }
+    if u.contains(needle) { return 100 }
+    0
+}
+
+priv fn history_search(entries: Vec<HistoryEntry>, query: str, limit: u64) -> Vec<HistoryEntry> {
+    let needle = lower_ascii(query.trim())
+    if needle.is_empty() { return entries.slice(0, std.num.min(limit, entries.len())) }
+    let used: Vec<bool> = []
+    for _ in 0..entries.len() { used.push(false) }
+    let out: Vec<HistoryEntry> = []
+    for _ in 0..entries.len() {
+        if out.len() >= limit { break }
+        let best: Option<u64> = .None
+        let best_score: u64 = 0
+        for i in 0..entries.len() {
+            if used[i] { continue }
+            let sc = history_score(entries[i].clone(), needle.clone())
+            if sc > 0 && (best is .None || sc > best_score) {
+                best = .Some(i)
+                best_score = sc
+            }
+        }
+        match best {
+            .Some(idx) => {
+                used[idx] = true
+                out.push(entries[idx].clone())
+            }
+            .None => break
+        }
+    }
+    out
+}

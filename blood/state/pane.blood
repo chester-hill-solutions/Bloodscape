@@ -1,0 +1,535 @@
+namespace crab.state
+
+pub const MAXIMUM_DEPTH: u64 = 64
+pub const MAXIMUM_NODES: u64 = 4095
+pub const MINIMUM_PANE_LENGTH: f64 = 160.0
+pub const DIVIDER_THICKNESS: f64 = 6.0
+pub const MIN_FRACTION: f64 = 0.000001
+pub const MAX_FRACTION: f64 = 0.999999
+
+@derive(std.Eq, std.Show)
+pub enum PaneLayout {
+    Pane { pane_id: str }
+    Split { id: str, arrangement: PaneArrangement, fraction: f64, first: PaneLayout, second: PaneLayout }
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum PaneDropPosition {
+    Left
+    Right
+    Top
+    Bottom
+    Center
+}
+
+pub fn PaneDropPosition.parse(s: str) -> Option<PaneDropPosition> {
+    if s == "left" { .Some(.Left) }
+    else if s == "right" { .Some(.Right) }
+    else if s == "top" { .Some(.Top) }
+    else if s == "bottom" { .Some(.Bottom) }
+    else if s == "center" { .Some(.Center) }
+    else { .None }
+}
+
+pub fn PaneLayout.leaf(pane_id: str) -> PaneLayout {
+    .Pane { pane_id: pane_id.clone() }
+}
+
+pub fn PaneLayout.pane_ids(l: PaneLayout) -> Vec<str> {
+    let out: Vec<str> = []
+    collect_pane_ids(l, mut out)
+    out
+}
+
+priv fn collect_pane_ids(l: PaneLayout, mut out: Vec<str>) {
+    match l {
+        .Pane { pane_id } => out.push(pane_id.clone())
+        .Split { first, second, .. } => {
+            collect_pane_ids(first, mut out)
+            collect_pane_ids(second, mut out)
+        }
+    }
+}
+
+pub fn PaneLayout.node_count(l: PaneLayout) -> u64 {
+    match l {
+        .Pane { .. } => 1
+        .Split { first, second, .. } => 1 + PaneLayout.node_count(first) + PaneLayout.node_count(second)
+    }
+}
+
+pub fn PaneLayout.depth(l: PaneLayout) -> u64 {
+    match l {
+        .Pane { .. } => 0
+        .Split { first, second, .. } => 1 + std.num.max(PaneLayout.depth(first), PaneLayout.depth(second))
+    }
+}
+
+pub fn PaneLayout.is_valid(l: PaneLayout) -> bool {
+    if PaneLayout.node_count(l.clone()) > MAXIMUM_NODES || PaneLayout.depth(l.clone()) > MAXIMUM_DEPTH { return false }
+    let panes: Vec<str> = []
+    let splits: Vec<str> = []
+    valid_walk(l, mut panes, mut splits)
+}
+
+priv fn valid_walk(l: PaneLayout, mut panes: Vec<str>, mut splits: Vec<str>) -> bool {
+    match l {
+        .Pane { pane_id } => {
+            if pane_id.is_empty() || pane_id.len() > 256 { return false }
+            if panes.contains(pane_id.clone()) { return false }
+            panes.push(pane_id.clone())
+            true
+        }
+        .Split { id, fraction, first, second, .. } => {
+            if id.is_empty() || id.len() > 256 { return false }
+            if splits.contains(id.clone()) { return false }
+            if !(fraction > 0.0 && fraction < 1.0) { return false }
+            splits.push(id.clone())
+            valid_walk(first, mut panes, mut splits) && valid_walk(second, mut panes, mut splits)
+        }
+    }
+}
+
+priv fn clamp_fraction(f: f64) -> f64 {
+    if !(f > 0.0) { return MIN_FRACTION }
+    if f >= 1.0 { return MAX_FRACTION }
+    if f < MIN_FRACTION { return MIN_FRACTION }
+    if f > MAX_FRACTION { return MAX_FRACTION }
+    f
+}
+
+priv fn build_balanced(ids: [str], weights: [f64], lo: u64, hi: u64, arrangement: PaneArrangement) -> PaneLayout {
+    if hi - lo == 1 {
+        return .Pane { pane_id: ids[lo].clone() }
+    }
+    let mid = lo + (hi - lo) / 2
+    let total = weight_sum(weights, lo, hi)
+    let leading = weight_sum(weights, lo, mid)
+    let frac = if total > 0.0 { leading / total } else { (mid - lo).to_f64() / (hi - lo).to_f64() }
+    frac = clamp_fraction(frac)
+    .Split {
+        id: "legacy_${hi - lo}",
+        arrangement,
+        fraction: frac,
+        first: build_balanced(ids, weights, lo, mid, arrangement),
+        second: build_balanced(ids, weights, mid, hi, arrangement),
+    }
+}
+
+priv fn weight_sum(w: [f64], lo: u64, hi: u64) -> f64 {
+    let total = 0.0
+    for i in lo..hi {
+        let x = w[i]
+        if x == x && x >= 0.0 { total += x }
+    }
+    total
+}
+
+pub fn PaneLayout.flat(content: Vec<ContentPane>, arrangement: PaneArrangement) -> Option<PaneLayout> {
+    if content.is_empty() { return .None }
+    let ids: Vec<str> = []
+    let weights: Vec<f64> = []
+    for pane in content {
+        let pid = pane.id.raw_value
+        if ids.contains(pid.clone()) { return .None }
+        ids.push(pid.clone())
+        weights.push(pane.share ?? 1.0)
+    }
+    if ids.len() == 1 { return .Some(.Pane { pane_id: ids[0].clone() }) }
+    .Some(build_balanced(ids.view_of(), weights.view_of(), 0, ids.len(), arrangement))
+}
+
+pub fn PaneLayout.pruned(l: PaneLayout, allowed: Vec<str>) -> Option<PaneLayout> {
+    match l {
+        .Pane { pane_id } => { if allowed.contains(pane_id.clone()) { .Some(.Pane { pane_id: pane_id.clone() }) } else { .None } }
+        .Split { id, arrangement, fraction, first, second } => {
+            let a = PaneLayout.pruned(first, allowed.clone())
+            let b = PaneLayout.pruned(second, allowed)
+            match (a, b) {
+                (.Some(x), .Some(y)) => .Some(.Split { id: id.clone(), arrangement, fraction, first: x.clone(), second: y.clone() })
+                (.Some(x), .None) => .Some(x)
+                (.None, .Some(y)) => .Some(y)
+                (.None, .None) => .None
+            }
+        }
+    }
+}
+
+pub fn PaneLayout.inserting(l: PaneLayout, beside: str, new_pane: str, arrangement: PaneArrangement, leading: bool) -> Option<PaneLayout> {
+    match l {
+        .Pane { pane_id } => {
+            if pane_id != beside { return .None }
+            let leaf: PaneLayout = .Pane { pane_id: new_pane.clone() }
+            let old: PaneLayout = .Pane { pane_id: pane_id.clone() }
+            let split: PaneLayout = .Split {
+                id: "split_${new_pane}",
+                arrangement,
+                fraction: 0.5,
+                first: if leading { leaf.clone() } else { old.clone() },
+                second: if leading { old } else { leaf },
+            }
+            if PaneLayout.is_valid(split.clone()) { .Some(split) } else { .None }
+        }
+        .Split { id, arrangement: a, fraction, first, second } => {
+            let in_first = PaneLayout.pane_ids(first.clone()).contains(beside.clone())
+            let in_second = PaneLayout.pane_ids(second.clone()).contains(beside.clone())
+            if in_first {
+                match PaneLayout.inserting(first, beside, new_pane, arrangement, leading) {
+                    .Some(nf) => {
+                        let next: PaneLayout = .Split { id: id.clone(), arrangement: a, fraction, first: nf, second: second.clone() }
+                        if PaneLayout.is_valid(next.clone()) { .Some(next) } else { .None }
+                    }
+                    .None => .None
+                }
+            } else if in_second {
+                match PaneLayout.inserting(second, beside, new_pane, arrangement, leading) {
+                    .Some(ns) => {
+                        let next: PaneLayout = .Split { id: id.clone(), arrangement: a, fraction, first: first.clone(), second: ns }
+                        if PaneLayout.is_valid(next.clone()) { .Some(next) } else { .None }
+                    }
+                    .None => .None
+                }
+            } else { .None }
+        }
+    }
+}
+
+pub fn PaneLayout.appending(l: PaneLayout, new_pane: str, arrangement: PaneArrangement) -> Option<PaneLayout> {
+    let count = PaneLayout.pane_ids(l.clone()).len()
+    let frac = clamp_fraction(count.to_f64() / (count + 1).to_f64())
+    let next: PaneLayout = .Split {
+        id: "split_${new_pane}",
+        arrangement,
+        fraction: frac,
+        first: l.clone(),
+        second: .Pane { pane_id: new_pane.clone() },
+    }
+    if PaneLayout.is_valid(next.clone()) { .Some(next) } else { .None }
+}
+
+pub fn PaneLayout.reconciled(l: PaneLayout, content: Vec<ContentPane>, arrangement: PaneArrangement) -> Option<PaneLayout> {
+    if !PaneLayout.is_valid(l.clone()) { return .None }
+    let wanted: Vec<str> = []
+    for p in content.clone() {
+        if wanted.contains(p.id.raw_value.clone()) { return .None }
+        wanted.push(p.id.raw_value.clone())
+    }
+    if wanted.is_empty() { return .None }
+    let present = match PaneLayout.pruned(l, wanted.clone()) {
+        .Some(p) => p
+        .None => return .None
+    }
+    if present.is_valid() {
+        let have = PaneLayout.pane_ids(present.clone())
+        let out = present
+        for id in wanted.clone() {
+            if !have.contains(id.clone()) {
+                match PaneLayout.appending(out, id, arrangement) {
+                    .Some(n) => { out = n }
+                    .None => return .None
+                }
+            }
+        }
+        if PaneLayout.is_valid(out.clone()) && PaneLayout.pane_ids(out.clone()).len() == wanted.len() {
+            return .Some(out)
+        }
+    }
+    PaneLayout.flat(content, arrangement)
+}
+
+pub fn PaneLayout.removing(l: PaneLayout, pane: str) -> Option<PaneLayout> {
+    match l {
+        .Pane { pane_id } => { if pane_id == pane { .None } else { .Some(.Pane { pane_id: pane_id.clone() }) } }
+        .Split { id, arrangement, fraction, first, second } => {
+            let a = PaneLayout.removing(first, pane.clone())
+            let b = PaneLayout.removing(second, pane)
+            match (a, b) {
+                (.Some(x), .Some(y)) => .Some(.Split { id: id.clone(), arrangement, fraction, first: x.clone(), second: y.clone() })
+                (.Some(x), .None) => .Some(x)
+                (.None, .Some(y)) => .Some(y)
+                (.None, .None) => .None
+            }
+        }
+    }
+}
+
+pub fn PaneLayout.toggled_group(l: PaneLayout, pane: str) -> Option<PaneLayout> {
+    match l {
+        .Pane { .. } => .None
+        .Split { id, arrangement, fraction, first, second } => {
+            let first_is = match first {
+                .Pane { pane_id } => pane_id == pane
+                _ => false
+            }
+            let second_is = match second {
+                .Pane { pane_id } => pane_id == pane
+                _ => false
+            }
+            if first_is || second_is {
+                let flipped: PaneArrangement = if arrangement is .Row { .Column } else { .Row }
+                return .Some(.Split { id: id.clone(), arrangement: flipped, fraction, first: first.clone(), second: second.clone() })
+            }
+            match PaneLayout.toggled_group(first.clone(), pane.clone()) {
+                .Some(x) => return .Some(.Split { id: id.clone(), arrangement, fraction, first: x, second: second.clone() })
+                .None => {}
+            }
+            match PaneLayout.toggled_group(second.clone(), pane) {
+                .Some(y) => return .Some(.Split { id: id.clone(), arrangement, fraction, first: first.clone(), second: y })
+                .None => {}
+            }
+            .None
+        }
+    }
+}
+
+pub fn PaneLayout.resizing(l: PaneLayout, split_id: str, fraction: f64) -> Option<PaneLayout> {
+    if !(fraction > 0.0 && fraction < 1.0) { return .None }
+    let changed = false
+    match resizing_walk(l.clone(), split_id, fraction, mut changed) {
+        .Some(out) => { if changed { .Some(out) } else { .None } }
+        .None => .None
+    }
+}
+
+priv fn resizing_walk(l: PaneLayout, split_id: str, fraction: f64, mut changed: bool) -> Option<PaneLayout> {
+    match l {
+        .Pane { .. } => .Some(l.clone())
+        .Split { id, arrangement, fraction: old, first, second } => {
+            let next_fraction = old
+            if id == split_id {
+                let delta = fraction - old
+                if delta > 0.000001 || delta < -0.000001 {
+                    next_fraction = fraction
+                    changed = true
+                }
+            }
+            let a = match resizing_walk(first, split_id.clone(), fraction, mut changed) {
+                .Some(x) => x
+                .None => return .None
+            }
+            let b = match resizing_walk(second, split_id, fraction, mut changed) {
+                .Some(x) => x
+                .None => return .None
+            }
+            .Some(.Split { id: id.clone(), arrangement, fraction: next_fraction, first: a.clone(), second: b.clone() })
+        }
+    }
+}
+
+pub fn PaneLayout.equalized(l: PaneLayout) -> Option<PaneLayout> {
+    if !PaneLayout.is_valid(l.clone()) { return .None }
+    let total = PaneLayout.pane_ids(l.clone()).len()
+    if total <= 1 { return .None }
+    let changed = false
+    let out = match equalize_walk(l, total, mut changed) {
+        .Some(x) => x
+        .None => return .None
+    }
+    if changed { .Some(out) } else { .None }
+}
+
+priv fn equalize_walk(l: PaneLayout, total: u64, mut changed: bool) -> Option<PaneLayout> {
+    match l {
+        .Pane { .. } => .Some(l.clone())
+        .Split { id, arrangement, fraction, first, second } => {
+            let lead = PaneLayout.pane_ids(first.clone()).len()
+            let want = clamp_fraction(lead.to_f64() / total.to_f64())
+            let delta = want - fraction
+            if delta > 0.000001 || delta < -0.000001 { changed = true }
+            let a = match equalize_walk(first, total, mut changed) {
+                .Some(x) => x
+                .None => return .None
+            }
+            let b = match equalize_walk(second, total, mut changed) {
+                .Some(x) => x
+                .None => return .None
+            }
+            .Some(.Split { id: id.clone(), arrangement, fraction: want, first: a.clone(), second: b.clone() })
+        }
+    }
+}
+
+pub fn PaneLayout.group_arrangement(l: PaneLayout, pane: str) -> Option<PaneArrangement> {
+    match l {
+        .Pane { .. } => .None
+        .Split { arrangement, first, second, .. } => {
+            let first_direct = match first {
+                .Pane { pane_id } => pane_id == pane
+                _ => false
+            }
+            let second_direct = match second {
+                .Pane { pane_id } => pane_id == pane
+                _ => false
+            }
+            if first_direct || second_direct { return .Some(arrangement) }
+            match PaneLayout.group_arrangement(first, pane.clone()) {
+                .Some(a) => return .Some(a)
+                .None => {}
+            }
+            PaneLayout.group_arrangement(second, pane)
+        }
+    }
+}
+
+pub fn PaneLayout.adjacent(l: PaneLayout, pane: str, delta: i64) -> Option<str> {
+    let ids = PaneLayout.pane_ids(l)
+    for i in 0..ids.len() {
+        if ids[i] == pane {
+            let want = i.to_i64() + delta
+            if want < 0 || want >= ids.len().to_i64() { return .None }
+            return .Some(ids[want.to_u64()].clone())
+        }
+    }
+    .None
+}
+
+pub fn PaneLayout.swap_leaves(l: PaneLayout, source: str, target: str) -> Option<PaneLayout> {
+    if source == target { return .None }
+    let ids = PaneLayout.pane_ids(l.clone())
+    if !ids.contains(source.clone()) || !ids.contains(target.clone()) { return .None }
+    swap_walk(l, source, target)
+}
+
+priv fn swap_walk(l: PaneLayout, source: str, target: str) -> Option<PaneLayout> {
+    match l {
+        .Pane { pane_id } => {
+            if pane_id == source { .Some(.Pane { pane_id: target.clone() }) }
+            else if pane_id == target { .Some(.Pane { pane_id: source.clone() }) }
+            else { .Some(.Pane { pane_id: pane_id.clone() }) }
+        }
+        .Split { id, arrangement, fraction, first, second } => {
+            let a = match swap_walk(first, source.clone(), target.clone()) {
+                .Some(x) => x
+                .None => return .None
+            }
+            let b = match swap_walk(second, source, target) {
+                .Some(x) => x
+                .None => return .None
+            }
+            .Some(.Split { id: id.clone(), arrangement, fraction, first: a.clone(), second: b.clone() })
+        }
+    }
+}
+
+pub fn PaneLayout.moving(l: PaneLayout, source: str, target: str, position: PaneDropPosition) -> Option<PaneLayout> {
+    if source == target { return .None }
+    let ids = PaneLayout.pane_ids(l.clone())
+    if !ids.contains(source.clone()) || !ids.contains(target.clone()) { return .None }
+    if position is .Center { return PaneLayout.swap_leaves(l, source, target) }
+    let arrangement: PaneArrangement = .Row
+    let leading = true
+    match position {
+        .Left => { arrangement = .Row; leading = true }
+        .Right => { arrangement = .Row; leading = false }
+        .Top => { arrangement = .Column; leading = true }
+        .Bottom => { arrangement = .Column; leading = false }
+        .Center => {}
+    }
+    let reduced = match PaneLayout.removing(l.clone(), source.clone()) {
+        .Some(x) => x
+        .None => return .None
+    }
+    let out = match PaneLayout.inserting(reduced, target, source, arrangement, leading) {
+        .Some(x) => x
+        .None => return .None
+    }
+    if PaneLayout.is_valid(out.clone()) && out != l { .Some(out) } else { .None }
+}
+
+// Wire conversion ------------------------------------------------------------
+
+priv fn json_string(s: str, mut out: str) {
+    out.push(std.json.encode(s))
+}
+
+pub fn PaneLayout.to_json(l: PaneLayout) -> str {
+    let out = ""
+    layout_json_into(l, mut out)
+    out
+}
+
+priv fn layout_json_into(l: PaneLayout, mut out: str) {
+    match l {
+        .Pane { pane_id } => {
+            out.push("{\"kind\":\"pane\",\"paneID\":")
+            json_string(pane_id, mut out)
+            out.push("}")
+        }
+        .Split { id, arrangement, fraction, first, second } => {
+            out.push("{\"kind\":\"split\",\"id\":")
+            json_string(id, mut out)
+            out.push(",\"arrangement\":")
+            let arr = if arrangement is .Row { "row" } else { "column" }
+            json_string(arr, mut out)
+            out.push(",\"fraction\":")
+            out.push(std.text.show(fraction))
+            out.push(",\"first\":")
+            layout_json_into(first, mut out)
+            out.push(",\"second\":")
+            layout_json_into(second, mut out)
+            out.push("}")
+        }
+    }
+}
+
+pub fn PaneLayout.to_value(l: PaneLayout) -> std.json.Value {
+    let text = PaneLayout.to_json(l)
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+
+priv fn parse_layout_c(c: std.json.Cursor) -> Option<PaneLayout> fails { std.json.Bad } {
+    let kind = c.field("kind").as_str()?
+    if kind == "pane" {
+        let pane_id = c.field("paneID").as_str()?
+        return .Some(.Pane { pane_id })
+    }
+    if kind == "split" {
+        let id = c.field("id").as_str()?
+        let arr_s = c.field("arrangement").as_str()?
+        let arrangement: PaneArrangement = if arr_s == "row" { .Row } else if arr_s == "column" { .Column } else { return .None }
+        let fraction = c.field("fraction").as_f64()?
+        let first = match parse_layout_c(c.field("first"))? {
+            .Some(x) => x
+            .None => return .None
+        }
+        let second = match parse_layout_c(c.field("second"))? {
+            .Some(x) => x
+            .None => return .None
+        }
+        return .Some(.Split { id, arrangement, fraction, first, second })
+    }
+    .None
+}
+
+pub fn layout_from_value(v: std.json.Value) -> Option<PaneLayout> {
+    let text = std.json.encode(v)
+    let bytes = std.bytes.of_str(text)
+    let c = std.json.Cursor.new(bytes)
+    let parsed = try { parse_layout_c(c)? } catch { std.json.Bad { .. } => .None }
+    parsed
+}
+
+pub fn layout_from_json(text: str) -> Option<PaneLayout> {
+    let v = try { std.json.decode<std.json.Value>(text)? } catch { std.json.Bad { .. } => return .None }
+    layout_from_value(v)
+}
+
+pub fn Space.effective_pane_layout(s: Space) -> Option<PaneLayout> {
+    match s.pane_layout {
+        .Some(v) => {
+            match layout_from_value(v) {
+                .Some(l) => {
+                    if PaneLayout.is_valid(l.clone()) {
+                        match PaneLayout.reconciled(l, s.content.clone(), s.arrangement) {
+                            .Some(rec) => return .Some(rec)
+                            .None => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    PaneLayout.flat(s.content, s.arrangement)
+}

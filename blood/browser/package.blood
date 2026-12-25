@@ -1,0 +1,9 @@
+Package {
+    name: "crab-browser"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "crab-protocol" },
+        Dep { name: "crab-state" },
+        Dep { name: "kit", allow_ffi: true },
+    ]
+}

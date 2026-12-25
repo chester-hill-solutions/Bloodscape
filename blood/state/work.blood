@@ -1,0 +1,60 @@
+namespace crab.state
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WorkItem {
+    pub id: str
+    @std.Json(rename: "authorSessionID")
+    pub author_session_id: str = ""
+    pub title: str = ""
+    pub summary: str = ""
+    @std.Json(rename: "isPrivate")
+    pub is_private: bool = false
+    pub revision: u64 = 1
+    @std.Json(rename: "claimRevision")
+    pub claim_revision: u64 = 1
+    @std.Json(rename: "createdAt")
+    pub created_at: f64 = 0.0
+    @std.Json(rename: "updatedAt")
+    pub updated_at: f64 = 0.0
+    pub state: str = "readyForReview"
+    @std.Json(rename: "tabIDs")
+    pub tab_ids: Vec<str> = []
+    @std.Json(rename: "reviewComment")
+    pub review_comment: Option<str> = .None
+    @std.Json(rename: "submittedRevision")
+    pub submitted_revision: Option<u64> = .None
+    @std.Json(rename: "reviewer")
+    pub reviewer: Option<str> = .None
+    @std.Json(rename: "reviewedAt")
+    pub reviewed_at: f64 = 0.0
+}
+
+pub fn WorkItem.is_terminal(w: WorkItem) -> bool {
+    w.state == "done" || w.state == "discarded"
+}
+
+pub fn WorkItem.can_person_transition(w: WorkItem, to: str) -> bool {
+    if w.state == "readyForReview" { return to == "approved" || to == "changesRequested" || to == "discarded" }
+    if w.state == "changesRequested" { return to == "discarded" || to == "done" }
+    if w.state == "approved" { return to == "done" }
+    if w.state == "discarded" { return to == "done" }
+    false
+}
+
+pub fn WorkItem.person_review(mut w: WorkItem, to: str, note: Option<str>, now: f64) -> bool {
+    if !w.can_person_transition(to.clone()) { return false }
+    w.state = to.clone()
+    w.review_comment = note.clone()
+    w.reviewer = .Some("person")
+    w.reviewed_at = now
+    w.updated_at = now
+    w.revision += 1
+    true
+}
+
+pub fn Workspace.find_work(w: Workspace, id: str) -> Option<u64> {
+    for i in 0..w.work_items.len() {
+        if w.work_items[i].id == id { return .Some(i) }
+    }
+    .None
+}

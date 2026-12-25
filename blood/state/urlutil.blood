@@ -1,0 +1,43 @@
+namespace crab.state
+
+pub fn scheme_of(raw: str) -> Option<str> {
+    let n = raw.len()
+    let i = 0
+    while i < n && raw.byte(i) != ':' { i += 1 }
+    if i == 0 || i > 20 { return .None }
+    let c0 = raw.byte(0)
+    let alpha = (c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z')
+    if !alpha { return .None }
+    for k in 1..i {
+        let c = raw.byte(k)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'
+        if !ok { return .None }
+    }
+    .Some(raw[0..i].clone())
+}
+
+pub fn lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(s) {
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn is_http_url(raw: str) -> bool {
+    match scheme_of(raw) {
+        .Some(sc) => {
+            let l = lower_ascii(sc)
+            if !(l == "http" || l == "https") { return false }
+        }
+        .None => return false
+    }
+    match host_of(raw) {
+        .Some(h) => !h.is_empty()
+        .None => false
+    }
+}
+
+pub fn parse_href(raw: str) -> Option<str> {
+    try { .Some(std.url.parse(raw)?.href()) } catch { std.Malformed { .. } => .None }
+}

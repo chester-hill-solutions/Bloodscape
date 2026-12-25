@@ -1,0 +1,899 @@
+namespace crab.browser
+
+@derive(std.Eq, std.Show)
+pub enum EngineError {
+    NoSuchTab { id: str }
+    NoSuchHandle { handle: str }
+    OutOfRange { field: str, reason: str }
+    InvalidSelector { selector: str }
+    NotActionable { handle: str }
+    NotEditable { handle: str }
+    Unavailable { reason: str }
+    UnknownValue { field: str, value: str }
+}
+
+pub fn EngineError.code(e: EngineError) -> str {
+    match e {
+        .NoSuchTab { .. } => "no_such_tab"
+        .NoSuchHandle { .. } => "no_such_handle"
+        .OutOfRange { .. } => "out_of_range"
+        .InvalidSelector { .. } => "invalid_selector"
+        .NotActionable { .. } => "not_actionable"
+        .NotEditable { .. } => "not_editable"
+        .Unavailable { .. } => "unavailable"
+        .UnknownValue { .. } => "unknown_value"
+    }
+}
+
+pub fn EngineError.message(e: EngineError) -> str {
+    match e {
+        .NoSuchTab { id } => "No tab with id $id."
+        .NoSuchHandle { handle } => "No element handle $handle in this document."
+        .OutOfRange { field, reason } => "$field is out of range: $reason"
+        .InvalidSelector { selector } => "The selector $selector is not valid."
+        .NotActionable { handle } => "Element $handle is not actionable."
+        .NotEditable { handle } => "Element $handle is not editable."
+        .Unavailable { reason } => "Native WebKit unavailable: $reason"
+        .UnknownValue { field, value } => "Send a value $field accepts; the caller sent $value."
+    }
+}
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+@std.Json(rename_all: "camelCase")
+priv struct Viewport {
+    pub width: u64 = 0
+    pub height: u64 = 0
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+priv struct StatusReply {
+    pub tab_id: str = "default"
+    pub url: str = ""
+    pub title: str = ""
+    pub loading: bool = false
+    pub zoom: f64 = 1.0
+    pub visible: bool = false
+    pub offscreen: bool = false
+    pub handoff: bool = false
+    pub viewport: Viewport = Viewport { width: 0, height: 0 }
+}
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+@std.Json(rename_all: "camelCase")
+priv struct BoxInfo {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+priv struct NativeElement {
+    @std.Json(rename: "ref")
+    pub ref_id: str = ""
+    pub box: BoxInfo = BoxInfo { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+    pub role: str = ""
+    pub name: str = ""
+    pub disabled: bool = false
+    pub tag: str = ""
+    pub mark: u64 = 0
+    pub locator: str = ""
+    pub id: str = ""
+    pub html_name: str = ""
+    pub href: str = ""
+    pub class_name: str = ""
+    pub value: str = ""
+    pub editable: bool = false
+    pub in_viewport: bool = true
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+priv struct SnapshotReply {
+    pub tab_id: str = "default"
+    pub title: str = ""
+    pub url: str = ""
+    @std.Json(rename: "visibleText")
+    pub visible_text: str = ""
+    @std.Json(rename: "interactiveElements")
+    pub interactive_elements: Vec<NativeElement> = []
+    @std.Json(rename: "accessibilityTree")
+    pub accessibility_tree: Vec<NativeElement> = []
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+priv struct TextReply {
+    pub text: str = ""
+    pub truncated: bool = false
+    pub total_bytes: u64 = 0
+}
+
+@derive(std.Json, std.Eq, std.Show)
+priv struct EvalReply {
+    pub value: std.json.Value = std.json.Value.Null
+}
+
+@derive(std.Eq, std.Show)
+pub struct PageElement {
+    pub handle: str
+    pub role: str
+    pub text: str
+    pub tag: str
+    pub id: str = ""
+    pub class_name: str = ""
+    pub name: str = ""
+    pub href: Option<str> = .None
+    pub value: str = ""
+    pub editable: bool = false
+    pub enabled: bool = true
+    pub visible: bool = true
+    pub in_viewport: bool = true
+    pub receives_events: bool = true
+    pub native_control: Option<str> = .None
+    pub box_x: f64 = 0.0
+    pub box_y: f64 = 0.0
+    pub box_width: f64 = 0.0
+    pub box_height: f64 = 0.0
+}
+
+@derive(std.Eq, std.Show)
+pub struct HistoryVisit {
+    pub url: str
+    pub title: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct TabState {
+    pub item_id: str
+    pub engine_tab_id: str
+    pub url: str
+    pub title: str
+    pub loading: bool = false
+    pub zoom: f64 = 1.0
+    pub history: Vec<HistoryVisit>
+    pub history_index: u64
+    pub document_version: u64 = 1
+    pub mutation_gen: u64 = 0
+    pub local_root: str = ""
+}
+
+@derive(std.Eq, std.Show)
+pub struct PageText {
+    pub item_id: str
+    pub url: str
+    pub title: str
+    pub loading: bool
+    pub text: str
+    pub truncated: bool = false
+    pub total_bytes: u64 = 0
+}
+
+pub struct Engine {
+    pub tabs: Vec<TabState>
+    pub permission_store: str
+    pub permission_scope: str
+}
+
+pub fn native_profile_uuid(storage_id: str) -> str {
+    let input = "crab-native-profile-v1|"
+    input.push(storage_id.clone())
+    let digest = std.crypto.sha256(std.bytes.of_str(input))
+    let hex = std.enc.hex_str(digest)
+    let out = ""
+    for i in 0..32 {
+        if i == 8 || i == 12 || i == 16 || i == 20 { out.push("-") }
+        let c = hex.byte(i)
+        // hex from sha256 is lowercase ASCII; set RFC 4122 version-4 and variant bits
+        let b: u8 = if i == 12 { 52 } else if i == 16 { 56 } else { c }
+        out.push_byte(b & 127)
+    }
+    out
+}
+
+pub fn Engine.new() -> Engine {
+    Engine { tabs: [], permission_store: "", permission_scope: "" }
+}
+
+priv fn quoted(s: str) -> str {
+    std.json.encode(s)
+}
+
+priv fn response_error(resp: str) -> Option<str> {
+    let c = std.json.Cursor.new(std.bytes.of_str(resp))
+    try { c.opt_str("error")? } catch { std.json.Bad { .. } => Option.None }
+}
+
+priv fn map_error(resp: str, action: str, handle: str) -> Option<EngineError> {
+    match response_error(resp) {
+        .Some(msg) => {
+            let low = crab.state.lower_ascii(msg.clone())
+            if low.contains("editable") || action == "type" && low.contains("editable") {
+                return .Some(.NotEditable { handle: handle.clone() })
+            }
+            if action == "type" && (low.contains("editable") || low.contains("target")) {
+                return .Some(.NotEditable { handle: handle.clone() })
+            }
+            if low.contains("target") || low.contains("stale") || low.contains("disabled") {
+                return .Some(.NotActionable { handle: handle.clone() })
+            }
+            .Some(.Unavailable { reason: msg })
+        }
+        .None => .None
+    }
+}
+
+priv fn decode_status(resp: str) -> StatusReply fails { EngineError } {
+    try { std.json.decode<StatusReply>(resp)? } catch { std.json.Bad { .. } => fail .Unavailable { reason: "invalid native status reply" } }
+}
+
+priv fn decode_snapshot(resp: str) -> SnapshotReply fails { EngineError } {
+    try { std.json.decode<SnapshotReply>(resp)? } catch { std.json.Bad { .. } => fail .Unavailable { reason: "invalid native snapshot reply" } }
+}
+
+priv fn file_parts(raw: str) -> Option<(str, str)> {
+    if !raw.starts_with("file://") { return .None }
+    let path = raw[7..].clone()
+    if path.is_empty() || !path.starts_with("/") { return .None }
+    let last = 0
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { last = i }
+    }
+    let root = if last == 0 { "/" } else { path[0..last].clone() }
+    let name = path[last + 1..path.len()].clone()
+    if name.is_empty() { return .None }
+    .Some((root, name))
+}
+
+priv fn kit_url_for(name: str) -> str {
+    let out = "kit://app/"
+    out.push(name.clone())
+    out
+}
+
+priv fn external_file_url(root: str, native_url: str) -> str {
+    if root.is_empty() { return native_url.clone() }
+    if !native_url.starts_with("kit://app/") { return native_url.clone() }
+    let rest = native_url[10..native_url.len()].clone()
+    let out = "file://"
+    if root == "/" {
+        out.push("/")
+    } else {
+        out.push(root.clone())
+        out.push("/")
+    }
+    out.push(rest)
+    out
+}
+
+priv fn apply_status(mut e: Engine, item_id: str, status: StatusReply, mode: str) -> TabState fails { EngineError } {
+    let idx = match tab_index(e.clone(), item_id.clone()) {
+        .Some(i) => i
+        .None => fail .NoSuchTab { id: item_id.clone() }
+    }
+    let prev = e.tabs[idx].clone()
+    let display_url = external_file_url(prev.local_root.clone(), status.url.clone())
+    e.tabs[idx].url = display_url.clone()
+    e.tabs[idx].title = status.title.clone()
+    e.tabs[idx].loading = status.loading
+    e.tabs[idx].zoom = status.zoom
+    if mode == "navigate" {
+        let keep = prev.history_index + 1
+        let hist = prev.history.slice(0, keep)
+        hist.push(HistoryVisit { url: display_url.clone(), title: status.title.clone() })
+        e.tabs[idx].history = hist
+        e.tabs[idx].history_index = e.tabs[idx].history.len() - 1
+        e.tabs[idx].document_version = prev.document_version + 1
+        e.tabs[idx].mutation_gen = prev.mutation_gen + 1
+    } else if mode == "back" {
+        if e.tabs[idx].history_index > 0 { e.tabs[idx].history_index -= 1 }
+        e.tabs[idx].document_version = prev.document_version + 1
+        e.tabs[idx].mutation_gen = prev.mutation_gen + 1
+    } else if mode == "forward" {
+        if e.tabs[idx].history_index + 1 < e.tabs[idx].history.len() { e.tabs[idx].history_index += 1 }
+        e.tabs[idx].document_version = prev.document_version + 1
+        e.tabs[idx].mutation_gen = prev.mutation_gen + 1
+    } else if mode == "reload" {
+        e.tabs[idx].document_version = prev.document_version + 1
+        e.tabs[idx].mutation_gen = prev.mutation_gen + 1
+    }
+    e.tabs[idx].clone()
+}
+
+pub fn tab_index(e: Engine, tab_id: str) -> Option<u64> {
+    for i in 0..e.tabs.len() {
+        if e.tabs[i].item_id == tab_id || e.tabs[i].engine_tab_id == tab_id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn tab_by_id(e: Engine, tab_id: str) -> Option<TabState> {
+    match tab_index(e, tab_id) {
+        .Some(i) => .Some(e.tabs[i].clone())
+        .None => .None
+    }
+}
+
+pub fn Engine.register_shared_tab(mut e: Engine, item_id: str, url: str) -> TabState {
+    match tab_index(e.clone(), item_id.clone()) {
+        .Some(i) => return e.tabs[i].clone()
+        .None => {}
+    }
+    let tab = TabState {
+        item_id: item_id.clone(),
+        engine_tab_id: item_id.clone(),
+        url: url.clone(),
+        title: "",
+        loading: false,
+        zoom: 1.0,
+        history: [HistoryVisit { url: url.clone(), title: "" }],
+        history_index: 0,
+        document_version: 1,
+        mutation_gen: 0,
+        local_root: "",
+    }
+    e.tabs.push(tab.clone())
+    tab
+}
+
+pub fn Engine.open_tab(mut e: Engine, item_id: str, url: str, html_override: Option<str>) -> TabState needs { kit.Native } fails { EngineError } {
+    let req_url = url.clone()
+    let local_root = ""
+    match file_parts(url.clone()) {
+        .Some((root, name)) => {
+            local_root = root.clone()
+            req_url = kit_url_for(name)
+        }
+        .None => {}
+    }
+    let args = "{\"url\":"
+    args.push(quoted(req_url.clone()))
+    args.push(",\"tabId\":")
+    args.push(quoted(item_id.clone()))
+    args.push(",\"offscreen\":true")
+    if !local_root.is_empty() {
+        args.push(",\"root\":")
+        args.push(quoted(local_root.clone()))
+    }
+    if !e.permission_store.is_empty() {
+        args.push(",\"permissionStore\":")
+        args.push(quoted(e.permission_store.clone()))
+        args.push(",\"permissionScope\":")
+        args.push(quoted(if e.permission_scope.is_empty() { "private" } else { e.permission_scope.clone() }))
+    }
+    args.push("}")
+    let resp = kit.call("preview_open", args)
+    match map_error(resp.clone(), "open", "") {
+        .Some(err) => fail err
+        .None => {}
+    }
+    let status = decode_status(resp)?
+    let tab_id_field = if status.tab_id.is_empty() { item_id.clone() } else { status.tab_id.clone() }
+    let engine_tab_id = "tb_"
+    engine_tab_id.push(tab_id_field.clone())
+    let display = if !local_root.is_empty() { url.clone() } else if status.url.is_empty() { url.clone() } else { status.url.clone() }
+    let tab = TabState {
+        item_id: tab_id_field.clone(),
+        engine_tab_id,
+        url: display.clone(),
+        title: status.title.clone(),
+        loading: status.loading,
+        zoom: status.zoom,
+        history: [HistoryVisit { url: display.clone(), title: status.title.clone() }],
+        history_index: 0,
+        document_version: 1,
+        mutation_gen: 0,
+        local_root,
+    }
+    e.tabs.push(tab.clone())
+    tab
+}
+
+pub fn Engine.navigate(mut e: Engine, tab_id: str, url: str) -> TabState needs { kit.Native } fails { EngineError } {
+    let meta = match tab_by_id(e.clone(), tab_id.clone()) {
+        .Some(t) => t
+        .None => fail .NoSuchTab { id: tab_id.clone() }
+    }
+    let target_file = file_parts(url.clone()) is .Some(_)
+    if target_file || !meta.local_root.is_empty() {
+        let close_args = "{\"tabId\":"
+        close_args.push(quoted(meta.item_id.clone()))
+        close_args.push("}")
+        let _ = kit.call("preview_close", close_args)
+        let req_url = url.clone()
+        let new_root = ""
+        match file_parts(url.clone()) {
+            .Some((root, name)) => {
+                new_root = root.clone()
+                req_url = kit_url_for(name)
+            }
+            .None => {}
+        }
+        let open_args = "{\"url\":"
+        open_args.push(quoted(req_url.clone()))
+        open_args.push(",\"tabId\":")
+        open_args.push(quoted(meta.item_id.clone()))
+        open_args.push(",\"offscreen\":true")
+        if !new_root.is_empty() {
+            open_args.push(",\"root\":")
+            open_args.push(quoted(new_root.clone()))
+        }
+        open_args.push("}")
+        let resp = kit.call("preview_open", open_args)
+        match map_error(resp.clone(), "navigate", "") {
+            .Some(err) => fail err
+            .None => {}
+        }
+        let status = decode_status(resp)?
+        match tab_index(e.clone(), meta.item_id.clone()) {
+            .Some(i) => { e.tabs[i].local_root = new_root }
+            .None => fail .NoSuchTab { id: meta.item_id.clone() }
+        }
+        return apply_status(mut e, meta.item_id.clone(), status, "navigate")?
+    }
+    let args = "{\"url\":"
+    args.push(quoted(url.clone()))
+    args.push(",\"tabId\":")
+    args.push(quoted(meta.item_id.clone()))
+    args.push("}")
+    let resp = kit.call("preview_navigate", args)
+    match map_error(resp.clone(), "navigate", "") {
+        .Some(err) => fail err
+        .None => {}
+    }
+    let status = decode_status(resp)?
+    apply_status(mut e, meta.item_id.clone(), status, "navigate")?
+}
+
+pub fn Engine.go_back(mut e: Engine, tab_id: str) -> TabState needs { kit.Native } fails { EngineError } {
+    let meta = match tab_by_id(e.clone(), tab_id.clone()) {
+        .Some(t) => t
+        .None => fail .NoSuchTab { id: tab_id.clone() }
+    }
+    let args = "{\"tabId\":"
+    args.push(quoted(meta.item_id.clone()))
+    args.push("}")
+    let resp = kit.call("preview_back", args)
+    match map_error(resp.clone(), "back", "") {
+        .Some(err) => fail err
+        .None => {}
+    }
+    let status = decode_status(resp)?
+    apply_status(mut e, meta.item_id.clone(), status, "back")?
+}
+
+pub fn Engine.go_forward(mut e: Engine, tab_id: str) -> TabState needs { kit.Native } fails { EngineError } {
+    let meta = match tab_by_id(e.clone(), tab_id.clone()) {
+        .Some(t) => t
+        .None => fail .NoSuchTab { id: tab_id.clone() }
+    }
+    let args = "{\"tabId\":"
+    args.push(quoted(meta.item_id.clone()))
+    args.push("}")
+    let resp = kit.call("preview_forward", args)
+    match map_error(resp.clone(), "forward", "") {
+        .Some(err) => fail err
+        .None => {}
+    }
+    let status = decode_status(resp)?
+    apply_status(mut e, meta.item_id.clone(), status, "forward")?
+}
+
+pub fn Engine.reload(mut e: Engine, tab_id: str) -> TabState needs { kit.Native } fails { EngineError } {
+    let meta = match tab_by_id(e.clone(), tab_id.clone()) {
+        .Some(t) => t
+        .None => fail .NoSuchTab { id: tab_id.clone() }
+    }
+    let args = "{\"tabId\":"
+    args.push(quoted(meta.item_id.clone()))
+    args.push("}")
+    let resp = kit.call("preview_reload", args)
+    match map_error(resp.clone(), "reload", "") {
+        .Some(err) => fail err
+        .None => {}
+    }
+    let status = decode_status(resp)?
+    apply_status(mut e, meta.item_id.clone(), status, "reload")?
+}
+
+pub fn Engine.close_tab(mut e: Engine, tab_id: str) -> bool needs { kit.Native } {
+    let item_id = match tab_by_id(e.clone(), tab_id.clone()) {
+        .Some(t) => t.item_id
+        .None => tab_id.clone()
+    }
+    let args = "{\"tabId\":"
+    args.push(quoted(item_id.clone()))
+    args.push("}")
+    let _ = kit.call("preview_close", args)
+    match tab_index(e.clone(), item_id.clone()) {
+        .Some(i) => {
+            let _ = e.tabs.try_remove(i)
+            true
+        }
+        .None => false
+    }
+}
+
+pub fn Engine.status(mut e: Engine, tab_id: str) -> TabState needs { kit.Native } fails { EngineError } {
+    let meta = match tab_by_id(e.clone(), tab_id.clone()) {
+        .Some(t) => t
+        .None => fail .NoSuchTab { id: tab_id.clone() }
+    }
+    let args = "{\"tabId\":"
+    args.push(quoted(meta.item_id.clone()))
+    args.push("}")
+    let resp = kit.call("preview_status", args)
+    match map_error(resp.clone(), "status", "") {
+        .Some(err) => fail err
+        .None => {}
+    }
+    let status = decode_status(resp)?
+    apply_status(mut e, meta.item_id.clone(), status, "status")?
+}
+
+priv fn selector_one(el: PageElement, s: str) -> bool {
+    if s.starts_with("aria-ref=") { return el.handle == s }
+    if s.starts_with("#") { return el.id == s[1..s.len()] }
+    if s.starts_with(".") {
+        let want = s[1..s.len()]
+        for part in el.class_name.split(" ") { if part == want { return true } }
+        return false
+    }
+    if s.starts_with("[") && s.ends_with("]") && s.len() >= 3 {
+        let inner = s[1..s.len() - 1].trim()
+        let found = false
+        let attr = ""
+        let want = ""
+        for part in inner.split("=") {
+            if !found {
+                attr = part.trim().clone()
+                found = true
+            } else {
+                let w = part.trim()
+                let v = w.clone()
+                if v.len() >= 2 && ((v.starts_with("\"") && v.ends_with("\"")) || (v.starts_with("'") && v.ends_with("'"))) {
+                    v = v[1..v.len() - 1].clone()
+                }
+                if want.is_empty() { want = v.clone() }
+            }
+        }
+        if attr == "id" { return el.id == want }
+        if attr == "name" { return el.name == want }
+        if attr == "role" { return el.role == want }
+        if attr == "class" {
+            for p in el.class_name.split(" ") { if p == want { return true } }
+            return false
+        }
+        if attr == "href" {
+            match el.href { .Some(h) => return h == want, .None => return false }
+        }
+        return false
+    }
+    el.tag == crab.state.lower_ascii(s) || crab.state.lower_ascii(el.role.clone()) == crab.state.lower_ascii(s)
+}
+
+priv fn selector_matches(el: PageElement, selector: Option<str>) -> bool {
+    match selector {
+        .None => true
+        .Some(sel) => {
+            let s = sel.trim()
+            if s.is_empty() { return true }
+            for part in s.split(",") {
+                let p = part.trim()
+                if p.is_empty() { continue }
+                if selector_one(el.clone(), p.clone()) { return true }
+            }
+            false
+        }
+    }
+}
+
+pub fn Engine.elements(e: Engine, tab_id: str, selector: Option<str>, max_handles: u64) -> Vec<PageElement> needs { kit.Native } fails { EngineError } {
+    let meta = match tab_by_id(e, tab_id.clone()) {
+        .Some(t) => t
+        .None => fail .NoSuchTab { id: tab_id.clone() }
+    }
+    let args = "{\"tabId\":"
+    args.push(quoted(meta.item_id.clone()))
+    args.push("}")
+    let resp = kit.call("preview_snapshot", args)
+    match map_error(resp.clone(), "snapshot", "") {
+        .Some(err) => fail err
+        .None => {}
+    }
+    let snap = decode_snapshot(resp)?
+    let out: Vec<PageElement> = []
+    for item in snap.interactive_elements {
+        let handle = if item.locator.is_empty() {
+            let h = "aria-ref="
+            h.push(item.ref_id.clone())
+            h
+        } else { item.locator.clone() }
+        let editable = item.editable || item.role == "textbox" || item.role == "combobox"
+        let href: Option<str> = if item.href.is_empty() { Option.None } else { Option.Some(item.href.clone()) }
+        let el = PageElement {
+            handle: handle.clone(),
+            role: item.role.clone(),
+            text: item.name.clone(),
+            tag: item.tag.clone(),
+            id: item.id.clone(),
+            class_name: item.class_name.clone(),
+            name: item.html_name.clone(),
+            href,
+            value: item.value.clone(),
+            editable,
+            enabled: !item.disabled,
+            visible: true,
+            in_viewport: item.in_viewport,
+            receives_events: !item.disabled,
+            native_control: .None,
+            box_x: item.box.x,
+            box_y: item.box.y,
+            box_width: item.box.width,
+            box_height: item.box.height,
+        }
+        if selector_matches(el.clone(), selector.clone()) {
+            out.push(el)
+            if out.len() >= max_handles { break }
+        }
+    }
+    out
+}
+
+priv fn wait_idle(tab_id: str) needs { kit.Native } {
+    let args = "{\"condition\":\"network_idle\",\"tabId\":"
+    args.push(quoted(tab_id.clone()))
+    args.push(",\"timeoutMs\":2000}")
+    let _ = kit.call("preview_wait_for", args)
+}
+
+pub fn Engine.click(mut e: Engine, tab_id: str, handle: str) -> TabState needs { kit.Native } fails { EngineError } {
+    let meta = match tab_by_id(e.clone(), tab_id.clone()) {
+        .Some(t) => t
+        .None => fail .NoSuchTab { id: tab_id.clone() }
+    }
+    let args = "{\"action\":\"click\",\"tabId\":"
+    args.push(quoted(meta.item_id.clone()))
+    args.push(",\"locator\":")
+    args.push(quoted(handle.clone()))
+    args.push("}")
+    let resp = kit.call("preview_act", args)
+    match map_error(resp.clone(), "click", handle.clone()) {
+        .Some(err) => fail err
+        .None => {}
+    }
+    wait_idle(meta.item_id.clone())
+    let sargs = "{\"tabId\":"
+    sargs.push(quoted(meta.item_id.clone()))
+    sargs.push("}")
+    let sresp = kit.call("preview_status", sargs)
+    if response_error(sresp.clone()) is .Some(_) { return meta }
+    let status = decode_status(sresp)?
+    apply_status(mut e, meta.item_id.clone(), status, "click")?
+}
+
+pub fn Engine.fill(mut e: Engine, tab_id: str, handle: str, text: str) -> TabState needs { kit.Native } fails { EngineError } {
+    let meta = match tab_by_id(e.clone(), tab_id.clone()) {
+        .Some(t) => t
+        .None => fail .NoSuchTab { id: tab_id.clone() }
+    }
+    let args = "{\"action\":\"type\",\"tabId\":"
+    args.push(quoted(meta.item_id.clone()))
+    args.push(",\"locator\":")
+    args.push(quoted(handle.clone()))
+    args.push(",\"text\":")
+    args.push(quoted(text.clone()))
+    args.push(",\"clear\":true}")
+    let resp = kit.call("preview_act", args)
+    match map_error(resp.clone(), "type", handle.clone()) {
+        .Some(err) => fail err
+        .None => {}
+    }
+    meta
+}
+
+pub fn Engine.press_key(mut e: Engine, tab_id: str, handle: str, key: str, modifiers: str) -> TabState needs { kit.Native } fails { EngineError } {
+    let meta = match tab_by_id(e.clone(), tab_id.clone()) {
+        .Some(t) => t
+        .None => fail .NoSuchTab { id: tab_id.clone() }
+    }
+    let args = "{\"action\":\"press_key\",\"tabId\":"
+    args.push(quoted(meta.item_id.clone()))
+    args.push(",\"key\":")
+    args.push(quoted(key.clone()))
+    if !handle.is_empty() {
+        args.push(",\"locator\":")
+        args.push(quoted(handle.clone()))
+    }
+    if !modifiers.is_empty() {
+        args.push(",\"modifiers\":")
+        args.push(quoted(modifiers.clone()))
+    }
+    args.push("}")
+    let resp = kit.call("preview_act", args)
+    match map_error(resp.clone(), "press_key", handle.clone()) {
+        .Some(err) => fail err
+        .None => {}
+    }
+    meta
+}
+
+pub fn Engine.select_option(mut e: Engine, tab_id: str, handle: str, value: str, by_label: bool, accumulate: bool) -> TabState needs { kit.Native } fails { EngineError } {
+    let meta = match tab_by_id(e.clone(), tab_id.clone()) {
+        .Some(t) => t
+        .None => fail .NoSuchTab { id: tab_id.clone() }
+    }
+    let args = "{\"action\":\"select_option\",\"tabId\":"
+    args.push(quoted(meta.item_id.clone()))
+    args.push(",\"locator\":")
+    args.push(quoted(handle.clone()))
+    args.push(",\"value\":")
+    args.push(quoted(value.clone()))
+    args.push(",\"byLabel\":")
+    args.push(if by_label { "true" } else { "false" })
+    args.push(",\"accumulate\":")
+    args.push(if accumulate { "true" } else { "false" })
+    args.push("}")
+    let resp = kit.call("preview_act", args)
+    match map_error(resp.clone(), "select_option", handle.clone()) {
+        .Some(err) => fail err
+        .None => {}
+    }
+    meta
+}
+
+pub fn Engine.scroll(mut e: Engine, tab_id: str, delta_x: f64, delta_y: f64) -> TabState needs { kit.Native } fails { EngineError } {
+    let meta = match tab_by_id(e.clone(), tab_id.clone()) {
+        .Some(t) => t
+        .None => fail .NoSuchTab { id: tab_id.clone() }
+    }
+    let args = "{\"action\":\"scroll\",\"tabId\":"
+    args.push(quoted(meta.item_id.clone()))
+    args.push(",\"deltaX\":")
+    args.push(std.text.show(delta_x))
+    args.push(",\"deltaY\":")
+    args.push(std.text.show(delta_y))
+    args.push("}")
+    let resp = kit.call("preview_act", args)
+    match map_error(resp.clone(), "scroll", "") {
+        .Some(err) => fail err
+        .None => {}
+    }
+    meta
+}
+
+pub fn Engine.evaluate_value(e: Engine, tab_id: str, expression: str) -> std.json.Value needs { kit.Native } fails { EngineError } {
+    let meta = match tab_by_id(e, tab_id.clone()) {
+        .Some(t) => t
+        .None => fail .NoSuchTab { id: tab_id.clone() }
+    }
+    let args = "{\"tabId\":"
+    args.push(quoted(meta.item_id.clone()))
+    args.push(",\"expression\":")
+    args.push(quoted(expression.clone()))
+    args.push("}")
+    let resp = kit.call("preview_evaluate", args)
+    match map_error(resp.clone(), "evaluate", "") {
+        .Some(err) => fail err
+        .None => {}
+    }
+    let reply: EvalReply = try { std.json.decode<EvalReply>(resp)? } catch { std.json.Bad { .. } => fail .Unavailable { reason: "invalid evaluate reply" } }
+    reply.value
+}
+
+pub fn Engine.page_text(mut e: Engine, tab_id: str) -> PageText needs { kit.Native } fails { EngineError } {
+    let meta = match tab_by_id(e.clone(), tab_id.clone()) {
+        .Some(t) => t
+        .None => fail .NoSuchTab { id: tab_id.clone() }
+    }
+    let sargs = "{\"tabId\":"
+    sargs.push(quoted(meta.item_id.clone()))
+    sargs.push(",\"maxBytes\":1048576}")
+    let sresp = kit.call("preview_text", sargs)
+    match map_error(sresp.clone(), "text", "") {
+        .Some(err) => fail err
+        .None => {}
+    }
+    let status = decode_status(sresp.clone())?
+    let applied = apply_status(mut e, meta.item_id.clone(), status.clone(), "status")?
+    let reply: TextReply = try { std.json.decode<TextReply>(sresp)? } catch { std.json.Bad { .. } => fail .Unavailable { reason: "invalid native text reply" } }
+    PageText {
+        item_id: meta.item_id.clone(),
+        url: applied.url.clone(),
+        title: applied.title.clone(),
+        loading: applied.loading,
+        text: reply.text.clone(),
+        truncated: reply.truncated,
+        total_bytes: reply.total_bytes,
+    }
+}
+
+pub fn Engine.stop(mut e: Engine, tab_id: str) -> TabState needs { kit.Native } fails { EngineError } {
+    let meta = match tab_by_id(e.clone(), tab_id.clone()) {
+        .Some(t) => t
+        .None => fail .NoSuchTab { id: tab_id.clone() }
+    }
+    let args = "{\"tabId\":"
+    args.push(quoted(meta.item_id.clone()))
+    args.push("}")
+    let resp = kit.call("preview_stop", args)
+    match map_error(resp.clone(), "stop", "") {
+        .Some(err) => fail err
+        .None => {}
+    }
+    let status = decode_status(resp)?
+    apply_status(mut e, meta.item_id.clone(), status, "status")?
+}
+
+pub fn Engine.set_zoom(mut e: Engine, tab_id: str, factor: f64) -> TabState needs { kit.Native } fails { EngineError } {
+    let meta = match tab_by_id(e.clone(), tab_id.clone()) {
+        .Some(t) => t
+        .None => fail .NoSuchTab { id: tab_id.clone() }
+    }
+    let args = "{\"tabId\":"
+    args.push(quoted(meta.item_id.clone()))
+    args.push(",\"level\":")
+    args.push(std.text.show(factor))
+    args.push("}")
+    let resp = kit.call("preview_zoom", args)
+    match map_error(resp.clone(), "zoom", "") {
+        .Some(err) => fail err
+        .None => {}
+    }
+    let status = decode_status(resp)?
+    apply_status(mut e, meta.item_id.clone(), status, "status")?
+}
+
+pub fn Engine.dom_outline_json(e: Engine, tab_id: str) -> str needs { kit.Native } fails { EngineError } {
+    let expr = "(() => ({title: document.title, lang: document.documentElement ? (document.documentElement.lang || '') : '', url: location.href, headings: [...document.querySelectorAll('h1,h2,h3,h4,h5,h6')].map(el => (el.innerText || '').trim().slice(0,200)), links: [...document.querySelectorAll('a[href]')].map(el => ({text: (el.innerText || '').trim().slice(0,200), href: el.href})), node_count: document.querySelectorAll('*').length, viewport: {width: innerWidth, height: innerHeight}}))()"
+    let value = Engine.evaluate_value(e, tab_id, expr)?
+    std.json.encode(value)
+}
+
+pub fn Engine.console_entries(e: Engine, tab_id: str) -> std.json.Value needs { kit.Native } fails { EngineError } {
+    let meta = match tab_by_id(e, tab_id.clone()) {
+        .Some(t) => t
+        .None => fail .NoSuchTab { id: tab_id.clone() }
+    }
+    let args = "{\"tabId\":"
+    args.push(quoted(meta.item_id.clone()))
+    args.push("}")
+    let resp = kit.call("preview_trace", args)
+    match map_error(resp.clone(), "trace", "") {
+        .Some(err) => fail err
+        .None => {}
+    }
+    let v = try { std.json.decode<std.json.Value>(resp)? } catch { std.json.Bad { .. } => return std.json.Value.Null }
+    let entries_res: Option<std.json.Value> = try { .Some(v.get("consoleEntries")?) } catch { NotFound { .. } => .None }
+    match entries_res {
+        .Some(entries) => entries
+        .None => std.json.Value.parse("[]") ?? std.json.Value.Null
+    }
+}
+
+pub fn Engine.capture(e: Engine, tab_id: str) -> str needs { kit.Native } fails { EngineError } {
+    let meta = match tab_by_id(e, tab_id.clone()) {
+        .Some(t) => t
+        .None => fail .NoSuchTab { id: tab_id.clone() }
+    }
+    let args = "{\"tabId\":"
+    args.push(quoted(meta.item_id.clone()))
+    args.push("}")
+    let resp = kit.call("preview_capture", args)
+    match map_error(resp.clone(), "capture", "") {
+        .Some(err) => fail err
+        .None => {}
+    }
+    resp
+}
+
+pub fn Engine.wait_for_navigation(mut e: Engine, tab_id: str) -> TabState needs { kit.Native } fails { EngineError } {
+    let meta = match tab_by_id(e.clone(), tab_id.clone()) {
+        .Some(t) => t
+        .None => fail .NoSuchTab { id: tab_id.clone() }
+    }
+    wait_idle(meta.item_id.clone())
+    Engine.status(mut e, meta.item_id.clone())?
+}

@@ -1,0 +1,1148 @@
+namespace crab.app
+
+priv fn ct_val_str(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone())
+        _ => .None
+    }
+}
+
+priv fn ct_val_u64(v: std.json.Value) -> Option<u64> {
+    let x: Option<u64> = try { .Some(std.json.decode<u64>(std.json.encode(v))?) } catch { _ => .None }
+    x
+}
+
+priv fn ct_val_f64(v: std.json.Value) -> Option<f64> {
+    let x: Option<f64> = try { .Some(std.json.decode<f64>(std.json.encode(v))?) } catch { _ => .None }
+    x
+}
+
+priv fn ct_val_bool(v: std.json.Value) -> Option<bool> {
+    match v {
+        .Bool { value } => .Some(value)
+        _ => .None
+    }
+}
+
+priv fn ct_arg_is_present(args: Map<str, std.json.Value>, key: str) -> bool {
+    arg_value(args, key) is .Some(_)
+}
+
+priv fn ct_out_dir(p: LocalProvider, session_id: str) -> Option<str> needs { std.sys.Fs } {
+    if p.support_dir.is_empty() { return .None }
+    let root = std.path.join(p.support_dir.clone(), "agent-out")
+    if !(std.sys.Fs.exists(root.clone()) ?? false) {
+        let made: Option<()> = try { .Some(std.sys.Fs.create_dir_mode(root.clone(), 0o700)?) } catch { _ => .None }
+        let _ = made
+    }
+    let sid = crab.agent.sanitize_session_id(session_id)
+    let dir = std.path.join(root, sid)
+    if !(std.sys.Fs.exists(dir.clone()) ?? false) {
+        let made: Option<()> = try { .Some(std.sys.Fs.create_dir_mode(dir.clone(), 0o700)?) } catch { _ => .None }
+        let _ = made
+    }
+    if std.sys.Fs.exists(dir.clone()) ?? false { .Some(dir) } else { .None }
+}
+
+priv fn ct_unique_out_path(p: LocalProvider, session_id: str, kind: str, ext: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let dir = ct_out_dir(p, session_id)?
+    let stamp = std.time.wall_ns().to_f64().to_u64()
+    let n: u64 = 1
+    loop {
+        let leaf = kind.clone()
+        leaf.push("-")
+        std.text.push_u64(mut leaf, stamp)
+        if n > 1 {
+            leaf.push("-")
+            std.text.push_u64(mut leaf, n)
+        }
+        leaf.push(".")
+        leaf.push(ext.clone())
+        let path = std.path.join(dir.clone(), leaf.clone())
+        if !(std.sys.Fs.exists(path.clone()) ?? false) { return .Some(path) }
+        n += 1
+    }
+}
+
+priv fn ct_write_out_file(p: LocalProvider, session_id: str, kind: str, ext: str, bytes: Vec<u8>) -> Option<(str, u64)> needs { std.sys.Fs, std.sys.Clock } {
+    let path = ct_unique_out_path(p, session_id, kind, ext)?
+    let os_path = std.path.OsPath.from_str(path.clone())
+    let size = bytes.len()
+    let wr: Option<()> = try {
+        let fd = std.sys.Fs.open_mode_os(os_path, .ReadWriteCreateTrunc, 0o600)?
+        let wrote: Option<()> = try { std.sys.Fs.write_all(fd, std.Vec.view_of(bytes.clone()))?; .Some(()) } catch { _ => .None }
+        let _ = wrote
+        std.sys.Fs.close_quiet(move fd)
+        .Some(())
+    } catch { _ => .None }
+    match wr { .Some(_) => .Some((path, size)), .None => .None }
+}
+
+priv fn ct_write_session_file(p: LocalProvider, session_id: str, kind: str, ext: str, text: str) -> Option<(str, u64)> needs { std.sys.Fs, std.sys.Clock } {
+    let bytes: Vec<u8> = std.bytes.of_str(text.clone())
+    ct_write_out_file(p, session_id, kind, ext, bytes)
+}
+
+priv fn ct_json_error_field(v: std.json.Value, key: str) -> Option<str> {
+    match obj_get_extra(v, key) {
+        .Some(x) => ct_val_str(x)
+        .None => .None
+    }
+}
+
+priv fn ct_native_json(resp: str) -> Result<std.json.Value, ProviderError> {
+    match extra_native_error(resp.clone()) {
+        .Some(e) => .Err(e)
+        .None => {
+            let parsed: Option<std.json.Value> = try { .Some(std.json.decode<std.json.Value>(resp)?) } catch { _ => .None }
+            match parsed {
+                .Some(v) => .Ok(v)
+                .None => .Err(provider_error("unavailable", "native reply was not JSON"))
+            }
+        }
+    }
+}
+
+priv fn ct_eval_obj(p: LocalProvider, item_id: str, js: str) -> Result<std.json.Value, ProviderError> needs { kit.Native } {
+    eval_js(p, item_id, js)
+}
+
+priv fn ct_wait_native(p: LocalProvider, item_id: str, condition: str, value: str, timeout_ms: u64) -> Result<bool, ProviderError> needs { kit.Native } {
+    let a = "{\"tabId\":"
+    a.push(std.json.encode(item_id.clone()))
+    a.push(",\"condition\":")
+    a.push(std.json.encode(condition.clone()))
+    if !value.is_empty() {
+        a.push(",\"value\":")
+        a.push(std.json.encode(value.clone()))
+    }
+    a.push(",\"timeoutMs\":")
+    std.text.push_u64(mut a, timeout_ms)
+    a.push("}")
+    let resp = kit.call("preview_wait_for", a)
+    match extra_native_error(resp.clone()) {
+        .Some(e) => {
+            let low = crab.state.lower_ascii(e.message.clone())
+            if e.code == "timeout" || low.contains("timed out") { return .Ok(false) }
+            if low.contains("syntax") || low.contains("selector") { return .Err(provider_error("invalid_selector", e.message.clone())) }
+            .Err(e)
+        }
+        .None => .Ok(true)
+    }
+}
+
+priv fn ct_handle_to_selector(p: LocalProvider, handle: str) -> str {
+    for pair in p.row_handles.clone() {
+        if pair.0 == handle { return pair.1.clone() }
+    }
+    handle.clone()
+}
+
+priv fn ct_coord(args: Map<str, std.json.Value>, key: str) -> Result<f64, ProviderError> {
+    match arg_value(args, key) {
+        .Some(v) => {
+            let n = match v.as_f64() {
+                .Some(x) => x
+                .None => return .Err(provider_error("unknown_value", "Send a number for $key."))
+            }
+            if !(n == n) || n < 0.0 { return .Err(provider_error("out_of_range", "$key must be at least 0.")) }
+            .Ok(n)
+        }
+        .None => .Err(provider_error("missing", "Supply required argument $key."))
+    }
+}
+
+priv fn ct_map_js_error(e: ProviderError) -> ProviderError {
+    let low = crab.state.lower_ascii(e.message.clone())
+    if low.contains("syntaxerror") || low.contains("not a valid selector") || low.contains("queryselector") || low.contains("is not a valid selector") {
+        return provider_error("invalid_selector", "The selector is not valid.")
+    }
+    e.clone()
+}
+
+priv fn ct_resize(p: LocalProvider, item_id: str, width: u64, height: u64) needs { kit.Native } {
+    let a = "{\"tabId\":"
+    a.push(std.json.encode(item_id.clone()))
+    a.push(",\"width\":")
+    std.text.push_u64(mut a, width)
+    a.push(",\"height\":")
+    std.text.push_u64(mut a, height)
+    a.push("}")
+    let _ = kit.call("preview_resize", a)
+}
+
+priv fn ct_apply_viewport_width(p: LocalProvider, item_id: str, width: u64) needs { kit.Native } {
+    let hres = ct_eval_obj(p.clone(), item_id.clone(), "innerHeight")
+    let h: u64 = 768
+    match hres {
+        .Ok(v) => {
+            match ct_val_u64(v) {
+                .Some(x) => { if x >= 1 && x <= 4096 { h = x } }
+                .None => {}
+            }
+        }
+        .Err(_) => {}
+    }
+    let w = std.num.min(width, 4096)
+    ct_resize(p, item_id, w, h)
+}
+
+priv fn ct_action_check(resp: str) -> Result<(), ProviderError> {
+    match extra_native_error(resp) {
+        .Some(e) => {
+            let low = crab.state.lower_ascii(e.message.clone())
+            if low.contains("editable") { return .Err(provider_error("not_editable", e.message.clone())) }
+            if low.contains("disabled") || low.contains("stale") || low.contains("target") { return .Err(provider_error("not_actionable", e.message.clone())) }
+            if low.contains("missing option") { return .Err(provider_error("unknown_value", e.message.clone())) }
+            .Err(e)
+        }
+        .None => .Ok(())
+    }
+}
+
+pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.json.Value>, grant: crab.protocol.SessionGrant) -> Result<Option<crab.protocol.ToolResult>, ProviderError> needs { std.sys.Fs, std.sys.Clock, kit.Native } {
+    let tool = call.tool.clone()
+    let own_pid = grant.profile_id.raw_value.clone()
+    if tool == "screenshot" {
+        let tab_id = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let item = try { resolve_tab(p.clone(), grant.clone(), tab_id.clone())? } catch { e => return .Err(e) }
+        ensure_engine_tab(mut p, item.clone())
+        let max_px = match arg_u64(args.clone(), "max_pixel_size", 1200, 1, 4000) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let full_page = arg_bool(args.clone(), "full_page", false)
+        let output = arg_str(args.clone(), "output") ?? "inline"
+        if output != "inline" && output != "file" {
+            return .Err(provider_error("unknown_value", "output must be inline or file"))
+        }
+        let geom_js = "(() => ({width: innerWidth, height: innerHeight, pageHeight: Math.max(document.documentElement ? document.documentElement.scrollHeight : 0, document.body ? document.body.scrollHeight : 0)}))()"
+        let geom = match ct_eval_obj(p.clone(), item.clone(), geom_js) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let vw = match obj_get_extra(geom.clone(), "width") { .Some(v) => ct_val_u64(v) ?? 0, .None => 0 }
+        let vh = match obj_get_extra(geom.clone(), "height") { .Some(v) => ct_val_u64(v) ?? 0, .None => 0 }
+        let page_h = match obj_get_extra(geom, "pageHeight") { .Some(v) => ct_val_u64(v) ?? vh, .None => vh }
+        if page_h > 20000 { page_h = 20000 }
+        let target_w = std.num.min(vw, 4096)
+        let target_h = if full_page { std.num.min(page_h, 4096) } else { vh }
+        let did_resize = full_page && target_h > vh
+        if did_resize { ct_resize(p.clone(), item.clone(), target_w, target_h) }
+        let cap_args = "{\"tabId\":"
+        cap_args.push(std.json.encode(item.clone()))
+        cap_args.push(",\"maxSize\":")
+        std.text.push_u64(mut cap_args, max_px)
+        cap_args.push("}")
+        let resp = kit.call("preview_capture", cap_args)
+        if did_resize { ct_resize(p.clone(), item.clone(), vw, vh) }
+        let root = match ct_native_json(resp) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let shot = match obj_get_extra(root, "screenshot") {
+            .Some(v) => v
+            .None => return .Err(provider_error("unavailable", "capture returned no pixels"))
+        }
+        let data_b64 = match obj_get_extra(shot.clone(), "data") { .Some(v) => ct_val_str(v) ?? "", .None => "" }
+        let iw = match obj_get_extra(shot.clone(), "width") { .Some(v) => ct_val_u64(v) ?? 0, .None => 0 }
+        let ih = match obj_get_extra(shot.clone(), "height") { .Some(v) => ct_val_u64(v) ?? 0, .None => 0 }
+        let png = try { std.enc.base64_decode_vec(std.bytes.of_str(data_b64.clone()), .Standard)? } catch { _ => return .Err(provider_error("unavailable", "invalid PNG data")) }
+        let captured_h = if full_page { target_h } else { vh }
+        let truncated_page = full_page && page_h > captured_h
+        let out = "{\"tab_id\":"
+        out.push(std.json.encode(item.clone()))
+        out.push(",\"format\":\"png\",\"width\":")
+        std.text.push_u64(mut out, iw)
+        out.push(",\"height\":")
+        std.text.push_u64(mut out, ih)
+        out.push(",\"css_width\":")
+        std.text.push_u64(mut out, vw)
+        out.push(",\"css_height\":")
+        std.text.push_u64(mut out, captured_h)
+        out.push(",\"page_height\":")
+        std.text.push_u64(mut out, page_h)
+        out.push(",\"captured_height\":")
+        std.text.push_u64(mut out, captured_h)
+        out.push(",\"is_truncated\":")
+        out.push(if truncated_page { "true" } else { "false" })
+        out.push(",\"bytes\":")
+        std.text.push_u64(mut out, png.len())
+        if output == "file" {
+            let wrote = ct_write_out_file(p.clone(), call.session_id.clone(), "screenshot", "png", png.clone())
+            let pair = match wrote { .Some(x) => x, .None => return .Err(provider_error("unavailable", "could not write screenshot")) }
+            out.push(",\"encoding\":\"file\",\"path\":")
+            out.push(std.json.encode(pair.0.clone()))
+            out.push("}")
+            return .Ok(.Some(extra_result(call, out, "Viewport PNG written to this session's scratch directory.", .PageContent)))
+        }
+        out.push(",\"encoding\":\"base64\",\"data\":")
+        out.push(std.json.encode(data_b64.clone()))
+        out.push("}")
+        return .Ok(.Some(extra_result(call, out, "Viewport PNG captured.", .PageContent)))
+    }
+    if tool == "read_table" {
+        let tab_id = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let item = try { resolve_tab(p.clone(), grant.clone(), tab_id.clone())? } catch { e => return .Err(e) }
+        ensure_engine_tab(mut p, item.clone())
+        if ct_arg_is_present(args.clone(), "frame_id") {
+            return .Err(provider_error("unavailable", "frame_id is unavailable in this engine"))
+        }
+        let selector = arg_str(args.clone(), "selector") ?? ""
+        let row_selector = arg_str(args.clone(), "row_selector") ?? ""
+        let offset = match arg_u64(args.clone(), "offset", 0, 0, 1000000) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let limit = match arg_u64(args.clone(), "limit", 100, 1, 500) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let include_handles = arg_bool(args.clone(), "include_row_handles", false)
+        let base_sel = if selector.is_empty() { "table" } else { selector.clone() }
+        let js = "(() => { const base = "
+        js.push(std.json.encode(base_sel.clone()))
+        js.push("; const table = document.querySelector(base); if (!table) return {error: 'no_such_table'}; if (table.tagName !== 'TABLE') return {error: 'not_a_table'}; const allRows = [...table.querySelectorAll('tbody tr')]; let rows = allRows; const rs = ")
+        if row_selector.is_empty() { js.push("\"\"") } else { js.push(std.json.encode(row_selector.clone())) }
+        js.push("; if (rs) rows = allRows.filter(r => r.matches(rs)); const total = rows.length; const off = ")
+        std.text.push_u64(mut js, offset)
+        js.push("; const lim = ")
+        std.text.push_u64(mut js, limit)
+        js.push("; const pageRows = rows.slice(off, off + lim); const headers = [...table.querySelectorAll('thead th')].map(c => (c.innerText || '').trim()); return {headers, rows: pageRows.map(r => { const cells = [...r.querySelectorAll('th,td')].map(c => (c.innerText || '').trim()); const idx = allRows.indexOf(r); return {cells, selector: base + ' tbody tr:nth-child(' + (idx + 1) + ')'}; }), total, offset: off, next_offset: Math.min(total, off + pageRows.length), truncated: off + pageRows.length < total}; })()")
+        let res = match ct_eval_obj(p.clone(), item.clone(), js) { .Ok(v) => v, .Err(e) => return .Err(ct_map_js_error(e)) }
+        match ct_json_error_field(res.clone(), "error") {
+            .Some(code) => {
+                let msg = code.clone()
+                if msg == "no_such_table" { return .Err(provider_error("no_such_table", "No table matches that selector.")) }
+                if msg == "not_a_table" { return .Err(provider_error("invalid_selector", "The selector matched an element that is not a table.")) }
+                return .Err(provider_error("unavailable", msg))
+            }
+            .None => {}
+        }
+        let rows_val = match obj_get_extra(res.clone(), "rows") { .Some(v) => v, .None => std.json.Value.Null }
+        let total = match obj_get_extra(res.clone(), "total") { .Some(v) => ct_val_u64(v) ?? 0, .None => 0 }
+        let next_offset = match obj_get_extra(res.clone(), "next_offset") { .Some(v) => ct_val_u64(v) ?? 0, .None => 0 }
+        let truncated = match obj_get_extra(res.clone(), "truncated") { .Some(v) => ct_val_bool(v) ?? false, .None => false }
+        let headers = match obj_get_extra(res.clone(), "headers") { .Some(v) => v, .None => std.json.Value.Null }
+        let rows_json = "["
+        let handle_token = "ehrow_"
+        std.text.push_u64(mut handle_token, p.row_handles.len())
+        handle_token.push("_")
+        let ri: u64 = 0
+        match rows_val {
+            .List { items } => {
+                let arr = std.buf.view_of(items)
+                for i in 0..arr.len() {
+                    let row = own_json_value_extra(arr[i])
+                    let cells_v = match obj_get_extra(row.clone(), "cells") { .Some(v) => v, .None => std.json.Value.Null }
+                    let sel_v = match obj_get_extra(row, "selector") { .Some(v) => v, .None => std.json.Value.Null }
+                    let sel_s = ct_val_str(sel_v) ?? ""
+                    if ri > 0 { rows_json.push(",") }
+                    rows_json.push("{\"cells\":")
+                    rows_json.push(std.json.encode(cells_v))
+                    if include_handles {
+                        let h = handle_token.clone()
+                        h.push(std.text.show(ri + 1))
+                        p.row_handles.push((h.clone(), sel_s.clone()))
+                        rows_json.push(",\"handle\":")
+                        rows_json.push(std.json.encode(h))
+                    } else {
+                        rows_json.push(",\"handle\":null")
+                    }
+                    rows_json.push("}")
+                    ri += 1
+                }
+            }
+            _ => {}
+        }
+        rows_json.push("]")
+        let out = "{\"tab_id\":"
+        out.push(std.json.encode(item.clone()))
+        out.push(",\"headers\":")
+        out.push(std.json.encode(headers))
+        out.push(",\"rows\":")
+        out.push(rows_json.clone())
+        out.push(",\"total\":")
+        std.text.push_u64(mut out, total)
+        out.push(",\"offset\":")
+        std.text.push_u64(mut out, offset)
+        out.push(",\"next_offset\":")
+        std.text.push_u64(mut out, next_offset)
+        out.push(",\"truncated\":")
+        out.push(if truncated { "true" } else { "false" })
+        out.push("}")
+        return .Ok(.Some(extra_result(call, out, "Table rows read from the page.", .PageContent)))
+    }
+    if tool == "grep_page" {
+        let tab_id = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let item = try { resolve_tab(p.clone(), grant.clone(), tab_id.clone())? } catch { e => return .Err(e) }
+        ensure_engine_tab(mut p, item.clone())
+        let query_raw = match arg_str(args.clone(), "query") { .Some(s) => s, .None => return .Err(provider_error("missing", "Supply required argument query.")) }
+        let query = query_raw.trim().clone()
+        if query.is_empty() { return .Err(provider_error("unknown_value", "query must not be empty.")) }
+        if query.len() > 1024 { query = query[..query.floor_char_boundary(1024)].clone() }
+        let max_matches = match arg_u64(args.clone(), "max_matches", 20, 1, 50) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let output = arg_str(args.clone(), "output") ?? "inline"
+        if output != "inline" && output != "file" { return .Err(provider_error("unknown_value", "output must be inline or file")) }
+        let page_res: Result<crab.browser.PageText, crab.browser.EngineError> = try { .Ok(p.engine.page_text(item.clone())?) } catch { e => .Err(e) }
+        let page = match page_res { .Ok(x) => x, .Err(e) => return .Err(map_engine_error(e)) }
+        let hay = page.text.clone()
+        let matches = "["
+        let total: u64 = 0
+        let shown: u64 = 0
+        let from: u64 = 0
+        loop {
+            match find_text_from(hay.clone(), query.clone(), from) {
+                .Some(pos) => {
+                    total += 1
+                    if shown < max_matches {
+                        if shown > 0 { matches.push(",") }
+                        let before_start = if pos > 80 { pos - 80 } else { 0 }
+                        let after_end = std.num.min(pos + query.len() + 80, hay.len())
+                        matches.push("{\"offset\":")
+                        std.text.push_u64(mut matches, pos)
+                        matches.push(",\"before\":")
+                        matches.push(std.json.encode(hay[before_start..pos].clone()))
+                        matches.push(",\"match\":")
+                        matches.push(std.json.encode(hay[pos..pos + query.len()].clone()))
+                        matches.push(",\"after\":")
+                        matches.push(std.json.encode(hay[pos + query.len()..after_end].clone()))
+                        matches.push("}")
+                        shown += 1
+                    }
+                    from = pos + query.len()
+                    if from > hay.len() { break }
+                }
+                .None => break
+            }
+        }
+        matches.push("]")
+        let trunc = total > shown
+        if output == "file" {
+            let wrote = ct_write_session_file(p.clone(), call.session_id.clone(), "grep", "json", matches.clone())
+            let pair = match wrote { .Some(x) => x, .None => return .Err(provider_error("unavailable", "could not write grep output")) }
+            let out = "{\"tab_id\":"
+            out.push(std.json.encode(item.clone()))
+            out.push(",\"query\":")
+            out.push(std.json.encode(query.clone()))
+            out.push(",\"encoding\":\"file\",\"path\":")
+            out.push(std.json.encode(pair.0.clone()))
+            out.push(",\"bytes\":")
+            std.text.push_u64(mut out, pair.1)
+            out.push(",\"total\":")
+            std.text.push_u64(mut out, total)
+            out.push(",\"returned\":")
+            std.text.push_u64(mut out, shown)
+            out.push(",\"truncated\":")
+            out.push(if trunc { "true" } else { "false" })
+            out.push("}")
+            return .Ok(.Some(extra_result(call, out, "Grep matches written to a session file.", .PageContent)))
+        }
+        let out = "{\"tab_id\":"
+        out.push(std.json.encode(item.clone()))
+        out.push(",\"query\":")
+        out.push(std.json.encode(query.clone()))
+        out.push(",\"matches\":")
+        out.push(matches.clone())
+        out.push(",\"total\":")
+        std.text.push_u64(mut out, total)
+        out.push(",\"truncated\":")
+        out.push(if trunc { "true" } else { "false" })
+        out.push("}")
+        return .Ok(.Some(extra_result(call, out, "Literal page text search.", .PageContent)))
+    }
+    if tool == "get_field" {
+        let tab_id = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let item = try { resolve_tab(p.clone(), grant.clone(), tab_id.clone())? } catch { e => return .Err(e) }
+        ensure_engine_tab(mut p, item.clone())
+        let selector = match required_str(args.clone(), "selector") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let max_bytes = match arg_u64(args.clone(), "max_bytes", 65536, 1, 262144) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let js = "(() => { const all = document.querySelectorAll("
+        js.push(std.json.encode(selector.clone()))
+        js.push("); if (all.length === 0) return {error: 'no_such_handle'}; if (all.length > 1) return {error: 'selector_not_unique'}; const el = all[0]; const tag = el.tagName; if (!(tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable)) return {error: 'not_a_field'}; if (tag === 'INPUT' && (el.type === 'password' || el.type === 'file')) return {error: 'forbidden_field'}; const boolField = tag === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio'); let raw = ''; if (boolField) raw = String(!!el.checked); else if (el.isContentEditable) raw = el.innerText || ''; else if (tag === 'SELECT') raw = JSON.stringify([...el.selectedOptions].map(o => o.value)); else raw = String(el.value ?? ''); const bytes = new TextEncoder().encode(raw); const limit = ")
+        std.text.push_u64(mut js, max_bytes)
+        js.push("; let value = raw, truncated = false; if (bytes.length > limit) { value = new TextDecoder().decode(bytes.slice(0, limit)); truncated = true; } return {tag: tag.toLowerCase(), type: el.type || '', id: el.id || '', name: el.getAttribute('name') || '', value, value_bytes: bytes.length, truncated, checked: boolField ? !!el.checked : null, multiple: tag === 'SELECT' && el.multiple, readonly: !!el.readOnly, disabled: !!el.disabled}; })()")
+        let res = match ct_eval_obj(p.clone(), item.clone(), js) { .Ok(v) => v, .Err(e) => return .Err(ct_map_js_error(e)) }
+        match ct_json_error_field(res.clone(), "error") {
+            .Some(code) => {
+                let msg = code.clone()
+                if msg == "no_such_handle" { return .Err(provider_error("no_such_handle", "No field matches that selector.")) }
+                if msg == "selector_not_unique" { return .Err(provider_error("invalid_selector", "Selector matched more than one element.")) }
+                if msg == "not_a_field" { return .Err(provider_error("unknown_value", "Matched element is not a form field.")) }
+                if msg == "forbidden_field" { return .Err(provider_error("forbidden_field", "Password and file inputs are not readable.")) }
+                return .Err(provider_error("unavailable", msg))
+            }
+            .None => {}
+        }
+        let out = "{\"tab_id\":"
+        out.push(std.json.encode(item.clone()))
+        out.push(",\"selector\":")
+        out.push(std.json.encode(selector.clone()))
+        out.push(",\"field\":")
+        out.push(std.json.encode(res))
+        out.push("}")
+        return .Ok(.Some(extra_result(call, out, "One form field read.", .PageContent)))
+    }
+    if tool == "element_at_point" {
+        let tab_id = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let item = try { resolve_tab(p.clone(), grant.clone(), tab_id.clone())? } catch { e => return .Err(e) }
+        ensure_engine_tab(mut p, item.clone())
+        let x = match ct_coord(args.clone(), "x") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let y = match ct_coord(args.clone(), "y") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let js = "(() => { const el = document.elementFromPoint("
+        js.push(std.text.show(x))
+        js.push(", ")
+        js.push(std.text.show(y))
+        js.push("); if (!el) return {target: null}; const r = el.getBoundingClientRect(); const tag = el.localName; const roleMap = {a: 'link', button: 'button', textarea: 'textbox', select: 'combobox', h1: 'heading', h2: 'heading', h3: 'heading', h4: 'heading', h5: 'heading', h6: 'heading', p: 'passage', li: 'listitem', ul: 'list', ol: 'list', img: 'img', nav: 'navigation', main: 'main'}; const inputMap = {checkbox: 'checkbox', radio: 'radio', button: 'button', submit: 'button', range: 'slider'}; const role = el.getAttribute('role') || (tag === 'input' ? (inputMap[el.type] || 'textbox') : (roleMap[tag] || 'passage')); return {target: {tag, id: el.id || '', role, name: (el.getAttribute('aria-label') || el.innerText || el.title || '').trim().slice(0, 256), text: (el.innerText || '').trim().slice(0, 512), box: {x: r.x, y: r.y, width: r.width, height: r.height}}}; })()")
+        let res = match ct_eval_obj(p.clone(), item.clone(), js) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let out = "{\"tab_id\":"
+        out.push(std.json.encode(item.clone()))
+        out.push(",\"x\":")
+        out.push(std.text.show(x))
+        out.push(",\"y\":")
+        out.push(std.text.show(y))
+        out.push(",\"target\":")
+        out.push(std.json.encode(match obj_get_extra(res, "target") { .Some(v) => v, .None => std.json.Value.Null }))
+        out.push("}")
+        return .Ok(.Some(extra_result(call, out, "Element under the viewport point.", .PageContent)))
+    }
+    if tool == "wait_for_selector" {
+        let tab_id = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let item = try { resolve_tab(p.clone(), grant.clone(), tab_id.clone())? } catch { e => return .Err(e) }
+        ensure_engine_tab(mut p, item.clone())
+        if ct_arg_is_present(args.clone(), "frame_id") { return .Err(provider_error("unavailable", "frame_id is unavailable in this engine")) }
+        let selector = match required_str(args.clone(), "selector") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let timeout_ms = match arg_u64(args.clone(), "timeout_ms", 30000, 1, 120000) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let matched = match ct_wait_native(p.clone(), item.clone(), "selector", selector.clone(), timeout_ms) { .Ok(b) => b, .Err(e) => return .Err(e) }
+        let addressable = false
+        if matched {
+            let js = "(() => { const el = document.querySelector("
+            js.push(std.json.encode(selector.clone()))
+            js.push("); if (!el) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; })()")
+            match ct_eval_obj(p.clone(), item.clone(), js) {
+                .Ok(v) => {
+                    match v {
+                        .Bool { value } => { addressable = value }
+                        _ => {}
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+        let out = "{\"tab_id\":"
+        out.push(std.json.encode(item.clone()))
+        out.push(",\"selector\":")
+        out.push(std.json.encode(selector.clone()))
+        out.push(",\"matched\":")
+        out.push(if matched { "true" } else { "false" })
+        out.push(",\"addressable\":")
+        out.push(if addressable { "true" } else { "false" })
+        out.push(",\"timed_out\":")
+        out.push(if matched { "false" } else { "true" })
+        out.push("}")
+        return .Ok(.Some(extra_result(call, out, if matched { "Selector matched." } else { "Selector wait timed out." }, .PageContent)))
+    }
+    if tool == "wait_for_content_quiet" {
+        let tab_id = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let item = try { resolve_tab(p.clone(), grant.clone(), tab_id.clone())? } catch { e => return .Err(e) }
+        ensure_engine_tab(mut p, item.clone())
+        let quiet_ms = match arg_u64(args.clone(), "quiet_ms", 300, 50, 2000) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let timeout_ms = match arg_u64(args.clone(), "timeout_ms", 30000, 1, 120000) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let quiet = match ct_wait_native(p.clone(), item.clone(), "network_idle", "", timeout_ms) { .Ok(b) => b, .Err(e) => return .Err(e) }
+        let out = "{\"tab_id\":"
+        out.push(std.json.encode(item.clone()))
+        out.push(",\"settled\":")
+        out.push(if quiet { "true" } else { "false" })
+        out.push(",\"timed_out\":")
+        out.push(if quiet { "false" } else { "true" })
+        out.push(",\"quiet_ms\":")
+        std.text.push_u64(mut out, quiet_ms)
+        out.push("}")
+        return .Ok(.Some(extra_result(call, out, if quiet { "Content is quiet." } else { "Content quiet wait timed out." }, .PageContent)))
+    }
+    if tool == "wait_for_rows" {
+        let tab_id = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let item = try { resolve_tab(p.clone(), grant.clone(), tab_id.clone())? } catch { e => return .Err(e) }
+        ensure_engine_tab(mut p, item.clone())
+        let selector = match required_str(args.clone(), "selector") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let min_rows = match arg_u64(args.clone(), "min_rows", 1, 1, 500) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let timeout_ms = match arg_u64(args.clone(), "timeout_ms", 30000, 1, 120000) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let query = selector.clone()
+        query.push(":has(tbody tr:nth-child(")
+        std.text.push_u64(mut query, min_rows)
+        query.push("))")
+        let met_wait = match ct_wait_native(p.clone(), item.clone(), "selector", query, timeout_ms) { .Ok(b) => b, .Err(e) => return .Err(e) }
+        let count_js = "(() => { const t = document.querySelector("
+        count_js.push(std.json.encode(selector.clone()))
+        count_js.push("); if (!t) return 0; return t.querySelectorAll('tbody tr').length; })()")
+        let rows_val = match ct_eval_obj(p.clone(), item.clone(), count_js) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let rows = ct_val_u64(rows_val) ?? 0
+        let out = "{\"tab_id\":"
+        out.push(std.json.encode(item.clone()))
+        out.push(",\"selector\":")
+        out.push(std.json.encode(selector.clone()))
+        out.push(",\"rows\":")
+        std.text.push_u64(mut out, rows)
+        out.push(",\"min_rows\":")
+        std.text.push_u64(mut out, min_rows)
+        out.push(",\"met\":")
+        out.push(if rows >= min_rows { "true" } else { "false" })
+        out.push(",\"timed_out\":")
+        out.push(if met_wait { "false" } else { "true" })
+        out.push("}")
+        return .Ok(.Some(extra_result(call, out, if rows >= min_rows { "Table row count reached." } else { "Table row wait timed out." }, .PageContent)))
+    }
+    if tool == "type_text" {
+        let tab_id = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let handle = match required_str(args.clone(), "handle") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let text = match arg_str(args.clone(), "text") { .Some(t) => t, .None => return .Err(provider_error("unknown_value", "text must be a string")) }
+        let diff_mode = arg_str(args.clone(), "diff") ?? "summary"
+        if diff_mode != "none" && diff_mode != "summary" && diff_mode != "full" { return .Err(provider_error("unknown_value", "diff must be none, summary or full")) }
+        let item = try { resolve_tab(p.clone(), grant.clone(), tab_id.clone())? } catch { e => return .Err(e) }
+        ensure_engine_tab(mut p, item.clone())
+        let locator = ct_handle_to_selector(p.clone(), handle.clone())
+        let act = "{\"action\":\"type\",\"tabId\":"
+        act.push(std.json.encode(item.clone()))
+        act.push(",\"locator\":")
+        act.push(std.json.encode(locator.clone()))
+        act.push(",\"text\":")
+        act.push(std.json.encode(text.clone()))
+        act.push("}")
+        let resp = kit.call("preview_act", act)
+        match ct_action_check(resp) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+        let out = "{\"tab_id\":"
+        out.push(std.json.encode(item.clone()))
+        out.push(",\"handle\":")
+        out.push(std.json.encode(handle.clone()))
+        out.push(",\"delivered\":true,\"character_count\":")
+        std.text.push_u64(mut out, text.len())
+        if diff_mode != "none" {
+            let after_js = "(() => { const el = document.activeElement; if (!el) return ''; return el.isContentEditable ? (el.innerText || '') : String(el.value ?? ''); })()"
+            let after_s = match ct_eval_obj(p.clone(), item.clone(), after_js) { .Ok(v) => ct_val_str(v) ?? "", .Err(_) => "" }
+            let preview = if after_s.len() > 120 { after_s[..after_s.floor_char_boundary(120)].clone() } else { after_s.clone() }
+            out.push(",\"diff\":{\"changed\":true,\"added_chars\":")
+            std.text.push_u64(mut out, text.len())
+            out.push(",\"removed_chars\":0,\"after\":")
+            out.push(std.json.encode(preview))
+            out.push(",\"after_bytes\":")
+            std.text.push_u64(mut out, after_s.len())
+            out.push("}")
+        }
+        out.push("}")
+        return .Ok(.Some(extra_result(call, out, "Text typed through native input.", .PageContent)))
+    }
+    if tool == "click_at" {
+        let tab_id = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let item = try { resolve_tab(p.clone(), grant.clone(), tab_id.clone())? } catch { e => return .Err(e) }
+        ensure_engine_tab(mut p, item.clone())
+        let x = match ct_coord(args.clone(), "x") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let y = match ct_coord(args.clone(), "y") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let click_count = match arg_u64(args.clone(), "click_count", 1, 1, 2) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let diff_mode = arg_str(args.clone(), "diff") ?? "summary"
+        if diff_mode != "none" && diff_mode != "summary" && diff_mode != "full" { return .Err(provider_error("unknown_value", "diff must be none, summary or full")) }
+        let before_text = if diff_mode != "none" {
+            match ct_eval_obj(p.clone(), item.clone(), "document.body ? document.body.innerText : ''") { .Ok(v) => ct_val_str(v) ?? "", .Err(_) => "" }
+        } else { "" }
+        let action = if click_count == 2 { "double_click" } else { "click" }
+        let act = "{\"action\":"
+        act.push(std.json.encode(action.clone()))
+        act.push(",\"tabId\":")
+        act.push(std.json.encode(item.clone()))
+        act.push(",\"x\":")
+        act.push(std.text.show(x))
+        act.push(",\"y\":")
+        act.push(std.text.show(y))
+        act.push("}")
+        let resp = kit.call("preview_act", act)
+        match ct_action_check(resp) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+        let out = "{\"tab_id\":"
+        out.push(std.json.encode(item.clone()))
+        out.push(",\"x\":")
+        out.push(std.text.show(x))
+        out.push(",\"y\":")
+        out.push(std.text.show(y))
+        out.push(",\"click_count\":")
+        std.text.push_u64(mut out, click_count)
+        out.push(",\"delivered\":true")
+        if diff_mode != "none" {
+            let after_text = match ct_eval_obj(p.clone(), item.clone(), "document.body ? document.body.innerText : ''") { .Ok(v) => ct_val_str(v) ?? "", .Err(_) => "" }
+            let changed = before_text != after_text
+            out.push(",\"diff\":{\"changed\":")
+            out.push(if changed { "true" } else { "false" })
+            out.push(",\"before_bytes\":")
+            std.text.push_u64(mut out, before_text.len())
+            out.push(",\"after_bytes\":")
+            std.text.push_u64(mut out, after_text.len())
+            out.push(",\"added\":[")
+            if changed {
+                let preview = if after_text.len() > 120 { after_text[..after_text.floor_char_boundary(120)].clone() } else { after_text.clone() }
+                out.push(std.json.encode(preview))
+            }
+            out.push("],\"removed\":[]}")
+        }
+        out.push("}")
+        return .Ok(.Some(extra_result(call, out, "Point click delivered.", .PageContent)))
+    }
+    if tool == "upload_file" {
+        let tab_id = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let selector = match required_str(args.clone(), "selector") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let name = match required_str(args.clone(), "name") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        if name.contains("/") || name.contains("\\") || name == "." || name == ".." || name.len() > 255 {
+            return .Err(provider_error("unknown_value", "expected a plain file name"))
+        }
+        let inbox = std.path.join(p.support_dir.clone(), "agent-uploads")
+        let path = std.path.join(inbox.clone(), name.clone())
+        let source = path.clone()
+        if !(std.sys.Fs.exists(source.clone()) ?? false) {
+            let out_dir = match ct_out_dir(p.clone(), call.session_id.clone()) { .Some(d) => d, .None => "" }
+            let own = if out_dir.is_empty() { "" } else { std.path.join(out_dir, name.clone()) }
+            if own.is_empty() || !(std.sys.Fs.exists(own.clone()) ?? false) {
+                return .Err(provider_error("no_such_file", "No such file in the agent-uploads inbox or this session's output directory."))
+            }
+            source = own
+        }
+        let bytes_res: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(source.clone())?) } catch { _ => .None }
+        let bytes = match bytes_res { .Some(b) => b, .None => return .Err(provider_error("unavailable", "could not read upload file")) }
+        if bytes.len() > 1048576 { return .Err(provider_error("out_of_range", "upload file exceeds the 1 MiB limit")) }
+        let b64 = std.enc.base64_str(std.Vec.view_of(bytes), .Standard)
+        let item = try { resolve_tab(p.clone(), grant.clone(), tab_id.clone())? } catch { e => return .Err(e) }
+        ensure_engine_tab(mut p, item.clone())
+        let js = "(() => { const all = document.querySelectorAll("
+        js.push(std.json.encode(selector.clone()))
+        js.push("); if (all.length === 0) return {error: 'no_such_handle'}; if (all.length > 1) return {error: 'selector_not_unique'}; const el = all[0]; if (el.tagName !== 'INPUT' || el.type !== 'file') return {error: 'not_a_file_input'}; try { const bin = atob(")
+        js.push(std.json.encode(b64.clone()))
+        js.push("); const bytes = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i); const file = new File([bytes], ")
+        js.push(std.json.encode(name.clone()))
+        js.push(", {type: 'application/octet-stream'}); const dt = new DataTransfer(); dt.items.add(file); el.files = dt.files; el.dispatchEvent(new Event('input', {bubbles: true})); el.dispatchEvent(new Event('change', {bubbles: true})); return {ok: true, files: el.files.length, name: el.files[0] ? el.files[0].name : '', size: el.files[0] ? el.files[0].size : 0}; } catch (e) { return {error: String(e)}; } })()")
+        let res = match ct_eval_obj(p.clone(), item.clone(), js) { .Ok(v) => v, .Err(e) => return .Err(ct_map_js_error(e)) }
+        match ct_json_error_field(res.clone(), "error") {
+            .Some(code) => {
+                if code == "no_such_handle" { return .Err(provider_error("no_such_handle", "No file input matches that selector.")) }
+                if code == "selector_not_unique" { return .Err(provider_error("invalid_selector", "Selector matched more than one element.")) }
+                if code == "not_a_file_input" { return .Err(provider_error("unknown_value", "Matched element is not input type=file.")) }
+                return .Err(provider_error("unavailable", code.clone()))
+            }
+            .None => {}
+        }
+        let out = "{\"tab_id\":"
+        out.push(std.json.encode(item.clone()))
+        out.push(",\"selector\":")
+        out.push(std.json.encode(selector.clone()))
+        out.push(",\"name\":")
+        out.push(std.json.encode(name.clone()))
+        out.push(",\"bytes\":")
+        std.text.push_u64(mut out, bytes.len())
+        out.push(",\"result\":")
+        out.push(std.json.encode(res))
+        out.push(",\"verified\":true}")
+        return .Ok(.Some(extra_result(call, out, "File staged into the page file input.", .PageContent)))
+    }
+    if tool == "check" {
+        let tab_id = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let selector = match required_str(args.clone(), "selector") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        if !ct_arg_is_present(args.clone(), "checked") { return .Err(provider_error("missing", "Supply required argument checked.")) }
+        let checked = arg_bool(args.clone(), "checked", false)
+        let item = try { resolve_tab(p.clone(), grant.clone(), tab_id.clone())? } catch { e => return .Err(e) }
+        ensure_engine_tab(mut p, item.clone())
+        let js = "(() => { const all = document.querySelectorAll("
+        js.push(std.json.encode(selector.clone()))
+        js.push("); if (all.length === 0) return {error: 'no_such_handle'}; if (all.length > 1) return {error: 'selector_not_unique'}; const el = all[0]; if (el.tagName !== 'INPUT' || !(el.type === 'checkbox' || el.type === 'radio')) return {error: 'not_checkable'}; el.checked = ")
+        js.push(if checked { "true" } else { "false" })
+        js.push("; el.dispatchEvent(new Event('input', {bubbles: true})); el.dispatchEvent(new Event('change', {bubbles: true})); return {ok: true, checked: !!el.checked, tag: 'input', type: el.type, id: el.id || '', name: el.getAttribute('name') || ''}; })()")
+        let res = match ct_eval_obj(p.clone(), item.clone(), js) { .Ok(v) => v, .Err(e) => return .Err(ct_map_js_error(e)) }
+        match ct_json_error_field(res.clone(), "error") {
+            .Some(code) => {
+                if code == "no_such_handle" { return .Err(provider_error("no_such_handle", "No checkbox matches that selector.")) }
+                if code == "selector_not_unique" { return .Err(provider_error("invalid_selector", "Selector matched more than one element.")) }
+                if code == "not_checkable" { return .Err(provider_error("unknown_value", "Matched element is not a checkbox or radio.")) }
+                return .Err(provider_error("unavailable", code.clone()))
+            }
+            .None => {}
+        }
+        let out = "{\"tab_id\":"
+        out.push(std.json.encode(item.clone()))
+        out.push(",\"selector\":")
+        out.push(std.json.encode(selector.clone()))
+        out.push(",\"result\":")
+        out.push(std.json.encode(res))
+        out.push("}")
+        return .Ok(.Some(extra_result(call, out, "Checkbox state written and read back.", .PageContent)))
+    }
+    if tool == "set_field" {
+        let tab_id = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let selector = match required_str(args.clone(), "selector") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let value = match arg_str(args.clone(), "value") { .Some(v) => v, .None => return .Err(provider_error("unknown_value", "value must be a string")) }
+        let commit = arg_bool(args.clone(), "commit", false)
+        let diff_mode = arg_str(args.clone(), "diff") ?? "summary"
+        if diff_mode != "none" && diff_mode != "summary" && diff_mode != "full" { return .Err(provider_error("unknown_value", "diff must be none, summary or full")) }
+        let item = try { resolve_tab(p.clone(), grant.clone(), tab_id.clone())? } catch { e => return .Err(e) }
+        ensure_engine_tab(mut p, item.clone())
+        let js = "(() => { const all = document.querySelectorAll("
+        js.push(std.json.encode(selector.clone()))
+        js.push("); if (all.length === 0) return {error: 'no_such_handle'}; if (all.length > 1) return {error: 'selector_not_unique'}; const el = all[0]; const tag = el.tagName; if (!(tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT')) return {error: 'not_a_field'}; if (el.disabled || el.readOnly) return {error: 'not_editable'}; if (tag === 'INPUT' && (el.type === 'password' || el.type === 'file')) return {error: 'forbidden_field'}; const raw = ")
+        js.push(std.json.encode(value.clone()))
+        js.push("; try { if (tag === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio')) { el.checked = raw === 'true'; } else if (tag === 'SELECT' && el.multiple) { const want = JSON.parse(raw); if (!Array.isArray(want)) return {error: 'bad_value'}; for (const o of el.options) o.selected = want.includes(o.value); if (want.some(v => ![...el.options].some(o => o.value === v))) return {error: 'missing_option'}; } else if (tag === 'SELECT') { if (![...el.options].some(o => o.value === raw)) return {error: 'missing_option'}; el.value = raw; } else { el.value = raw; } el.dispatchEvent(new Event('input', {bubbles: true})); el.dispatchEvent(new Event('change', {bubbles: true})); ")
+        if commit { js.push("el.blur(); ") }
+        js.push("const out = tag === 'SELECT' && el.multiple ? JSON.stringify([...el.selectedOptions].map(o => o.value)) : (tag === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio')) ? String(!!el.checked) : String(el.value ?? ''); return {ok: true, tag: tag.toLowerCase(), type: el.type || '', value: out, value_bytes: new TextEncoder().encode(out).length}; } catch (e) { return {error: String(e)}; } })()")
+        let res = match ct_eval_obj(p.clone(), item.clone(), js) { .Ok(v) => v, .Err(e) => return .Err(ct_map_js_error(e)) }
+        match ct_json_error_field(res.clone(), "error") {
+            .Some(code) => {
+                if code == "no_such_handle" { return .Err(provider_error("no_such_handle", "No form field matches that selector.")) }
+                if code == "selector_not_unique" { return .Err(provider_error("invalid_selector", "Selector matched more than one element.")) }
+                if code == "not_a_field" { return .Err(provider_error("unknown_value", "Matched element is not a writable form field.")) }
+                if code == "not_editable" { return .Err(provider_error("not_editable", "Form field is disabled or read-only.")) }
+                if code == "forbidden_field" { return .Err(provider_error("forbidden_field", "Password and file inputs cannot be set with set_field.")) }
+                if code == "missing_option" { return .Err(provider_error("unknown_value", "Select has no option with that value.")) }
+                if code == "bad_value" { return .Err(provider_error("unknown_value", "A multiple select value must be a JSON array of option values.")) }
+                return .Err(provider_error("unavailable", code.clone()))
+            }
+            .None => {}
+        }
+        let out = "{\"tab_id\":"
+        out.push(std.json.encode(item.clone()))
+        out.push(",\"selector\":")
+        out.push(std.json.encode(selector.clone()))
+        out.push(",\"result\":")
+        out.push(std.json.encode(res.clone()))
+        if diff_mode != "none" {
+            let after_s = match obj_get_extra(res.clone(), "value") { .Some(v) => ct_val_str(v) ?? "", .None => "" }
+            let preview = if after_s.len() > 120 { after_s[..after_s.floor_char_boundary(120)].clone() } else { after_s.clone() }
+            out.push(",\"diff\":{\"changed\":true,\"after\":")
+            out.push(std.json.encode(preview))
+            out.push(",\"after_bytes\":")
+            std.text.push_u64(mut out, after_s.len())
+            out.push("}")
+        }
+        out.push("}")
+        return .Ok(.Some(extra_result(call, out, "Form field written and read back.", .PageContent)))
+    }
+    if tool == "open_split" {
+        let tab_id = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let item = try { resolve_tab(p.clone(), grant.clone(), tab_id.clone())? } catch { e => return .Err(e) }
+        ensure_engine_tab(mut p, item.clone())
+        let loc = match crab.state.item_location(p.workspace.clone(), item.clone()) { .Some(l) => l, .None => return .Err(provider_error("no_such_tab", "No tab with that id.")) }
+        let space = p.workspace.windows[loc.0].spaces[loc.1].clone()
+        if space.profile_id.raw_value != own_pid { return .Err(provider_error("foreign_item", "The tab is outside this session's own profile.")) }
+        let pane_idx = match crab.state.pane_index_for_item(space.clone(), item.clone()) { .Some(i) => i, .None => return .Err(provider_error("state_unavailable", "The tab has no open pane.")) }
+        let source_pane = space.content[pane_idx].id.raw_value.clone()
+        let wid = p.workspace.windows[loc.0].id.raw_value.clone()
+        let sid = space.id.raw_value.clone()
+        let url = arg_str(args.clone(), "url") ?? ""
+        if url.is_empty() {
+            match p.engine.tabs.clone() {
+                tabs => {
+                    for t in tabs { if t.item_id == item { url = t.url.clone() } }
+                }
+            }
+            if url.is_empty() {
+                match crab.state.space_item(space.clone(), loc.2, loc.3) {
+                    .Some(it) => match it.url() { .Some(u) => { url = u }, .None => {} }
+                    .None => {}
+                }
+            }
+        }
+        if url.is_empty() { url = "about:blank" }
+        let new_item = next_workspace_id(p.workspace.clone(), "si_split")
+        let new_pane = next_workspace_id(p.workspace.clone(), "pn_split")
+        let open_res: Result<crab.browser.TabState, ProviderError> = try { .Ok(p.engine.open_tab(new_item.clone(), url.clone(), .None)?) } catch { e => .Err(map_engine_error(e)) }
+        match open_res { .Ok(_) => {}, .Err(e) => return .Err(e) }
+        let split_res: Result<bool, ProviderError> = try { .Ok(crab.state.split_pane(mut p.workspace, crab.protocol.id(wid.clone()), crab.protocol.id(sid.clone()), crab.protocol.id(source_pane.clone()), crab.protocol.id(new_pane.clone()), crab.protocol.id(new_item.clone()), .None, .Some(url.clone()), .Row, false)?) } catch { e => .Err(map_state_error(e)) }
+        match split_res {
+            .Ok(_) => {}
+            .Err(e) => {
+                let _ = p.engine.close_tab(new_item.clone())
+                return .Err(e)
+            }
+        }
+        let out = "{\"window_id\":"
+        out.push(std.json.encode(wid.clone()))
+        out.push(",\"space_id\":")
+        out.push(std.json.encode(sid.clone()))
+        out.push(",\"source_pane_id\":")
+        out.push(std.json.encode(source_pane.clone()))
+        out.push(",\"pane_id\":")
+        out.push(std.json.encode(new_pane.clone()))
+        out.push(",\"tab_id\":")
+        out.push(std.json.encode(new_item.clone()))
+        out.push(",\"url\":")
+        out.push(std.json.encode(url.clone()))
+        out.push("}")
+        return .Ok(.Some(extra_result(call, out, "Split pane opened.", .AppState)))
+    }
+    if tool == "close_split" {
+        let tab_id = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let item = try { resolve_tab(p.clone(), grant.clone(), tab_id.clone())? } catch { e => return .Err(e) }
+        ensure_engine_tab(mut p, item.clone())
+        let loc = match crab.state.item_location(p.workspace.clone(), item.clone()) { .Some(l) => l, .None => return .Err(provider_error("no_such_tab", "No tab with that id.")) }
+        let space = p.workspace.windows[loc.0].spaces[loc.1].clone()
+        let pane_idx = match crab.state.pane_index_for_item(space.clone(), item.clone()) { .Some(i) => i, .None => return .Err(provider_error("state_unavailable", "The tab has no open pane.")) }
+        let pane_id = space.content[pane_idx].id.raw_value.clone()
+        let wid = p.workspace.windows[loc.0].id.raw_value.clone()
+        let sid = space.id.raw_value.clone()
+        let res: Result<bool, ProviderError> = try { .Ok(crab.state.close_tab(mut p.workspace, crab.protocol.id(wid), crab.protocol.id(sid), crab.protocol.id(item.clone()), true, 0.0)?) } catch { e => .Err(map_state_error(e)) }
+        match res { .Ok(_) => {}, .Err(e) => return .Err(e) }
+        if crab.state.item_location(p.workspace.clone(), item.clone()) is .None {
+            let _ = p.engine.close_tab(item.clone())
+        }
+        let out = "{\"tab_id\":"
+        out.push(std.json.encode(item.clone()))
+        out.push(",\"pane_id\":")
+        out.push(std.json.encode(pane_id))
+        out.push(",\"closed\":true,\"archived\":true}")
+        return .Ok(.Some(extra_result(call, out, "Split pane closed and archived.", .AppState)))
+    }
+    if tool == "close_tabs" {
+        let url_prefix = arg_str(args.clone(), "url_prefix") ?? ""
+        let title_contains = arg_str(args.clone(), "title_contains") ?? ""
+        let filter_space = arg_str(args.clone(), "space_id") ?? ""
+        if url_prefix.is_empty() && title_contains.is_empty() && filter_space.is_empty() {
+            return .Err(provider_error("unknown_value", "At least one filter is required."))
+        }
+        if url_prefix.len() > 4096 { return .Err(provider_error("unknown_value", "url_prefix is too long")) }
+        if title_contains.len() > 1024 { return .Err(provider_error("unknown_value", "title_contains is too long")) }
+        let limit = match arg_u64(args.clone(), "limit", 50, 1, 50) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let needle = crab.state.lower_ascii(title_contains.trim().clone())
+        let candidates: Vec<(str, str, str)> = []
+        for w in p.workspace.windows.clone() {
+            for s in w.spaces.clone() {
+                if s.profile_id.raw_value != own_pid { continue }
+                if !filter_space.is_empty() && s.id.raw_value != filter_space { continue }
+                let tiers: Vec<Vec<crab.state.SidebarItem>> = [s.top_apps.clone(), s.pinned.clone(), s.unpinned.clone()]
+                for items in tiers {
+                    for it in items {
+                        if !(it.content.kind is .Tab) { continue }
+                        let url = it.url() ?? ""
+                        if !url_prefix.is_empty() && !url.starts_with(url_prefix.clone()) { continue }
+                        let title = it.custom_title.clone() ?? crab.state.SidebarItem.title(it.clone())
+                        for t in p.engine.tabs.clone() {
+                            if t.item_id == it.id.raw_value && !t.title.is_empty() { title = t.title.clone() }
+                        }
+                        if !needle.is_empty() && !crab.state.lower_ascii(title.clone()).contains(needle.clone()) { continue }
+                        candidates.push((it.id.raw_value.clone(), w.id.raw_value.clone(), s.id.raw_value.clone()))
+                    }
+                }
+            }
+        }
+        let closed_json = "["
+        let skipped_json = "["
+        let closed_count: u64 = 0
+        let skipped_count: u64 = 0
+        for i in 0..candidates.len() {
+            let c = candidates[i].clone()
+            if i >= limit {
+                if skipped_count > 0 { skipped_json.push(",") }
+                skipped_json.push("{\"tab_id\":")
+                skipped_json.push(std.json.encode(c.0.clone()))
+                skipped_json.push(",\"reason\":\"limit\"}")
+                skipped_count += 1
+                continue
+            }
+            let _ = p.engine.close_tab(c.0.clone())
+            let res: Result<bool, ProviderError> = try { .Ok(crab.state.close_tab(mut p.workspace, crab.protocol.id(c.1.clone()), crab.protocol.id(c.2.clone()), crab.protocol.id(c.0.clone()), true, 0.0)?) } catch { e => .Err(map_state_error(e)) }
+            match res {
+                .Ok(_) => {
+                    if closed_count > 0 { closed_json.push(",") }
+                    closed_json.push(std.json.encode(c.0.clone()))
+                    closed_count += 1
+                }
+                .Err(e) => {
+                    if skipped_count > 0 { skipped_json.push(",") }
+                    skipped_json.push("{\"tab_id\":")
+                    skipped_json.push(std.json.encode(c.0.clone()))
+                    skipped_json.push(",\"reason\":")
+                    skipped_json.push(std.json.encode(e.code.clone()))
+                    skipped_json.push("}")
+                    skipped_count += 1
+                }
+            }
+        }
+        closed_json.push("]")
+        skipped_json.push("]")
+        let out = "{\"closed\":"
+        out.push(closed_json.clone())
+        out.push(",\"skipped\":")
+        out.push(skipped_json.clone())
+        out.push(",\"count\":")
+        std.text.push_u64(mut out, closed_count)
+        out.push("}")
+        return .Ok(.Some(extra_result(call, out, "Matching tabs closed and archived.", .AppState)))
+    }
+    if tool == "pin_tab" {
+        let tab_id = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        if !ct_arg_is_present(args.clone(), "pinned") { return .Err(provider_error("missing", "Supply required argument pinned.")) }
+        let pinned = arg_bool(args.clone(), "pinned", false)
+        let item = try { resolve_tab(p.clone(), grant.clone(), tab_id.clone())? } catch { e => return .Err(e) }
+        let loc = match crab.state.item_location(p.workspace.clone(), item.clone()) { .Some(l) => l, .None => return .Err(provider_error("no_such_tab", "No tab with that id.")) }
+        let wi = loc.0
+        let si = loc.1
+        let tier = loc.2
+        let idx = loc.3
+        let space = p.workspace.windows[wi].spaces[si].clone()
+        let it = match crab.state.space_item(space.clone(), tier, idx) { .Some(x) => x, .None => return .Err(provider_error("no_such_tab", "No tab with that id.")) }
+        if !(it.content.kind is .Tab) { return .Err(provider_error("unknown_value", "Only tabs can be pinned.")) }
+        if crab.state.item_in_any_folder(space, item.clone()) { return .Err(provider_error("state_unavailable", "Tab is in a folder; move it out before pinning.")) }
+        for t in 0..3 {
+            let list = if t == 0 { p.workspace.windows[wi].spaces[si].top_apps.clone() } else if t == 1 { p.workspace.windows[wi].spaces[si].pinned.clone() } else { p.workspace.windows[wi].spaces[si].unpinned.clone() }
+            let keep: Vec<crab.state.SidebarItem> = []
+            for x in list { if x.id.raw_value != item { keep.push(x.clone()) } }
+            if t == 0 { p.workspace.windows[wi].spaces[si].top_apps = keep }
+            else if t == 1 { p.workspace.windows[wi].spaces[si].pinned = keep }
+            else { p.workspace.windows[wi].spaces[si].unpinned = keep }
+        }
+        let target = it.clone()
+        if pinned {
+            let next: Vec<crab.state.SidebarItem> = [target]
+            for x in p.workspace.windows[wi].spaces[si].pinned.clone() { next.push(x.clone()) }
+            p.workspace.windows[wi].spaces[si].pinned = next
+        } else {
+            let next: Vec<crab.state.SidebarItem> = [target]
+            for x in p.workspace.windows[wi].spaces[si].unpinned.clone() { next.push(x.clone()) }
+            p.workspace.windows[wi].spaces[si].unpinned = next
+        }
+        let out = "{\"tab_id\":"
+        out.push(std.json.encode(item.clone()))
+        out.push(",\"pinned\":")
+        out.push(if pinned { "true" } else { "false" })
+        out.push("}")
+        return .Ok(.Some(extra_result(call, out, "Tab pin state updated.", .AppState)))
+    }
+    if tool == "move_tab" {
+        let tab_id = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let dest = match required_str(args.clone(), "to") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        if dest != "favourites" && dest != "pinned" && dest != "unpinned" { return .Err(provider_error("unknown_value", "to must be favourites, pinned or unpinned")) }
+        let item = try { resolve_tab(p.clone(), grant.clone(), tab_id.clone())? } catch { e => return .Err(e) }
+        let loc = match crab.state.item_location(p.workspace.clone(), item.clone()) { .Some(l) => l, .None => return .Err(provider_error("no_such_tab", "No tab with that id.")) }
+        let wi = loc.0
+        let si = loc.1
+        let tier = loc.2
+        let idx = loc.3
+        let space = p.workspace.windows[wi].spaces[si].clone()
+        let it = match crab.state.space_item(space, tier, idx) { .Some(x) => x, .None => return .Err(provider_error("no_such_tab", "No tab with that id.")) }
+        if !(it.content.kind is .Tab) { return .Err(provider_error("unknown_value", "Only tabs can be moved.")) }
+        // Remove from all tiers and folders.
+        for t in 0..3 {
+            let list = if t == 0 { p.workspace.windows[wi].spaces[si].top_apps.clone() } else if t == 1 { p.workspace.windows[wi].spaces[si].pinned.clone() } else { p.workspace.windows[wi].spaces[si].unpinned.clone() }
+            let keep: Vec<crab.state.SidebarItem> = []
+            for x in list { if x.id.raw_value != item { keep.push(x.clone()) } }
+            if t == 0 { p.workspace.windows[wi].spaces[si].top_apps = keep }
+            else if t == 1 { p.workspace.windows[wi].spaces[si].pinned = keep }
+            else { p.workspace.windows[wi].spaces[si].unpinned = keep }
+        }
+        for fi in 0..p.workspace.windows[wi].spaces[si].folders.len() {
+            let keep: Vec<crab.protocol.StableId> = []
+            for member in p.workspace.windows[wi].spaces[si].folders[fi].item_ids.clone() {
+                if member.raw_value != item { keep.push(member.clone()) }
+            }
+            p.workspace.windows[wi].spaces[si].folders[fi].item_ids = keep
+        }
+        let target = it.clone()
+        if dest == "favourites" {
+            let next: Vec<crab.state.SidebarItem> = [target]
+            for x in p.workspace.windows[wi].spaces[si].top_apps.clone() { next.push(x.clone()) }
+            p.workspace.windows[wi].spaces[si].top_apps = next
+        } else if dest == "pinned" {
+            let next: Vec<crab.state.SidebarItem> = [target]
+            for x in p.workspace.windows[wi].spaces[si].pinned.clone() { next.push(x.clone()) }
+            p.workspace.windows[wi].spaces[si].pinned = next
+        } else {
+            let next: Vec<crab.state.SidebarItem> = [target]
+            for x in p.workspace.windows[wi].spaces[si].unpinned.clone() { next.push(x.clone()) }
+            p.workspace.windows[wi].spaces[si].unpinned = next
+        }
+        let out = "{\"tab_id\":"
+        out.push(std.json.encode(item.clone()))
+        out.push(",\"to\":")
+        out.push(std.json.encode(dest.clone()))
+        out.push(",\"moved\":true}")
+        return .Ok(.Some(extra_result(call, out, "Tab moved to the requested group.", .AppState)))
+    }
+    if tool == "set_pane_width" {
+        let tab_id = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let width_s = match required_str(args.clone(), "width") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let mode = match crab.state.width_mode_parse(width_s.clone()) { .Some(m) => m, .None => return .Err(provider_error("unknown_value", "width must be contain, 1024, 1280 or 1440")) }
+        let custom: Option<f64> = .None
+        if ct_arg_is_present(args.clone(), "width_px") {
+            let px = match arg_u64(args.clone(), "width_px", 0, 320, 2400) { .Ok(x) => x, .Err(e) => return .Err(e) }
+            custom = .Some(px.to_f64())
+        }
+        let item = try { resolve_tab(p.clone(), grant.clone(), tab_id.clone())? } catch { e => return .Err(e) }
+        let loc = match crab.state.item_location(p.workspace.clone(), item.clone()) { .Some(l) => l, .None => return .Err(provider_error("no_such_tab", "No tab with that id.")) }
+        let space = p.workspace.windows[loc.0].spaces[loc.1].clone()
+        let pane_idx = match crab.state.pane_index_for_item(space.clone(), item.clone()) { .Some(i) => i, .None => return .Err(provider_error("state_unavailable", "The tab has no open pane.")) }
+        let pane_id = space.content[pane_idx].id.raw_value.clone()
+        let target_w = match custom {
+            .Some(px) => px.to_u64()
+            .None => match mode {
+                .Contain => 1024
+                .W1024 => 1024
+                .W1280 => 1280
+                .W1440 => 1440
+            }
+        }
+        p.workspace.windows[loc.0].spaces[loc.1].content[pane_idx].width_mode = mode
+        p.workspace.windows[loc.0].spaces[loc.1].content[pane_idx].custom_width = custom
+        ct_apply_viewport_width(p.clone(), item.clone(), target_w)
+        let out = "{\"tab_id\":"
+        out.push(std.json.encode(item.clone()))
+        out.push(",\"pane_id\":")
+        out.push(std.json.encode(pane_id))
+        out.push(",\"width\":")
+        out.push(std.json.encode(width_s.clone()))
+        out.push(",\"width_px\":")
+        match custom {
+            .Some(px) => out.push(std.text.show(px))
+            .None => out.push("null")
+        }
+        out.push("}")
+        return .Ok(.Some(extra_result(call, out, "Pane width updated.", .AppState)))
+    }
+    if tool == "cycle_pane_width" {
+        let tab_id = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let item = try { resolve_tab(p.clone(), grant.clone(), tab_id.clone())? } catch { e => return .Err(e) }
+        let loc = match crab.state.item_location(p.workspace.clone(), item.clone()) { .Some(l) => l, .None => return .Err(provider_error("no_such_tab", "No tab with that id.")) }
+        let space = p.workspace.windows[loc.0].spaces[loc.1].clone()
+        let pane_idx = match crab.state.pane_index_for_item(space.clone(), item.clone()) { .Some(i) => i, .None => return .Err(provider_error("state_unavailable", "The tab has no open pane.")) }
+        let pane_id = space.content[pane_idx].id.raw_value.clone()
+        let cur = space.content[pane_idx].width_mode
+        let next = if cur is .Contain { crab.state.PaneWidthMode.W1024 } else if cur is .W1024 { crab.state.PaneWidthMode.W1280 } else if cur is .W1280 { crab.state.PaneWidthMode.W1440 } else { crab.state.PaneWidthMode.Contain }
+        let next_s = if next is .Contain { "contain" } else if next is .W1024 { "1024" } else if next is .W1280 { "1280" } else { "1440" }
+        let target_w = if next is .Contain { 1024 } else if next is .W1024 { 1024 } else if next is .W1280 { 1280 } else { 1440 }
+        p.workspace.windows[loc.0].spaces[loc.1].content[pane_idx].width_mode = next
+        p.workspace.windows[loc.0].spaces[loc.1].content[pane_idx].custom_width = .None
+        ct_apply_viewport_width(p.clone(), item.clone(), target_w)
+        let out = "{\"tab_id\":"
+        out.push(std.json.encode(item.clone()))
+        out.push(",\"pane_id\":")
+        out.push(std.json.encode(pane_id))
+        out.push(",\"width\":")
+        out.push(std.json.encode(next_s.clone()))
+        out.push("}")
+        return .Ok(.Some(extra_result(call, out, "Pane width cycled.", .AppState)))
+    }
+    if tool == "restore_last_closed" {
+        if p.workspace.archive.is_empty() { return .Err(provider_error("empty_archive", "No closed tab is available to restore.")) }
+        let entry = p.workspace.archive[p.workspace.archive.len() - 1].clone()
+        if entry.profile_id.raw_value != own_pid { return .Err(provider_error("foreign_item", "The last closed tab is outside this session's own profile.")) }
+        let wid = entry.window_id.raw_value.clone()
+        let sid = entry.space_id.raw_value.clone()
+        let space_ok = false
+        match crab.state.window_index(p.workspace.clone(), crab.protocol.id(wid.clone())) {
+            .Some(wi) => {
+                match crab.state.space_index(p.workspace.windows[wi].clone(), crab.protocol.id(sid.clone())) {
+                    .Some(si) => { if p.workspace.windows[wi].spaces[si].profile_id.raw_value == own_pid { space_ok = true } }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        if !space_ok {
+            match find_own_space(p.workspace.clone(), own_pid.clone()) {
+                .Some(pair) => {
+                    wid = p.workspace.windows[pair.0].id.raw_value.clone()
+                    sid = p.workspace.windows[pair.0].spaces[pair.1].id.raw_value.clone()
+                }
+                .None => return .Err(provider_error("state_unavailable", "No own space is available for restore."))
+            }
+        }
+        let new_pane = next_workspace_id(p.workspace.clone(), "pn_restore")
+        let restored: Result<str, ProviderError> = try { .Ok(crab.state.restore_last_closed_tab(mut p.workspace, crab.protocol.id(wid.clone()), crab.protocol.id(sid.clone()), crab.protocol.id(new_pane.clone()))?.raw_value.clone()) } catch { e => .Err(map_state_error(e)) }
+        let tab_id = match restored { .Ok(id) => id, .Err(e) => return .Err(e) }
+        ensure_engine_tab(mut p, tab_id.clone())
+        let out = "{\"tab_id\":"
+        out.push(std.json.encode(tab_id.clone()))
+        out.push(",\"window_id\":")
+        out.push(std.json.encode(wid.clone()))
+        out.push(",\"space_id\":")
+        out.push(std.json.encode(sid.clone()))
+        out.push(",\"pane_id\":")
+        out.push(std.json.encode(new_pane.clone()))
+        out.push(",\"restored\":true}")
+        return .Ok(.Some(extra_result(call, out, "Last closed tab restored.", .AppState)))
+    }
+    return .Ok(.None)
+}

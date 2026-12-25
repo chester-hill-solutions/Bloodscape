@@ -1,0 +1,55 @@
+namespace crab.agent
+
+@derive(std.Eq, std.Show)
+pub struct Session {
+    pub id: str
+    pub name: str
+    pub grant: crab.protocol.SessionGrant
+}
+
+pub struct SessionRegistry {
+    pub live: Map<str, Session>
+    pub revoked: Set<str>
+}
+
+pub fn SessionRegistry.new() -> SessionRegistry {
+    SessionRegistry { live: Map.new(), revoked: Set.new() }
+}
+
+pub fn SessionRegistry.connect(mut r: SessionRegistry, id: str, name: str, grant: crab.protocol.SessionGrant) -> Option<Session> {
+    if r.revoked.contains(id.clone()) { return .None }
+    if r.live.contains(id.clone()) { return .None }
+    let s = Session { id: id.clone(), name: name.clone(), grant: grant.clone() }
+    r.live.insert(id.clone(), s.clone())
+    .Some(s)
+}
+
+pub fn SessionRegistry.get(r: SessionRegistry, id: str) -> Option<Session> {
+    r.live.lookup(id)
+}
+
+pub fn SessionRegistry.disconnect(mut r: SessionRegistry, id: str) -> bool {
+    match r.live.remove(id) {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+pub fn SessionRegistry.revoke(mut r: SessionRegistry, id: str) -> bool {
+    let existed = match r.live.remove(id.clone()) {
+        .Some(_) => true
+        .None => false
+    }
+    if existed {
+        let _ = r.revoked.insert(id.clone())
+    }
+    existed
+}
+
+pub fn SessionRegistry.len(r: SessionRegistry) -> u64 {
+    r.live.len()
+}
+
+pub fn SessionRegistry.is_empty(r: SessionRegistry) -> bool {
+    r.live.is_empty()
+}

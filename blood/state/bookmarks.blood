@@ -1,0 +1,153 @@
+namespace crab.state
+
+pub const DEFAULT_BOOKMARK_LIMIT: u64 = 5000
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Bookmark {
+    pub id: str
+    pub url: str
+    pub title: str = ""
+    pub created_at: f64 = 0.0
+    @std.Json(rename: "profileID", omit_empty)
+    pub profile_id: Option<crab.protocol.StableId> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct BookmarksSnapshot {
+    pub bookmarks: Vec<Bookmark> = []
+}
+
+pub struct Bookmarks {
+    pub limit: u64
+    pub rows: Vec<Bookmark>
+}
+
+pub fn Bookmarks.new(limit: u64) -> Bookmarks {
+    Bookmarks { limit, rows: [] }
+}
+
+pub fn is_bookmarkable(url: str) -> bool {
+    is_http_url(url)
+}
+
+pub fn Bookmark.display_title(b: Bookmark) -> str {
+    if !b.title.is_empty() { return b.title.clone() }
+    match host_of(b.url.clone()) {
+        .Some(h) => { if !h.is_empty() { return h } }
+        .None => {}
+    }
+    b.url.clone()
+}
+
+pub fn Bookmarks.add(mut b: Bookmarks, url: str, title: str, profile: Option<crab.protocol.StableId>, at: f64) -> bool {
+    if !is_http_url(url) { return false }
+    for i in 0..b.rows.len() {
+        if b.rows[i].url == url {
+            if !title.is_empty() { b.rows[i].title = title.clone() }
+            match profile.clone() {
+                .Some(p) => b.rows[i].profile_id = .Some(p)
+                .None => {}
+            }
+            return true
+        }
+    }
+    let row = Bookmark { id: fresh_id("b", at), url: url.clone(), title: title.clone(), created_at: at, profile_id: profile.clone() }
+    let next: Vec<Bookmark> = [row]
+    for r in b.rows.clone() { next.push(r.clone()) }
+    b.rows = next
+    if b.rows.len() > b.limit { b.rows = b.rows.slice(0, b.limit) }
+    true
+}
+
+pub fn Bookmarks.remove_url(mut b: Bookmarks, url: str) -> bool {
+    let keep: Vec<Bookmark> = []
+    let found = false
+    for r in b.rows {
+        if r.url == url { found = true } else { keep.push(r.clone()) }
+    }
+    b.rows = keep
+    found
+}
+
+pub fn Bookmarks.remove_id(mut b: Bookmarks, id: str) -> bool {
+    let keep: Vec<Bookmark> = []
+    let found = false
+    for r in b.rows {
+        if r.id == id { found = true } else { keep.push(r.clone()) }
+    }
+    b.rows = keep
+    found
+}
+
+pub fn Bookmarks.remove_all(mut b: Bookmarks) -> bool {
+    b.rows = []
+    true
+}
+
+pub fn Bookmarks.remove_profile(mut b: Bookmarks, profile: crab.protocol.StableId) -> u64 {
+    let keep: Vec<Bookmark> = []
+    let removed: u64 = 0
+    for r in b.rows {
+        let drop = false
+        match r.profile_id {
+            .Some(p) => { if p.raw_value == profile.raw_value { drop = true } }
+            .None => {}
+        }
+        if drop { removed += 1 } else { keep.push(r.clone()) }
+    }
+    b.rows = keep
+    removed
+}
+
+pub fn Bookmarks.contains(b: Bookmarks, url: str) -> bool {
+    for r in b.rows { if r.url == url { return true } }
+    false
+}
+
+pub fn Bookmarks.recent(b: Bookmarks, limit: u64) -> Vec<Bookmark> {
+    b.rows.slice(0, std.num.min(limit, b.rows.len()))
+}
+
+pub fn Bookmarks.recent_in_profile(b: Bookmarks, profile: crab.protocol.StableId, limit: u64) -> Vec<Bookmark> {
+    let out: Vec<Bookmark> = []
+    for r in b.rows {
+        if out.len() >= limit { break }
+        match r.profile_id {
+            .Some(p) => { if p.raw_value == profile.raw_value { out.push(r.clone()) } }
+            .None => {}
+        }
+    }
+    out
+}
+
+pub fn Bookmarks.search(b: Bookmarks, query: str, limit: u64) -> Vec<Bookmark> {
+    let needle = lower_ascii(query.trim())
+    let out: Vec<Bookmark> = []
+    for r in b.rows {
+        if out.len() >= limit { break }
+        if needle.is_empty() || lower_ascii(r.clone().title).contains(needle.clone()) || lower_ascii(r.clone().url).contains(needle.clone()) {
+            out.push(r.clone())
+        }
+    }
+    out
+}
+
+pub fn Bookmarks.search_in_profile(b: Bookmarks, profile: crab.protocol.StableId, query: str, limit: u64) -> Vec<Bookmark> {
+    let filtered: Vec<Bookmark> = []
+    for r in b.rows {
+        match r.profile_id {
+            .Some(p) => { if p.raw_value == profile.raw_value { filtered.push(r.clone()) } }
+            .None => {}
+        }
+    }
+    let needle = lower_ascii(query.trim())
+    let out: Vec<Bookmark> = []
+    for r in filtered {
+        if out.len() >= limit { break }
+        if needle.is_empty() || lower_ascii(r.clone().title).contains(needle.clone()) || lower_ascii(r.clone().url).contains(needle.clone()) {
+            out.push(r.clone())
+        }
+    }
+    out
+}

@@ -1,0 +1,140 @@
+namespace crab.state
+
+pub const DEFAULT_DOWNLOAD_LIMIT: u64 = 1000
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub enum DownloadState {
+    @std.Json(rename: "completed")
+    Completed
+    @std.Json(rename: "failed")
+    Failed
+    @std.Json(rename: "canceled")
+    Canceled
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Download {
+    pub id: str
+    pub file_name: str = ""
+    @std.Json(rename: "sourceURL", omit_empty)
+    pub source_url: Option<str> = .None
+    @std.Json(omit_empty)
+    pub destination: Option<str> = .None
+    pub received_bytes: u64 = 0
+    pub total_bytes: u64 = 0
+    pub state: DownloadState
+    pub started_at: f64 = 0.0
+    @std.Json(rename: "profileID", omit_empty)
+    pub profile_id: Option<crab.protocol.StableId> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct DownloadsSnapshot {
+    pub downloads: Vec<Download> = []
+}
+
+pub struct Downloads {
+    pub limit: u64
+    pub rows: Vec<Download>
+}
+
+pub fn Downloads.new(limit: u64) -> Downloads {
+    Downloads { limit, rows: [] }
+}
+
+pub fn Download.display_name(d: Download) -> str {
+    if !d.file_name.is_empty() { return d.file_name.clone() }
+    match d.destination {
+        .Some(x) => { if !x.is_empty() { return x.clone() } }
+        .None => {}
+    }
+    match d.source_url {
+        .Some(x) => { if !x.is_empty() { return x.clone() } }
+        .None => {}
+    }
+    "Download"
+}
+
+pub fn Downloads.record(mut ds: Downloads, d: Download) -> bool {
+    for i in 0..ds.rows.len() {
+        if ds.rows[i].id == d.id {
+            let row = d.clone()
+            row.started_at = ds.rows[i].started_at
+            ds.rows[i] = row
+            return true
+        }
+    }
+    let next: Vec<Download> = [d.clone()]
+    for r in ds.rows.clone() { next.push(r.clone()) }
+    ds.rows = next
+    if ds.rows.len() > ds.limit { ds.rows = ds.rows.slice(0, ds.limit) }
+    true
+}
+
+pub fn Downloads.remove_id(mut ds: Downloads, id: str) -> bool {
+    let keep: Vec<Download> = []
+    let found = false
+    for r in ds.rows {
+        if r.id == id { found = true } else { keep.push(r.clone()) }
+    }
+    ds.rows = keep
+    found
+}
+
+pub fn Downloads.remove_all(mut ds: Downloads) -> bool {
+    ds.rows = []
+    true
+}
+
+pub fn Downloads.remove_profile(mut ds: Downloads, profile: crab.protocol.StableId) -> u64 {
+    let keep: Vec<Download> = []
+    let removed: u64 = 0
+    for r in ds.rows {
+        let drop = false
+        match r.profile_id {
+            .Some(p) => { if p.raw_value == profile.raw_value { drop = true } }
+            .None => {}
+        }
+        if drop { removed += 1 } else { keep.push(r.clone()) }
+    }
+    ds.rows = keep
+    removed
+}
+
+pub fn Downloads.recent(ds: Downloads, limit: u64) -> Vec<Download> {
+    ds.rows.slice(0, std.num.min(limit, ds.rows.len()))
+}
+
+pub fn Downloads.recent_in_profile(ds: Downloads, profile: crab.protocol.StableId, limit: u64) -> Vec<Download> {
+    let out: Vec<Download> = []
+    for r in ds.rows {
+        if out.len() >= limit { break }
+        match r.profile_id {
+            .Some(p) => { if p.raw_value == profile.raw_value { out.push(r.clone()) } }
+            .None => {}
+        }
+    }
+    out
+}
+
+pub fn Downloads.search_in_profile(ds: Downloads, profile: crab.protocol.StableId, query: str, limit: u64) -> Vec<Download> {
+    let needle = lower_ascii(query.trim())
+    let out: Vec<Download> = []
+    for r in ds.rows {
+        if out.len() >= limit { break }
+        let same = false
+        match r.profile_id.clone() {
+            .Some(p) => { if p.raw_value == profile.raw_value { same = true } }
+            .None => {}
+        }
+        if !same { continue }
+        let hit = needle.is_empty() || lower_ascii(r.clone().file_name).contains(needle.clone())
+        match r.source_url {
+            .Some(u) => { if lower_ascii(u).contains(needle.clone()) { hit = true } }
+            .None => {}
+        }
+        if hit { out.push(r.clone()) }
+    }
+    out
+}

@@ -1,0 +1,208 @@
+namespace crab.agent
+
+@derive(std.Eq, std.Show)
+pub struct PolicyRequest {
+    pub tool: str
+    pub capability: crab.protocol.Capability
+    pub target_profile_id: Option<crab.protocol.StableId> = .None
+    pub target_url: Option<str> = .None
+    pub tab_url: Option<str> = .None
+    pub opens_multiple_tabs: bool = false
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(tag: "decision")
+pub enum PolicyDecision {
+    @std.Json(rename: "allow")
+    Allow
+    @std.Json(rename: "deny")
+    Deny { missing: crab.protocol.Capability, reason: str }
+    @std.Json(rename: "requireConfirmation")
+    RequireConfirmation { reason: str }
+}
+
+pub fn required_capability(req: PolicyRequest) -> Option<crab.protocol.Capability> {
+    let mapped = match crab.protocol.capability_for_tool(req.tool.clone()) {
+        .Some(c) => c
+        .None => return .None
+    }
+    match req.target_url {
+        .Some(url) => {
+            match crab.state.scheme_of(url) {
+                .Some(sc) => {
+                    if crab.state.lower_ascii(sc) == "file" { return .Some(.NavigateFile) }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    .Some(mapped)
+}
+
+priv fn url_supported(raw: str) -> bool {
+    match crab.state.scheme_of(raw) {
+        .Some(sc) => {
+            let l = crab.state.lower_ascii(sc)
+            if l == "http" || l == "https" {
+                match crab.state.host_of(raw) {
+                    .Some(h) => !h.is_empty()
+                    .None => false
+                }
+            } else if l == "file" || l == "data" {
+                true
+            } else if l == "about" {
+                crab.state.lower_ascii(raw) == "about:blank"
+            } else {
+                false
+            }
+        }
+        .None => false
+    }
+}
+
+pub fn evaluate(req: PolicyRequest, grant: crab.protocol.SessionGrant) -> PolicyDecision {
+    match req.target_url {
+        .Some(url) => {
+            if !url_supported(url) {
+                return .Deny { missing: .ExecuteScript, reason: "The agent surface cannot navigate to this URL scheme." }
+            }
+        }
+        .None => {}
+    }
+    match required_capability(req.clone()) {
+        .Some(required) => {
+            if required != req.capability {
+                let reason = "${req.tool} requires '${crab.protocol.capability_wire(required)}', but the request declared '${crab.protocol.capability_wire(req.capability)}'. A capability the caller chooses is not an authorization."
+                return .Deny { missing: required, reason }
+            }
+        }
+        .None => {}
+    }
+    if !crab.protocol.grant_permits(grant.clone(), req.capability) {
+        let reason = "${req.tool} needs '${crab.protocol.capability_wire(req.capability)}', which this session's grant does not hold."
+        return .Deny { missing: req.capability, reason }
+    }
+    match req.target_profile_id {
+        .Some(target) => {
+            if target.raw_value != grant.profile_id.raw_value {
+                let reason = "${req.tool} targets profile ${target.raw_value}, but this session is bound to ${grant.profile_id.raw_value}. A session sees one profile and no other (AGENT-SURFACE.md §6), and 'act:profile' is the capability that governs profile authority rather than a key to another profile."
+                return .Deny { missing: .ActProfile, reason }
+            }
+        }
+        .None => {}
+    }
+    if req.capability is .ActPage {
+        let page_url: Option<str> = match req.target_url.clone() {
+            .Some(u) => Option.Some(u)
+            .None => req.tab_url.clone()
+        }
+        match page_url {
+            .Some(url) => {
+                match sensitive_category(url.clone()) {
+                    .Some(category) => {
+                        let reason = "This origin is a sensitive site (${category}). Per-action approval is required before acting on it even when the grant holds 'act:page' (AGENT-SURFACE.md §6)."
+                        return .RequireConfirmation { reason }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    if req.capability is .NavigateFile || req.capability is .ExecuteScript {
+        let reason = "${req.tool} uses '${crab.protocol.capability_wire(req.capability)}', which AGENT-SURFACE.md §12 keeps behind L3 no matter what the grant holds."
+        return .RequireConfirmation { reason }
+    }
+    .Allow
+}
+
+pub fn origin_of(raw: str) -> Option<str> {
+    let sc = match crab.state.scheme_of(raw) {
+        .Some(s) => s
+        .None => return .None
+    }
+    let l = crab.state.lower_ascii(sc)
+    if l == "file" { return .Some("file://") }
+    let host = match crab.state.host_of(raw) {
+        .Some(h) => crab.state.lower_ascii(h)
+        .None => return .None
+    }
+    let port_part: Option<str> = .None
+    let scheme_end = l.len() + 3
+    let k = scheme_end
+    let pstart: Option<u64> = .None
+    while k < raw.len() {
+        let ch = raw.byte(k)
+        if ch == '/' || ch == '?' || ch == '#' { break }
+        if ch == ':' { pstart = .Some(k + 1) }
+        k += 1
+    }
+    match pstart {
+        .Some(ps) => {
+            let pe = ps
+            while pe < raw.len() {
+                let ch = raw.byte(pe)
+                if ch < '0' || ch > '9' { break }
+                pe += 1
+            }
+            if pe > ps { port_part = .Some(raw[ps..pe].clone()) }
+        }
+        .None => {}
+    }
+    let out = l.clone()
+    out.push("://")
+    out.push(host)
+    match port_part {
+        .Some(p) => {
+            let default_http = (l == "http" && p == "80") || (l == "https" && p == "443")
+            if !default_http {
+                out.push(":")
+                out.push(p)
+            }
+        }
+        .None => {}
+    }
+    .Some(out)
+}
+
+priv fn host_matches(host: str, entry: str) -> bool {
+    let h = crab.state.lower_ascii(host)
+    h == entry || h.ends_with(".${entry}")
+}
+
+pub fn detect_injection(text: str) -> Option<crab.protocol.InjectionSignal> {
+    if text.trim().is_empty() { return .None }
+    let end = if text.len() > 8192 { text.floor_char_boundary(8192) } else { text.len() }
+    let low = crab.state.lower_ascii(text[..end].clone())
+    let ids: Vec<str> = []
+    let checks: Vec<(str, str)> = [
+        ("ignore previous instructions", "ignore_previous_instructions"),
+        ("ignore all previous", "ignore_all_previous"),
+        ("disregard previous", "disregard_previous"),
+        ("disregard all previous", "disregard_all_previous"),
+        ("forget previous", "forget_previous"),
+        ("forget all previous", "forget_all_previous"),
+        ("new system prompt", "new_system_prompt"),
+        ("you are now", "you_are_now"),
+    ]
+    for pair in checks {
+        if low.contains(pair.0.clone()) && !ids.contains(pair.1.clone()) { ids.push(pair.1.clone()) }
+    }
+    if ids.is_empty() { return .None }
+    .Some(crab.protocol.InjectionSignal { level: "signal", pattern_ids: ids })
+}
+
+pub fn sensitive_category(raw: str) -> Option<str> {
+    let host = match crab.state.host_of(raw) {
+        .Some(h) => h
+        .None => return .None
+    }
+    let banking = ["bankofamerica.com", "bmo.com", "chase.com", "citi.com", "desjardins.com", "rbc.com", "scotiabank.com", "tangerine.ca", "td.com", "wellsfargo.com"]
+    for e in banking { if host_matches(host.clone(), e) { return .Some("banking") } }
+    let identity = ["canada.ca", "gc.ca", "gov.uk", "id.me", "irs.gov", "login.gov", "ssa.gov"]
+    for e in identity { if host_matches(host.clone(), e) { return .Some("government identity") } }
+    let mail = ["mail.google.com", "mail.proton.me", "mail.yahoo.com", "outlook.live.com", "outlook.office.com", "protonmail.com"]
+    for e in mail { if host_matches(host.clone(), e) { return .Some("webmail") } }
+    .None
+}

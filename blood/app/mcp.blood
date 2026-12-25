@@ -1,0 +1,292 @@
+namespace crab.app
+
+pub struct McpState {
+    pub initialized: bool
+    pub revision: str
+    pub counter: u64
+    pub person: bool
+    pub read_only: bool
+    pub session_id: str
+}
+
+pub fn McpState.new() -> McpState {
+    McpState { initialized: false, revision: crab.protocol.FLOOR_REVISION.clone(), counter: 0, person: false, read_only: false, session_id: "mcp" }
+}
+
+priv fn find_nl(bytes: [u8]) -> Option<u64> {
+    for i in 0..bytes.len() {
+        if bytes[i] == 10 { return .Some(i) }
+    }
+    .None
+}
+
+priv fn rpc_error(id_json: str, code: i64, message: str) -> str {
+    let out = "{\"jsonrpc\":\"2.0\",\"id\":"
+    out.push(id_json)
+    out.push(",\"error\":{\"code\":")
+    out.push(std.text.show(code))
+    out.push(",\"message\":")
+    out.push(std.json.encode(message.clone()))
+    out.push("}}")
+    out
+}
+
+priv fn rpc_result(id_json: str, result_json: str) -> str {
+    let out = "{\"jsonrpc\":\"2.0\",\"id\":"
+    out.push(id_json)
+    out.push(",\"result\":")
+    out.push(result_json)
+    out.push("}")
+    out
+}
+
+priv fn base_detail(code: str, message: str, retryable: bool, target: Option<str>) -> str {
+    let out = "{\"code\":"
+    out.push(std.json.encode(code.clone()))
+    out.push(",\"hint\":")
+    out.push(std.json.encode(message.clone()))
+    out.push(",\"retryable\":")
+    out.push(if retryable { "true" } else { "false" })
+    match target {
+        .Some(t) => {
+            out.push(",\"target\":")
+            out.push(std.json.encode(t))
+        }
+        .None => {}
+    }
+    out.push("}")
+    out
+}
+
+priv fn failure_envelope(message: str, code: str, tool: str, retryable: bool, target: Option<str>) -> str {
+    let detail = base_detail(code.clone(), message.clone(), retryable, target.clone())
+    let out = "{\"content\":[{\"type\":\"text\",\"text\":"
+    out.push(std.json.encode(message.clone()))
+    out.push("}],\"isError\":true,\"structuredContent\":{\"code\":")
+    out.push(std.json.encode(code.clone()))
+    out.push(",\"hint\":")
+    out.push(std.json.encode(message.clone()))
+    out.push(",\"retryable\":")
+    out.push(if retryable { "true" } else { "false" })
+    match target {
+        .Some(t) => {
+            out.push(",\"target\":")
+            out.push(std.json.encode(t))
+        }
+        .None => {}
+    }
+    out.push(",\"tool\":")
+    out.push(std.json.encode(tool.clone()))
+    out.push(",\"provenance\":\"appState\",\"data\":")
+    out.push(std.json.encode(detail))
+    out.push("}}")
+    out
+}
+
+priv fn initialize_result(revision: str) -> str {
+    let out = "{\"protocolVersion\":"
+    out.push(std.json.encode(revision.clone()))
+    out.push(",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"crab-browser\",\"version\":\"blood-0.1.0\"},\"instructions\":\"CrabScape in Blood. Own-tab browser tools with immutable grants, policy checks and digest-only audit.\"}")
+    out
+}
+
+pub fn sync_agent_sessions(p: LocalProvider, support: str) needs { std.sys.Fs } {
+    if support.is_empty() { return }
+    let out = "{\"sessions\":["
+    let first = true
+    for id in p.sessions.live.keys() {
+        let s = match p.sessions.live.lookup(id.clone()) { .Some(x) => x, .None => continue }
+        if !first { out.push(",") }
+        first = false
+        out.push("{\"id\":")
+        out.push(std.json.encode(s.id.clone()))
+        out.push(",\"name\":")
+        out.push(std.json.encode(s.name.clone()))
+        out.push(",\"readOnly\":")
+        out.push(if s.id.starts_with("mcp_read_") { "true" } else { "false" })
+        out.push("}")
+    }
+    out.push("]}")
+    let path = std.path.join(support.clone(), "agent-sessions.json")
+    let ok: Option<bool> = try { .Some(crab.state.write_text_atomic(path, out)?) } catch { _ => .None }
+    let _ = ok
+}
+
+pub fn mcp_handle_line(mut p: LocalProvider, line: str, mut state: McpState, support: str) -> str needs { std.sys.Fs, std.sys.Clock, kit.Native } {
+    if line.trim().is_empty() { return "" }
+    let parsed: Option<Map<str, std.json.Value>> = try { .Some(std.json.decode<Map<str, std.json.Value>>(line.clone())?) } catch { _ => .None }
+    let req = match parsed {
+        .Some(r) => r
+        .None => return rpc_error("null", -32700, "Parse error")
+    }
+    let id_val = match req.lookup("id") {
+        .Some(v) => v
+        .None => return ""
+    }
+    let id_json = std.json.encode(id_val.clone())
+    let method = match req.lookup("method") {
+        .Some(m) => match m.as_str() { .Some(s) => s, .None => return rpc_error(id_json, -32602, "Invalid params") }
+        .None => return ""
+    }
+    let params: Map<str, std.json.Value> = match req.lookup("params") {
+        .Some(v) => {
+            if v.is_null() { Map.new() }
+            else {
+                let parsed_params: Option<Map<str, std.json.Value>> = try { .Some(std.json.decode<Map<str, std.json.Value>>(std.json.encode(v.clone()))?) } catch { _ => .None }
+                match parsed_params {
+                    .Some(m) => m
+                    .None => Map.new()
+                }
+            }
+        }
+        .None => Map.new()
+    }
+    if method == "ping" {
+        return rpc_result(id_json, "{}")
+    }
+    if method == "initialize" {
+        if state.initialized { return rpc_error(id_json, -32602, "Session already initialized") }
+        let grant = if state.read_only { crab.protocol.observer_grant(crab.protocol.id("pf_agent"), .Stdio) } else if state.person { person_agent_grant() } else { local_agent_grant() }
+        if p.sessions.connect(state.session_id.clone(), "mcp", grant) is .None { return rpc_error(id_json, -32003, "Session identity is unavailable or revoked") }
+        sync_agent_sessions(p.clone(), support.clone())
+        state.initialized = true
+        let requested: Option<str> = match params.lookup("protocolVersion") {
+            .Some(v) => v.as_str()
+            .None => Option.None
+        }
+        state.revision = crab.protocol.negotiate_revision(requested)
+        return rpc_result(id_json, initialize_result(state.revision.clone()))
+    }
+    if method == "tools/list" {
+        if !state.initialized { return rpc_error(id_json, -32602, "Initialize this session before calling tools") }
+        return rpc_result(id_json, crab.agent.tools_list_json_mode(state.revision.clone(), state.read_only))
+    }
+    if method == "tools/call" {
+        if !state.initialized { return rpc_error(id_json, -32602, "Initialize this session before calling tools") }
+        let tool = match params.lookup("name") {
+            .Some(v) => match v.as_str() { .Some(s) => s, .None => return rpc_error(id_json, -32602, "Missing tool name") }
+            .None => return rpc_error(id_json, -32602, "Missing tool name")
+        }
+        let args_json = match params.lookup("arguments") {
+            .Some(v) => {
+                if v.is_null() { "{}" }
+                else if v.is_object() { std.json.encode(v.clone()) }
+                else { return rpc_error(id_json, -32602, "Tool arguments must be an object") }
+            }
+            .None => "{}"
+        }
+        state.counter += 1
+        let cid = "call_mcp_"
+        std.text.push_u64(mut cid, state.counter)
+        let grant = if state.read_only { crab.protocol.observer_grant(crab.protocol.id("pf_agent"), .Stdio) } else if state.person { person_agent_grant() } else { local_agent_grant() }
+        let call = CallContext { session_id: state.session_id.clone(), grant, call_id: cid.clone(), tool: tool.clone(), arguments: args_json.clone() }
+        let result = p.execute(call)
+        let saved: Option<bool> = try { .Some(save_provider(p.clone(), support.clone())?) } catch { _ => .None }
+        let _ = saved
+        match result {
+            .Ok(tr) => return rpc_result(id_json, crab.agent.success_json(tr, state.revision.clone()))
+            .Err(e) => {
+                let env = failure_envelope(e.message.clone(), e.code.clone(), tool.clone(), e.retryable, e.target.clone())
+                return rpc_result(id_json, env)
+            }
+        }
+    }
+    if method == "crab/approvals/list" {
+        if !state.initialized { return rpc_error(id_json, -32602, "Initialize this session before calling tools") }
+        let list = p.pending_approvals()
+        let out = "{\"approvals\":"
+        out.push(std.json.encode(list))
+        out.push("}")
+        return rpc_result(id_json, out)
+    }
+    if method == "crab/approvals/resolve" {
+        if !state.initialized { return rpc_error(id_json, -32602, "Initialize this session before calling tools") }
+        if state.read_only { return rpc_error(id_json, -32003, "Read-only observer sessions cannot resolve approvals") }
+        let id: u64 = match params.lookup("id") {
+            .Some(v) => v.as_u64() ?? 0
+            .None => 0
+        }
+        if id == 0 { return rpc_error(id_json, -32602, "Missing approval id") }
+        let dtype = match params.lookup("decision") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        let decision: ApprovalDecision = if dtype == "deny" { .Deny } else if dtype == "allow_once" { .AllowOnce } else if dtype == "allow_session" { .AllowSession } else { return rpc_error(id_json, -32602, "Unknown approval decision") }
+        match p.resolve_approval(id, decision) {
+            .Ok(opt) => {
+                let env = match opt {
+                    .Some(tr) => crab.agent.success_json(tr, state.revision.clone())
+                    .None => "{}"
+                }
+                let out = "{\"resolved\":true,\"result\":"
+                out.push(env)
+                out.push("}")
+                return rpc_result(id_json, out)
+            }
+            .Err(e) => {
+                let env = failure_envelope(e.message.clone(), e.code.clone(), "approval", e.retryable, e.target.clone())
+                let out = "{\"resolved\":true,\"result\":"
+                out.push(env)
+                out.push("}")
+                return rpc_result(id_json, out)
+            }
+        }
+    }
+    rpc_error(id_json, -32601, "Method not found")
+}
+
+pub fn mcp_serve(support: str, rest: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, kit.Native, std.sys.Clock } {
+    let person = false
+    let read_only = false
+    for arg in rest {
+        if arg == "--person" { person = true }
+        else if arg == "--read-only" { read_only = true }
+        else {
+            std.sys.Stdio.eprintln("crab: unknown mcp option $arg")
+            return 2
+        }
+    }
+    let p_res: Result<LocalProvider, ()> = try { .Ok(make_provider(support.clone())?) } catch { _ => .Err(()) }
+    let provider = match p_res {
+        .Ok(p) => p,
+        .Err(_) => {
+            if load_workspace_or_report(support.clone()) is .None { return 1 }
+            std.sys.Stdio.eprintln("crab: could not load workspace")
+            return 1
+        }
+    }
+    let state = McpState.new()
+    state.person = person && !read_only
+    state.read_only = read_only
+    state.session_id = "mcp_"
+    state.session_id.push(std.text.show(std.os.current_pid()))
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = try { std.sys.Stdio.read_in(mut buf)? } catch { _ => break }
+        while find_nl(buf.view_of()) is .Some(pos) {
+            let line = try { buf.view_range(0, pos).to_str_ascii()? } catch { _ => "" }
+            let _ = buf.consume(pos + 1)
+            let resp = mcp_handle_line(mut provider, line, mut state, support.clone())
+            if !resp.is_empty() {
+                resp.push("\n")
+                let _ = try { std.sys.Stdio.write_out(resp.clone())? } catch { _ => () }
+            }
+        }
+        if n == 0 {
+            if !buf.is_empty() {
+                let line = try { buf.view_of().to_str_ascii()? } catch { _ => "" }
+                let resp = mcp_handle_line(mut provider, line, mut state, support.clone())
+                if !resp.is_empty() {
+                    resp.push("\n")
+                    let _ = try { std.sys.Stdio.write_out(resp.clone())? } catch { _ => () }
+                }
+            }
+            break
+        }
+    }
+    let _ = provider.sessions.disconnect(state.session_id.clone())
+    sync_agent_sessions(provider.clone(), support.clone())
+    let saved: Option<bool> = try { .Some(save_provider(provider.clone(), support.clone())?) } catch { _ => .None }
+    let _ = saved
+    0
+}

@@ -1,0 +1,415 @@
+namespace crab.agent
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct JournalStep {
+    pub tool: str
+    pub arguments: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct JournalEntry {
+    pub timestamp: str
+    pub tool: str
+    pub call_id: str
+    pub arguments: str
+    pub outcome: str
+    pub duration_ms: f64
+    pub result_preview: str
+    pub steps: Vec<JournalStep> = []
+}
+
+pub fn sanitize_session_id(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(raw.trim()) {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if ok { out.push_byte(b) } else { out.push_byte('_') }
+    }
+    let text = out.to_str() ?? ""
+    if text.is_empty() { return "session" }
+    text
+}
+
+pub fn journal_dir(support: str) -> str {
+    std.path.join(support.clone(), "journal")
+}
+
+pub fn journal_path(support: str, session_id: str) -> str {
+    let name = sanitize_session_id(session_id)
+    name.push(".jsonl")
+    std.path.join(journal_dir(support), name)
+}
+
+priv fn truncate_chars(raw: str, max: u64) -> str {
+    if max == 0 { return "" }
+    if raw.len() <= max { return raw.clone() }
+    let cut = raw.floor_char_boundary(max)
+    raw[..cut].clone()
+}
+
+priv fn is_secret_key(key: str) -> bool {
+    let low = crab.state.lower_ascii(key)
+    low.contains("password") || low.contains("passphrase") || low.contains("secret") || low.contains("token") || low.contains("credential") || low.contains("authorization") || low.contains("cookie") || low.contains("api_key") || low.contains("apikey") || low.contains("private_key")
+}
+
+priv fn is_delim(b: u8) -> bool {
+    b <= ' ' || b == '"' || b == '\'' || b == ',' || b == ')' || b == ']' || b == '}' || b == '<' || b == '>'
+}
+
+priv fn matches_at(hay: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > hay.len() { return false }
+    for k in 0..needle.len() {
+        if hay.byte(at + k) != needle.byte(k) { return false }
+    }
+    true
+}
+
+priv fn redact_prefixed(input: str, prefix: str, keep_prefix: bool) -> str {
+    if input.is_empty() { return "" }
+    let lower = crab.state.lower_ascii(input.clone())
+    let out = std.bytes.Bytes.new()
+    let plen = prefix.len()
+    let i = 0
+    while i < input.len() {
+        if matches_at(lower.clone(), i, prefix.clone()) {
+            if keep_prefix {
+                for k in 0..plen { out.push_byte(input.byte(i + k)) }
+            }
+            let j = i + plen
+            while j < input.len() && !is_delim(input.byte(j)) { j += 1 }
+            out.push_str("[redacted]")
+            i = j
+        } else {
+            out.push_byte(input.byte(i))
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn redact_jwt(input: str) -> str {
+    if input.is_empty() { return "" }
+    let lower = crab.state.lower_ascii(input.clone())
+    let out = std.bytes.Bytes.new()
+    let i = 0
+    while i < input.len() {
+        if matches_at(lower.clone(), i, "eyj") {
+            let j = i
+            let dots: u64 = 0
+            while j < input.len() && !is_delim(input.byte(j)) {
+                if input.byte(j) == '.' { dots += 1 }
+                if dots > 2 { break }
+                j += 1
+            }
+            if dots >= 2 {
+                out.push_str("[redacted]")
+                i = j
+                continue
+            }
+        }
+        out.push_byte(input.byte(i))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn redact_url_userinfo(input: str) -> str {
+    if !input.contains("://") { return input.clone() }
+    let out = std.bytes.Bytes.new()
+    let i = 0
+    while i < input.len() {
+        if i + 3 <= input.len() && input.byte(i) == ':' && input.byte(i + 1) == '/' && input.byte(i + 2) == '/' {
+            out.push_str("://")
+            let j = i + 3
+            let at: Option<u64> = .None
+            let k = j
+            while k < input.len() {
+                let b = input.byte(k)
+                if b == '/' || b == '?' || b == '#' || b <= ' ' || b == '"' || b == '\'' { break }
+                if b == '@' { at = .Some(k); break }
+                k += 1
+            }
+            match at {
+                .Some(pos) => {
+                    out.push_str("[redacted]@")
+                    i = pos + 1
+                    continue
+                }
+                .None => {
+                    i += 3
+                    continue
+                }
+            }
+        }
+        out.push_byte(input.byte(i))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn find_sub(hay: str, needle: str, from: u64) -> Option<u64> {
+    if needle.is_empty() || from >= hay.len() { return .None }
+    let res: Option<u64> = try { .Some(hay.find_from(needle.clone(), from)?) } catch { NotFound { .. } => .None }
+    res
+}
+
+priv fn redact_pem(input: str) -> str {
+    let lower = crab.state.lower_ascii(input.clone())
+    let out = std.bytes.Bytes.new()
+    let i = 0
+    while i < input.len() {
+        match find_sub(lower.clone(), "-----begin", i) {
+            .Some(start) => {
+                for k in i..start { out.push_byte(input.byte(k)) }
+                let end_needle = "-----end"
+                match find_sub(lower.clone(), end_needle.clone(), start) {
+                    .Some(end_start) => {
+                        let end = find_sub(lower.clone(), "-----", end_start + end_needle.len())
+                        let stop = match end { .Some(v) => v + 5, .None => input.len() }
+                        let bounded = if stop > input.len() { input.len() } else { stop }
+                        out.push_str("[redacted pem]")
+                        i = bounded
+                    }
+                    .None => {
+                        out.push_str("[redacted pem]")
+                        i = input.len()
+                    }
+                }
+            }
+            .None => {
+                for k in i..input.len() { out.push_byte(input.byte(k)) }
+                i = input.len()
+            }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn redact_shapes(raw: str) -> str {
+    let text = truncate_chars(raw, 8192)
+    let text = redact_pem(text)
+    let text = redact_url_userinfo(text)
+    let text = redact_jwt(text)
+    let text = redact_prefixed(text.clone(), "bearer ", true)
+    let text = redact_prefixed(text.clone(), "sk-", false)
+    let text = redact_prefixed(text.clone(), "sk_", false)
+    let text = redact_prefixed(text.clone(), "api_", false)
+    let text = redact_prefixed(text.clone(), "ghp_", false)
+    let text = redact_prefixed(text.clone(), "gho_", false)
+    let text = redact_prefixed(text.clone(), "xoxb-", false)
+    let text = redact_prefixed(text.clone(), "akia", false)
+    let text = redact_prefixed(text.clone(), "tsk_", false)
+    text
+}
+
+pub fn redact_arguments(tool: str, args_json: str) -> str {
+    let parsed: Option<Map<str, std.json.Value>> = try { .Some(std.json.decode<Map<str, std.json.Value>>(args_json.clone())?) } catch { _ => .None }
+    let map = match parsed {
+        .Some(m) => m
+        .None => return "{}"
+    }
+    let keys: Vec<str> = []
+    for k in map.keys() { keys.push(k.clone()) }
+    for i in 1..keys.len() {
+        let j = i
+        while j > 0 {
+            if keys[j - 1] > keys[j] {
+                let tmp = keys[j - 1].clone()
+                keys[j - 1] = keys[j].clone()
+                keys[j] = tmp
+                j -= 1
+            } else { break }
+        }
+    }
+    let out = "{"
+    let count: u64 = 0
+    for key in keys {
+        if is_secret_key(key.clone()) { continue }
+        let v = match map.lookup(key.clone()) { .Some(x) => x, .None => continue }
+        if count > 0 { out.push(",") }
+        count += 1
+        out.push(std.json.encode(key.clone()))
+        out.push(":")
+        let sensitive_input = (tool == "type_text" || tool == "set_field" || tool == "fill") && (key == "text" || key == "value" || key == "characters")
+        if sensitive_input {
+            let size = if v.is_str() { (v.as_str() ?? "").len() } else { std.json.encode(v).len() }
+            out.push(std.json.encode("<$size characters>"))
+        } else {
+            let raw = if v.is_str() { (v.as_str() ?? "").clone() } else { std.json.encode(v) }
+            let clean = redact_shapes(raw)
+            out.push(std.json.encode(truncate_chars(clean, 8192)))
+        }
+    }
+    out.push("}")
+    out
+}
+
+pub fn redact_steps(tool: str, args_json: str) -> Vec<JournalStep> {
+    let out: Vec<JournalStep> = []
+    if tool != "run" { return out }
+    let parsed: Option<Map<str, std.json.Value>> = try { .Some(std.json.decode<Map<str, std.json.Value>>(args_json.clone())?) } catch { _ => .None }
+    let map = match parsed { .Some(m) => m, .None => return out }
+    let steps_val = match map.lookup("steps") { .Some(v) => v, .None => return out }
+    let steps_text = if steps_val.is_str() { steps_val.as_str() ?? "" } else { std.json.encode(steps_val) }
+    let arr: Option<std.json.Value> = try { .Some(std.json.decode<std.json.Value>(steps_text)?) } catch { _ => .None }
+    match arr {
+        .Some(.List { items }) => {
+            let view = std.buf.view_of(items)
+            for i in 0..view.len() {
+                let item = std.json.decode<std.json.Value>(std.json.encode(view[i])) ?? std.json.Value.Null
+                let tool_name = match obj_get_journal(item.clone(), "tool") { .Some(v) => v.as_str() ?? "", .None => "" }
+                let raw_args = match obj_get_journal(item.clone(), "arguments") {
+                    .Some(v) => if v.is_str() { v.as_str() ?? "{}" } else { std.json.encode(v) }
+                    .None => "{}"
+                }
+                out.push(JournalStep { tool: tool_name.clone(), arguments: redact_arguments(tool_name.clone(), raw_args) })
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn obj_get_journal(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let ks = std.buf.view_of(keys)
+            let vs = std.buf.view_of(values)
+            for i in 0..ks.len() {
+                if ks[i] == key {
+                    let copy: Option<std.json.Value> = try { .Some(std.json.decode<std.json.Value>(std.json.encode(vs[i]))?) } catch { _ => .None }
+                    return copy
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn ensure_private_dir(path: str) needs { std.sys.Fs } {
+    if std.sys.Fs.exists(path.clone()) ?? false { return () }
+    let made: Option<()> = try { .Some(std.sys.Fs.create_dir_mode(path.clone(), 0o700)?) } catch { _ => .None }
+    let _ = made
+}
+
+pub fn append_entry(support: str, session_id: str, tool: str, call_id: str, args_json: str, outcome: str, duration_ms: f64, preview_raw: str) needs { std.sys.Fs, std.sys.Clock } {
+    if support.is_empty() { return }
+    let dir = journal_dir(support.clone())
+    ensure_private_dir(dir.clone())
+    if !(std.sys.Fs.exists(dir.clone()) ?? false) { return }
+    let path = journal_path(support.clone(), session_id.clone())
+    let entry = JournalEntry {
+        timestamp: std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() }),
+        tool: tool.clone(),
+        call_id: call_id.clone(),
+        arguments: redact_arguments(tool.clone(), args_json.clone()),
+        outcome: outcome.clone(),
+        duration_ms: duration_ms,
+        result_preview: redact_shapes(truncate_chars(preview_raw.clone(), 2048)),
+        steps: redact_steps(tool.clone(), args_json.clone()),
+    }
+    let line = std.json.encode(entry.clone())
+    line.push("\n")
+    if !(std.sys.Fs.exists(path.clone()) ?? false) {
+        let os_path = std.path.OsPath.from_str(path.clone())
+        let made: Option<()> = try {
+            let fd = std.sys.Fs.open_mode_os(os_path, .ReadWriteCreateTrunc, 0o600)?
+            std.sys.Fs.close_quiet(move fd)
+            .Some(())
+        } catch { _ => .None }
+        let _ = made
+    }
+    let fd_res: Option<std.os.Fd> = try { .Some(std.sys.Fs.open(path.clone(), .Append)?) } catch { _ => .None }
+    match fd_res {
+        .Some(fd) => {
+            let wr: Option<()> = try {
+                std.sys.Fs.write_all(fd, std.bytes.of_str(line.clone()))?
+                .Some(())
+            } catch { _ => .None }
+            let _ = wr
+            std.sys.Fs.close_quiet(move fd)
+        }
+        .None => {}
+    }
+    // Keep each session file bounded.
+    let size = try { std.sys.Fs.stat(path.clone())?.len } catch { _ => 0 }
+    if size > 524288 {
+        let text = std.sys.Fs.read_text(path.clone()) ?? ""
+        let lines = text.lines()
+        let keep_start = if lines.len() > 400 { lines.len() - 400 } else { 0 }
+        let trimmed = ""
+        for i in keep_start..lines.len() {
+            trimmed.push(lines[i].clone())
+            trimmed.push("\n")
+        }
+        let tmp = path.clone()
+        tmp.push(".tmp")
+        let os_tmp = std.path.OsPath.from_str(tmp.clone())
+        let wr: Option<()> = try {
+            if std.sys.Fs.exists(tmp.clone()) ?? false { std.sys.Fs.remove(tmp.clone())? }
+            let fd = std.sys.Fs.open_mode_os(os_tmp, .ReadWriteCreateTrunc, 0o600)?
+            let wrote: Option<()> = try { std.sys.Fs.write_all(fd, std.bytes.of_str(trimmed.clone()))?; .Some(()) } catch { _ => .None }
+            let _ = wrote
+            std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.rename(tmp.clone(), path.clone())?
+            .Some(())
+        } catch { _ => .None }
+        let _ = wr
+    }
+}
+
+pub fn read_entries(support: str, session_id: str, limit: u64) -> Vec<JournalEntry> needs { std.sys.Fs } {
+    let out: Vec<JournalEntry> = []
+    if support.is_empty() { return out }
+    let path = journal_path(support, session_id)
+    if !(std.sys.Fs.exists(path.clone()) ?? false) { return out }
+    let text = std.sys.Fs.read_text(path) ?? ""
+    for line in text.lines() {
+        if line.trim().is_empty() { continue }
+        let decoded: Option<JournalEntry> = try { .Some(std.json.decode<JournalEntry>(line.clone())?) } catch { _ => .None }
+        match decoded { .Some(e) => out.push(e), .None => {} }
+    }
+    let cap = if limit == 0 { 20 } else if limit > 50 { 50 } else { limit }
+    let n = std.num.min(cap, out.len())
+    let start = out.len() - n
+    let result: Vec<JournalEntry> = []
+    for i in start..out.len() { result.push(out[i].clone()) }
+    result
+}
+
+pub fn prune(support: str) needs { std.sys.Fs, std.sys.Clock } {
+    if support.is_empty() { return }
+    let dir = journal_dir(support)
+    if !(std.sys.Fs.exists(dir.clone()) ?? false) { return }
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir.clone())? } catch { _ => [] }
+    let now = std.time.wall_ns()
+    let week_ns: i64 = 7 * 24 * 3600 * 1000000000
+    let kept: Vec<(str, i64)> = []
+    for e in entries {
+        if e.kind is .Dir { continue }
+        let path = std.path.join(dir.clone(), e.name.clone())
+        let modified: i64 = try { std.sys.Fs.stat(path.clone())?.modified.ns } catch { _ => now }
+        if now - modified > week_ns {
+            let _ = try { std.sys.Fs.remove(path.clone())? } catch { _ => () }
+        } else {
+            kept.push((path, modified))
+        }
+    }
+    if kept.len() > 50 {
+        // Remove the oldest files beyond the fifty newest sessions.
+        for i in 1..kept.len() {
+            let j = i
+            while j > 0 && kept[j - 1].1 < kept[j].1 {
+                let tmp = kept[j - 1].clone()
+                kept[j - 1] = kept[j].clone()
+                kept[j] = tmp
+                j -= 1
+            }
+        }
+        for i in 50..kept.len() {
+            let _ = try { std.sys.Fs.remove(kept[i].0.clone())? } catch { _ => () }
+        }
+    }
+}

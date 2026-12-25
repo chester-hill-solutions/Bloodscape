@@ -1,0 +1,91 @@
+namespace crab.state
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct CooperationShare {
+    @std.Json(rename: "tabID")
+    pub tab_id: str
+    @std.Json(rename: "profileID")
+    pub profile_id: str
+    @std.Json(rename: "sessionID")
+    pub session_id: str
+    pub shared_at: f64 = 0.0
+    pub generation: u64 = 1
+    @std.Json(omit_empty)
+    pub handback_note: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct CooperationFile {
+    pub schema_version: u32 = 1
+    pub paused: bool = false
+    pub shares: Vec<CooperationShare> = []
+}
+
+pub fn load_cooperation(path: str) -> CooperationFile needs { std.sys.Fs } {
+    let empty = CooperationFile { schema_version: 1, paused: false, shares: [] }
+    if !(std.sys.Fs.exists(path.clone()) ?? false) { return empty }
+    let raw_res: Option<str> = try { .Some(std.sys.Fs.read_text(path.clone())?) } catch { _ => .None }
+    let raw = match raw_res { .Some(t) => t, .None => return empty }
+    let decoded: Option<CooperationFile> = try { .Some(std.json.decode<CooperationFile>(raw.clone())?) } catch { _ => .None }
+    match decoded {
+        .Some(c) => if c.schema_version == 1 { c } else { empty }
+        .None => empty
+    }
+}
+
+pub fn save_cooperation(path: str, snap: CooperationFile) -> bool needs { std.sys.Fs } {
+    let encoded = std.json.encode(snap)
+    let ok: Option<bool> = try { .Some(write_text_atomic(path, encoded)?) } catch { _ => .None }
+    ok is .Some(true)
+}
+
+pub fn CooperationFile.find_share(c: CooperationFile, tab_id: str) -> Option<CooperationShare> {
+    for s in c.shares.clone() {
+        if s.tab_id == tab_id { return .Some(s.clone()) }
+    }
+    .None
+}
+
+pub fn CooperationFile.find_share_for_session(c: CooperationFile, tab_id: str, session_id: str) -> Option<CooperationShare> {
+    for s in c.shares.clone() {
+        if s.tab_id == tab_id && s.session_id == session_id { return .Some(s.clone()) }
+    }
+    .None
+}
+
+pub fn CooperationFile.share(mut c: CooperationFile, tab_id: str, profile_id: str, session_id: str, now: f64) -> CooperationShare {
+    let generation: u64 = 1
+    let keep: Vec<CooperationShare> = []
+    for s in c.shares.clone() {
+        if s.tab_id == tab_id { generation = s.generation + 1 } else { keep.push(s.clone()) }
+    }
+    let share = CooperationShare { tab_id: tab_id.clone(), profile_id: profile_id.clone(), session_id: session_id.clone(), shared_at: now, generation: generation, handback_note: .None }
+    keep.push(share.clone())
+    c.shares = keep
+    share
+}
+
+pub fn CooperationFile.handback(mut c: CooperationFile, tab_id: str, note: Option<str>, now: f64) -> bool {
+    let found = false
+    for i in 0..c.shares.len() {
+        if c.shares[i].tab_id == tab_id {
+            c.shares[i].generation += 1
+            c.shares[i].shared_at = now
+            c.shares[i].handback_note = note.clone()
+            found = true
+        }
+    }
+    found
+}
+
+pub fn CooperationFile.remove_share(mut c: CooperationFile, tab_id: str) -> bool {
+    let kept: Vec<CooperationShare> = []
+    let removed = false
+    for s in c.shares.clone() {
+        if s.tab_id == tab_id { removed = true } else { kept.push(s.clone()) }
+    }
+    c.shares = kept
+    removed
+}

@@ -1,0 +1,722 @@
+namespace crab.agent
+
+pub const READ_TOOLS: [str; 6] = ["list_windows", "list_spaces", "list_tabs", "get_tab", "get_active_context", "list_profiles"]
+
+@derive(std.Show, std.Eq)
+pub enum ReadError {
+    UnsupportedTool { tool: str }
+    MissingReadSidebar
+    AgentProfileUnavailable
+    InvalidWorkspace { message: str }
+    MissingArgument { field: str }
+    NotAnId { field: str, value: str }
+    UnknownValue { field: str, value: str }
+    UnknownWindow { id: str }
+    ForeignSpace { id: str }
+    UnknownTab { id: str }
+    ForeignItem { id: str }
+}
+
+pub fn ReadError.code(e: ReadError) -> str {
+    match e {
+        .UnsupportedTool { .. } => "state_unavailable"
+        .MissingReadSidebar => "state_unavailable"
+        .AgentProfileUnavailable => "state_unavailable"
+        .InvalidWorkspace { .. } => "state_unavailable"
+        .MissingArgument { .. } => "missing"
+        .NotAnId { .. } => "not_an_id"
+        .UnknownValue { .. } => "unknown_value"
+        .UnknownWindow { .. } => "no_such_window"
+        .ForeignSpace { .. } => "foreign_space"
+        .UnknownTab { .. } => "no_such_tab"
+        .ForeignItem { .. } => "foreign_item"
+    }
+}
+
+pub fn ReadError.message(e: ReadError) -> str {
+    match e {
+        .UnsupportedTool { tool } => "unsupported read tool: $tool"
+        .MissingReadSidebar => "this session does not hold read:sidebar"
+        .AgentProfileUnavailable => "the session profile is missing or is not a non-private agent profile"
+        .InvalidWorkspace { message } => "workspace read projection failed: $message"
+        .MissingArgument { field } => "Supply required argument $field."
+        .NotAnId { field, value } => "Send a well-formed id for $field; the caller sent $value."
+        .UnknownValue { field, value } => "Send a value $field accepts; the caller sent $value."
+        .UnknownWindow { id } => "No window with id $id. Call list_windows to see the ids that exist."
+        .ForeignSpace { id } => "The space $id is outside this session's own profile; omit space_id to use the agent's own spaces."
+        .UnknownTab { id } => "No tab with id $id. Call list_tabs to see the ids that exist."
+        .ForeignItem { id } => "The tab $id is outside this session's own profile; no retry reaches it."
+    }
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct LiveTab {
+    pub id: str
+    pub engine_tab_id: str
+    pub title: str = ""
+    pub url: str = ""
+    pub is_loading: bool = false
+    pub can_go_back: bool = false
+    pub can_go_forward: bool = false
+    pub progress: f64 = 1.0
+    pub zoom_factor: Option<f64> = .None
+    pub is_muted: bool = false
+}
+
+pub struct ReadContext {
+    pub workspace: crab.state.Workspace
+    pub agent_profile_id: str
+    pub live_tabs: Vec<LiveTab> = []
+    pub active_window_id: Option<str> = .None
+}
+
+pub fn ReadContext.new(workspace: crab.state.Workspace, agent_profile_id: str) -> ReadContext {
+    ReadContext { workspace: workspace.clone(), agent_profile_id: agent_profile_id.clone(), live_tabs: [], active_window_id: .None }
+}
+
+priv fn quoted(s: str) -> str {
+    std.json.encode(s)
+}
+
+priv fn id_json(raw: str) -> str {
+    let out = "{\"rawValue\":"
+    out.push(quoted(raw))
+    out.push("}")
+    out
+}
+
+priv fn item_kind_str(k: crab.state.ItemKind) -> str {
+    match k {
+        .Tab => "tab"
+        .Easel => "easel"
+        .Document => "document"
+        .SharedObject => "sharedObject"
+    }
+}
+
+priv fn window_mode_str(m: crab.state.WindowMode) -> str {
+    match m {
+        .Normal => "normal"
+        .Incognito => "incognito"
+        .Little => "little"
+    }
+}
+
+priv fn arrangement_str(a: crab.state.PaneArrangement) -> str {
+    match a {
+        .Row => "row"
+        .Column => "column"
+    }
+}
+
+priv fn width_mode_str(w: crab.state.PaneWidthMode) -> str {
+    match w {
+        .Contain => "contain"
+        .W1024 => "1024"
+        .W1280 => "1280"
+        .W1440 => "1440"
+    }
+}
+
+priv fn tier_str(tier: u64) -> str {
+    if tier == 0 { "topApp" } else if tier == 1 { "pinned" } else { "unpinned" }
+}
+
+priv fn valid_id_shape(raw: str, prefix: str) -> bool {
+    if raw.starts_with(prefix) && raw.len() > prefix.len() { return true }
+    if raw.len() != 36 { return false }
+    for i in 0..36 {
+        let c = raw.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if c != '-' { return false }
+        } else {
+            let hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+            if !hex { return false }
+        }
+    }
+    true
+}
+
+priv fn parse_args(args_json: str) -> Map<str, std.json.Value> fails { ReadError } {
+    if args_json.trim().is_empty() { return Map.new() }
+    let v: Option<std.json.Value> = try { .Some(std.json.decode<std.json.Value>(args_json)?) } catch { std.json.Bad { .. } => .None }
+    match v {
+        .Some(val) => {
+            if !val.is_object() { fail .UnknownValue { field: "arguments", value: "expected an object" } }
+            try { std.json.decode<Map<str, std.json.Value>>(args_json)? } catch { std.json.Bad { .. } => fail .UnknownValue { field: "arguments", value: "expected an object" } }
+        }
+        .None => fail .UnknownValue { field: "arguments", value: "expected an object" }
+    }
+}
+
+priv fn arg_value(args: Map<str, std.json.Value>, key: str) -> Option<std.json.Value> {
+    match args.lookup(key) {
+        .Some(v) => {
+            if v.is_null() { .None } else { .Some(v) }
+        }
+        .None => .None
+    }
+}
+
+priv fn optional_id(args: Map<str, std.json.Value>, field: str, prefix: str) -> Option<str> fails { ReadError } {
+    match arg_value(args, field) {
+        .Some(v) => {
+            match v.as_str() {
+                .Some(s) => {
+                    let trimmed = s.trim()
+                    if !valid_id_shape(trimmed.clone(), prefix) { fail .NotAnId { field: field.clone(), value: trimmed.clone() } }
+                    .Some(trimmed.clone())
+                }
+                .None => fail .NotAnId { field: field.clone(), value: std.json.encode(v) }
+            }
+        }
+        .None => .None
+    }
+}
+
+priv fn optional_pinned(args: Map<str, std.json.Value>) -> Option<bool> fails { ReadError } {
+    match arg_value(args, "pinned") {
+        .Some(v) => {
+            if v.is_bool() { v.as_bool() }
+            else {
+                match v.as_str() {
+                    .Some(s) => {
+                        let t = s.trim()
+                        if t.is_empty() { .None }
+                        else if t == "true" { .Some(true) }
+                        else if t == "false" { .Some(false) }
+                        else { fail .UnknownValue { field: "pinned", value: t.clone() } }
+                    }
+                    .None => fail .UnknownValue { field: "pinned", value: std.json.encode(v) }
+                }
+            }
+        }
+        .None => .None
+    }
+}
+
+priv fn find_live(ctx: ReadContext, item_id: str) -> Option<LiveTab> {
+    for t in ctx.live_tabs {
+        if t.id == item_id || t.engine_tab_id == item_id { return .Some(t.clone()) }
+    }
+    .None
+}
+
+priv fn find_live_for_item(ctx: ReadContext, item_id: str) -> Option<LiveTab> {
+    for t in ctx.live_tabs {
+        if t.id == item_id { return .Some(t.clone()) }
+        if t.engine_tab_id.starts_with("tb_") {
+            let suffix = t.engine_tab_id.clone()
+            if item_id.ends_with(suffix) || t.engine_tab_id == item_id { return .Some(t.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn pane_payload(p: crab.state.ContentPane) -> str {
+    let out = "{\"id\":"
+    out.push(id_json(p.id.raw_value))
+    out.push(",\"item_id\":")
+    out.push(id_json(p.item_id.raw_value))
+    out.push(",\"width_mode\":")
+    out.push(quoted(width_mode_str(p.width_mode)))
+    match p.share {
+        .Some(s) => {
+            if s == s {
+                out.push(",\"share\":")
+                out.push(std.text.show(s))
+            }
+        }
+        .None => {}
+    }
+    out.push("}")
+    out
+}
+
+priv fn panes_json(space: crab.state.Space) -> str {
+    let out = "["
+    for i in 0..space.content.len() {
+        if i > 0 { out.push(",") }
+        out.push(pane_payload(space.content[i].clone()))
+    }
+    out.push("]")
+    out
+}
+
+priv fn live_payload(t: LiveTab) -> str {
+    let out = "{\"is_loading\":"
+    out.push(if t.is_loading { "true" } else { "false" })
+    out.push(",\"can_go_back\":")
+    out.push(if t.can_go_back { "true" } else { "false" })
+    out.push(",\"can_go_forward\":")
+    out.push(if t.can_go_forward { "true" } else { "false" })
+    out.push(",\"progress\":")
+    out.push(std.text.show(t.progress))
+    match t.zoom_factor {
+        .Some(z) => {
+            if z == z {
+                out.push(",\"zoom_factor\":")
+                out.push(std.text.show(z))
+            }
+        }
+        .None => {}
+    }
+    out.push(",\"is_muted\":")
+    out.push(if t.is_muted { "true" } else { "false" })
+    out.push(",\"unresponsive\":false}")
+    out
+}
+
+priv fn tab_title(it: crab.state.SidebarItem, live: Option<LiveTab>) -> str {
+    match it.custom_title {
+        .Some(t) => {
+            if !t.trim().is_empty() { return t.clone() }
+        }
+        .None => {}
+    }
+    match live {
+        .Some(l) => {
+            if !l.title.is_empty() { return l.title.clone() }
+        }
+        .None => {}
+    }
+    it.title()
+}
+
+priv fn tab_url(it: crab.state.SidebarItem, live: Option<LiveTab>) -> Option<str> {
+    match live {
+        .Some(l) => {
+            if !l.url.is_empty() { return .Some(l.url.clone()) }
+        }
+        .None => {}
+    }
+    it.url()
+}
+
+priv fn item_payload(ctx: ReadContext, it: crab.state.SidebarItem, tier: u64, window_id: str, space_id: str, profile_id: str, grant: crab.protocol.SessionGrant) -> str {
+    let live = find_live_for_item(ctx.clone(), it.id.raw_value.clone())
+    let out = "{\"id\":"
+    out.push(id_json(it.id.raw_value.clone()))
+    match live {
+        .Some(l) => {
+            if l.engine_tab_id.starts_with("tb_") {
+                out.push(",\"tab_id\":")
+                out.push(quoted(l.engine_tab_id))
+            }
+        }
+        .None => {}
+    }
+    out.push(",\"kind\":")
+    out.push(quoted(item_kind_str(it.content.kind)))
+    out.push(",\"title\":")
+    out.push(quoted(tab_title(it.clone(), live.clone())))
+    match tab_url(it.clone(), live.clone()) {
+        .Some(u) => {
+            if !u.is_empty() {
+                out.push(",\"url\":")
+                out.push(quoted(u))
+            }
+        }
+        .None => {}
+    }
+    out.push(",\"tier\":")
+    out.push(quoted(tier_str(tier)))
+    out.push(",\"window_id\":")
+    out.push(quoted(window_id))
+    out.push(",\"space_id\":")
+    out.push(quoted(space_id))
+    out.push(",\"profile_id\":")
+    out.push(quoted(profile_id))
+    out.push(",\"is_archived\":")
+    out.push(if it.is_archived { "true" } else { "false" })
+    let can_read = crab.protocol.grant_permits(grant.clone(), .ReadPage)
+    let can_write = crab.protocol.grant_permits(grant.clone(), .ActPage)
+    out.push(",\"authority\":{\"state\":\"owned\",\"reason\":\"agent tab in own profile\",\"can_read\":")
+    out.push(if can_read { "true" } else { "false" })
+    out.push(",\"can_write\":")
+    out.push(if can_write { "true" } else { "false" })
+    out.push(",\"needs_fresh_read\":false}")
+    out.push("}")
+    out
+}
+
+priv fn result(tool: str, provenance: crab.protocol.ToolProvenance, data: str, note: str) -> crab.protocol.ToolResult {
+    crab.protocol.ToolResult { tool: tool.clone(), provenance, data: data.clone(), note: .Some(note.clone()), call_id: .None }
+}
+
+priv fn layout_fields(mut out: str, space: crab.state.Space) {
+    match space.effective_pane_layout() {
+        .Some(l) => {
+            out.push(",\"pane_layout\":")
+            out.push(crab.state.PaneLayout.to_json(l))
+        }
+        .None => { out.push(",\"pane_layout_truncated\":true") }
+    }
+}
+
+priv fn validate_agent_profile(ctx: ReadContext, grant: crab.protocol.SessionGrant) -> () fails { ReadError } {
+    let pid = grant.profile_id.raw_value
+    if !pid.starts_with("pf_") { fail .AgentProfileUnavailable }
+    for p in ctx.workspace.profiles {
+        if p.id.raw_value == pid {
+            if p.is_agent_profile && !p.is_incognito { return () }
+        }
+    }
+    fail .AgentProfileUnavailable
+}
+
+pub fn validate_arguments(tool: str, args_json: str) -> () fails { ReadError } {
+    let args = parse_args(args_json)?
+    if tool == "list_spaces" {
+        let _ = optional_id(args, "window_id", "ws_")?
+    } else if tool == "list_tabs" {
+        let _ = optional_id(args.clone(), "space_id", "sp_")?
+        let _ = optional_id(args.clone(), "profile_id", "pf_")?
+        let _ = optional_pinned(args)?
+    } else if tool == "get_tab" {
+        match arg_value(args, "tab_id") {
+            .Some(v) => {
+                match v.as_str() {
+                    .Some(s) => {
+                        let t = s.trim()
+                        if !valid_id_shape(t.clone(), "si_") && !valid_id_shape(t.clone(), "tb_") {
+                            fail .NotAnId { field: "tab_id", value: t.clone() }
+                        }
+                    }
+                    .None => fail .NotAnId { field: "tab_id", value: std.json.encode(v) }
+                }
+            }
+            .None => fail .MissingArgument { field: "tab_id" }
+        }
+    } else if tool == "list_windows" || tool == "get_active_context" || tool == "list_profiles" {
+        ()
+    } else {
+        fail .UnsupportedTool { tool: tool.clone() }
+    }
+    ()
+}
+
+pub fn read(tool: str, args_json: str, grant: crab.protocol.SessionGrant, ctx: ReadContext) -> crab.protocol.ToolResult fails { ReadError } {
+    validate_arguments(tool.clone(), args_json.clone())?
+    if !crab.protocol.grant_permits(grant.clone(), .ReadSidebar) { fail .MissingReadSidebar }
+    validate_agent_profile(ctx.clone(), grant.clone())?
+    let args = parse_args(args_json)?
+    let own_pid = grant.profile_id.raw_value
+    if tool == "list_windows" {
+        let ws = ctx.workspace.clone()
+        let out = "{\"windows\":["
+        let any_title = false
+        for wi in 0..ws.windows.len() {
+            let w = ws.windows[wi].clone()
+            if wi > 0 { out.push(",") }
+            out.push("{\"id\":")
+            out.push(id_json(w.id.raw_value.clone()))
+            out.push(",\"mode\":")
+            out.push(quoted(window_mode_str(w.mode)))
+            let title = ""
+            let active_space_id = ""
+            let arrangement = "row"
+            let pane_count: u64 = 0
+            let panes = "[]"
+            let layout_json = ""
+            match crab.state.active_space_index(w.clone()) {
+                .Some(si) => {
+                    let space = w.spaces[si].clone()
+                    active_space_id = space.id.raw_value.clone()
+                    arrangement = arrangement_str(space.arrangement).clone()
+                    pane_count = space.content.len()
+                    panes = panes_json(space.clone())
+                    layout_json = match space.effective_pane_layout() { .Some(l) => crab.state.PaneLayout.to_json(l), .None => "" }
+                    if space.profile_id.raw_value == own_pid {
+                        match crab.state.active_pane_index(space.clone()) {
+                            .Some(pi) => {
+                                let item_id = space.content[pi].item_id.raw_value.clone()
+                                match crab.state.find_item_in_space(space.clone(), item_id.clone()) {
+                                    .Some(loc) => {
+                                        match crab.state.space_item(space.clone(), loc.0, loc.1) {
+                                            .Some(it) => {
+                                                title = tab_title(it, find_live_for_item(ctx.clone(), item_id))
+                                                if !title.is_empty() { any_title = true }
+                                            }
+                                            .None => {}
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+            out.push(",\"title\":")
+            out.push(quoted(title))
+            if !active_space_id.is_empty() {
+                out.push(",\"active_space_id\":")
+                out.push(quoted(active_space_id))
+            }
+            out.push(",\"arrangement\":")
+            out.push(quoted(arrangement))
+            if !layout_json.is_empty() {
+                out.push(",\"pane_layout\":")
+                out.push(layout_json)
+            } else if pane_count > 0 {
+                out.push(",\"pane_layout_truncated\":true")
+            }
+            out.push(",\"space_count\":")
+            std.text.push_u64(mut out, w.spaces.len())
+            out.push(",\"pane_count\":")
+            std.text.push_u64(mut out, pane_count)
+            out.push(",\"panes\":")
+            out.push(panes)
+            out.push("}")
+        }
+        out.push("],\"count\":")
+        std.text.push_u64(mut out, ws.windows.len())
+        out.push("}")
+        let prov: crab.protocol.ToolProvenance = if any_title { .PageContent } else { .AppState }
+        let note = "Window identity, mode and counts; title is the active entry's label when that entry is in this session's profile, and empty otherwise. pane_layout describes configured groups and ratios; arrangement is the root axis and pane share is a legacy weight. All layout fields are browser state."
+        return result(tool, prov, out, note)
+    }
+    if tool == "list_spaces" {
+        let ws = ctx.workspace.clone()
+        let filter = optional_id(args, "window_id", "ws_")?
+        match filter {
+            .Some(wid) => {
+                if crab.state.window_index(ws.clone(), crab.protocol.id(wid.clone())) is .None { fail .UnknownWindow { id: wid.clone() } }
+            }
+            .None => {}
+        }
+        let arr = "["
+        let count: u64 = 0
+        for wi in 0..ws.windows.len() {
+            let w = ws.windows[wi].clone()
+            let skip_window = match filter.clone() { .Some(f) => w.id.raw_value != f, .None => false }
+            if skip_window { continue }
+            let active_idx = crab.state.active_space_index(w.clone())
+            for si in 0..w.spaces.len() {
+                let sp = w.spaces[si].clone()
+                if count > 0 { arr.push(",") }
+                count += 1
+                arr.push("{\"id\":")
+                arr.push(id_json(sp.id.raw_value.clone()))
+                arr.push(",\"title\":")
+                arr.push(quoted(sp.title.clone()))
+                arr.push(",\"profile_id\":")
+                arr.push(quoted(sp.profile_id.raw_value.clone()))
+                arr.push(",\"window_id\":")
+                arr.push(quoted(w.id.raw_value.clone()))
+                arr.push(",\"is_active\":")
+                let is_active = match active_idx { .Some(ai) => ai == si, .None => false }
+                arr.push(if is_active { "true" } else { "false" })
+                arr.push(",\"counts\":{\"top_apps\":")
+                std.text.push_u64(mut arr, sp.top_apps.len())
+                arr.push(",\"pinned\":")
+                std.text.push_u64(mut arr, sp.pinned.len())
+                arr.push(",\"unpinned\":")
+                std.text.push_u64(mut arr, sp.unpinned.len())
+                arr.push("}")
+                arr.push(",\"item_count\":")
+                std.text.push_u64(mut arr, sp.top_apps.len() + sp.pinned.len() + sp.unpinned.len())
+                arr.push(",\"arrangement\":")
+                arr.push(quoted(arrangement_str(sp.arrangement)))
+                arr.push(",\"pane_count\":")
+                std.text.push_u64(mut arr, sp.content.len())
+                arr.push(",\"panes\":")
+                arr.push(panes_json(sp.clone()))
+                layout_fields(mut arr, sp)
+                arr.push("}")
+            }
+        }
+        arr.push("]")
+        let final = "{\"count\":"
+        std.text.push_u64(mut final, count)
+        final.push(",\"spaces\":")
+        final.push(arr)
+        final.push("}")
+        return result(tool, .AppState, final, "Space identity, ownership, counts and pane configuration in the workspace.")
+    }
+    if tool == "list_tabs" {
+        let ws = ctx.workspace.clone()
+        let space_filter = optional_id(args.clone(), "space_id", "sp_")?
+        let profile_filter = optional_id(args.clone(), "profile_id", "pf_")?
+        let pinned = optional_pinned(args)?
+        match profile_filter {
+            .Some(pid) => { if pid != own_pid { fail .ForeignItem { id: pid } } }
+            .None => {}
+        }
+        match space_filter.clone() {
+            .Some(sid) => {
+                match crab.state.window_id_for_space(ws.clone(), sid.clone()) {
+                    .Some(loc) => {
+                        let sp = ws.windows[loc.0].spaces[loc.1].clone()
+                        if sp.profile_id.raw_value != own_pid { fail .ForeignSpace { id: sid } }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        let arr = "["
+        let count: u64 = 0
+        for wi in 0..ws.windows.len() {
+            let w = ws.windows[wi].clone()
+            for si in 0..w.spaces.len() {
+                let sp = w.spaces[si].clone()
+                if sp.profile_id.raw_value != own_pid { continue }
+                let skip_space = match space_filter.clone() { .Some(sf) => sp.id.raw_value != sf, .None => false }
+                if skip_space { continue }
+                let tiers: Vec<(u64, Vec<crab.state.SidebarItem>)> = [(0, sp.top_apps.clone()), (1, sp.pinned.clone()), (2, sp.unpinned.clone())]
+                for pair in tiers {
+                    let tier = pair.0
+                    if pinned is .Some(true) && tier != 1 { continue }
+                    if pinned is .Some(false) && tier == 1 { continue }
+                    if pinned is .Some(_) && tier == 0 { continue }
+                    for it in pair.1 {
+                        if !(it.content.kind is .Tab) { continue }
+                        if count > 0 { arr.push(",") }
+                        count += 1
+                        arr.push(item_payload(ctx.clone(), it.clone(), tier, w.id.raw_value.clone(), sp.id.raw_value.clone(), sp.profile_id.raw_value.clone(), grant.clone()))
+                    }
+                }
+            }
+        }
+        arr.push("]")
+        let final = "{\"tabs\":"
+        final.push(arr)
+        final.push(",\"count\":")
+        std.text.push_u64(mut final, count)
+        final.push("}")
+        return result(tool, .PageContent, final, "Tabs in this session's own profile; titles and URLs reflect live state when the engine reports it.")
+    }
+    if tool == "get_tab" {
+        let ws = ctx.workspace.clone()
+        let raw = match arg_value(args, "tab_id") {
+            .Some(v) => match v.as_str() { .Some(s) => s.trim().clone(), .None => fail .NotAnId { field: "tab_id", value: std.json.encode(v) } }
+            .None => fail .MissingArgument { field: "tab_id" }
+        }
+        let target = raw.clone()
+        for wi in 0..ws.windows.len() {
+            let w = ws.windows[wi].clone()
+            for si in 0..w.spaces.len() {
+                let sp = w.spaces[si].clone()
+                let tiers: Vec<(u64, Vec<crab.state.SidebarItem>)> = [(0, sp.top_apps.clone()), (1, sp.pinned.clone()), (2, sp.unpinned.clone())]
+                for pair in tiers {
+                    for it in pair.1 {
+                        let live = find_live_for_item(ctx.clone(), it.id.raw_value.clone())
+                        let matches = it.id.raw_value == target
+                        match live.clone() {
+                            .Some(l) => { if l.engine_tab_id == target { matches = true } }
+                            .None => {}
+                        }
+                        if matches {
+                            if sp.profile_id.raw_value != own_pid { fail .ForeignItem { id: target.clone() } }
+                            let out = "{\"tab\":"
+                            out.push(item_payload(ctx.clone(), it.clone(), pair.0, w.id.raw_value.clone(), sp.id.raw_value.clone(), sp.profile_id.raw_value.clone(), grant.clone()))
+                            match live.clone() {
+                                .Some(l) => {
+                                    out.push(",\"live\":")
+                                    out.push(live_payload(l))
+                                }
+                                .None => {}
+                            }
+                            out.push("}")
+                            return result(tool, .PageContent, out, "One tab in this session's own profile, with live state when the engine reports it.")
+                        }
+                    }
+                }
+            }
+        }
+        fail .UnknownTab { id: target.clone() }
+    }
+    if tool == "get_active_context" {
+        let ws = ctx.workspace.clone()
+        let wi = match ctx.active_window_id {
+            .Some(wid) => match crab.state.window_index(ws.clone(), crab.protocol.id(wid.clone())) {
+                .Some(i) => i
+                .None => fail .UnknownWindow { id: wid.clone() }
+            }
+            .None => if ws.windows.is_empty() { fail .InvalidWorkspace { message: "no windows" } } else { 0 }
+        }
+        let w = ws.windows[wi].clone()
+        let out = "{\"window_id\":"
+        out.push(quoted(w.id.raw_value.clone()))
+        out.push(",\"found\":true")
+        out.push(",\"panes\":[]")
+        let has_tab = false
+        out.push(",\"window_mode\":")
+        out.push(quoted(window_mode_str(w.mode)))
+        match crab.state.active_space_index(w.clone()) {
+            .Some(si) => {
+                let sp = w.spaces[si].clone()
+                out.push(",\"space_id\":")
+                out.push(quoted(sp.id.raw_value.clone()))
+                out.push(",\"space_title\":")
+                out.push(quoted(sp.title.clone()))
+                out.push(",\"arrangement\":")
+                out.push(quoted(arrangement_str(sp.arrangement)))
+                layout_fields(mut out, sp.clone())
+                if sp.profile_id.raw_value == own_pid {
+                    match crab.state.active_pane_index(sp.clone()) {
+                        .Some(pi) => {
+                            let item_id = sp.content[pi].item_id.raw_value.clone()
+                            match crab.state.find_item_in_space(sp.clone(), item_id) {
+                                .Some(loc) => {
+                                    match crab.state.space_item(sp.clone(), loc.0, loc.1) {
+                                        .Some(it) => {
+                                            out.push(",\"tab\":")
+                                            out.push(item_payload(ctx.clone(), it, loc.0, w.id.raw_value.clone(), sp.id.raw_value.clone(), sp.profile_id.raw_value.clone(), grant.clone()))
+                                            has_tab = true
+                                        }
+                                        .None => {}
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+        out.push("}")
+        let prov: crab.protocol.ToolProvenance = if has_tab { .PageContent } else { .AppState }
+        let note = "The active window and space; the active tab is included only when it belongs to this session's own profile."
+        return result(tool, prov, out, note)
+    }
+    if tool == "list_profiles" {
+        let ws = ctx.workspace.clone()
+        let out = "{\"profiles\":["
+        let default_idx: Option<u64> = .None
+        for i in 0..ws.profiles.len() {
+            let p = ws.profiles[i].clone()
+            if default_idx is .None && !p.is_agent_profile && !p.is_incognito { default_idx = .Some(i) }
+        }
+        if default_idx is .None && !ws.profiles.is_empty() { default_idx = .Some(0) }
+        for i in 0..ws.profiles.len() {
+            let p = ws.profiles[i].clone()
+            if !p.id.raw_value.starts_with("pf_") || p.name.is_empty() { fail .InvalidWorkspace { message: "invalid profile" } }
+            if i > 0 { out.push(",") }
+            out.push("{\"id\":")
+            out.push(quoted(p.id.raw_value.clone()))
+            out.push(",\"name\":")
+            out.push(quoted(p.name.clone()))
+            out.push(",\"is_incognito\":")
+            out.push(if p.is_incognito { "true" } else { "false" })
+            out.push(",\"is_agent_profile\":")
+            out.push(if p.is_agent_profile { "true" } else { "false" })
+            out.push(",\"is_default\":")
+            let is_def = match default_idx { .Some(d) => d == i, .None => false }
+            out.push(if is_def { "true" } else { "false" })
+            out.push("}")
+        }
+        out.push("],\"count\":")
+        std.text.push_u64(mut out, ws.profiles.len())
+        out.push("}")
+        return result(tool, .AppState, out, "Profiles known to the workspace; the agent's bound profile is marked as an agent profile.")
+    }
+    fail .UnsupportedTool { tool: tool.clone() }
+}

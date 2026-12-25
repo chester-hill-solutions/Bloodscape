@@ -1,0 +1,8 @@
+namespace crab.ui
+
+pub extern service Ui {
+    fn open_workspace(state: [u8]) -> u64 = "crab_ui_open_workspace";
+    fn run() -> () = "crab_ui_run";
+    fn stop() -> () = "crab_ui_stop";
+    fn confirm(title: [u8], message: [u8]) -> u64 = "crab_ui_confirm";
+}

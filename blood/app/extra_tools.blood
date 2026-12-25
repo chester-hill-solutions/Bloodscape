@@ -1,0 +1,1166 @@
+namespace crab.app
+
+priv fn extra_result(call: CallContext, data: str, note: str, prov: crab.protocol.ToolProvenance) -> crab.protocol.ToolResult {
+    crab.protocol.ToolResult { tool: call.tool.clone(), provenance: prov, data: data.clone(), note: .Some(note.clone()), call_id: .None }
+}
+
+priv fn extra_native_error(resp: str) -> Option<ProviderError> {
+    let c = std.json.Cursor.new(std.bytes.of_str(resp))
+    let err_res: Option<Option<str>> = try { .Some(c.opt_str("error")?) } catch { std.json.Bad { .. } => .None }
+    match err_res {
+        .Some(e) => match e {
+            .Some(msg) => {
+                let code_res: Option<Option<str>> = try { .Some(c.opt_str("code")?) } catch { std.json.Bad { .. } => .None }
+                let code = match code_res {
+                    .Some(c2) => match c2 { .Some(x) => x, .None => "operation_failed" }
+                    .None => "operation_failed"
+                }
+                .Some(ProviderError { code, message: msg, retryable: false, target: .None })
+            }
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn extra_json_args(args: Map<str, std.json.Value>, key: str) -> Option<std.json.Value> {
+    arg_value(args, key)
+}
+
+priv fn find_text_from(text: str, needle: str, from: u64) -> Option<u64> {
+    if needle.is_empty() || from >= text.len() { return .None }
+    let res: Option<u64> = try { .Some(text.find_from(needle.clone(), from)?) } catch { NotFound { .. } => .None }
+    res
+}
+
+priv fn eval_js(p: LocalProvider, item_id: str, expr: str) -> Result<std.json.Value, ProviderError> needs { kit.Native } {
+    let res: Result<std.json.Value, crab.browser.EngineError> = try { .Ok(p.engine.evaluate_value(item_id.clone(), expr.clone())?) } catch { e => .Err(e) }
+    match res {
+        .Ok(v) => .Ok(v)
+        .Err(e) => .Err(map_engine_error(e))
+    }
+}
+
+priv fn close_own_tab(mut p: LocalProvider, item_id: str) -> bool needs { std.sys.Fs, kit.Native } {
+    let _ = p.engine.close_tab(item_id.clone())
+    match crab.state.item_location(p.workspace.clone(), item_id.clone()) {
+        .Some(loc) => {
+            let wid = p.workspace.windows[loc.0].id.raw_value.clone()
+            let sid = p.workspace.windows[loc.0].spaces[loc.1].id.raw_value.clone()
+            let res: Result<bool, crab.state.StateError> = try { .Ok(crab.state.close_tab(mut p.workspace, crab.protocol.id(wid), crab.protocol.id(sid), crab.protocol.id(item_id), true, 0.0)?) } catch { e => .Err(e) }
+            res is .Ok(true)
+        }
+        .None => false
+    }
+}
+
+pub fn extra_tool(mut p: LocalProvider, call: CallContext) -> Result<Option<crab.protocol.ToolResult>, ProviderError> needs { std.sys.Fs, std.sys.Clock, kit.Native } {
+    let args_res: Result<Map<str, std.json.Value>, ProviderError> = try { .Ok(parse_args(call.arguments.clone())?) } catch { e => .Err(e) }
+    let args = match args_res { .Ok(a) => a, .Err(e) => return .Err(e) }
+    let grant = call.grant.clone()
+    let own_pid = grant.profile_id.raw_value.clone()
+    let tool = call.tool.clone()
+    if tool == "search_history" {
+        if arg_str(args.clone(), "profile_id") is .Some(pid) {
+            if pid != own_pid { return .Err(provider_error("foreign_profile", "profile_id must be this session's own profile.")) }
+        }
+        let query = arg_str(args.clone(), "query") ?? ""
+        let limit = match arg_u64(args.clone(), "limit", 50, 1, 200) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let rows = crab.state.History.search_in_profile(p.history.clone(), call.grant.profile_id.clone(), query.clone(), limit)
+        let out = "{\"results\":"
+        out.push(std.json.encode(rows))
+        out.push(",\"count\":")
+        std.text.push_u64(mut out, rows.len())
+        out.push("}")
+        return .Ok(.Some(extra_result(call, out, "History search results for this session's profile.", .PageContent)))
+    }
+    if tool == "list_downloads" {
+        if arg_str(args.clone(), "profile_id") is .Some(pid) {
+            if pid != own_pid { return .Err(provider_error("foreign_profile", "profile_id must be this session's own profile.")) }
+        }
+        let limit = match arg_u64(args.clone(), "limit", 50, 1, 200) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let rows = crab.state.Downloads.recent_in_profile(p.downloads.clone(), call.grant.profile_id.clone(), limit)
+        let out = "{\"downloads\":"
+        out.push(std.json.encode(rows))
+        out.push(",\"count\":")
+        std.text.push_u64(mut out, rows.len())
+        out.push("}")
+        return .Ok(.Some(extra_result(call, out, "Recent downloads for this session's profile.", .PageContent)))
+    }
+    if tool == "list_bookmarks" {
+        if arg_str(args.clone(), "profile_id") is .Some(pid) {
+            if pid != own_pid { return .Err(provider_error("foreign_profile", "profile_id must be this session's own profile.")) }
+        }
+        let limit = match arg_u64(args.clone(), "limit", 50, 1, 200) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let rows = crab.state.Bookmarks.recent_in_profile(p.bookmarks.clone(), call.grant.profile_id.clone(), limit)
+        let out = "{\"bookmarks\":"
+        out.push(std.json.encode(rows))
+        out.push(",\"count\":")
+        std.text.push_u64(mut out, rows.len())
+        out.push("}")
+        return .Ok(.Some(extra_result(call, out, "Recent bookmarks for this session's profile.", .PageContent)))
+    }
+    if tool == "get_journal" {
+        let limit = match arg_u64(args.clone(), "limit", 20, 1, 50) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let rows = crab.agent.read_entries(p.support_dir.clone(), call.session_id.clone(), limit)
+        let out = "{\"entries\":"
+        out.push(std.json.encode(rows))
+        out.push(",\"count\":")
+        std.text.push_u64(mut out, rows.len())
+        out.push("}")
+        return .Ok(.Some(extra_result(call, out, "This session's own recent journal entries, oldest first. Arguments and previews are redacted at write.", .PageContent)))
+    }
+    if tool == "get_cooperation" {
+        let coop = load_provider_cooperation(p.clone())
+        let out = "{\"paused\":"
+        out.push(if coop.paused { "true" } else { "false" })
+        out.push(",\"shares\":[")
+        let shared_out: u64 = 0
+        for s in coop.shares.clone() {
+            if s.session_id != call.session_id { continue }
+            if shared_out > 0 { out.push(",") }
+            shared_out += 1
+            out.push("{\"tab_id\":")
+            out.push(std.json.encode(s.tab_id.clone()))
+            out.push(",\"profile_id\":")
+            out.push(std.json.encode(s.profile_id.clone()))
+            out.push(",\"session_id\":")
+            out.push(std.json.encode(s.session_id.clone()))
+            out.push(",\"shared_at\":")
+            out.push(std.text.show(s.shared_at))
+            out.push(",\"generation\":")
+            std.text.push_u64(mut out, s.generation)
+            match s.handback_note.clone() {
+                .Some(note) => {
+                    out.push(",\"handback_note\":")
+                    out.push(std.json.encode(note))
+                }
+                .None => {}
+            }
+            out.push("}")
+        }
+        out.push("],\"tabs\":[")
+        let count: u64 = 0
+        for w in p.workspace.windows.clone() {
+            for s in w.spaces.clone() {
+                if s.profile_id.raw_value != own_pid { continue }
+                let tiers: Vec<(u64, Vec<crab.state.SidebarItem>)> = [(0, s.top_apps.clone()), (1, s.pinned.clone()), (2, s.unpinned.clone())]
+                for pair in tiers {
+                    for it in pair.1 {
+                        if !(it.content.kind is .Tab) { continue }
+                        if count > 0 { out.push(",") }
+                        count += 1
+                        out.push("{\"tab_id\":")
+                        out.push(std.json.encode(it.id.raw_value.clone()))
+                        out.push(",\"authority\":{\"state\":\"owned\",\"reason\":\"agent tab in own profile\",\"can_read\":true,\"can_write\":true,\"needs_fresh_read\":false}}")
+                    }
+                }
+            }
+        }
+        for s in coop.shares.clone() {
+            if s.session_id != call.session_id { continue }
+            let key = shared_key(s.tab_id.clone(), call.session_id.clone(), s.generation)
+            let needs_fresh = !p.shared_fresh.contains(key)
+            if count > 0 { out.push(",") }
+            count += 1
+            out.push("{\"tab_id\":")
+            out.push(std.json.encode(s.tab_id.clone()))
+            out.push(",\"profile_id\":")
+            out.push(std.json.encode(s.profile_id.clone()))
+            match s.handback_note.clone() {
+                .Some(note) => {
+                    out.push(",\"handback_note\":")
+                    out.push(std.json.encode(note))
+                }
+                .None => {}
+            }
+            out.push(",\"authority\":{\"state\":\"shared\",\"reason\":")
+            out.push(std.json.encode(if coop.paused { "agent sharing paused by the person" } else { "explicitly shared to this session" }))
+            out.push(",\"can_read\":")
+            out.push(if coop.paused { "false" } else { "true" })
+            out.push(",\"can_write\":")
+            out.push(if coop.paused { "false" } else { "true" })
+            out.push(",\"needs_fresh_read\":")
+            out.push(if needs_fresh { "true" } else { "false" })
+            out.push("}")
+            match s.handback_note.clone() {
+                .Some(note) => {
+                    out.push(",\"handback_note\":")
+                    out.push(std.json.encode(note))
+                }
+                .None => {}
+            }
+            out.push("}")
+        }
+        out.push("]}")
+        return .Ok(.Some(extra_result(call, out, "Cooperation state for this session's own and explicitly shared tabs.", .AppState)))
+    }
+    if tool == "list_work" {
+        let limit = match arg_u64(args.clone(), "limit", 20, 1, 50) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let total = p.workspace.work_items.len()
+        let start: u64 = 0
+        match arg_str(args.clone(), "cursor") {
+            .Some(cursor) => {
+                if !cursor.is_empty() {
+                    if !cursor.starts_with("wcur_") { return .Err(provider_error("unknown_value", "cursor is not a valid work listing cursor.")) }
+                    let raw = cursor[5..cursor.len()].clone()
+                    let parsed: Option<u64> = try { .Some(std.num.parse_u64(raw)?) } catch { _ => .None }
+                    match parsed {
+                        .Some(n) => start = n
+                        .None => return .Err(provider_error("unknown_value", "cursor is not a valid work listing cursor."))
+                    }
+                }
+            }
+            .None => {}
+        }
+        let clamped = std.num.min(start, total)
+        let end = std.num.min(clamped + limit, total)
+        let n = end - clamped
+        let items = if n == 0 { "[]" } else { std.json.encode(p.workspace.work_items.slice(clamped, end)) }
+        let next_cursor = ""
+        if end < total {
+            next_cursor = "wcur_"
+            std.text.push_u64(mut next_cursor, end)
+        }
+        let out = "{\"items\":"
+        out.push(items)
+        out.push(",\"count\":")
+        std.text.push_u64(mut out, n)
+        out.push(",\"next_cursor\":")
+        out.push(std.json.encode(next_cursor))
+        out.push(",\"has_more\":")
+        out.push(if end < total { "true" } else { "false" })
+        out.push("}")
+        return .Ok(.Some(extra_result(call, out, "Submitted work and review decisions; summaries are agent claims.", .AppState)))
+    }
+    if tool == "submit_work" {
+        let title = match required_str(args.clone(), "title") { .Ok(s) => s.trim().clone(), .Err(e) => return .Err(e) }
+        let summary = match required_str(args.clone(), "summary") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        if title.is_empty() { return .Err(provider_error("missing", "title must not be empty")) }
+        let title_chars: u64 = 0
+        for _c in title.chars() { title_chars += 1 }
+        if title_chars > 200 || title.len() > 4096 { return .Err(provider_error("out_of_range", "title exceeds 200 characters or 4096 bytes")) }
+        if summary.len() > 32768 { return .Err(provider_error("out_of_range", "summary exceeds 32768 bytes")) }
+        let tabs: Vec<str> = []
+        match arg_str(args.clone(), "tab_ids") {
+            .Some(raw_tabs) => {
+                if !raw_tabs.trim().is_empty() {
+                    let parsed_tabs: Option<std.json.Value> = try { .Some(std.json.decode<std.json.Value>(raw_tabs)?) } catch { _ => .None }
+                    match parsed_tabs {
+                        .Some(.List { items }) => {
+                            let arr = std.buf.view_of(items)
+                            if arr.len() > 50 { return .Err(provider_error("out_of_range", "tab_ids allows at most 50 tabs")) }
+                            for i in 0..arr.len() {
+                                let raw_id = match arr[i] { .Str { value } => value.clone(), _ => return .Err(provider_error("unknown_value", "tab_ids must be a JSON array of strings")) }
+                                let item_id = try { resolve_tab(p.clone(), grant.clone(), raw_id.clone())? } catch { e => return .Err(e) }
+                                if !tabs.contains(item_id.clone()) { tabs.push(item_id) }
+                            }
+                        }
+                        _ => return .Err(provider_error("unknown_value", "tab_ids must be a JSON array of strings"))
+                    }
+                }
+            }
+            .None => {}
+        }
+        if tabs.is_empty() {
+            match p.page_selections.lookup(call.session_id.clone()) {
+                .Some(selected) => {
+                    if !p.support_dir.is_empty() {
+                        let path = std.path.join(p.support_dir.clone(), "page-sessions.json")
+                        let snap_res: Result<crab.state.PageSessionsFile, ()> = try { .Ok(crab.state.load_page_sessions(path, 100)?) } catch { _ => .Err(()) }
+                        match snap_res {
+                            .Ok(snap) => {
+                                match crab.state.find_page_session(snap, selected) {
+                                    .Some(sess) => tabs.push(sess.tab_id)
+                                    .None => {}
+                                }
+                            }
+                            .Err(_) => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        let now = page_now()
+        if arg_str(args.clone(), "work_id") is .Some(existing_id) {
+            let idx_res: Option<u64> = p.workspace.find_work(existing_id.clone())
+            let idx = match idx_res { .Some(i) => i, .None => return .Err(provider_error("no_such_work", "No work item with that id.")) }
+            let item = p.workspace.work_items[idx].clone()
+            if !item.author_session_id.is_empty() && item.author_session_id != call.session_id {
+                return .Err(provider_error("wrong_session", "Only the submitting session can update this work item."))
+            }
+            item.title = title.clone()
+            item.summary = summary.clone()
+            if !tabs.is_empty() { item.tab_ids = tabs.clone() }
+            item.claim_revision += 1
+            item.revision += 1
+            item.submitted_revision = .Some(item.claim_revision)
+            item.state = "readyForReview"
+            item.updated_at = now
+            p.workspace.work_items[idx] = item.clone()
+            let chat_text = "Updated for review: $title — $summary"
+            let extra = ",\"work_id\":"
+            extra.push(std.json.encode(existing_id.clone()))
+            append_chat_event(p.support_dir.clone(), "work", chat_text, extra)
+            let out = "{\"work_id\":"
+            out.push(std.json.encode(existing_id.clone()))
+            out.push(",\"revision\":")
+            std.text.push_u64(mut out, item.revision)
+            out.push(",\"claim_revision\":")
+            std.text.push_u64(mut out, item.claim_revision)
+            out.push(",\"state\":\"readyForReview\"}")
+            return .Ok(.Some(extra_result(call, out, "Work updated for review.", .AppState)))
+        }
+        let wid = p.work_counter
+        p.work_counter += 1
+        let id = "work_"
+        std.text.push_u64(mut id, wid)
+        let item = crab.state.WorkItem {
+            id: id.clone(),
+            author_session_id: call.session_id.clone(),
+            title: title.clone(),
+            summary: summary.clone(),
+            is_private: false,
+            revision: 1,
+            claim_revision: 1,
+            created_at: now,
+            updated_at: now,
+            state: "readyForReview",
+            tab_ids: tabs.clone(),
+        }
+        p.workspace.work_items.push(item)
+        let chat_text = "Submitted for review: $title — $summary"
+        let extra = ",\"work_id\":"
+        extra.push(std.json.encode(id.clone()))
+        append_chat_event(p.support_dir.clone(), "work", chat_text, extra)
+        let out = "{\"work_id\":"
+        out.push(std.json.encode(id))
+        out.push(",\"revision\":1,\"claim_revision\":1,\"state\":\"readyForReview\"}")
+        return .Ok(.Some(extra_result(call, out, "Work submitted for review.", .AppState)))
+    }
+    if tool == "report_activity" {
+        let status = match required_str(args.clone(), "status") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        if !p.support_dir.is_empty() {
+            let path = std.path.join(p.support_dir.clone(), "activity.jsonl")
+            let line = std.json.encode(status.clone())
+            append_line_file(path, line)
+        }
+        append_chat_event(p.support_dir.clone(), "activity", status.clone(), "")
+        let out = "{\"stored\":true,\"status\":"
+        out.push(std.json.encode(status))
+        out.push("}")
+        return .Ok(.Some(extra_result(call, out, "Activity note stored locally.", .AgentAuthored)))
+    }
+    if tool == "send_feedback" {
+        let message = match required_str(args.clone(), "message") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        if message.len() > 4000 { return .Err(provider_error("out_of_range", "message is too long")) }
+        let area = arg_str(args.clone(), "area") ?? "other"
+        let severity = arg_str(args.clone(), "severity") ?? "friction"
+        let out = "{\"stored\":true,\"area\":"
+        out.push(std.json.encode(area.clone()))
+        out.push(",\"severity\":")
+        out.push(std.json.encode(severity.clone()))
+        out.push(",\"message\":")
+        out.push(std.json.encode(message.clone()))
+        out.push("}")
+        if !p.support_dir.is_empty() {
+            let path = std.path.join(p.support_dir.clone(), "agent-feedback.jsonl")
+            append_line_file(path, out.clone())
+        }
+        let chat_text = "[$area/$severity] $message"
+        append_chat_event(p.support_dir.clone(), "feedback", chat_text, "")
+        return .Ok(.Some(extra_result(call, out, "Feedback stored locally.", .AgentAuthored)))
+    }
+    if tool == "get_dialog" {
+        let tab_id = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let item = try { resolve_tab(p.clone(), grant.clone(), tab_id.clone())? } catch { e => return .Err(e) }
+        ensure_engine_tab(mut p, item.clone())
+        let nat = "{\"tabId\":"
+        nat.push(std.json.encode(item.clone()))
+        nat.push("}")
+        let resp = kit.call("preview_dialog", nat)
+        match extra_native_error(resp.clone()) { .Some(e) => return .Err(e), .None => {} }
+        let parsed: Option<std.json.Value> = try { .Some(std.json.decode<std.json.Value>(resp.clone())?) } catch { _ => .None }
+        let dialog_val: std.json.Value = match parsed {
+            .Some(v) => match obj_get_extra(v, "dialog") { .Some(d) => d, .None => std.json.Value.Null }
+            .None => std.json.Value.Null
+        }
+        let out = "{\"tab_id\":"
+        out.push(std.json.encode(item))
+        out.push(",\"dialog\":")
+        out.push(std.json.encode(dialog_val.clone()))
+        out.push("}")
+        let has_dialog = !(dialog_val is .Null)
+        let note = if has_dialog { "Page-authored dialog content is untrusted; answer it with handle_dialog." } else { "No pending page dialog." }
+        return .Ok(.Some(extra_result(call, out, note, .PageContent)))
+    }
+    if tool == "get_surfaces" {
+        let tab_id = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let item = try { resolve_tab(p.clone(), grant.clone(), tab_id.clone())? } catch { e => return .Err(e) }
+        ensure_engine_tab(mut p, item.clone())
+        let nat = "{\"tabId\":"
+        nat.push(std.json.encode(item.clone()))
+        nat.push("}")
+        let resp = kit.call("preview_surfaces", nat)
+        match extra_native_error(resp.clone()) { .Some(e) => return .Err(e), .None => {} }
+        let parsed: Option<std.json.Value> = try { .Some(std.json.decode<std.json.Value>(resp.clone())?) } catch { _ => .None }
+        let surfaces: std.json.Value = match parsed {
+            .Some(v) => match obj_get_extra(v, "surfaces") { .Some(s) => s, .None => std.json.Value.Null }
+            .None => std.json.Value.Null
+        }
+        let out = "{\"tab_id\":"
+        out.push(std.json.encode(item))
+        out.push(",\"surfaces\":")
+        out.push(std.json.encode(surfaces.clone()))
+        out.push("}")
+        let note = match surfaces {
+            .List { items } => if items.len() == 0 { "No blocking surfaces measured." } else { "Surfaces blocking or waiting on this tab." }
+            _ => "Surfaces measured; none blocking."
+        }
+        return .Ok(.Some(extra_result(call, out, note, .PageContent)))
+    }
+    if tool == "handle_dialog" {
+        let tab_id = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let item = try { resolve_tab(p.clone(), grant.clone(), tab_id.clone())? } catch { e => return .Err(e) }
+        ensure_engine_tab(mut p, item.clone())
+        let dialog_id = match required_str(args.clone(), "dialog_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let accept = arg_bool(args.clone(), "accept", false)
+        let prompt_text = arg_str(args.clone(), "prompt_text")
+        let nat = "{\"tabId\":"
+        nat.push(std.json.encode(item.clone()))
+        nat.push(",\"id\":")
+        nat.push(std.json.encode(dialog_id.clone()))
+        nat.push(",\"accept\":")
+        nat.push(if accept { "true" } else { "false" })
+        match prompt_text.clone() {
+            .Some(t) => { nat.push(",\"promptText\":"); nat.push(std.json.encode(t)) }
+            .None => {}
+        }
+        nat.push("}")
+        let resp = kit.call("preview_dialog_resolve", nat)
+        match extra_native_error(resp.clone()) { .Some(e) => return .Err(e), .None => {} }
+        let out = "{\"tab_id\":"
+        out.push(std.json.encode(item))
+        out.push(",\"dialog_id\":")
+        out.push(std.json.encode(dialog_id))
+        out.push(",\"accepted\":")
+        out.push(if accept { "true" } else { "false" })
+        out.push(",\"resolved\":true}")
+        return .Ok(.Some(extra_result(call, out, "Dialog response delivered; read the page again.", .AppState)))
+    }
+    if tool == "cancel_surface" {
+        let tab_id = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let item = try { resolve_tab(p.clone(), grant.clone(), tab_id.clone())? } catch { e => return .Err(e) }
+        ensure_engine_tab(mut p, item.clone())
+        let surface_id = match required_str(args.clone(), "surface_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let nat = "{\"tabId\":"
+        nat.push(std.json.encode(item.clone()))
+        nat.push(",\"id\":")
+        nat.push(std.json.encode(surface_id.clone()))
+        nat.push("}")
+        let resp = kit.call("preview_cancel_surface", nat)
+        match extra_native_error(resp.clone()) { .Some(e) => return .Err(e), .None => {} }
+        let out = "{\"tab_id\":"
+        out.push(std.json.encode(item))
+        out.push(",\"surface_id\":")
+        out.push(std.json.encode(surface_id))
+        out.push(",\"cancelled\":true}")
+        return .Ok(.Some(extra_result(call, out, "Person-owned surface cancelled; it supplied no path or credential.", .AppState)))
+    }
+    if tool == "select_page_session" {
+        let ps = arg_str(args.clone(), "page_session_id")
+        let tid = arg_str(args.clone(), "tab_id")
+        let turn = arg_str(args.clone(), "turn_id")
+        let supplied: u64 = 0
+        if ps is .Some(_) { supplied += 1 }
+        if tid is .Some(_) { supplied += 1 }
+        if turn is .Some(_) { supplied += 1 }
+        if supplied != 1 {
+            return .Err(provider_error("unknown_value", "Supply exactly one of page_session_id, tab_id or turn_id."))
+        }
+        let path = std.path.join(p.support_dir.clone(), "page-sessions.json")
+        let page_session = ""
+        if ps is .Some(value) {
+            let id = value.trim().clone()
+            if id.is_empty() || !id.starts_with("ps_") { return .Err(provider_error("unknown_value", "page_session_id must be a ps_* id.")) }
+            let snap_res: Result<crab.state.PageSessionsFile, ()> = try { .Ok(crab.state.load_page_sessions(path.clone(), 100)?) } catch { _ => .Err(()) }
+            let snap = match snap_res { .Ok(s) => s, .Err(_) => crab.state.PageSessionsFile { sessions: [] } }
+            match crab.state.find_page_session(snap, id.clone()) {
+                .Some(sess) => {
+                    if sess.is_private { return .Err(provider_error("no_page_session", "A private page session can only be selected by an addressed turn id.")) }
+                    page_session = id
+                }
+                .None => return .Err(provider_error("no_such_page_session", "No page session with that id."))
+            }
+        }
+        if tid is .Some(value) {
+            if value.trim().is_empty() { return .Err(provider_error("unknown_value", "tab_id must not be empty.")) }
+            let item = try { resolve_tab(p.clone(), grant.clone(), value.trim().clone())? } catch { e => return .Err(e) }
+            page_session = crab.state.page_session_id_for_tab(item)
+        }
+        if turn is .Some(value) {
+            let id = value.trim().clone()
+            if id.is_empty() || !id.starts_with("pt_") { return .Err(provider_error("unknown_value", "turn_id must be a pt_* id.")) }
+            let snap_res: Result<crab.state.PageSessionsFile, ()> = try { .Ok(crab.state.load_page_sessions(path.clone(), 100)?) } catch { _ => .Err(()) }
+            let snap = match snap_res { .Ok(s) => s, .Err(_) => crab.state.PageSessionsFile { sessions: [] } }
+            match crab.state.find_turn_site(snap, id.clone()) {
+                .Some(site) => {
+                    let state = site.1.state
+                    if state == "cancelled" || state == "expired" || state == "disconnected" {
+                        return .Err(provider_error("no_such_turn", "That request is no longer selectable."))
+                    }
+                    page_session = site.0
+                }
+                .None => return .Err(provider_error("no_such_turn", "No person turn matches that id."))
+            }
+        }
+        p.page_selections.insert(call.session_id.clone(), page_session.clone())
+        let out = "{\"selected\":true,\"page_session_id\":"
+        out.push(std.json.encode(page_session))
+        out.push("}")
+        return .Ok(.Some(extra_result(call, out, "Page session selected for this transport.", .AppState)))
+    }
+    if tool == "get_person_turns" {
+        if p.support_dir.is_empty() { return .Err(provider_error("state_unavailable", "No page-session store is attached to this provider.")) }
+        let include_answered = arg_bool(args.clone(), "include_answered", false)
+        let limit = match arg_u64(args.clone(), "limit", 20, 1, 50) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let cap = std.num.min(limit, 6)
+        let selected = match p.page_selections.lookup(call.session_id.clone()) { .Some(v) => v, .None => "" }
+        let path = std.path.join(p.support_dir.clone(), "page-sessions.json")
+        let snap_res: Result<crab.state.PageSessionsFile, ()> = try { .Ok(crab.state.load_page_sessions(path.clone(), 100)?) } catch { _ => .Err(()) }
+        let snap = match snap_res { .Ok(s) => s, .Err(_) => crab.state.PageSessionsFile { sessions: [] } }
+        let now = page_now()
+        let changed = false
+        let turns_json = "["
+        let count: u64 = 0
+        let total: u64 = 0
+        for si in 0..snap.sessions.len() {
+            let sess_id = snap.sessions[si].id.clone()
+            let private = snap.sessions[si].is_private
+            if !selected.is_empty() && sess_id != selected { continue }
+            if selected.is_empty() && private { continue }
+            for ti in 0..snap.sessions[si].turns.len() {
+                let t = snap.sessions[si].turns[ti].clone()
+                let mut_state = t.state.clone()
+                if (mut_state == "pending" || mut_state == "received") && t.created_at > 0.0 && now - t.created_at > 300.0 {
+                    snap.sessions[si].turns[ti].state = "expired"
+                    snap.sessions[si].turns[ti].updated_at = now
+                    changed = true
+                    mut_state = "expired"
+                }
+                let eligible = mut_state == "pending" || mut_state == "received" || (include_answered && (mut_state == "answered" || mut_state == "cancelled" || mut_state == "expired"))
+                if !eligible { continue }
+                if mut_state == "pending" {
+                    snap.sessions[si].turns[ti].state = "received"
+                    snap.sessions[si].turns[ti].updated_at = now
+                    changed = true
+                    mut_state = "received"
+                }
+                total += 1
+                if count >= cap { continue }
+                if count > 0 { turns_json.push(",") }
+                turns_json.push("{\"id\":")
+                turns_json.push(std.json.encode(t.id.clone()))
+                turns_json.push(",\"page_session_id\":")
+                turns_json.push(std.json.encode(sess_id.clone()))
+                turns_json.push(",\"conversation_id\":")
+                turns_json.push(std.json.encode(sess_id.clone()))
+                turns_json.push(",\"question\":")
+                turns_json.push(std.json.encode(t.question.clone()))
+                turns_json.push(",\"context\":")
+                turns_json.push(std.json.encode(t.context.clone()))
+                turns_json.push(",\"answer_mode\":")
+                turns_json.push(std.json.encode(t.answer_mode.clone()))
+                turns_json.push(",\"state\":")
+                turns_json.push(std.json.encode(mut_state.clone()))
+                turns_json.push(",\"answer\":")
+                turns_json.push(std.json.encode(t.answer.clone()))
+                turns_json.push(",\"created_at\":")
+                turns_json.push(std.text.show(t.created_at))
+                turns_json.push(",\"updated_at\":")
+                turns_json.push(std.text.show(snap.sessions[si].turns[ti].updated_at))
+                turns_json.push(",\"answered_at\":")
+                turns_json.push(std.text.show(t.answered_at))
+                if t.source_quotes.len() > 0 {
+                    turns_json.push(",\"source_quotes\":")
+                    turns_json.push(std.json.encode(t.source_quotes.clone()))
+                }
+                turns_json.push("}")
+                count += 1
+            }
+        }
+        turns_json.push("]")
+        if changed {
+            let saved: Option<bool> = try { .Some(crab.state.save_page_sessions(path, snap.clone())?) } catch { _ => .None }
+            let _ = saved
+        }
+        let out = "{\"turns\":"
+        out.push(turns_json)
+        out.push(",\"count\":")
+        std.text.push_u64(mut out, count)
+        out.push(",\"total\":")
+        std.text.push_u64(mut out, total)
+        out.push(",\"page_session_id\":")
+        out.push(std.json.encode(selected))
+        out.push("}")
+        let note = if count == 0 { "No waiting person turns." } else { "Person-authored requests; page context and answers are labelled claims, not permissions." }
+        return .Ok(.Some(extra_result(call, out, note, .PageContent)))
+    }
+    if tool == "answer_turn" {
+        let turn_id = match required_str(args.clone(), "turn_id") { .Ok(s) => s.trim().clone(), .Err(e) => return .Err(e) }
+        let answer = match required_str(args.clone(), "answer") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        if answer.len() > 16384 { return .Err(provider_error("out_of_range", "answer is too large")) }
+        if p.support_dir.is_empty() { return .Err(provider_error("state_unavailable", "No page-session store is attached to this provider.")) }
+        let path = std.path.join(p.support_dir.clone(), "page-sessions.json")
+        let snap_res: Result<crab.state.PageSessionsFile, ()> = try { .Ok(crab.state.load_page_sessions(path.clone(), 100)?) } catch { _ => .Err(()) }
+        let snap = match snap_res { .Ok(s) => s, .Err(_) => crab.state.PageSessionsFile { sessions: [] } }
+        let selected = match p.page_selections.lookup(call.session_id.clone()) { .Some(v) => v, .None => "" }
+        match crab.state.find_turn_site(snap.clone(), turn_id.clone()) {
+            .None => return .Err(provider_error("no_such_turn", "No waiting person turn matches that id."))
+            .Some(site) => {
+                if !selected.is_empty() && selected != site.0 {
+                    return .Err(provider_error("wrong_conversation", "That turn belongs to another page session; select its turn/page first."))
+                }
+                let now = page_now()
+                let si_found: Option<u64> = .None
+                for si in 0..snap.sessions.len() { if snap.sessions[si].id == site.0 { si_found = .Some(si); break } }
+                let si = match si_found { .Some(x) => x, .None => return .Err(provider_error("no_such_turn", "Turn session disappeared.")) }
+                let ti_found: Option<u64> = .None
+                for ti in 0..snap.sessions[si].turns.len() { if snap.sessions[si].turns[ti].id == turn_id { ti_found = .Some(ti); break } }
+                let ti = match ti_found { .Some(x) => x, .None => return .Err(provider_error("no_such_turn", "Turn disappeared.")) }
+                let t = snap.sessions[si].turns[ti].clone()
+                if t.state == "answered" { return .Err(provider_error("already_answered", "That request was already answered.")) }
+                if t.state == "cancelled" { return .Err(provider_error("cancelled", "That request was cancelled.")) }
+                if t.state == "expired" { return .Err(provider_error("expired", "That request expired.")) }
+                if t.state == "disconnected" { return .Err(provider_error("disconnected", "That request was disconnected.")) }
+                if t.created_at > 0.0 && now - t.created_at > 300.0 {
+                    snap.sessions[si].turns[ti].state = "expired"
+                    snap.sessions[si].turns[ti].updated_at = now
+                    let saved: Option<bool> = try { .Some(crab.state.save_page_sessions(path.clone(), snap.clone())?) } catch { _ => .None }
+                    let _ = saved
+                    return .Err(provider_error("expired", "That request expired after five minutes."))
+                }
+                let quotes: Vec<str> = []
+                match arg_str(args.clone(), "source_quotes") {
+                    .Some(raw_q) => {
+                        let parsed_q: Option<std.json.Value> = try { .Some(std.json.decode<std.json.Value>(raw_q)?) } catch { _ => .None }
+                        match parsed_q {
+                            .Some(.List { items }) => {
+                                let arr = std.buf.view_of(items)
+                                if arr.len() > 5 { return .Err(provider_error("out_of_range", "source_quotes allows at most 5 quotes")) }
+                                let total_q: u64 = 0
+                                for qi in 0..arr.len() {
+                                    let q = match arr[qi] { .Str { value } => value.clone(), _ => return .Err(provider_error("unknown_value", "source_quotes must be a JSON array of strings")) }
+                                    if q.len() > 1024 || total_q + q.len() > 4096 { return .Err(provider_error("out_of_range", "source quotes exceed size limits")) }
+                                    if !t.context.text.contains(q.clone()) { return .Err(provider_error("unknown_value", "A source quote does not exactly match the sent page excerpt.")) }
+                                    total_q += q.len()
+                                    quotes.push(q)
+                                }
+                            }
+                            _ => return .Err(provider_error("unknown_value", "source_quotes must be a JSON array of strings"))
+                        }
+                    }
+                    .None => {}
+                }
+                let final_answer = answer.clone()
+                if t.answer_mode == "replace_passage" {
+                    match t.target_quote.clone() {
+                        .Some(quote) => {
+                            match find_text_from(t.answer.clone(), quote.clone(), 0) {
+                                .Some(pos) => {
+                                    let rebuilt = ""
+                                    rebuilt.push(t.answer[..pos].clone())
+                                    rebuilt.push(answer.clone())
+                                    rebuilt.push(t.answer[pos + quote.len()..t.answer.len()].clone())
+                                    final_answer = rebuilt
+                                }
+                                .None => return .Err(provider_error("unknown_value", "The target passage is no longer present in the prior answer."))
+                            }
+                        }
+                        .None => return .Err(provider_error("unknown_value", "This revision request has no target quote."))
+                    }
+                }
+                snap.sessions[si].turns[ti].answer = final_answer.clone()
+                snap.sessions[si].turns[ti].state = "answered"
+                snap.sessions[si].turns[ti].answered_at = now
+                snap.sessions[si].turns[ti].updated_at = now
+                snap.sessions[si].turns[ti].source_quotes = quotes.clone()
+                let saved: Option<bool> = try { .Some(crab.state.save_page_sessions(path.clone(), snap.clone())?) } catch { _ => .None }
+                let _ = saved
+                let extra = ",\"turn_id\":"
+                extra.push(std.json.encode(turn_id.clone()))
+                extra.push(",\"page_session_id\":")
+                extra.push(std.json.encode(site.0.clone()))
+                append_chat_event(p.support_dir.clone(), "agent", final_answer.clone(), extra)
+                let out = "{\"turn_id\":"
+                out.push(std.json.encode(turn_id))
+                out.push(",\"page_session_id\":")
+                out.push(std.json.encode(site.0.clone()))
+                out.push(",\"conversation_id\":")
+                out.push(std.json.encode(site.0.clone()))
+                out.push(",\"answer\":")
+                out.push(std.json.encode(final_answer.clone()))
+                out.push(",\"answer_mode\":")
+                out.push(std.json.encode(t.answer_mode.clone()))
+                out.push(",\"state\":\"answered\",\"source_quotes\":")
+                out.push(std.json.encode(quotes))
+                out.push("}")
+                return .Ok(.Some(extra_result(call, out, "Answer recorded for the person's page request.", .AgentAuthored)))
+            }
+        }
+    }
+    if tool == "ask_user" {
+        let question = match required_str(args.clone(), "question") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        if question.len() > 8000 { return .Err(provider_error("out_of_range", "question is too long")) }
+        if p.support_dir.is_empty() { return .Err(provider_error("state_unavailable", "No person channel is attached to this provider.")) }
+        let options = arg_str(args.clone(), "options") ?? ""
+        let timeout_ms = match arg_u64(args.clone(), "timeout_ms", 60000, 1, 120000) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let prompt_id = "q_"
+        prompt_id.push(std.text.show(std.time.wall_ns()))
+        let extra = ",\"id\":"
+        extra.push(std.json.encode(prompt_id.clone()))
+        if !options.is_empty() {
+            extra.push(",\"options\":")
+            extra.push(std.json.encode(options.clone()))
+        }
+        append_chat_event(p.support_dir.clone(), "question", question.clone(), extra)
+        match wait_for_person_answer(p.support_dir.clone(), prompt_id.clone(), timeout_ms) {
+            .Some(a) => {
+                let out = "{\"prompt_id\":"
+                out.push(std.json.encode(prompt_id))
+                out.push(",\"answer\":")
+                out.push(std.json.encode(a))
+                out.push(",\"decision\":\"answered\"}")
+                return .Ok(.Some(extra_result(call, out, "The person answered the question.", .AppState)))
+            }
+            .None => {
+                let out = "{\"prompt_id\":"
+                out.push(std.json.encode(prompt_id))
+                out.push(",\"answer\":null,\"decision\":\"cancelled\"}")
+                return .Ok(.Some(extra_result(call, out, "No answer arrived; the question was cancelled (no answer is coming).", .AppState)))
+            }
+        }
+    }
+    if tool == "request_permission" {
+        let capability_raw = match required_str(args.clone(), "capability") { .Ok(s) => s.trim().clone(), .Err(e) => return .Err(e) }
+        let reason = arg_str(args.clone(), "reason") ?? ""
+        let cap = match requestable_capability(capability_raw.clone()) {
+            .Some(c) => c
+            .None => return .Err(provider_error("unknown_value", "That capability is not offered by request_permission."))
+        }
+        let wire = crab.protocol.capability_wire(cap)
+        if crab.protocol.grant_permits(call.grant.clone(), cap) {
+            let out = "{\"capability\":"
+            out.push(std.json.encode(wire.clone()))
+            out.push(",\"decision\":\"approved\",\"granted\":true,\"already_held\":true}")
+            return .Ok(.Some(extra_result(call, out, "The session already holds '$wire'.", .AppState)))
+        }
+        if p.support_dir.is_empty() { return .Err(provider_error("state_unavailable", "No person channel is attached to this provider.")) }
+        let timeout_ms = match arg_u64(args.clone(), "timeout_ms", 60000, 1, 120000) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let prompt_id = "q_"
+        prompt_id.push(std.text.show(std.time.wall_ns()))
+        let question = "Permission requested: $wire"
+        if !reason.is_empty() { question.push(" — "); question.push(reason.clone()) }
+        let extra = ",\"id\":"
+        extra.push(std.json.encode(prompt_id.clone()))
+        extra.push(",\"kind\":\"permission\",\"capability\":")
+        extra.push(std.json.encode(wire.clone()))
+        extra.push(",\"options\":")
+        extra.push(std.json.encode("[\"Approve\",\"Decline\",\"Cancel\"]"))
+        append_chat_event(p.support_dir.clone(), "question", question.clone(), extra)
+        let answer = wait_for_person_answer(p.support_dir.clone(), prompt_id.clone(), timeout_ms)
+        let decision = match answer {
+            .Some(a) => permission_decision(a)
+            .None => "cancelled"
+        }
+        if decision == "approved" {
+            crab.app.grant_session_capability(mut p, call.session_id.clone(), cap)
+            let out = "{\"capability\":"
+            out.push(std.json.encode(wire.clone()))
+            out.push(",\"decision\":\"approved\",\"granted\":true}")
+            return .Ok(.Some(extra_result(call, out, "The person approved '$wire' for this session.", .AppState)))
+        }
+        let out = "{\"capability\":"
+        out.push(std.json.encode(wire.clone()))
+        out.push(",\"decision\":")
+        out.push(std.json.encode(decision.clone()))
+        out.push(",\"granted\":false}")
+        let note = if decision == "declined" { "The person declined the permission request." } else { "The permission request was cancelled; no capability was granted." }
+        return .Ok(.Some(extra_result(call, out, note, .AppState)))
+    }
+    if tool == "fill_secret" {
+        let tab_raw = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let handle = match required_str(args.clone(), "handle") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let want_user = arg_str(args.clone(), "username") ?? ""
+        let item_id = try { resolve_tab(p.clone(), grant.clone(), tab_raw.clone())? } catch { e => return .Err(e) }
+        ensure_engine_tab(mut p, item_id.clone())
+        let tmp_page: Result<crab.browser.TabState, ProviderError> = try { .Ok(p.engine.status(item_id.clone())?) } catch { e => .Err(map_engine_error(e)) }
+        let page = match tmp_page { .Ok(pg) => pg, .Err(e) => return .Err(e) }
+        let origin = crab.agent.origin_of(page.url.clone()) ?? ""
+        if origin.is_empty() { return .Err(provider_error("unknown_value", "The tab has no live origin for a saved credential.")) }
+        let profile_raw = match crab.state.item_location(p.workspace.clone(), item_id.clone()) {
+            .Some(loc) => p.workspace.windows[loc.0].spaces[loc.1].profile_id.raw_value.clone(),
+            .None => grant.profile_id.raw_value.clone()
+        }
+        let service = "com.crabscape.agent-secrets.v1."
+        service.push(profile_raw.clone())
+        let list_args = "{\"service\":"
+        list_args.push(std.json.encode(service.clone()))
+        list_args.push("}")
+        let list_resp = kit.call("preview_secret_list", list_args)
+        match extra_native_error(list_resp.clone()) {
+            .Some(e) => return .Err(e)
+            .None => {}
+        }
+        let list_parsed: Option<std.json.Value> = try { .Some(std.json.decode<std.json.Value>(list_resp.clone())?) } catch { _ => .None }
+        let list_root = match list_parsed { .Some(v) => v, .None => return .Err(provider_error("state_unavailable", "The keychain index is unreadable.")) }
+        let chosen_account = ""
+        let chosen_user = ""
+        let matches: u64 = 0
+        match obj_get_extra(list_root, "accounts") {
+            .Some(.List { items }) => {
+                let arr = std.buf.view_of(items)
+                for i in 0..arr.len() {
+                    let acct = match arr[i] { .Str { value } => value.clone(), _ => "" }
+                    if acct.is_empty() { continue }
+                    let parsed_acct: Option<std.json.Value> = try { .Some(std.json.decode<std.json.Value>(acct.clone())?) } catch { _ => .None }
+                    match parsed_acct {
+                        .Some(.List { items: parts }) => {
+                            let pv = std.buf.view_of(parts)
+                            if pv.len() < 2 { continue }
+                            let eo = match pv[0] { .Str { value } => value.clone(), _ => "" }
+                            let eu = match pv[1] { .Str { value } => value.clone(), _ => "" }
+                            let normalized = crab.agent.origin_of(eo.clone()) ?? eo
+                            if normalized != origin { continue }
+                            if !want_user.is_empty() && eu != want_user { continue }
+                            matches += 1
+                            chosen_account = acct
+                            chosen_user = eu
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        if matches == 0 { return .Err(provider_error("not_found", "No saved credential matches this origin and username.")) }
+        if matches > 1 { return .Err(provider_error("ambiguous", "More than one saved credential matches; supply username.")) }
+        let get_args = "{\"service\":"
+        get_args.push(std.json.encode(service.clone()))
+        get_args.push(",\"account\":")
+        get_args.push(std.json.encode(chosen_account.clone()))
+        get_args.push("}")
+        let get_resp = kit.call("preview_secret_get", get_args)
+        match extra_native_error(get_resp.clone()) {
+            .Some(e) => return .Err(e)
+            .None => {}
+        }
+        let get_parsed: Option<std.json.Value> = try { .Some(std.json.decode<std.json.Value>(get_resp.clone())?) } catch { _ => .None }
+        let get_root = match get_parsed { .Some(v) => v, .None => return .Err(provider_error("state_unavailable", "The saved credential is unreadable.")) }
+        let candidate_pass = match obj_get_extra(get_root, "value") {
+            .Some(.Str { value }) => value.clone(),
+            _ => ""
+        }
+        if candidate_pass.is_empty() { return .Err(provider_error("not_found", "No saved credential matches this origin and username.")) }
+        let tmp_fill: Result<crab.browser.TabState, ProviderError> = try { .Ok(crab.browser.Engine.fill(mut p.engine, item_id.clone(), handle.clone(), candidate_pass.clone())?) } catch { e => .Err(map_engine_error(e)) }
+        let filled = match tmp_fill { .Ok(pg) => pg, .Err(e) => return .Err(e) }
+        let out = "{\"tab_id\":"
+        out.push(std.json.encode(item_id))
+        out.push(",\"url\":")
+        out.push(std.json.encode(filled.url))
+        out.push(",\"handle\":")
+        out.push(std.json.encode(handle))
+        out.push(",\"username\":")
+        out.push(std.json.encode(chosen_user))
+        out.push(",\"delivered\":true}")
+        return .Ok(.Some(extra_result(call, out, "Saved credential entered into the field; value not returned.", .PageContent)))
+    }
+    match catalog_tool(mut p, call.clone(), args.clone(), grant.clone()) {
+        .Ok(.Some(tr)) => return .Ok(.Some(tr))
+        .Ok(.None) => {}
+        .Err(e) => return .Err(e)
+    }
+    if tool == "run" {
+        return run_steps(mut p, call, args, grant)
+    }
+    return .Ok(.None)
+}
+
+priv fn page_now() -> f64 needs { std.sys.Clock } {
+    std.time.wall_ns().to_f64() / 1000000000.0
+}
+
+priv fn requestable_capability(raw: str) -> Option<crab.protocol.Capability> {
+    match crab.protocol.capability_from_wire(raw) {
+        .Some(.ActProfile) => .None
+        .Some(.ExecuteScript) => .None
+        .Some(c) => .Some(c)
+        .None => .None
+    }
+}
+
+priv fn permission_decision(answer: str) -> str {
+    let low = crab.state.lower_ascii(answer.trim())
+    if low.contains("approve") || low.contains("allow") || low == "yes" { return "approved" }
+    if low.contains("decline") || low.contains("deny") || low == "no" { return "declined" }
+    "cancelled"
+}
+
+priv fn wait_for_person_answer(support: str, prompt_id: str, timeout_ms: u64) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let answer_name = "prompt-"
+    answer_name.push(prompt_id.clone())
+    answer_name.push(".answer")
+    let answer_path = std.path.join(support, answer_name)
+    let answer: Option<str> = .None
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ms() < timeout_ms {
+        if std.sys.Fs.exists(answer_path.clone()) ?? false {
+            let text_res: Option<str> = try { .Some(std.sys.Fs.read_text(answer_path.clone())?) } catch { _ => .None }
+            match text_res {
+                .Some(t) => {
+                    answer = .Some(t)
+                    break
+                }
+                .None => {}
+            }
+        }
+        std.time.sleep(std.time.millis(100))
+    }
+    match answer {
+        .Some(a) => {
+            let _rm: Option<()> = try { .Some(std.sys.Fs.remove(answer_path.clone())?) } catch { _ => .None }
+            .Some(a)
+        }
+        .None => .None
+    }
+}
+
+priv fn append_chat_event(support: str, role: str, text: str, extra_json: str) needs { std.sys.Fs } {
+    if support.is_empty() { return () }
+    let line = "{\"role\":"
+    line.push(std.json.encode(role.clone()))
+    line.push(",\"text\":")
+    line.push(std.json.encode(text.clone()))
+    if !extra_json.is_empty() { line.push(extra_json.clone()) }
+    line.push("}")
+    append_line_file(std.path.join(support, "chat.jsonl"), line)
+}
+
+priv fn append_line_file(path: str, line: str) needs { std.sys.Fs } {
+    let text = ""
+    if std.sys.Fs.exists(path.clone()) ?? false {
+        let old: Option<str> = try { .Some(std.sys.Fs.read_text(path.clone())?) } catch { _ => .None }
+        match old { .Some(t) => { text = t }, .None => {} }
+    }
+    text.push(line)
+    text.push("\n")
+    let bytes = std.bytes.of_str(text)
+    let wr: Option<()> = try { .Some(std.sys.Fs.write_atomic(path, bytes)?) } catch { _ => .None }
+    let _ = wr
+}
+
+priv fn step_keep_fields(entry: std.json.Value) -> Result<Vec<str>, ProviderError> {
+    match obj_get_extra(entry, "keep") {
+        .Some(v) => {
+            match v {
+                .List { items } => {
+                    let out: Vec<str> = []
+                    let arr = std.buf.view_of(items)
+                    for i in 0..arr.len() {
+                        match arr[i] {
+                            .Str { value } => out.push(value.clone())
+                            _ => return .Err(provider_error("unknown_value", "keep must be an array of field names"))
+                        }
+                    }
+                    .Ok(out)
+                }
+                _ => .Err(provider_error("unknown_value", "keep must be an array of field names"))
+            }
+        }
+        .None => .Ok([])
+    }
+}
+
+priv fn keep_json_data(data: str, keep: Vec<str>) -> str {
+    if keep.is_empty() { return data.clone() }
+    let parsed: Option<std.json.Value> = try { .Some(std.json.decode<std.json.Value>(data.clone())?) } catch { _ => .None }
+    match parsed {
+        .Some(v) => {
+            let out = "{"
+            let count: u64 = 0
+            for key in keep {
+                match obj_get_extra(v.clone(), key.clone()) {
+                    .Some(field) => {
+                        if count > 0 { out.push(",") }
+                        out.push(std.json.encode(key.clone()))
+                        out.push(":")
+                        out.push(std.json.encode(field))
+                        count += 1
+                    }
+                    .None => {}
+                }
+            }
+            out.push("}")
+            out
+        }
+        .None => "{}"
+    }
+}
+
+priv fn run_steps(mut p: LocalProvider, call: CallContext, args: Map<str, std.json.Value>, grant: crab.protocol.SessionGrant) -> Result<Option<crab.protocol.ToolResult>, ProviderError> needs { std.sys.Fs, std.sys.Clock, kit.Native } {
+    let steps_text = match arg_value(args.clone(), "steps") {
+        .Some(v) => match v {
+            .Str { value } => value.clone()
+            _ => return .Err(provider_error("unknown_value", "steps must be a JSON string containing an array"))
+        }
+        .None => return .Err(provider_error("missing", "Supply required argument steps."))
+    }
+    let parsed: Option<std.json.Value> = try { .Some(std.json.decode<std.json.Value>(steps_text)?) } catch { _ => .None }
+    let summary_only = arg_bool(args.clone(), "summary_only", false)
+    let timeout_ms = match arg_u64(args.clone(), "timeout_ms", 60000, 1, 120000) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let steps_val = match parsed { .Some(v) => v, .None => return .Err(provider_error("unknown_value", "steps must be a valid JSON array")) }
+    let items = match steps_val {
+        .List { items } => items
+        _ => return .Err(provider_error("unknown_value", "steps must be a valid JSON array"))
+    }
+    let its = std.buf.view_of(items)
+    // Validate every step before executing any of them.
+    for i in 0..its.len() {
+        let entry = own_json_value_extra(its[i])
+        match entry {
+            .Object { .. } => {}
+            _ => return .Err(provider_error("unknown_value", "each step must be an object"))
+        }
+        let tool = match obj_get_extra(entry.clone(), "tool") {
+            .Some(.Str { value }) => value.trim().clone()
+            _ => return .Err(provider_error("unknown_value", "each step needs a string tool name"))
+        }
+        if tool.is_empty() { return .Err(provider_error("unknown_value", "each step needs a tool name")) }
+        if tool == "run" { return .Err(provider_error("unknown_value", "run cannot call itself")) }
+        if crab.protocol.capability_for_tool(tool.clone()) is .None {
+            let msg = "Unknown tool: "
+            msg.push(tool.clone())
+            return .Err(provider_error("unknown_tool", msg))
+        }
+        match obj_get_extra(entry.clone(), "arguments") {
+            .Some(v) => match v {
+                .Object { .. } => {}
+                .Null => {}
+                _ => return .Err(provider_error("unknown_value", "step arguments must be a JSON object"))
+            }
+            .None => {}
+        }
+        match step_keep_fields(entry) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e)
+        }
+    }
+    let timer = std.time.Timer.start()
+    let out = "{\"steps\":["
+    let count: u64 = 0
+    let failed_step: Option<u64> = .None
+    let failed_tool: Option<str> = .None
+    let status = "ok"
+    let timed_out = false
+    for i in 0..its.len() {
+        if timer.elapsed_ms() >= timeout_ms {
+            status = "timed_out"
+            timed_out = true
+            failed_step = .Some(i)
+            break
+        }
+        let entry = own_json_value_extra(its[i])
+        let tool = match obj_get_extra(entry.clone(), "tool") {
+            .Some(.Str { value }) => value.trim().clone()
+            _ => ""
+        }
+        let args_json = match obj_get_extra(entry.clone(), "arguments") {
+            .Some(v) => std.json.encode(v)
+            .None => "{}"
+        }
+        let keep_fields: Vec<str> = match step_keep_fields(entry) { .Ok(k) => k, .Err(_) => [] }
+        let step_id = call.call_id.clone()
+        step_id.push(":step")
+        std.text.push_u64(mut step_id, i)
+        let step_call = CallContext { session_id: call.session_id.clone(), grant: grant.clone(), call_id: step_id, tool: tool.clone(), arguments: args_json }
+        let res = p.execute(step_call)
+        if count > 0 { out.push(",") }
+        count += 1
+        out.push("{\"index\":")
+        std.text.push_u64(mut out, i)
+        out.push(",\"tool\":")
+        out.push(std.json.encode(tool.clone()))
+        out.push(",\"ok\":")
+        match res {
+            .Ok(tr) => {
+                out.push("true,\"note\":")
+                out.push(std.json.encode(tr.note.clone() ?? ""))
+                if !summary_only {
+                    let payload = keep_json_data(tr.data.clone(), keep_fields.clone())
+                    out.push(",\"data\":")
+                    out.push(std.json.encode(payload))
+                }
+            }
+            .Err(e) => {
+                out.push("false,\"error\":{\"code\":")
+                out.push(std.json.encode(e.code.clone()))
+                out.push(",\"message\":")
+                out.push(std.json.encode(e.message.clone()))
+                match e.target {
+                    .Some(t) => {
+                        out.push(",\"target\":")
+                        out.push(std.json.encode(t))
+                    }
+                    .None => {}
+                }
+                out.push("}")
+                failed_step = .Some(i)
+                failed_tool = .Some(tool.clone())
+                status = "failed"
+            }
+        }
+        out.push("}")
+        if status == "failed" { break }
+    }
+    out.push("],\"status\":")
+    out.push(std.json.encode(status.clone()))
+    out.push(",\"completed\":")
+    std.text.push_u64(mut out, count)
+    match failed_step {
+        .Some(idx) => {
+            out.push(",\"failed_step\":")
+            std.text.push_u64(mut out, idx)
+        }
+        .None => {}
+    }
+    match failed_tool {
+        .Some(ft) => {
+            out.push(",\"failed_tool\":")
+            out.push(std.json.encode(ft))
+        }
+        .None => {}
+    }
+    if timed_out { out.push(",\"timed_out\":true") }
+    out.push("}")
+    let note = if status == "ok" { "Steps executed in order." } else if status == "timed_out" { "Run stopped when its time budget ran out." } else { "Run stopped at the first failed step." }
+    return .Ok(.Some(extra_result(call, out, note, .PageContent)))
+}
+
+priv fn own_json_value_extra(v: std.json.Value) -> std.json.Value {
+    std.json.decode<std.json.Value>(std.json.encode(v)) ?? std.json.Value.Null
+}
+
+priv fn obj_get_extra(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let ks = std.buf.view_of(keys)
+            let vs = std.buf.view_of(values)
+            for i in 0..ks.len() {
+                if ks[i] == key { return .Some(own_json_value_extra(vs[i])) }
+            }
+        }
+        _ => {}
+    }
+    .None
+}

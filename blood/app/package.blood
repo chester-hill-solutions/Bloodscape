@@ -1,0 +1,13 @@
+Package {
+    name: "crab-app"
+    version: "0.1.0"
+    entry: "crab.app.main"
+    deps: [
+        Dep { name: "crab-protocol" },
+        Dep { name: "crab-state" },
+        Dep { name: "crab-agent" },
+        Dep { name: "crab-browser", allow_ffi: true },
+        Dep { name: "kit", allow_ffi: true },
+        Dep { name: "crab-ui", allow_ffi: true },
+    ]
+}

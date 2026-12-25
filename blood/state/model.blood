@@ -1,0 +1,383 @@
+namespace crab.state
+
+@derive(std.Show, std.Eq)
+pub enum StateError {
+    UnsupportedSchemaVersion(u64)
+    InvalidDocument { message: str }
+    UnknownWindow
+    UnknownSpace
+    SpaceBelongsToAnotherWindow
+    SpaceIsNotActive
+    UnknownItem
+    ItemBelongsToAnotherWindow
+    ItemIsNotInCurrentSpace
+    NoPaneAvailable
+    ItemIsNotOpen
+    DuplicateID
+    DuplicateFolderID
+    ItemIsNotTab
+    ItemIsInFolder
+    ItemIsNotInFolder
+    ItemAlreadyInFolder
+    FolderIsNotTab
+    UnknownFolder
+    FolderTierMismatch
+    EmptySpaceTitle
+    EmptyFolderTitle
+    SpaceWouldBeEmpty
+    TabBelongsToAnotherProfile
+    TopAppIsUnsupported
+    UnknownProfile
+    DuplicateProfileIdentity
+    DuplicateProfileStorage
+    ProfileNameTaken
+    AgentProfileIsNotRemovable
+    LastProfileIsNotRemovable
+    InvalidProfile { reason: str }
+    EmptyArchive
+    MissingId
+    MissingStorageId
+    InvalidStorageId
+    MissingName
+    MalformedFlag { field: str }
+    InvalidName { reason: str }
+    Malformed
+}
+
+pub fn err_message(e: StateError) -> str {
+    match e {
+        .UnsupportedSchemaVersion(v) => "unsupported workspace schema version $v"
+        .InvalidDocument { message } => "invalid document: $message"
+        .UnknownWindow => "unknown window"
+        .UnknownSpace => "unknown space"
+        .SpaceBelongsToAnotherWindow => "space belongs to another window"
+        .SpaceIsNotActive => "space is not active"
+        .UnknownItem => "unknown item"
+        .ItemBelongsToAnotherWindow => "item belongs to another window"
+        .ItemIsNotInCurrentSpace => "item is not in the current space"
+        .NoPaneAvailable => "no pane available"
+        .ItemIsNotOpen => "item is not open"
+        .DuplicateID => "duplicate id"
+        .DuplicateFolderID => "duplicate folder id"
+        .ItemIsNotTab => "item is not a tab"
+        .ItemIsInFolder => "item is in a folder"
+        .ItemIsNotInFolder => "item is not in a folder"
+        .ItemAlreadyInFolder => "item is already in a folder"
+        .FolderIsNotTab => "folder member is not a tab"
+        .UnknownFolder => "unknown folder"
+        .FolderTierMismatch => "folder tier mismatch"
+        .EmptySpaceTitle => "a space needs a title"
+        .EmptyFolderTitle => "a folder needs a title"
+        .SpaceWouldBeEmpty => "space would be empty"
+        .TabBelongsToAnotherProfile => "tab belongs to another profile"
+        .TopAppIsUnsupported => "top apps cannot move between spaces"
+        .UnknownProfile => "unknown profile"
+        .DuplicateProfileIdentity => "duplicate profile identity"
+        .DuplicateProfileStorage => "duplicate profile storage"
+        .ProfileNameTaken => "profile name is taken"
+        .AgentProfileIsNotRemovable => "the agent profile is not removable"
+        .LastProfileIsNotRemovable => "the last profile is not removable"
+        .InvalidProfile { reason } => "invalid profile: $reason"
+        .EmptyArchive => "the archive is empty"
+        .MissingId => "a profile needs an id"
+        .MissingStorageId => "a profile needs a storage id"
+        .InvalidStorageId => "invalid profile storage id"
+        .MissingName => "a profile needs a name"
+        .MalformedFlag { field } => "malformed flag $field"
+        .InvalidName { reason } => "invalid profile name: $reason"
+        .Malformed => "malformed data"
+    }
+}
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub enum WindowMode {
+    @std.Json(rename: "normal")
+    Normal
+    @std.Json(rename: "incognito")
+    Incognito
+    @std.Json(rename: "little")
+    Little
+}
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub enum PaneArrangement {
+    @std.Json(rename: "row")
+    Row
+    @std.Json(rename: "column")
+    Column
+}
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub enum PaneWidthMode {
+    @std.Json(rename: "contain")
+    Contain
+    @std.Json(rename: "1024")
+    W1024
+    @std.Json(rename: "1280")
+    W1280
+    @std.Json(rename: "1440")
+    W1440
+}
+
+pub fn width_mode_parse(s: str) -> Option<PaneWidthMode> {
+    if s == "contain" { .Some(.Contain) }
+    else if s == "1024" { .Some(.W1024) }
+    else if s == "1280" { .Some(.W1280) }
+    else if s == "1440" { .Some(.W1440) }
+    else { .None }
+}
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub enum ItemKind {
+    @std.Json(rename: "tab")
+    Tab
+    @std.Json(rename: "easel")
+    Easel
+    @std.Json(rename: "document")
+    Document
+    @std.Json(rename: "sharedObject")
+    SharedObject
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct SpaceTheme {
+    pub identifier: str = "default"
+    @std.Json(omit_empty)
+    pub accent_hex: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct TabContent {
+    pub url: Option<str> = .None
+    pub is_audible: bool = false
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SidebarItemContent {
+    pub kind: ItemKind
+    @std.Json(raw)
+    pub value: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct SidebarItem {
+    pub id: crab.protocol.StableId
+    pub content: SidebarItemContent
+    @std.Json(omit_empty)
+    pub custom_title: Option<str> = .None
+    @std.Json(omit_empty)
+    pub custom_icon_name: Option<str> = .None
+    pub is_archived: bool = false
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct ContentPane {
+    pub id: crab.protocol.StableId
+    @std.Json(rename: "itemID")
+    pub item_id: crab.protocol.StableId
+    pub width_mode: PaneWidthMode = .Contain
+    @std.Json(omit_empty)
+    pub custom_width: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub share: Option<f64> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Folder {
+    pub id: crab.protocol.StableId
+    pub title: str
+    pub tier: str
+    @std.Json(rename: "itemIDs")
+    pub item_ids: Vec<crab.protocol.StableId> = []
+    pub is_collapsed: bool = false
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct ArchiveEntry {
+    pub id: crab.protocol.StableId
+    @std.Json(rename: "profileID")
+    pub profile_id: crab.protocol.StableId
+    @std.Json(rename: "windowID")
+    pub window_id: crab.protocol.StableId
+    @std.Json(rename: "spaceID")
+    pub space_id: crab.protocol.StableId
+    @std.Json(rename: "paneID")
+    pub pane_id: crab.protocol.StableId
+    pub item: SidebarItem
+    pub archived_at: f64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Profile {
+    pub id: crab.protocol.StableId
+    @std.Json(rename: "storageID")
+    pub storage_id: str
+    pub name: str
+    pub is_incognito: bool
+    pub is_agent_profile: bool
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Space {
+    pub id: crab.protocol.StableId
+    pub title: str
+    @std.Json(rename: "profileID")
+    pub profile_id: crab.protocol.StableId
+    pub theme: SpaceTheme = SpaceTheme { identifier: "default", accent_hex: .None }
+    pub top_apps: Vec<SidebarItem> = []
+    pub pinned: Vec<SidebarItem> = []
+    pub unpinned: Vec<SidebarItem> = []
+    pub folders: Vec<Folder> = []
+    pub content: Vec<ContentPane> = []
+    @std.Json(rename: "activePaneID", omit_empty)
+    pub active_pane_id: Option<crab.protocol.StableId> = .None
+    pub arrangement: PaneArrangement = .Row
+    @std.Json(rename: "paneLayout", omit_empty)
+    pub pane_layout: Option<std.json.Value> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Window {
+    pub id: crab.protocol.StableId
+    pub mode: WindowMode = .Normal
+    pub spaces: Vec<Space> = []
+    @std.Json(rename: "activeSpaceID", omit_empty)
+    pub active_space_id: Option<crab.protocol.StableId> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Workspace {
+    pub profiles: Vec<Profile> = []
+    pub windows: Vec<Window> = []
+    pub archive: Vec<ArchiveEntry> = []
+    pub work_items: Vec<WorkItem> = []
+    @std.Json(rename: "retainedAgentTabIDs", omit_empty)
+    pub retained_agent_tab_ids: Vec<crab.protocol.StableId> = []
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct WorkspaceEnvelope {
+    pub schema_version: u64
+    pub document: Workspace
+}
+
+pub const WORKSPACE_SCHEMA_VERSION: u64 = 7
+
+pub fn quoted(s: str) -> str {
+    std.json.encode(s)
+}
+
+pub fn tab_content_json(url: Option<str>) -> str {
+    let s = "{"
+    match url {
+        .Some(u) => {
+            s.push("\"url\":")
+            s.push(quoted(u))
+            s.push(",")
+        }
+        .None => {}
+    }
+    s.push("\"isAudible\":false}")
+    s
+}
+
+pub fn make_tab_item(id: crab.protocol.StableId, title: Option<str>, url: Option<str>) -> SidebarItem {
+    SidebarItem {
+        id: id.clone(),
+        content: SidebarItemContent { kind: .Tab, value: tab_content_json(url) },
+        custom_title: title.clone(),
+        custom_icon_name: .None,
+        is_archived: false,
+    }
+}
+
+pub fn SidebarItem.tab_content(it: SidebarItem) -> Option<TabContent> {
+    if !(it.content.kind is .Tab) { return .None }
+    try { .Some(std.json.decode<TabContent>(it.content.value)?) } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn SidebarItem.url(it: SidebarItem) -> Option<str> {
+    match it.tab_content() {
+        .Some(c) => c.url
+        .None => .None
+    }
+}
+
+pub fn host_of(raw: str) -> Option<str> {
+    let i = 0
+    let n = raw.len()
+    while i < n && raw.byte(i) != ':' { i += 1 }
+    if i + 2 >= n || raw.byte(i) != ':' || raw.byte(i + 1) != '/' || raw.byte(i + 2) != '/' { return .None }
+    let start = i + 3
+    let end = start
+    while end < n {
+        let c = raw.byte(end)
+        if c == '/' || c == '?' || c == '#' { break }
+        end += 1
+    }
+    let authority = start
+    let k = start
+    while k < end {
+        if raw.byte(k) == '@' { authority = k + 1 }
+        k += 1
+    }
+    let host_start = authority
+    let host_end = end
+    k = host_start
+    while k < end {
+        if raw.byte(k) == ':' { host_end = k; break }
+        k += 1
+    }
+    if host_end <= host_start { return .None }
+    .Some(raw[host_start..host_end].clone())
+}
+
+pub fn SidebarItem.title(it: SidebarItem) -> str {
+    match it.custom_title {
+        .Some(t) => {
+            if !t.trim().is_empty() { return t.clone() }
+        }
+        .None => {}
+    }
+    if it.content.kind is .Tab {
+        match it.url() {
+            .Some(u) => {
+                match host_of(u) {
+                    .Some(h) => { if !h.is_empty() { return h } }
+                    .None => {}
+                }
+                if !u.is_empty() { return u.clone() }
+            }
+            .None => {}
+        }
+        return "New Tab"
+    }
+    let bytes = std.bytes.of_str(it.content.value)
+    let c = std.json.Cursor.new(bytes)
+    let t = try { c.opt_str("title")? } catch { std.json.Bad { .. } => .None }
+    match t {
+        .Some(v) => { if !v.is_empty() { v } else { "New Tab" } }
+        .None => "New Tab"
+    }
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct TabProjection {
+    pub id: crab.protocol.StableId
+    pub title: str
+    pub url: Option<str>
+    pub is_active: bool
+    pub is_pinned: bool
+}

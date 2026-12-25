@@ -1,0 +1,263 @@
+# CrabScape in Blood
+
+This is the greenfield rewrite of CrabScape in [Blood](https://github.com/anomalyco/blood).
+The workspace manifest is at the repository root ([workspace.blood](../workspace.blood)).
+It uses our [Blood Native Kit fork](https://github.com/wra-sol/native-kit) for
+embedded background WebKit — no Chromium/CEF. The fork adds `preview_text`,
+`preview_zoom`, `preview_stop` and richer snapshot elements. The native-kit
+runtime packages are vendored under `blood/native-kit` (MIT, pinned commit; see
+its README).
+
+| Package | Path | Responsibility |
+|---|---|---|
+| `crab-protocol` | `blood/protocol` | Stable IDs, session grants/capabilities (including `use:media`), 74-tool catalogue (70 agent tools + 4 native media tools), MCP revision negotiation. |
+| `crab-state` | `blood/state` | Workspace v7 model, pane layout tree, profiles/spaces/tabs/folders transitions, history, bookmarks, downloads, settings, omnibox, atomic JSON stores. |
+| `crab-agent` | `blood/agent` | Policy engine, grant/session registry, MCP wire serialisation, digest-only audit, reading projections and validation. |
+| `crab-browser` | `blood/browser` | Native WebKit adapter over `kit.call` (`preview_*`): background tabs, navigation/stop, zoom, enriched snapshots/locators, actions, evaluate, capture, bounded page text and history metadata. |
+| `crab-ui` | `blood/ui` | AppKit workspace window host: dark sidebar with drag-reorder tabs, inset selection pill, ellipsis cells, profile/space management menu with session-only private space, tab rename/pin/close context menu, SF-Symbol toolbar with reserved availability, loading/error status pills, bookmark star, Find bar, interactive profile-scoped Library (History/Bookmarks/Downloads/Work/Saved with search/open/restore/remove/clear, live download progress/Cancel/Reveal, work review and session-only Check Result observations), page-chat context strip with Share Page chooser/stale/remove, page-thread panel with unread tab badge and cancel controls, chat Save/Stop Saving with autosaved drafts, camera/microphone permission sheets and per-profile site memory, shell-control socket with `--agent-ui`, rounded split panes with active-pane outline, Split Right/Down in File menu/context menu, Handoff/Cookies, responsive Agent chat pane, and modal approval prompt. |
+| `crab-app` | `blood/app` | Own-tab provider with all catalogue tools, policy/audit/approval parking, CLI (`crab`), workspace persistence, stdio MCP, Unix/TCP MCP server and discovery files. |
+| native-kit | `blood/native-kit` | Vendored CrabScape fork of `contract`, `web`, `media`, `registry` and `kit` runtime packages (Objective-C/WebKit host behind Blood FFI). |
+
+## Build and run
+
+Blood 0.0.22 on macOS 14+ Apple Silicon, Xcode Command Line Tools 16+, a logged-in
+GUI session for WebKit, and no Rust/Python/Chromium needed. From the repository root:
+
+```sh
+blood pkg lock
+blood check
+blood test
+blood lint
+blood build crab.app.main -o ./crab
+```
+
+`blood check/test/lint` compile the vendored native WebKit runtime, the native
+window host and run real background-tab tests against `about:blank` pages.
+
+```sh
+./crab --support /tmp/crab-support init
+./crab --support /tmp/crab-support state
+./crab --support /tmp/crab-support open https://example.com
+./crab --support /tmp/crab-support fetch https://example.com
+./crab --support /tmp/crab-support capabilities
+./crab --support /tmp/crab-support tool open_tab '{"url":"https://example.com"}'
+./crab --support /tmp/crab-support tool navigate '{"tab_id":"si_agent","url":"file:///tmp/a"}' --ask
+./crab --support /tmp/crab-support ui https://example.com
+# in another terminal, with the Agent chat pane open (window width >= 1180):
+./crab --support /tmp/crab-support tool ask_user '{"question":"Which trip?","timeout_ms":60000}' --person
+./crab --support /tmp/crab-support serve --socket /tmp/crab.sock
+./crab --support /tmp/crab-support serve --tcp 127.0.0.1:0 --token-file /abs/token
+./crab --support /tmp/crab-support mcp
+./crab --support /tmp/crab-support mcp --person
+./crab --support /tmp/crab-support serve --socket /tmp/crab.sock --person
+```
+
+Default support directory: `$CRAB_SUPPORT_DIR` or `$HOME/.crab-blood`.
+Workspace, history, audit (JSONL, content-free SHA-256 digests) and settings live
+there. `workspace.json` uses the v7 envelope; unsupported schema versions are
+refused before decoding.
+
+`serve` writes `blood-agent.json` (Unix `socket`) or `tcp.json` (`address`, `port`,
+`auth`) with mode `0600`. TCP requires `AUTH <token>` as the first line when a
+token file is configured; non-loopback binds require `--tcp-allow-remote` and a
+token. MCP exposes `crab/approvals/list` and `crab/approvals/resolve`
+(`decision`: `deny|allow_once|allow_session`) in addition to standard methods.
+Confirmation-required calls park with `target: approval:<id>`; `crab tool --ask`
+and the native UI prompt use the AppKit approval dialog.
+
+## What was ported
+
+- **State model** from `rust/crab-state`: IDs, v7 document envelope, profiles,
+  spaces, panes, recursive split layout operations, tabs/folders/pin/archive,
+  history/bookmarks/downloads search, settings validation, omnibox and stores.
+- **Agent surface** from `rust/crab-protocol`/`rust/crab-agent`: catalogue,
+  capabilities, grants, policy evaluation order, session registry, audit digests
+  and redaction, revision-gated MCP wire results, profile-scoped reads, draft
+  validation and approval parking.
+- **Own-tab provider**: reads + capabilities + open/navigate/close, page text,
+  element handles, click/fill/press_key/select_option/scroll/scroll_into_view,
+  DOM outline, console/frames/wait/history, screenshots (inline/file/downscaled),
+  tables, grep, form field read/write/check, point clicks, file staging, page
+  waits, tabs/splits/pin/move/pane-width/restore/bulk-close, plus the four native
+  media tools. All 74 catalogue descriptors have a dispatch path.
+- **Native surfaces**: background WKWebView tabs, AppKit window + address bar,
+  NSAlert approval prompt, tab-bound JS dialogs/file-chooser/HTTP-auth surfaces,
+  Unix/TCP MCP server with read-only observer socket, discovery files, `crab mcp` stdio.
+- **Work review**: `submit_work` creates/updates typed work items with
+  tab references and claim revisions; `list_work` pages with opaque cursors;
+  Library → **Work** and `crab work list|show|review` let the person
+  approve/request changes/discard/mark done with a note, persisted in
+  `workspace.json` and echoed to chat. **Check Result…** reads referenced pages
+  already open in the window, supports an optional exact confirmation phrase,
+  shows captured address/title/time/text with found/missing and
+  unavailable/changed/historical states, and stays entirely in the UI session
+  (never workspace, agent or audit; private profiles skipped; captures are
+  invalidated on work revision, navigation, reload, tab close or profile
+  deletion).
+- **Saved conversations**: opt-in local `conversations.json` schema v1
+  (100 threads / 100 requests / 16 MiB encoded, 0600 atomic writes). The chat
+  **Save** button archives the active nonprivate page thread; **Stop Saving**
+  removes its archive entry while keeping the live thread and draft. Draft edits
+  and new turns/answers autosave; Library → **Saved** lists archive rows and
+  **Restore** (or double-click) restores drafts, historical source snapshots,
+  answers, source quotes and revision metadata into the open page thread while
+  waiting requests become `disconnected` (never redelivered, selected or
+  answered; no consent, delivery or page authority is restored). Closed-tab
+  archives show a read-only transcript. Private profiles/conversations are
+  never saved. Corrupt or newer-schema archives are preserved byte-for-byte as
+  `conversations.recovery-<n>.json` (0600) and never overwritten.
+  `crab conversations [list|show ID|stop ID]` inspects or stops saving entries.
+- **Permissions & site memory**: camera/microphone requests from pages now become
+  person-owned `permission` surfaces (`get_surfaces`/`cancel_surface`; cancelling
+  denies without remembering). The person's Allow/Deny is remembered per
+  profile UUID + origin + permission kind in `web-permissions.json` (0600,
+  atomic, corrupt files preserved as recovery copies) for persistent profiles
+  and only in process memory for private profiles; offscreen/unavailable hosts
+  keep the surface pending and block page work until resolved or cancelled.
+  Geolocation and a clear-permissions settings UI remain open.
+- **Shell control without focus**: `crab ui --agent-ui` (or `CRAB_AGENT_UI=1` /
+  `CRAB_RUST_AGENT_UI=1`) opens `<support>/shell-control.sock` (mode 0600).
+  Newline-delimited JSON ops are applied on the UI loop and answered with the
+  shell snapshot (`active_tab`, `tabs`, `panes`, `layout`, `url`, `address`,
+  `sidebar_collapsed`, `ok`, `op`, optional `notice`): `state`, `navigate`,
+  `new_tab`, `select_tab`, `close_tab`, `split`, `rotate_panes`,
+  `equalize_panes`, `resize_split`, `focus_page`, `move_tab`,
+  `move_tab_beside`, `toggle_sidebar`, `open_settings`, `quit`.
+  Compatible with `scripts/shell-control.py` argument aliases.
+- **Explicit tab cooperation (decision B)**: `crab cooperate` and the tab
+  context menu share one personal non-private tab with one connected session,
+  stop/take over, hand back with a note (incrementing generation so a fresh read
+  is required), and pause/resume agent access. `cooperation.json` is runtime
+  state; the UI writes `agent-tab.sock` + `agent-tab.token` (both 0600) and the
+  provider's native-kit proxy forwards shared-tab `preview_*` calls to the UI
+  process after token auth, restricted to page operations (not open/close/
+  handoff/cookies). `get_cooperation` reports pause, shares, handback notes and
+  per-tab authority with `needs_fresh_read`; shared tabs require a fresh
+  `read:page` before `act:page`/navigate, refuse tab-model verbs, and are
+  revoked immediately by stop/takeover/pause/disconnect.
+- **CLI utilities**: `crab settings [get|reset|set KEY VALUE]` manages
+  `settings.json` (search template, default zoom, download directory, session
+  restore); the in-app **Settings…** panel (`⌘,`) edits the same values and
+  patches them back on close. `crab setup [--client codex|claude|cursor|generic]`
+  prints copy-only MCP client configuration for the current support directory.
+
+## Person channel and chat pane
+
+`crab ui` hosts a responsive **Agent** chat pane on the right when the window is
+at least 1180 pt wide. It watches `<support>/chat.jsonl` and the composer writes
+person events there. Person-capable CLI calls (`crab tool ... --person`) can use
+`ask_user`, which appends a question event, waits for the person's reply in the
+pane, reads `<support>/prompt-<id>.answer`, and returns the answer verbatim.
+Non-prompt chat messages from the active page are also written as page turns in
+`<support>/page-sessions.json` with URL/title/rendered text context; an agent can
+pull them with `get_person_turns`, select the thread with `select_page_session`
+(`page_session_id`, `tab_id` or `turn_id`), and answer with `answer_turn`;
+answers return to the chat pane and honour five-minute expiry, source-quote
+validation and `replace_passage` revisions. A **Thread** button (and tab
+menu **Page Thread…**) opens the active page's `ps_…` thread with each turn's
+state, question, captured context, reply, source quotes and revision metadata.
+Answered turns not yet seen add a `• N` badge to the sidebar tab; opening the
+thread marks them seen. Waiting requests can be cancelled from **Cancel
+Request…**; cancellation sets state `cancelled`, rejects late `answer_turn`
+calls, appends a local chat activity event and a person-initiated `person_turn`
+audit row (digest only), and autosaves saved conversations. The chat pane's **Share Page…**
+chooser (and tab menu) attaches an explicit snapshot of an open page to the
+active page chat; the context strip lists the own page and shares, marks them
+**From the previous page** after navigation or reload, and removes them on
+request. Persistent shares live in `page-sessions.json`; private-profile shares
+stay in memory; cross-profile sharing is refused. Person audit rows record
+`person_turn`, `share_page_context`, `remove_page_context` and
+`invalidate_page_context` with page-session/tab ids and digests only.
+`report_activity`, `send_feedback` and `submit_work` also appear in the chat log.
+`request_permission` asks the person through the same channel and returns an
+approve/decline/cancel decision; an approval extends that session's grant in
+memory. `fill_secret` reads the credential from the macOS Keychain in-process
+and fills a matching editable field without returning the secret. Following CHS
+`vault-local`, there is no plaintext-file fallback: items live under service
+`com.crabscape.agent-secrets.v1.<profileId>` with a JSON tuple account
+`["origin","username"]`, `WhenUnlockedThisDeviceOnly`, optional user presence,
+and no read command. The person manages them write-only with
+`crab credentials list|set|delete` (`set` reads the secret from stdin, never
+argv); list returns origin/username metadata only. The default CLI/MCP grant still omits `ask:user` and
+`use:secret`; `--person` is an explicit opt-in for `crab tool`, `crab mcp` and
+`crab serve`.
+
+Authorisations now include the sensitive-site gate (banking/government/webmail
+origins force per-action approval even with `act:page`), 120 s approval expiry and
+live tab origin/title in approval requests. `get_journal` reads a separate
+`journal/<session>.jsonl` (0600 in 0700, redacted arguments/previews, bounded
+result preview, `run` steps, 7-day/50-session pruning); page-content results carry
+`injection_signal` and envelopes carry `provenanceClasses`. File output from
+`screenshot`/`grep_page` goes to `<support>/agent-out/<session>/` (0700/0600)
+and `upload_file` accepts the inbox or the session's own out-dir up to 1 MiB.
+`select_option` matches labels/values and supports multi-select `accumulate`.
+See [RECONCILIATION.md](RECONCILIATION.md) for the full docs/ADRs gap audit.
+
+## Downloads and private spaces
+
+Downloads are routed by native-kit into `~/Downloads` with sanitized unique
+filenames. The Library Downloads tab shows live progress, Cancel and Reveal in
+Finder; terminal rows (`completed`/`failed`/`canceled`) persist to
+`downloads.json` for the profile and feed `list_downloads`. **New Private
+Space…** in the sidebar switcher menu opens a session-only `isIncognito` profile
+whose WebKit data store is ephemeral; private history/bookmarks/downloads are not
+written to the shared stores, and private profiles/spaces are stripped from
+`workspace.json` on close.
+
+## Deliberate gaps in this pass
+
+- **Documented parity gaps**: [RECONCILIATION.md](RECONCILIATION.md) is the
+  authoritative matrix. Major open areas: request-addressed notifications,
+  geolocation and clear-permission settings UI, full cooperation state
+  projections, MCP notifications/SSE and
+  hosted MCP Events, shell-control socket, multi-window/settings/omnibox/
+  command-palette/native chrome parity, and keychain credentials. Page dialogs,
+  file chooser/HTTP-auth surfaces, corrupt-store recovery copies, read-only
+  observer transport and per-tab authority diagnostics are now implemented.
+- **Download resume**: transfers can be canceled and revealed, but pause/resume
+  and a persistent live-transfer ledger across relaunch are not implemented yet.
+- **Private sessions**: the private space is session-only and openly labelled in
+  the switcher; there is no separate incognito window mode or command-line
+  launch flag.
+- **Person channel details**: credentials are Keychain-backed and write-only;
+  `ask_user` and `request_permission` both return structured
+  answered/approved/declined/cancelled decisions.
+- **Handoff and cookies**: Handoff toggles the native-kit persistent-profile view
+  for the active tab and Cookies opens a JSON viewer; cookie writes remain
+  native-kit's restricted `bnk_test_` preference path.
+- **Unknown-field preservation**: `save_workspace` merges against the existing
+  JSON file at the same path, preserving unknown envelope/document/window/space/
+  item/pane/theme/profile fields; saving a loaded document to a brand-new path
+  does not carry them.
+- **Catalogue limits**: `screenshot(full_page=true)` captures up to the native
+  4096 CSS-pixel viewport height and reports `page_height`, `captured_height`
+  and `is_truncated` for taller documents; `upload_file` stages inbox or own
+  session-out files up to 1 MiB into file inputs; `read_table` row handles live
+  for the current provider process; `list_frames` only reports the main frame.
+- **Shared-tab proxy** requires the `crab ui` process to be running; shared
+  tabs support page reads/actions, not tab-model verbs. Cooperation is runtime
+  state and clears on UI exit. Hosted MCP Events relay is intentionally omitted
+  (local-only decision).
+- The audit digest uses `std.crypto.sha256` (Blood pre-1.0 crypto is unaudited;
+  digest is for tamper-evident logging, not a security boundary).
+- Local builds need no signing; Developer ID signing/notarization is only for
+  distribution and real-profile acceptance remains open.
+## Tests
+
+57 tests pass across protocol (catalogue/wire/grant/negotiation), state
+(document/layout/profiles/libraries/omnibox/stores/unknown-field round-trip,
+shared-context, saved-conversation archive and cooperation round-trip),
+agent (policy/audit/wire/reads, sensitive-site gate, injection detector,
+journal redaction/retention, page-context person audit tools, per-tab authority), browser (real native WebKit
+tabs, label and multi-select accumulate), and app (provider, catalogue tools,
+`run` policy/stop semantics, profile-scoped history/bookmarks/downloads, file
+approvals, media policy, sensitive-site parking and approval expiry,
+`request_permission`/effective grant extension, native dialogs/surfaces,
+corrupt-store recovery, settings/setup config, MCP tool calls/approvals/person/
+read-only opt-in, session registry wiring, page-session select/pull/answer,
+disconnected and cancelled restored-turn refusal, work submit/update/cursor
+listing, UI work-review op and review transitions,
+person-channel
+chat/ask_user timeout, and UI patch operations for tab rename/pin,
+profile/space creation, terminal download records and stripping session-only
+private profiles).

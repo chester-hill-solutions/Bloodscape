@@ -1,0 +1,179 @@
+namespace crab.state
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct ConversationSource {
+    pub tab_id: str = ""
+    pub url: str = ""
+    pub title: str = ""
+    pub text: str = ""
+    pub selected_text: str = ""
+    pub document_version: u64 = 0
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct ConversationRequest {
+    pub id: str
+    pub question: str = ""
+    pub context: ConversationSource = ConversationSource {}
+    pub answer_mode: str = "full_answer"
+    pub state: str = "disconnected"
+    pub answer: str = ""
+    @std.Json(omit_empty)
+    pub revision_of: Option<str> = .None
+    @std.Json(omit_empty)
+    pub target_quote: Option<str> = .None
+    pub source_quotes: Vec<str> = []
+    pub created_at: f64 = 0.0
+    pub updated_at: f64 = 0.0
+    pub answered_at: f64 = 0.0
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct SavedConversation {
+    pub id: str
+    pub tab_id: str
+    pub profile_id: str
+    pub title: str = ""
+    pub url: str = ""
+    pub draft: str = ""
+    pub context: ConversationSource = ConversationSource {}
+    pub requests: Vec<ConversationRequest> = []
+    pub saved_at: f64 = 0.0
+    pub updated_at: f64 = 0.0
+    pub revision: u64 = 1
+    @std.Json(rename: "isPrivate")
+    pub is_private: bool = false
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct ConversationsFile {
+    pub schema_version: u32 = 1
+    pub threads: Vec<SavedConversation> = []
+}
+
+@derive(std.Eq, std.Show)
+pub enum ConversationsLoadStatus {
+    Missing
+    Loaded
+    Corrupt
+    Unsupported
+}
+
+@derive(std.Eq, std.Show)
+pub struct ConversationsLoad {
+    pub status: ConversationsLoadStatus
+    pub snap: ConversationsFile
+}
+
+pub fn conversation_max_threads() -> u64 { 100 }
+pub fn conversation_max_requests() -> u64 { 100 }
+pub fn conversation_max_bytes() -> u64 { 16777216 }
+pub fn conversation_max_question_bytes() -> u64 { 4096 }
+
+pub fn normalize_conversations(snap: ConversationsFile) -> ConversationsFile {
+    let threads: Vec<SavedConversation> = []
+    for t in snap.threads.clone() {
+        if t.is_private { continue }
+        let rec = t.clone()
+        if rec.revision == 0 { rec.revision = 1 }
+        let requests: Vec<ConversationRequest> = []
+        for r in rec.requests.clone() {
+            let rr = r.clone()
+            if rr.state == "pending" || rr.state == "received" { rr.state = "disconnected" }
+            requests.push(rr)
+        }
+        rec.requests = requests
+        threads.push(rec)
+    }
+    ConversationsFile { schema_version: snap.schema_version, threads: threads }
+}
+
+pub fn conversations_within_bounds(snap: ConversationsFile, max_bytes: u64) -> bool {
+    if snap.schema_version != 1 { return false }
+    if snap.threads.len() > conversation_max_threads() { return false }
+    let request_count: u64 = 0
+    for t in snap.threads.clone() {
+        if t.is_private { return false }
+        for r in t.requests.clone() {
+            request_count += 1
+            if r.question.len() > conversation_max_question_bytes() { return false }
+        }
+    }
+    if request_count > conversation_max_requests() { return false }
+    let encoded = std.json.encode(snap.clone())
+    if max_bytes > 0 && encoded.len() > max_bytes { return false }
+    true
+}
+
+pub fn load_conversations(path: str, max_bytes: u64) -> ConversationsLoad needs { std.sys.Fs } {
+    let empty = ConversationsFile { schema_version: 1, threads: [] }
+    if !(std.sys.Fs.exists(path.clone()) ?? false) {
+        return ConversationsLoad { status: .Missing, snap: empty }
+    }
+    let raw_res: Option<str> = try { .Some(std.sys.Fs.read_text(path.clone())?) } catch { _ => .None }
+    let raw = match raw_res {
+        .Some(t) => t
+        .None => {
+            preserve_corrupt_store(path.clone())
+            return ConversationsLoad { status: .Corrupt, snap: empty }
+        }
+    }
+    if max_bytes > 0 && raw.len() > max_bytes {
+        preserve_corrupt_store(path.clone())
+        return ConversationsLoad { status: .Corrupt, snap: empty }
+    }
+    let decoded: Result<ConversationsFile, ()> = try { .Ok(std.json.decode<ConversationsFile>(raw.clone())?) } catch { _ => .Err(()) }
+    let snap = match decoded {
+        .Ok(s) => s
+        .Err(_) => {
+            preserve_corrupt_store(path.clone())
+            return ConversationsLoad { status: .Corrupt, snap: empty }
+        }
+    }
+    if snap.schema_version > 1 {
+        preserve_corrupt_store(path.clone())
+        return ConversationsLoad { status: .Unsupported, snap: empty }
+    }
+    if snap.schema_version != 1 {
+        preserve_corrupt_store(path.clone())
+        return ConversationsLoad { status: .Corrupt, snap: empty }
+    }
+    ConversationsLoad { status: .Loaded, snap: normalize_conversations(snap) }
+}
+
+pub fn save_conversations(path: str, snap: ConversationsFile, max_bytes: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !conversations_within_bounds(snap.clone(), max_bytes) { return false }
+    if std.sys.Fs.exists(path.clone()) ?? false {
+        let existing = load_conversations(path.clone(), max_bytes)
+        match existing.status {
+            .Loaded => {}
+            .Missing => {}
+            .Corrupt => { return false }
+            .Unsupported => { return false }
+        }
+    }
+    let encoded = std.json.encode(snap.clone())
+    write_text_atomic(path, encoded)?;
+    true
+}
+
+pub fn find_conversation(c: ConversationsFile, id: str) -> Option<SavedConversation> {
+    for t in c.threads.clone() {
+        if t.id == id { return .Some(t.clone()) }
+    }
+    .None
+}
+
+pub fn remove_conversation(mut c: ConversationsFile, id: str) -> bool {
+    let kept: Vec<SavedConversation> = []
+    let mut_removed = false
+    for t in c.threads.clone() {
+        if t.id == id { mut_removed = true } else { kept.push(t.clone()) }
+    }
+    c.threads = kept
+    mut_removed
+}

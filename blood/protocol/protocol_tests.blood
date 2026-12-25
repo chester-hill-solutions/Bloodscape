@@ -1,0 +1,72 @@
+namespace crab.protocol
+
+test "catalog contract" {
+    let all = catalog()
+    assert all.len() == 74
+    assert all[0].name == "list_windows"
+    assert all[70].name == "media_probe"
+    let alpha: Vec<str> = []
+    for t in all.clone() { alpha.push(t.name.clone()) }
+    alpha.sort()
+    assert alpha[0] == "answer_turn"
+    assert alpha[alpha.len() - 1] == "wait_for_selector"
+    assert alpha.contains("list_bookmarks")
+    for t in all.clone() {
+        assert capability_for_tool(t.name) is .Some(_)
+        assert !t.title.is_empty()
+        assert descriptor(t.name) is .Some(_)
+    }
+    assert capability_for_tool("person_turn") is .None
+    assert descriptor("nope") is .None
+    assert journey_tools().len() == 16
+    assert interaction_tools().len() == 24
+    assert osr_only_tools().len() == 5
+    assert cef_journey_tools().len() == 17
+    assert cef_tools().len() == 29
+    assert headless_tools().len() == 27
+    assert tab_action_tools().len() == 9
+}
+
+test "capability wire names and grants" {
+    assert capability_wire(.ReadSidebar) == "read:sidebar"
+    assert capability_wire(.ActTabsOwn) == "act:tabs(own)"
+    assert capability_wire(.ExecuteScript) == "execute:javascript"
+    assert capability_wire(.UseMedia) == "use:media"
+    assert std.json.encode(Capability.UploadFile) == "\"upload:file\""
+    let p = id("pf_agent")
+    let g = interaction_grant(p.clone(), .Stdio)
+    assert grant_permits(g.clone(), .ReadSidebar)
+    assert grant_permits(g.clone(), .UploadFile)
+    assert !grant_permits(g.clone(), .ExecuteScript)
+    assert !is_read_only(g.clone())
+    assert is_read_only(read_only_grant(p.clone(), .Stdio))
+    let encoded = std.json.encode(g.clone())
+    assert encoded.contains("\"profileID\":{\"rawValue\":\"pf_agent\"}")
+    let decoded = std.json.decode<SessionGrant>(encoded)?
+    assert decoded.capabilities.len() == 5 && decoded.transport is .Stdio
+    let bad = try { std.json.decode<SessionGrant>("{\"capabilities\":[\"nope\"],\"profileID\":{\"rawValue\":\"p\"},\"transport\":\"stdio\"}")?; false } catch { _ => true }
+    assert bad
+}
+
+test "revision negotiation" {
+    assert negotiate_revision(.None) == "2024-11-05"
+    assert negotiate_revision(.Some("")) == "2024-11-05"
+    assert negotiate_revision(.Some("2025-04-01")) == "2025-03-26"
+    assert negotiate_revision(.Some("2025-11-25")) == "2025-11-25"
+    assert negotiate_revision(.Some("2026-07-28")) == "2025-11-25"
+    assert negotiate_revision(.Some("2025-1-01")) == "2024-11-05"
+    assert negotiate_revision(.Some("2024-11-05")) == "2024-11-05"
+}
+
+test "descriptor and result json" {
+    let d = descriptor("list_tabs") ?? ToolDescriptor { name: "", title: "", summary: "", input_schema: "", returns_page_content: false }
+    let enc = std.json.encode(d)
+    assert enc.contains("\"inputSchema\"")
+    assert enc.contains("\"returnsPageContent\":true")
+    let r = ToolResult { tool: "list_tabs", provenance: .PageContent, data: "{}", note: .None, call_id: .Some("call_1") }
+    let re = std.json.encode(r)
+    assert re == "{\"tool\":\"list_tabs\",\"provenance\":\"pageContent\",\"data\":\"{}\",\"call_id\":\"call_1\"}"
+    assert re.contains("call_id")
+    assert std.json.encode(ToolCallOutcome { delivered: true, changed: false, verified: .Dom, evidence: "verified" }).contains("\"verified\":\"dom\"")
+    assert std.json.encode(InjectionSignal { level: "warn", pattern_ids: ["p1"] }) == "{\"level\":\"warn\",\"pattern_ids\":[\"p1\"]}"
+}

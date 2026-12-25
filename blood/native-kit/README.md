@@ -1,0 +1,34 @@
+# Vendored Blood Native Kit runtime
+
+These packages are vendored from the CrabScape fork of Blood Native Kit,
+https://github.com/wra-sol/native-kit (forked from
+https://github.com/danielwh2/native-kit), at commit
+`047fec45c955f7caba301b33c85e6acf3cf4f41e` (MIT, see LICENSE; original copyright danielwh2).
+
+Only the runtime packages needed to embed the native WebKit browser and media
+capabilities in CrabScape are kept here: `contract`, `web`, `media`,
+`registry` and `runtime` (`kit`). They are workspace members so Blood's
+native link step can see their C/Objective-C sources.
+
+Fork improvements carried here:
+
+- `preview_text`: bounded, UTF-8-byte-limited rendered body text with
+  `truncated` and `totalBytes`.
+- `preview_zoom`: set/query WebKit page zoom (0.25 to 4.0); status reports
+  `zoom`.
+- `preview_stop`: stop the current page load.
+- Richer `preview_snapshot` interactive elements: `id`, `htmlName`, `href`,
+  `className`, `value`, `editable` and `inViewport`.
+- `preview_capture` accepts `maxSize` to downscale the longest edge.
+- Download capture: `preview_open`/`preview_set_downloads` choose a destination
+  directory, sanitized unique filenames are preserved, and
+  `preview_download_status` / `preview_cancel_download` expose live progress and
+  cancellation; `download.started/finished/failed/canceled` events carry stable ids.
+- Native surfaces: `preview_dialog` / `preview_dialog_resolve` / `preview_surfaces` /
+  `preview_cancel_surface` expose tab-bound JS dialogs (alert/confirm/prompt/
+  before-unload), a person-owned file chooser and HTTP Basic auth; visible tabs
+  present AppKit sheets while offscreen tabs stay pending.
+- `select_option` matches exact labels or values and supports `accumulate` on
+  multi-selects.
+- The media deprecation warning is localized with a clang diagnostic push/pop
+  around the legacy sample-cursor helper instead of suppressing the whole file.

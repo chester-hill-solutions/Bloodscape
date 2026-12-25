@@ -1,0 +1,89 @@
+namespace crab.state
+
+pub const MAX_PROFILE_NAME_LEN: u64 = 64
+
+pub fn is_safe_storage_id(s: str) -> bool {
+    let n = s.len()
+    if n == 0 || n > 128 { return false }
+    if s.byte(0) == '.' || s.byte(n - 1) == '.' { return false }
+    for i in 0..n {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn validated_name(name: str) -> str fails { StateError } {
+    let t = name.trim()
+    if t.is_empty() { fail .InvalidName { reason: "a profile needs a name" } }
+    if t.len() > MAX_PROFILE_NAME_LEN { fail .InvalidName { reason: "profile name is too long" } }
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c < 0x20 || c == 0x7f { fail .InvalidName { reason: "profile name has a control character" } }
+    }
+    t.clone()
+}
+
+pub fn profile_validate(p: Profile) fails { StateError } {
+    if p.id.raw_value.is_empty() { fail .MissingId }
+    if p.storage_id.is_empty() { fail .MissingStorageId }
+    if !is_safe_storage_id(p.storage_id) { fail .InvalidStorageId }
+    let _ = validated_name(p.name)?
+    ()
+}
+
+pub fn validate_profiles(profiles: Vec<Profile>) -> Option<StateError> {
+    let ids: Vec<crab.protocol.StableId> = []
+    let storages: Vec<str> = []
+    let agents: u64 = 0
+    for p in profiles {
+        if p.id.raw_value.is_empty() { return .Some(.MissingId) }
+        if p.storage_id.is_empty() { return .Some(.MissingStorageId) }
+        if !is_safe_storage_id(p.storage_id) { return .Some(.InvalidStorageId) }
+        if ids.contains(p.id) { return .Some(.DuplicateProfileIdentity) }
+        if storages.contains(p.storage_id) { return .Some(.DuplicateProfileStorage) }
+        ids.push(p.id.clone())
+        storages.push(p.storage_id.clone())
+        if p.is_agent_profile { agents += 1 }
+    }
+    if agents > 1 { return .Some(.DuplicateProfileIdentity) }
+    .None
+}
+
+pub fn profile_name_key(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(name.trim()) {
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn name_in_use(profiles: Vec<Profile>, name: str, except_id: Option<crab.protocol.StableId>) -> bool {
+    let key = profile_name_key(name)
+    for p in profiles {
+        let skip = false
+        match except_id {
+            .Some(ex) => { if p.id == ex { skip = true } }
+            .None => {}
+        }
+        if !skip && profile_name_key(p.name) == key { return true }
+    }
+    false
+}
+
+pub fn switchable_profiles(profiles: Vec<Profile>) -> Vec<Profile> {
+    let out: Vec<Profile> = []
+    for p in profiles {
+        if !p.is_agent_profile { out.push(p.clone()) }
+    }
+    out
+}
+
+pub fn Profile.is_switchable(p: Profile) -> bool {
+    !p.is_agent_profile
+}

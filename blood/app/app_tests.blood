@@ -1,0 +1,1248 @@
+namespace crab.app
+
+priv fn pid(raw: str) -> crab.protocol.StableId {
+    crab.protocol.id(raw)
+}
+
+priv fn test_workspace() -> crab.state.Workspace {
+    let personal_item = crab.state.make_tab_item(pid("si_personal"), .Some("Personal tab"), .Some("https://personal.test"))
+    let agent_item = crab.state.make_tab_item(pid("si_agent"), .Some("Agent tab"), .Some("about:blank"))
+    let ppane = crab.state.ContentPane { id: pid("pn_personal"), item_id: pid("si_personal"), width_mode: .Contain, custom_width: .None, share: .None }
+    let apane = crab.state.ContentPane { id: pid("pn_agent"), item_id: pid("si_agent"), width_mode: .Contain, custom_width: .None, share: .None }
+    let pspace = crab.state.Space { id: pid("sp_personal"), title: "Personal", profile_id: pid("pf_personal"), theme: crab.state.SpaceTheme { identifier: "default", accent_hex: .None }, top_apps: [], pinned: [], unpinned: [personal_item], folders: [], content: [ppane], active_pane_id: .Some(pid("pn_personal")), arrangement: .Row, pane_layout: .None }
+    let aspace = crab.state.Space { id: pid("sp_agent"), title: "Agent", profile_id: pid("pf_agent"), theme: crab.state.SpaceTheme { identifier: "default", accent_hex: .None }, top_apps: [], pinned: [], unpinned: [agent_item], folders: [], content: [apane], active_pane_id: .Some(pid("pn_agent")), arrangement: .Row, pane_layout: .None }
+    let win = crab.state.Window { id: pid("ws_1"), mode: .Normal, spaces: [pspace, aspace], active_space_id: .Some(pid("sp_agent")) }
+    crab.state.Workspace {
+        profiles: [
+            crab.state.Profile { id: pid("pf_personal"), storage_id: "personal", name: "Personal", is_incognito: false, is_agent_profile: false },
+            crab.state.Profile { id: pid("pf_agent"), storage_id: "agent", name: "Agent", is_incognito: false, is_agent_profile: true },
+        ],
+        windows: [win],
+        archive: [],
+        work_items: [],
+        retained_agent_tab_ids: [],
+    }
+}
+
+priv fn inject_fixture(tab_id: str) needs { kit.Native } {
+    let html = "<h1>Journey</h1><p>Press me</p><a id='go' href='about:blank'>Go</a><input name='q'><button id='btn'>Press me</button>"
+    let expr = "(() => { document.title = 'Journey page'; document.body.innerHTML = "
+    expr.push(std.json.encode(html))
+    expr.push("; return 1; })()")
+    let args = "{\"tabId\":"
+    args.push(std.json.encode(tab_id.clone()))
+    args.push(",\"expression\":")
+    args.push(std.json.encode(expr))
+    args.push("}")
+    let resp = kit.call("preview_evaluate", args)
+    let _ = resp
+}
+
+priv fn role_handle(data: str, role: str) -> str {
+    let v: std.json.Value = std.json.Value.parse(data.clone()) ?? std.json.Value.Null
+    let els_res: Option<std.json.Value> = try { .Some(v.get("elements")?) } catch { NotFound { .. } => .None }
+    let els: std.json.Value = match els_res { .Some(x) => x, .None => return "" }
+    for i in 0..els.len() {
+        let item_res: Option<std.json.Value> = try { .Some(els.at(i)?) } catch { NotFound { .. } => .None }
+        let item: std.json.Value = match item_res { .Some(x) => x, .None => continue }
+        let r_res: Option<std.json.Value> = try { .Some(item.get("role")?) } catch { NotFound { .. } => .None }
+        let r: std.json.Value = match r_res { .Some(x) => x, .None => continue }
+        if (r.as_str() ?? "") == role {
+            let h_res: Option<std.json.Value> = try { .Some(item.get("handle")?) } catch { NotFound { .. } => .None }
+            let h: std.json.Value = match h_res { .Some(x) => x, .None => return "" }
+            return h.as_str() ?? ""
+        }
+    }
+    ""
+}
+
+priv fn call(mut p: LocalProvider, tool: str, args: str, call_id: str) -> Result<crab.protocol.ToolResult, ProviderError> needs { std.sys.Fs, std.sys.Clock, kit.Native } {
+    let grant = crab.protocol.interaction_grant(pid("pf_agent"), .Stdio)
+    p.execute(CallContext { session_id: "test", grant, call_id: call_id.clone(), tool: tool.clone(), arguments: args.clone() })
+}
+
+test "provider capabilities and reads with policy" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let caps = call(mut p, "capabilities", "{}", "c1")
+        match caps {
+            .Ok(tr) => {
+                assert tr.data.contains("\"server\":\"crab-browser\"")
+                assert tr.data.contains("\"read_only\":false")
+                assert tr.data.contains("\"list_tabs\"")
+                assert tr.data.contains("\"open_tab\"")
+            }
+            .Err(e) => assert false
+        }
+        let tabs = call(mut p, "list_tabs", "{}", "c2")
+        match tabs {
+            .Ok(tr) => {
+                assert tr.data.contains("si_agent")
+                assert !tr.data.contains("si_personal")
+                assert tr.call_id == .Some("c2")
+            }
+            .Err(e) => assert false
+        }
+        // interaction grant lacks ActTabsOwn? it has ActTabsOwn so allowed; use read-only grant for denial
+        let ro_grant = crab.protocol.read_only_grant(pid("pf_agent"), .Stdio)
+        let pc = p.clone()
+        let ro_res = pc.execute(CallContext { session_id: "t", grant: ro_grant, call_id: "c4", tool: "open_tab", arguments: "{\"url\":\"about:blank\"}" })
+        match ro_res {
+            .Ok(_) => assert false
+            .Err(e) => assert e.code == "denied"
+        }
+        let foreign = call(mut p, "navigate", "{\"tab_id\":\"si_personal\",\"url\":\"https://example.com\"}", "c5")
+        match foreign {
+            .Ok(_) => assert false
+            .Err(e) => assert e.code == "foreign_item"
+        }
+        let unknown = call(mut p, "not_a_tool", "{}", "c6")
+        match unknown {
+            .Ok(_) => assert false
+            .Err(e) => assert e.code == "unknown_tool"
+        }
+        let file_grant = crab.protocol.grant_of([.ActTabsOwn, .NavigateFile, .ReadSidebar], pid("pf_agent"), .Stdio)
+        let pf = p.clone()
+        let file_res = pf.execute(CallContext { session_id: "t", grant: file_grant, call_id: "c7", tool: "navigate", arguments: "{\"tab_id\":\"si_agent\",\"url\":\"file:///tmp/a\"}" })
+        match file_res {
+            .Ok(_) => assert false
+            .Err(e) => assert e.code == "confirmation_required"
+        }
+    }
+}
+
+test "provider page tools over native WebKit" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let open_args = "{\"url\":\"about:blank\"}"
+        let opened = call(mut p, "open_tab", open_args, "o1")
+        let tab_id = match opened {
+            .Ok(tr) => {
+                let v = std.json.decode<std.json.Value>(tr.data)?
+                let d = v.get("tab_id")?
+                d.as_str() ?? fail ProviderError { code: "missing", message: "no tab id", retryable: false, target: .None }
+            }
+            .Err(e) => fail e
+        }
+        inject_fixture(tab_id.clone())
+        let tab_arg = "{\"tab_id\":"
+        tab_arg.push(std.json.encode(tab_id.clone()))
+        tab_arg.push("}")
+        let text = call(mut p, "get_page_text", tab_arg.clone(), "t1")
+        match text {
+            .Ok(tr) => {
+                assert tr.provenance is .PageContent
+                assert tr.data.contains("Journey page")
+                assert tr.data.contains("Press me")
+                assert tr.data.contains("\"status\":\"end\"")
+            }
+            .Err(e) => fail e
+        }
+        let handles = call(mut p, "get_element_handles", tab_arg.clone(), "h1")
+        let handles_data = match handles {
+            .Ok(tr) => {
+                assert tr.data.contains("\"role\":\"link\"")
+                assert tr.data.contains("\"role\":\"textbox\"")
+                tr.data
+            }
+            .Err(e) => fail e
+        }
+        let handle = role_handle(handles_data.clone(), "link")
+        let input_handle = role_handle(handles_data.clone(), "textbox")
+        assert !handle.is_empty() && !input_handle.is_empty()
+        let fill_args = "{\"tab_id\":"
+        fill_args.push(std.json.encode(tab_id.clone()))
+        fill_args.push(",\"handle\":")
+        fill_args.push(std.json.encode(input_handle.clone()))
+        fill_args.push(",\"text\":\"hello\"}")
+        let filled = call(mut p, "fill", fill_args, "f1")
+        match filled {
+            .Ok(tr) => assert tr.data.contains("\"character_count\":5")
+            .Err(e) => fail e
+        }
+        let bad_fill = "{\"tab_id\":"
+        bad_fill.push(std.json.encode(tab_id.clone()))
+        bad_fill.push(",\"handle\":")
+        bad_fill.push(std.json.encode(handle.clone()))
+        bad_fill.push(",\"text\":\"x\"}")
+        match call(mut p, "fill", bad_fill, "f2") {
+            .Ok(_) => assert false
+            .Err(e) => assert e.code == "not_editable"
+        }
+        let zoom_args = "{\"tab_id\":"
+        zoom_args.push(std.json.encode(tab_id.clone()))
+        zoom_args.push(",\"level\":1}")
+        match call(mut p, "set_zoom", zoom_args, "z1") {
+            .Ok(tr) => assert tr.data.contains("\"zoom\":1.2")
+            .Err(e) => fail e
+        }
+        match call(mut p, "stop", tab_arg.clone(), "s1") {
+            .Ok(tr) => assert tr.data.contains("\"stopped\":true")
+            .Err(e) => fail e
+        }
+        let close_args = "{\"tab_id\":"
+        close_args.push(std.json.encode(tab_id.clone()))
+        close_args.push("}")
+        match call(mut p, "close_tab", close_args, "x1") {
+            .Ok(tr) => assert tr.data.contains("\"closed\":true")
+            .Err(e) => fail e
+        }
+    }
+}
+
+test "catalog tools over native WebKit" {
+    provide { std.sys.Host, kit.Native } {
+        let t = std.test.TempDir.with_prefix("crab-catalog")?
+        defer std.test.TempDir.close_quiet(move t)
+        let support = t.path()
+        let p = LocalProvider.new(test_workspace())
+        p.support_dir = support.clone()
+        let inbox = std.path.join(support.clone(), "agent-uploads")
+        let _ = std.sys.Fs.make_dir_all(inbox.clone())?
+        let _ = std.sys.Fs.write(std.path.join(inbox.clone(), "note.txt"), std.bytes.of_str("hello upload"))?
+        let opened = call(mut p, "open_tab", "{\"url\":\"about:blank\"}", "o1")
+        let tab_id = match opened {
+            .Ok(tr) => {
+                let v = std.json.decode<std.json.Value>(tr.data)?
+                let d = v.get("tab_id")?
+                d.as_str() ?? fail ProviderError { code: "missing", message: "no tab id", retryable: false, target: .None }
+            }
+            .Err(e) => fail e
+        }
+        let html = "<h1>Catalog</h1><p id='intro'>Alpha beta Alpha</p><button id='hit' style='position:fixed;left:0;top:0;z-index:99;width:80px;height:40px' onclick=\"this.textContent='clicked'\">Hit</button><input id='name' name='q' value='start'><input id='agree' type='checkbox'><input id='file' type='file'><select id='sel'><option value='a'>A</option><option value='b'>B</option></select><table id='tbl'><thead><tr><th>Name</th></tr></thead><tbody><tr><td>Alice</td></tr><tr><td>Bob</td></tr></tbody></table><button id='btn'>Press</button><div style='height:1800px'>Tall</div>"
+        let expr = "(() => { document.title = 'Catalog page'; document.body.innerHTML = "
+        expr.push(std.json.encode(html))
+        expr.push("; return 1; })()")
+        let inject_args = "{\"tabId\":"
+        inject_args.push(std.json.encode(tab_id.clone()))
+        inject_args.push(",\"expression\":")
+        inject_args.push(std.json.encode(expr))
+        inject_args.push("}")
+        let injected = kit.call("preview_evaluate", inject_args)
+        assert !injected.contains("error")
+        let tab_arg = "{\"tab_id\":"
+        tab_arg.push(std.json.encode(tab_id.clone()))
+        tab_arg.push("}")
+        let shot_args = "{\"tab_id\":"
+        shot_args.push(std.json.encode(tab_id.clone()))
+        shot_args.push(",\"max_pixel_size\":300}")
+        match call(mut p, "screenshot", shot_args, "sc1") {
+            .Ok(tr) => {
+                assert tr.data.contains("\"encoding\":\"base64\"")
+                assert tr.data.contains("\"width\":")
+                assert tr.data.contains("\"css_width\":")
+            }
+            .Err(e) => fail e
+        }
+        let shot_file_args = "{\"tab_id\":"
+        shot_file_args.push(std.json.encode(tab_id.clone()))
+        shot_file_args.push(",\"output\":\"file\",\"max_pixel_size\":200}")
+        match call(mut p, "screenshot", shot_file_args, "sc2") {
+            .Ok(tr) => assert tr.data.contains("\"encoding\":\"file\"")
+            .Err(e) => fail e
+        }
+        let full_args = "{\"tab_id\":"
+        full_args.push(std.json.encode(tab_id.clone()))
+        full_args.push(",\"output\":\"file\",\"max_pixel_size\":300,\"full_page\":true}")
+        match call(mut p, "screenshot", full_args, "sc3") {
+            .Ok(tr) => {
+                assert tr.data.contains("\"is_truncated\":false")
+                assert !tr.data.contains("\"captured_height\":768")
+            }
+            .Err(e) => fail e
+        }
+        match call(mut p, "screenshot", shot_args.clone(), "sc4") {
+            .Ok(tr) => assert tr.data.contains("\"css_height\":768")
+            .Err(e) => fail e
+        }
+        let table_args = "{\"tab_id\":"
+        table_args.push(std.json.encode(tab_id.clone()))
+        table_args.push(",\"selector\":\"#tbl\",\"include_row_handles\":true}")
+        match call(mut p, "read_table", table_args, "rt1") {
+            .Ok(tr) => {
+                assert tr.data.contains("Alice")
+                assert tr.data.contains("ehrow_")
+                assert tr.data.contains("\"total\":2")
+            }
+            .Err(e) => fail e
+        }
+        let grep_args = "{\"tab_id\":"
+        grep_args.push(std.json.encode(tab_id.clone()))
+        grep_args.push(",\"query\":\"Alpha\"}")
+        match call(mut p, "grep_page", grep_args, "gp1") {
+            .Ok(tr) => assert tr.data.contains("\"total\":2")
+            .Err(e) => fail e
+        }
+        let field_args = "{\"tab_id\":"
+        field_args.push(std.json.encode(tab_id.clone()))
+        field_args.push(",\"selector\":\"#name\"}")
+        match call(mut p, "get_field", field_args.clone(), "gf1") {
+            .Ok(tr) => assert tr.data.contains("start")
+            .Err(e) => fail e
+        }
+        match call(mut p, "element_at_point", "{\"tab_id\":\"$tab_id\",\"x\":5,\"y\":5}", "ep1") {
+            .Ok(tr) => {
+                assert tr.data.contains("target")
+                assert tr.data.contains("\"role\":\"button\"")
+            }
+            .Err(e) => fail e
+        }
+        match call(mut p, "element_at_point", "{\"tab_id\":\"$tab_id\",\"x\":-1,\"y\":5}", "epneg") {
+            .Ok(_) => assert false
+            .Err(e) => assert e.code == "out_of_range"
+        }
+        let wait_sel_args = "{\"tab_id\":"
+        wait_sel_args.push(std.json.encode(tab_id.clone()))
+        wait_sel_args.push(",\"selector\":\"#name\",\"timeout_ms\":2000}")
+        match call(mut p, "wait_for_selector", wait_sel_args, "ws1") {
+            .Ok(tr) => assert tr.data.contains("\"matched\":true")
+            .Err(e) => fail e
+        }
+        let quiet_args = "{\"tab_id\":"
+        quiet_args.push(std.json.encode(tab_id.clone()))
+        quiet_args.push(",\"timeout_ms\":200,\"quiet_ms\":50}")
+        match call(mut p, "wait_for_content_quiet", quiet_args, "wq1") {
+            .Ok(tr) => assert tr.data.contains("\"timed_out\"")
+            .Err(e) => fail e
+        }
+        let rows_args = "{\"tab_id\":"
+        rows_args.push(std.json.encode(tab_id.clone()))
+        rows_args.push(",\"selector\":\"#tbl\",\"min_rows\":2,\"timeout_ms\":2000}")
+        match call(mut p, "wait_for_rows", rows_args, "wr1") {
+            .Ok(tr) => assert tr.data.contains("\"met\":true")
+            .Err(e) => fail e
+        }
+        let handles = call(mut p, "get_element_handles", tab_arg.clone(), "h1")
+        let handles_data = match handles {
+            .Ok(tr) => {
+                assert !tr.data.contains("\"width\":0,\"height\":0")
+                tr.data
+            }
+            .Err(e) => fail e
+        }
+        let input_handle = role_handle(handles_data.clone(), "textbox")
+        assert !input_handle.is_empty()
+        let type_args = "{\"tab_id\":"
+        type_args.push(std.json.encode(tab_id.clone()))
+        type_args.push(",\"handle\":")
+        type_args.push(std.json.encode(input_handle.clone()))
+        type_args.push(",\"text\":\" more\"}")
+        match call(mut p, "type_text", type_args, "tt1") {
+            .Ok(tr) => assert tr.data.contains("\"delivered\":true")
+            .Err(e) => fail e
+        }
+        match call(mut p, "get_field", field_args.clone(), "gf2") {
+            .Ok(tr) => assert tr.data.contains("start more")
+            .Err(e) => fail e
+        }
+        let multi_sel = "{\"tab_id\":"
+        multi_sel.push(std.json.encode(tab_id.clone()))
+        multi_sel.push(",\"selector\":\"#name, #btn\"}")
+        match call(mut p, "get_element_handles", multi_sel, "hm1") {
+            .Ok(tr) => {
+                assert tr.data.contains("\"role\":\"textbox\"")
+                assert tr.data.contains("\"role\":\"button\"")
+            }
+            .Err(e) => fail e
+        }
+        let bad_sel = "{\"tab_id\":"
+        bad_sel.push(std.json.encode(tab_id.clone()))
+        bad_sel.push(",\"selector\":\".bad[\",\"max_bytes\":10}")
+        match call(mut p, "get_field", bad_sel, "gfbad") {
+            .Ok(_) => assert false
+            .Err(e) => assert e.code == "invalid_selector"
+        }
+        match call(mut p, "click_at", "{\"tab_id\":\"$tab_id\",\"x\":10,\"y\":10}", "ca1") {
+            .Ok(tr) => {
+                assert tr.data.contains("\"delivered\":true")
+                assert tr.data.contains("\"changed\":true")
+            }
+            .Err(e) => fail e
+        }
+        match call(mut p, "click_at", "{\"tab_id\":\"$tab_id\",\"x\":-1,\"y\":10}", "caneg") {
+            .Ok(_) => assert false
+            .Err(e) => assert e.code == "out_of_range"
+        }
+        let upload_args = "{\"tab_id\":"
+        upload_args.push(std.json.encode(tab_id.clone()))
+        upload_args.push(",\"selector\":\"#file\",\"name\":\"note.txt\"}")
+        match call(mut p, "upload_file", upload_args, "up1") {
+            .Ok(tr) => assert tr.data.contains("\"files\":1")
+            .Err(e) => fail e
+        }
+        let check_args = "{\"tab_id\":"
+        check_args.push(std.json.encode(tab_id.clone()))
+        check_args.push(",\"selector\":\"#agree\",\"checked\":true}")
+        match call(mut p, "check", check_args, "ck1") {
+            .Ok(tr) => assert tr.data.contains("\"checked\":true")
+            .Err(e) => fail e
+        }
+        let agree_args = "{\"tab_id\":"
+        agree_args.push(std.json.encode(tab_id.clone()))
+        agree_args.push(",\"selector\":\"#agree\"}")
+        match call(mut p, "get_field", agree_args, "gfa") {
+            .Ok(tr) => {
+                assert tr.data.contains("\"checked\":true")
+                assert tr.data.contains("\"value\":\"true\"")
+            }
+            .Err(e) => fail e
+        }
+        let set_args = "{\"tab_id\":"
+        set_args.push(std.json.encode(tab_id.clone()))
+        set_args.push(",\"selector\":\"#name\",\"value\":\"Bob\",\"commit\":true}")
+        match call(mut p, "set_field", set_args, "sf1") {
+            .Ok(tr) => assert tr.data.contains("\"value\":\"Bob\"")
+            .Err(e) => fail e
+        }
+        let pin_args = "{\"tab_id\":"
+        pin_args.push(std.json.encode(tab_id.clone()))
+        pin_args.push(",\"pinned\":true}")
+        match call(mut p, "pin_tab", pin_args, "pn1") {
+            .Ok(tr) => assert tr.data.contains("\"pinned\":true")
+            .Err(e) => fail e
+        }
+        let move_args = "{\"tab_id\":"
+        move_args.push(std.json.encode(tab_id.clone()))
+        move_args.push(",\"to\":\"favourites\"}")
+        match call(mut p, "move_tab", move_args, "mv1") {
+            .Ok(tr) => assert tr.data.contains("\"moved\":true")
+            .Err(e) => fail e
+        }
+        let width_args = "{\"tab_id\":"
+        width_args.push(std.json.encode(tab_id.clone()))
+        width_args.push(",\"width\":\"1280\",\"width_px\":900}")
+        match call(mut p, "set_pane_width", width_args, "pw1") {
+            .Ok(tr) => assert tr.data.contains("\"width_px\":900")
+            .Err(e) => fail e
+        }
+        match call(mut p, "screenshot", shot_args.clone(), "scw") {
+            .Ok(tr) => assert tr.data.contains("\"css_width\":900")
+            .Err(e) => fail e
+        }
+        match call(mut p, "cycle_pane_width", tab_arg.clone(), "pw2") {
+            .Ok(tr) => assert tr.data.contains("\"width\":\"1440\"")
+            .Err(e) => fail e
+        }
+        let split_args = "{\"tab_id\":"
+        split_args.push(std.json.encode(tab_id.clone()))
+        split_args.push(",\"url\":\"about:blank\"}")
+        let new_tab = match call(mut p, "open_split", split_args, "sp1") {
+            .Ok(tr) => {
+                assert tr.data.contains("\"pane_id\"")
+                let v = std.json.decode<std.json.Value>(tr.data)?
+                let d = v.get("tab_id")?
+                d.as_str() ?? ""
+            }
+            .Err(e) => fail e
+        }
+        assert !new_tab.is_empty() && new_tab != tab_id
+        let close_split_args = "{\"tab_id\":"
+        close_split_args.push(std.json.encode(new_tab.clone()))
+        close_split_args.push("}")
+        match call(mut p, "close_split", close_split_args, "cs1") {
+            .Ok(tr) => assert tr.data.contains("\"archived\":true")
+            .Err(e) => fail e
+        }
+        match call(mut p, "restore_last_closed", "{}", "rl1") {
+            .Ok(tr) => assert tr.data.contains("\"restored\":true")
+            .Err(e) => fail e
+        }
+        let empty_query = "{\"tab_id\":"
+        empty_query.push(std.json.encode(tab_id.clone()))
+        empty_query.push(",\"query\":\"   \"}")
+        match call(mut p, "grep_page", empty_query, "gpe") {
+            .Ok(_) => assert false
+            .Err(e) => assert e.code == "unknown_value"
+        }
+        let close_many_args = "{\"url_prefix\":\"about:blank\",\"limit\":1}"
+        match call(mut p, "close_tabs", close_many_args, "cb1") {
+            .Ok(tr) => assert tr.data.contains("\"count\":1")
+            .Err(e) => fail e
+        }
+    }
+}
+
+test "run steps stop at failure and enforce policy" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let steps = "[{\"tool\":\"list_windows\"},{\"tool\":\"get_tab\",\"arguments\":{\"tab_id\":\"si_nope\"}},{\"tool\":\"list_profiles\"}]"
+        let args = "{\"steps\":"
+        args.push(std.json.encode(steps))
+        args.push("}")
+        match call(mut p, "run", args, "run1") {
+            .Ok(tr) => {
+                assert tr.data.contains("\"status\":\"failed\"")
+                assert tr.data.contains("\"failed_step\":1")
+                assert tr.data.contains("\"completed\":2")
+                assert !tr.data.contains("\"tool\":\"list_profiles\"")
+            }
+            .Err(e) => fail e
+        }
+        let denied_steps = "[{\"tool\":\"report_activity\",\"arguments\":{\"status\":\"x\"}}]"
+        let dargs = "{\"steps\":"
+        dargs.push(std.json.encode(denied_steps))
+        dargs.push("}")
+        match call(mut p, "run", dargs, "run2") {
+            .Ok(tr) => {
+                assert tr.data.contains("\"status\":\"failed\"")
+                assert tr.data.contains("\"code\":\"denied\"")
+            }
+            .Err(e) => fail e
+        }
+        let bad_steps = "[{\"tool\":\"nope\"}]"
+        let bargs = "{\"steps\":"
+        bargs.push(std.json.encode(bad_steps))
+        bargs.push("}")
+        match call(mut p, "run", bargs, "run3") {
+            .Ok(_) => assert false
+            .Err(e) => assert e.code == "unknown_tool"
+        }
+        let summary_steps = "[{\"tool\":\"list_tabs\"}]"
+        let sargs = "{\"steps\":"
+        sargs.push(std.json.encode(summary_steps))
+        sargs.push(",\"summary_only\":true}")
+        match call(mut p, "run", sargs, "run4") {
+            .Ok(tr) => {
+                assert tr.data.contains("\"status\":\"ok\"")
+                assert !tr.data.contains("\"data\":")
+            }
+            .Err(e) => fail e
+        }
+    }
+}
+
+test "history bookmarks downloads are profile scoped" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let own = pid("pf_agent")
+        let personal = pid("pf_personal")
+        let _ = p.history.record("https://own.example", "Own history", .Some(own.clone()), 1.0)
+        let _ = p.history.record("https://personal.example", "Personal history", .Some(personal.clone()), 2.0)
+        let _ = p.history.record("https://legacy.example", "Legacy history", .None, 3.0)
+        let _ = p.bookmarks.add("https://own.example", "Own bookmark", .Some(own.clone()), 1.0)
+        let _ = p.bookmarks.add("https://personal.example", "Personal bookmark", .Some(personal.clone()), 2.0)
+        let _ = p.bookmarks.add("https://legacy.example", "Legacy bookmark", .None, 3.0)
+        let _ = p.downloads.record(crab.state.Download { id: "d1", file_name: "own.bin", source_url: .Some("https://own.example/f"), destination: .None, received_bytes: 1, total_bytes: 1, state: .Completed, started_at: 1.0, profile_id: .Some(own.clone()) })
+        let _ = p.downloads.record(crab.state.Download { id: "d2", file_name: "personal.bin", source_url: .Some("https://personal.example/f"), destination: .None, received_bytes: 1, total_bytes: 1, state: .Completed, started_at: 2.0, profile_id: .Some(personal.clone()) })
+        let _ = p.downloads.record(crab.state.Download { id: "d3", file_name: "legacy.bin", source_url: .Some("https://legacy.example/f"), destination: .None, received_bytes: 1, total_bytes: 1, state: .Completed, started_at: 3.0, profile_id: .None })
+        let hist = call(mut p, "search_history", "{\"query\":\"history\",\"limit\":10}", "h1")
+        match hist {
+            .Ok(tr) => {
+                assert tr.provenance is .PageContent
+                assert tr.data.contains("Own history")
+                assert !tr.data.contains("Personal history")
+                assert !tr.data.contains("Legacy history")
+            }
+            .Err(e) => fail e
+        }
+        match call(mut p, "list_bookmarks", "{\"limit\":10}", "b1") {
+            .Ok(tr) => {
+                assert tr.provenance is .PageContent
+                assert tr.data.contains("Own bookmark")
+                assert !tr.data.contains("Personal bookmark")
+                assert !tr.data.contains("Legacy bookmark")
+            }
+            .Err(e) => fail e
+        }
+        match call(mut p, "list_downloads", "{\"limit\":10}", "d1x") {
+            .Ok(tr) => {
+                assert tr.provenance is .PageContent
+                assert tr.data.contains("own.bin")
+                assert !tr.data.contains("personal.bin")
+                assert !tr.data.contains("legacy.bin")
+            }
+            .Err(e) => fail e
+        }
+        match call(mut p, "list_bookmarks", "{\"limit\":10,\"profile_id\":\"pf_personal\"}", "b2") {
+            .Ok(_) => assert false
+            .Err(e) => assert e.code == "denied" || e.code == "foreign_profile"
+        }
+    }
+}
+
+test "file approval completes and session grant persists" {
+    provide { std.sys.Host, kit.Native } {
+        let t = std.test.TempDir.with_prefix("crab-fileapproval")?
+        defer std.test.TempDir.close_quiet(move t)
+        let page = std.path.join(t.path(), "hello.html")
+        let _ = std.sys.Fs.write(page.clone(), std.bytes.of_str("<html><body><h1>Local file approved</h1></body></html>"))?
+        let p = LocalProvider.new(test_workspace())
+        let file_url = "file://"
+        file_url.push(page.clone())
+        let args = "{\"tab_id\":\"si_agent\",\"url\":"
+        args.push(std.json.encode(file_url))
+        args.push("}")
+        let first = p.execute(CallContext { session_id: "file1", grant: local_agent_grant(), call_id: "f1", tool: "navigate", arguments: args.clone() })
+        match first {
+            .Ok(_) => assert false
+            .Err(e) => assert e.code == "confirmation_required"
+        }
+        let pending = p.pending_approvals()
+        assert pending.len() == 1 && pending[0].origin == .Some("file://")
+        match p.resolve_approval(1, .AllowOnce) {
+            .Ok(.Some(tr)) => assert tr.data.contains("file://")
+            _ => assert false
+        }
+        let text = call(mut p, "get_page_text", "{\"tab_id\":\"si_agent\",\"limit\":200}", "f2")
+        match text {
+            .Ok(tr) => assert tr.data.contains("Local file approved")
+            .Err(e) => fail e
+        }
+        let second = p.execute(CallContext { session_id: "file2", grant: local_agent_grant(), call_id: "f3", tool: "navigate", arguments: args.clone() })
+        match second {
+            .Ok(_) => assert false
+            .Err(e) => assert e.code == "confirmation_required"
+        }
+        let pending2 = p.pending_approvals()
+        assert pending2.len() == 1
+        let id2 = pending2[0].id
+        match p.resolve_approval(id2, .AllowSession) {
+            .Ok(.Some(tr)) => assert tr.data.contains("file://")
+            _ => assert false
+        }
+        let third = p.execute(CallContext { session_id: "file2", grant: local_agent_grant(), call_id: "f4", tool: "navigate", arguments: args.clone() })
+        match third {
+            .Ok(tr) => assert tr.data.contains("file://")
+            .Err(e) => fail e
+        }
+        let snap = snapshot_json(test_workspace())
+        assert snap.contains("\"profiles\":")
+        assert snap.contains("\"windows\":")
+    }
+}
+
+test "mcp request handling" {
+    provide { std.sys.Host, kit.Native } {
+        let t = std.test.TempDir.with_prefix("crab-mcp")?
+        defer std.test.TempDir.close_quiet(move t)
+        let support = t.path()
+        let p = LocalProvider.new(test_workspace())
+        let state = McpState.new()
+        let init_resp = mcp_handle_line(mut p, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"clientInfo\":{\"name\":\"test\"}}}", mut state, support.clone())
+        assert init_resp.contains("\"protocolVersion\":\"2025-11-25\"")
+        assert init_resp.contains("\"id\":1")
+        let again = mcp_handle_line(mut p, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\"}", mut state, support.clone())
+        assert again.contains("-32602")
+        let list_resp = mcp_handle_line(mut p, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}", mut state, support.clone())
+        assert list_resp.contains("\"tools\"")
+        assert list_resp.contains("\"title\":\"List windows\"")
+        let call_resp = mcp_handle_line(mut p, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"list_tabs\",\"arguments\":{}}}", mut state, support.clone())
+        assert call_resp.contains("\"structuredContent\"")
+        assert call_resp.contains("si_agent")
+        let ping_resp = mcp_handle_line(mut p, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"ping\"}", mut state, support.clone())
+        assert ping_resp == "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{}}"
+        let unknown = mcp_handle_line(mut p, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"nope\"}", mut state, support.clone())
+        assert unknown.contains("-32601")
+        let bad = mcp_handle_line(mut p, "not json", mut state, support.clone())
+        assert bad.contains("-32700")
+    }
+}
+
+test "media tools map through policy" {
+    provide { std.sys.Host, kit.Native } {
+        let t = std.test.TempDir.with_prefix("crab-media")?
+        defer std.test.TempDir.close_quiet(move t)
+        let path = std.path.join(t.path(), "dot.png")
+        let b64 = std.bytes.of_str("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=")
+        let png = std.enc.base64_decode_vec(b64, .Standard)?
+        let _ = std.sys.Fs.write(path.clone(), png)?
+        let p = LocalProvider.new(test_workspace())
+        let args = "{\"path\":"
+        args.push(std.json.encode(path.clone()))
+        args.push("}")
+        let ok = p.execute(CallContext { session_id: "m", grant: local_agent_grant(), call_id: "m1", tool: "media_probe", arguments: args.clone() })
+        match ok {
+            .Ok(tr) => {
+                assert tr.tool == "media_probe"
+                assert tr.data.contains("width")
+            }
+            .Err(e) => fail e
+        }
+        let denied = p.execute(CallContext { session_id: "m", grant: crab.protocol.read_only_grant(pid("pf_agent"), .Stdio), call_id: "m2", tool: "media_probe", arguments: args })
+        match denied {
+            .Ok(_) => assert false
+            .Err(e) => assert e.code == "denied"
+        }
+    }
+}
+
+test "approval parking and resolution" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let args = "{\"tab_id\":\"si_agent\",\"url\":\"file:///tmp/a\"}"
+        let call1 = CallContext { session_id: "s1", grant: local_agent_grant(), call_id: "a1", tool: "navigate", arguments: args }
+        let parked = p.execute(call1)
+        match parked {
+            .Ok(_) => assert false
+            .Err(e) => {
+                assert e.code == "confirmation_required"
+                if !(e.target is .Some("approval:1")) { assert false }
+            }
+        }
+        let pending = p.pending_approvals()
+        assert pending.len() == 1 && pending[0].id == 1 && pending[0].tool == "navigate"
+        let denied = p.resolve_approval(1, .Deny)
+        match denied {
+            .Ok(_) => assert false
+            .Err(e) => assert e.code == "denied"
+        }
+        assert p.pending_approvals().is_empty()
+    }
+}
+
+test "mcp approval methods" {
+    provide { std.sys.Host, kit.Native } {
+        let t = std.test.TempDir.with_prefix("crab-approval")?
+        defer std.test.TempDir.close_quiet(move t)
+        let support = t.path()
+        let p = LocalProvider.new(test_workspace())
+        let state = McpState.new()
+        let _ = mcp_handle_line(mut p, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}", mut state, support.clone())
+        let call = mcp_handle_line(mut p, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"navigate\",\"arguments\":{\"tab_id\":\"si_agent\",\"url\":\"file:///tmp/a\"}}}", mut state, support.clone())
+        assert call.contains("confirmation_required")
+        assert call.contains("approval:1")
+        let list = mcp_handle_line(mut p, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"crab/approvals/list\"}", mut state, support.clone())
+        assert list.contains("\"tool\":\"navigate\"")
+        let resolved = mcp_handle_line(mut p, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"crab/approvals/resolve\",\"params\":{\"id\":1,\"decision\":\"deny\"}}", mut state, support.clone())
+        assert resolved.contains("\"resolved\":true")
+        assert resolved.contains("denied")
+        let after = mcp_handle_line(mut p, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"crab/approvals/list\"}", mut state, support.clone())
+        assert after.contains("\"approvals\":[]")
+    }
+}
+
+priv fn person_grant() -> crab.protocol.SessionGrant {
+    crab.protocol.grant_of([.ReadSidebar, .ReadPage, .ActTabsOwn, .ActPage, .UploadFile, .UseMedia, .NavigateFile, .AskUser, .UseSecret], pid("pf_agent"), .Stdio)
+}
+
+test "person channel records chat and times out ask_user" {
+    provide { std.sys.Host, kit.Native } {
+        let t = std.test.TempDir.with_prefix("crab-chat")?
+        defer std.test.TempDir.close_quiet(move t)
+        let support = t.path()
+        let p = LocalProvider.new(test_workspace())
+        p.support_dir = support.clone()
+        let grant = person_grant()
+        let ask = p.execute(CallContext { session_id: "chat", grant: grant.clone(), call_id: "q1", tool: "ask_user", arguments: "{\"question\":\"Ready?\",\"timeout_ms\":120}" })
+        match ask {
+            .Ok(tr) => {
+                assert tr.data.contains("\"decision\":\"cancelled\"")
+                assert tr.data.contains("\"answer\":null")
+            }
+            .Err(e) => fail e
+        }
+        let activity = p.execute(CallContext { session_id: "chat", grant: grant.clone(), call_id: "a1", tool: "report_activity", arguments: "{\"status\":\"Reading the timetable\"}" })
+        match activity { .Ok(_) => {}, .Err(e) => fail e }
+        let feedback = p.execute(CallContext { session_id: "chat", grant: grant.clone(), call_id: "f1", tool: "send_feedback", arguments: "{\"message\":\"The picker was cramped\",\"area\":\"browser\",\"severity\":\"friction\"}" })
+        match feedback { .Ok(_) => {}, .Err(e) => fail e }
+        let work = p.execute(CallContext { session_id: "chat", grant: grant.clone(), call_id: "w1", tool: "submit_work", arguments: "{\"title\":\"Trip summary\",\"summary\":\"Two options\"}" })
+        match work { .Ok(_) => {}, .Err(e) => fail e }
+        let chat = std.sys.Fs.read_text(std.path.join(support.clone(), "chat.jsonl")) ?? ""
+        assert chat.contains("\"role\":\"question\"")
+        assert chat.contains("Ready?")
+        assert chat.contains("Reading the timetable")
+        assert chat.contains("The picker was cramped")
+        assert chat.contains("Trip summary")
+        assert p.workspace.work_items.len() == 1
+        let plain = LocalProvider.new(test_workspace())
+        let denied = plain.execute(CallContext { session_id: "plain", grant: crab.protocol.interaction_grant(pid("pf_agent"), .Stdio), call_id: "x1", tool: "report_activity", arguments: "{\"status\":\"nope\"}" })
+        match denied {
+            .Ok(_) => assert false
+            .Err(e) => assert e.code == "denied"
+        }
+    }
+}
+
+test "ui ops rename pin profiles library" {
+    provide { std.sys.Host, kit.Native } {
+        let t = std.test.TempDir.with_prefix("crab-uiops")?
+        defer std.test.TempDir.close_quiet(move t)
+        let support = t.path()
+        let ops = "["
+        ops.push("{\"kind\":\"tab_title\",\"tab_id\":\"si_personal\",\"title\":\"Renamed tab\"},")
+        ops.push("{\"kind\":\"tab_pin\",\"tab_id\":\"si_personal\",\"pinned\":true},")
+        ops.push("{\"kind\":\"new_space\",\"profile_id\":\"pf_personal\",\"space_id\":\"sp_ui_1\",\"title\":\"Research\"},")
+        ops.push("{\"kind\":\"new_profile\",\"profile_id\":\"pf_ui_1\",\"storage_id\":\"profile_1\",\"name\":\"Work\",\"space_id\":\"sp_ui_2\",\"space_title\":\"Work\"},")
+        ops.push("{\"kind\":\"bookmark_add\",\"url\":\"https://example.test/a\",\"title\":\"Example A\",\"profile_id\":\"pf_personal\",\"at\":1700000000.0},")
+        ops.push("{\"kind\":\"history_add\",\"url\":\"https://example.test/a\",\"title\":\"Example A\",\"profile_id\":\"pf_personal\",\"at\":1700000000.0}")
+        ops.push("]")
+        let patch = "{\"ops\":" 
+        patch.push(ops)
+        patch.push("}")
+        let root: std.json.Value = std.json.decode<std.json.Value>(patch)?
+        let w = test_workspace()
+        apply_ui_ops(mut w, root, support.clone())
+        let space = w.windows[0].spaces[0].clone()
+        assert space.pinned.len() == 1 && space.pinned[0].custom_title == .Some("Renamed tab")
+        let have_research = false
+        for sp in w.windows[0].spaces.clone() { if sp.title == "Research" && sp.profile_id.raw_value == "pf_personal" { have_research = true } }
+        assert have_research
+        let have_work = false
+        for pf in w.profiles.clone() { if pf.id.raw_value == "pf_ui_1" && pf.name == "Work" && pf.storage_id == "profile_1" { have_work = true } }
+        assert have_work
+        let bookmarks = crab.state.load_bookmarks(std.path.join(support.clone(), "bookmarks.json"), 5000)?
+        assert bookmarks.rows.len() == 1 && bookmarks.rows[0].url == "https://example.test/a"
+        let history = crab.state.load_history(std.path.join(support.clone(), "history.json"), 5000)?
+        assert history.entries.len() == 1 && history.entries[0].title == "Example A"
+    }
+}
+test "ui ops persist terminal downloads and keep private profiles session only" {
+    provide { std.sys.Host, kit.Native } {
+        let t = std.test.TempDir.with_prefix("crab-dlops")?
+        defer std.test.TempDir.close_quiet(move t)
+        let support = t.path()
+        let ops = "["
+        ops.push("{\"kind\":\"new_profile\",\"profile_id\":\"pf_priv\",\"storage_id\":\"private_1\",\"name\":\"Private\",\"space_id\":\"sp_priv\",\"space_title\":\"Private\",\"incognito\":true},")
+        ops.push("{\"kind\":\"bookmark_add\",\"url\":\"https://private.test/\",\"title\":\"Private\",\"profile_id\":\"pf_priv\",\"at\":1700000000.0},")
+        ops.push("{\"kind\":\"history_add\",\"url\":\"https://private.test/\",\"title\":\"Private\",\"profile_id\":\"pf_priv\",\"at\":1700000000.0},")
+        ops.push("{\"kind\":\"download_record\",\"id\":\"d_priv\",\"file_name\":\"p.bin\",\"source_url\":\"https://private.test/p.bin\",\"destination\":\"/tmp/p.bin\",\"received_bytes\":10,\"total_bytes\":10,\"state\":\"completed\",\"started_at\":1700000000.0,\"profile_id\":\"pf_priv\"},")
+        ops.push("{\"kind\":\"download_record\",\"id\":\"d_ok\",\"file_name\":\"report.pdf\",\"source_url\":\"https://example.test/report.pdf\",\"destination\":\"/tmp/report.pdf\",\"received_bytes\":2048,\"total_bytes\":4096,\"state\":\"failed\",\"started_at\":1700000000.0,\"profile_id\":\"pf_personal\"}")
+        ops.push("]")
+        let patch = "{\"ops\":"
+        patch.push(ops)
+        patch.push("}")
+        let root: std.json.Value = std.json.decode<std.json.Value>(patch)?
+        let w = test_workspace()
+        apply_ui_ops(mut w, root, support.clone())
+        let have_private = false
+        for pf in w.profiles.clone() { if pf.id.raw_value == "pf_priv" { have_private = pf.is_incognito } }
+        assert have_private
+        let bookmarks = crab.state.load_bookmarks(std.path.join(support.clone(), "bookmarks.json"), 5000)?
+        assert bookmarks.rows.len() == 0
+        let history = crab.state.load_history(std.path.join(support.clone(), "history.json"), 5000)?
+        assert history.entries.len() == 0
+        let downloads = crab.state.load_downloads(std.path.join(support.clone(), "downloads.json"), 1000)?
+        assert downloads.rows.len() == 1
+        assert downloads.rows[0].id == "d_ok"
+        assert downloads.rows[0].state == .Failed
+        assert downloads.rows[0].received_bytes == 2048 && downloads.rows[0].total_bytes == 4096
+        strip_incognito_profiles(mut w)
+        let still_private = false
+        for pf in w.profiles.clone() { if pf.id.raw_value == "pf_priv" { still_private = true } }
+        assert !still_private
+        let still_space = false
+        for sp in w.windows[0].spaces.clone() { if sp.id.raw_value == "sp_priv" { still_space = true } }
+        assert !still_space
+    }
+}
+
+test "mcp person opt in allows person tools" {
+    provide { std.sys.Host, kit.Native } {
+        let t = std.test.TempDir.with_prefix("crab-mcpperson")?
+        defer std.test.TempDir.close_quiet(move t)
+        let support = t.path()
+        let p = LocalProvider.new(test_workspace())
+        p.support_dir = support.clone()
+        let state = McpState.new()
+        let _ = mcp_handle_line(mut p, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}", mut state, support.clone())
+        let denied = mcp_handle_line(mut p, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"report_activity\",\"arguments\":{\"status\":\"nope\"}}}", mut state, support.clone())
+        assert denied.contains("\"isError\":true")
+        let person_state = McpState.new()
+        person_state.person = true
+        person_state.session_id = "mcp_person"
+        let _ = mcp_handle_line(mut p, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}", mut person_state, support.clone())
+        let ok = mcp_handle_line(mut p, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"report_activity\",\"arguments\":{\"status\":\"Working\"}}}", mut person_state, support.clone())
+        assert !ok.contains("\"isError\":true")
+        let chat = std.sys.Fs.read_text(std.path.join(support.clone(), "chat.jsonl")) ?? ""
+        assert chat.contains("Working")
+    }
+}
+
+test "provider parks sensitive-site actions, expires approvals and journals calls" {
+    provide { std.sys.Host, kit.Native } {
+        let t = std.test.TempDir.with_prefix("crab-sensitive")?
+        defer std.test.TempDir.close_quiet(move t)
+        let support = t.path()
+        let ws = test_workspace()
+        let _ = crab.state.update_tab_url(mut ws, pid("si_agent"), .Some("https://mail.google.com/inbox"))?
+        let p = LocalProvider.new(ws)
+        p.support_dir = support.clone()
+        let res = p.execute(CallContext { session_id: "sens", grant: local_agent_grant(), call_id: "s1", tool: "click", arguments: "{\"tab_id\":\"si_agent\",\"handle\":\"eh_1\"}" })
+        match res {
+            .Ok(_) => assert false
+            .Err(e) => {
+                assert e.code == "confirmation_required"
+                if !(e.target is .Some("approval:1")) { assert false }
+            }
+        }
+        let pending = p.pending_approvals()
+        assert pending.len() == 1
+        assert pending[0].origin == .Some("https://mail.google.com")
+        assert pending[0].expires_at > 0.0
+        p.parked[0].request.expires_at = 1.0
+        assert p.pending_approvals().is_empty()
+        match p.resolve_approval(1, .AllowOnce) {
+            .Ok(_) => assert false
+            .Err(e) => assert e.code == "confirmation_required"
+        }
+        let journal = crab.agent.read_entries(support.clone(), "sens", 20)
+        assert journal.len() == 2
+        assert journal[0].tool == "click" && journal[0].outcome == "confirmation_required"
+        assert journal[1].outcome == "expired"
+        let jr = p.execute(CallContext { session_id: "sens", grant: local_agent_grant(), call_id: "s2", tool: "get_journal", arguments: "{\"limit\":5}" })
+        match jr {
+            .Ok(tr) => {
+                assert tr.data.contains("confirmation_required")
+                assert tr.provenance is .PageContent
+            }
+            .Err(e) => fail e
+        }
+    }
+}
+
+test "request_permission prompts, cancels, and effective grant extends session" {
+    provide { std.sys.Host, kit.Native } {
+        let t = std.test.TempDir.with_prefix("crab-permission")?
+        defer std.test.TempDir.close_quiet(move t)
+        let support = t.path()
+        let p = LocalProvider.new(test_workspace())
+        p.support_dir = support.clone()
+        let grant = person_grant()
+        let already = p.execute(CallContext { session_id: "perm", grant: grant.clone(), call_id: "p0", tool: "request_permission", arguments: "{\"capability\":\"use:secret\",\"reason\":\"fill\"}" })
+        match already {
+            .Ok(tr) => assert tr.data.contains("\"already_held\":true")
+            .Err(e) => fail e
+        }
+        let bad = p.execute(CallContext { session_id: "perm", grant: grant.clone(), call_id: "p1", tool: "request_permission", arguments: "{\"capability\":\"act:profile\"}" })
+        match bad {
+            .Ok(_) => assert false
+            .Err(e) => assert e.code == "unknown_value"
+        }
+        let limited = crab.protocol.grant_of([.ReadSidebar, .AskUser], pid("pf_agent"), .Stdio)
+        let timed = p.execute(CallContext { session_id: "perm", grant: limited, call_id: "p2", tool: "request_permission", arguments: "{\"capability\":\"upload:file\",\"reason\":\"attach\",\"timeout_ms\":120}" })
+        match timed {
+            .Ok(tr) => {
+                assert tr.data.contains("\"decision\":\"cancelled\"")
+                assert tr.data.contains("\"granted\":false")
+            }
+            .Err(e) => fail e
+        }
+        let chat = std.sys.Fs.read_text(std.path.join(support.clone(), "chat.jsonl")) ?? ""
+        assert chat.contains("Permission requested: upload:file")
+        let ext = LocalProvider.new(test_workspace())
+        ext.support_dir = support.clone()
+        ext.session_approved.push(("s1", [.AskUser]))
+        let ok = ext.execute(CallContext { session_id: "s1", grant: local_agent_grant(), call_id: "e1", tool: "report_activity", arguments: "{\"status\":\"granted\"}" })
+        match ok {
+            .Ok(_) => {}
+            .Err(e) => fail e
+        }
+    }
+}
+
+test "native page dialogs are readable, answerable and not cancellable" {
+    provide { std.sys.Host, kit.Native } {
+        let t = std.test.TempDir.with_prefix("crab-dialog")?
+        defer std.test.TempDir.close_quiet(move t)
+        let ws = test_workspace()
+        let tab_item = crab.state.make_tab_item(pid("si_dlg"), .Some("Dialog tab"), .Some("about:blank"))
+        ws.windows[0].spaces[1].unpinned.push(tab_item)
+        let dialog_pane = crab.state.ContentPane { id: pid("pn_dlg"), item_id: pid("si_dlg"), width_mode: .Contain, custom_width: .None, share: .None }
+        ws.windows[0].spaces[1].content.push(dialog_pane)
+        let p = LocalProvider.new(ws)
+        p.support_dir = t.path()
+        let _ = p.engine.open_tab("si_dlg", "about:blank", .None)?
+        let _ = p.engine.evaluate_value("si_dlg", "(() => { setTimeout(() => { window.__dialogsAnswer = window.prompt('Name?', 'default'); }, 30); return 1; })()")?
+        let _pump1 = p.execute(CallContext { session_id: "dlg", grant: local_agent_grant(), call_id: "dp1", tool: "wait_for_selector", arguments: "{\"tab_id\":\"si_dlg\",\"selector\":\"#never\",\"timeout_ms\":180}" })
+        let got = p.execute(CallContext { session_id: "dlg", grant: local_agent_grant(), call_id: "d1", tool: "get_dialog", arguments: "{\"tab_id\":\"si_dlg\"}" })
+        let dialog_id = ""
+        match got {
+            .Ok(tr) => {
+                assert tr.data.contains("Name?")
+                assert tr.data.contains("\"kind\":\"prompt\"")
+                let parsed: Option<std.json.Value> = try { .Some(std.json.decode<std.json.Value>(tr.data.clone())?) } catch { _ => .None }
+                match parsed {
+                    .Some(v) => {
+                        match obj_get_extra(v, "dialog") {
+                            .Some(d) => {
+                                match obj_get_extra(d, "id") { .Some(x) => { dialog_id = x.as_str() ?? "" }, .None => {} }
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .Err(e) => fail e
+        }
+        assert !dialog_id.is_empty()
+        let surfaces = p.execute(CallContext { session_id: "dlg", grant: local_agent_grant(), call_id: "d2", tool: "get_surfaces", arguments: "{\"tab_id\":\"si_dlg\"}" })
+        match surfaces {
+            .Ok(tr) => {
+                assert tr.data.contains("\"kind\":\"dialog\"")
+                assert tr.data.contains("\"owner\":\"agent\"")
+                assert tr.data.contains("\"blocking\":true")
+            }
+            .Err(e) => fail e
+        }
+        let blocked = p.execute(CallContext { session_id: "dlg", grant: local_agent_grant(), call_id: "db", tool: "get_page_text", arguments: "{\"tab_id\":\"si_dlg\"}" })
+        match blocked {
+            .Ok(_) => assert false
+            .Err(e) => {
+                assert e.code == "surface_pending"
+                match e.target {
+                    .Some(tid) => assert tid == dialog_id
+                    .None => assert false
+                }
+            }
+        }
+        let not_cancelled = p.execute(CallContext { session_id: "dlg", grant: local_agent_grant(), call_id: "d3", tool: "cancel_surface", arguments: "{\"tab_id\":\"si_dlg\",\"surface_id\":\"$dialog_id\"}" })
+        match not_cancelled {
+            .Ok(_) => assert false
+            .Err(e) => assert e.code == "not_cancellable"
+        }
+        let ans = "{\"tab_id\":\"si_dlg\",\"dialog_id\":"
+        ans.push(std.json.encode(dialog_id.clone()))
+        ans.push(",\"accept\":true,\"prompt_text\":\"Avery\"}")
+        let handled = p.execute(CallContext { session_id: "dlg", grant: local_agent_grant(), call_id: "d4", tool: "handle_dialog", arguments: ans.clone() })
+        match handled { .Ok(tr) => assert tr.data.contains("\"resolved\":true"), .Err(e) => fail e }
+        let _pump2 = p.execute(CallContext { session_id: "dlg", grant: local_agent_grant(), call_id: "dp2", tool: "wait_for_selector", arguments: "{\"tab_id\":\"si_dlg\",\"selector\":\"#never\",\"timeout_ms\":120}" })
+        let after = p.execute(CallContext { session_id: "dlg", grant: local_agent_grant(), call_id: "d5", tool: "get_dialog", arguments: "{\"tab_id\":\"si_dlg\"}" })
+        match after { .Ok(tr) => assert tr.data.contains("\"dialog\":null"), .Err(e) => fail e }
+        let answer = p.engine.evaluate_value("si_dlg", "window.__dialogsAnswer")?
+        assert answer.as_str() == .Some("Avery")
+        let stale = p.execute(CallContext { session_id: "dlg", grant: local_agent_grant(), call_id: "d6", tool: "handle_dialog", arguments: ans })
+        match stale { .Ok(_) => assert false, .Err(e) => assert e.code == "stale_dialog" }
+    }
+}
+
+test "mcp read-only observer advertises read tools and refuses mutations" {
+    provide { std.sys.Host, kit.Native } {
+        let t = std.test.TempDir.with_prefix("crab-observer")?
+        defer std.test.TempDir.close_quiet(move t)
+        let support = t.path()
+        let p = LocalProvider.new(test_workspace())
+        let state = McpState.new()
+        state.read_only = true
+        let _ = mcp_handle_line(mut p, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}", mut state, support.clone())
+        let list = mcp_handle_line(mut p, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}", mut state, support.clone())
+        assert list.contains("\"name\":\"list_tabs\"")
+        assert !list.contains("\"name\":\"open_tab\"")
+        assert !list.contains("\"name\":\"click\"")
+        let read = mcp_handle_line(mut p, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"list_tabs\",\"arguments\":{}}}", mut state, support.clone())
+        assert read.contains("si_agent") && !read.contains("\"isError\":true")
+        let write = mcp_handle_line(mut p, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"open_tab\",\"arguments\":{\"url\":\"about:blank\"}}}", mut state, support.clone())
+        assert write.contains("\"isError\":true")
+        assert write.contains("denied") || write.contains("read:page") || write.contains("act:tabs(own)")
+    }
+}
+
+test "setup config formats and settings persist" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("crab-setup-cfg")?
+        defer std.test.TempDir.close_quiet(move t)
+        let support = t.path()
+        let codex = setup_config(support.clone(), "codex") ?? ""
+        assert codex.contains("[mcp_servers.crab]")
+        assert codex.contains("--support")
+        assert codex.contains(support.clone())
+        let claude = setup_config(support.clone(), "claude") ?? ""
+        assert claude.contains("\"mcpServers\"") && claude.contains("\"args\"")
+        let cursor = setup_config(support.clone(), "cursor") ?? ""
+        assert cursor.contains("\"type\": \"stdio\"")
+        assert setup_config(support.clone(), "unknown") is .None
+        let s = crab.state.Settings.default()
+        let _ = crab.state.Settings.set_search_template(mut s, "https://search.test/?q=%s")?
+        let _ = crab.state.Settings.set_default_zoom(mut s, 1.4)?
+        let _ = crab.state.Settings.set_download_dir(mut s, Option.Some("/tmp/crab-downloads"))?
+        let _ = crab.state.Settings.set_restore_session_on_launch(mut s, false)
+        let spath = std.path.join(support.clone(), "settings.json")
+        assert crab.state.save_settings(spath.clone(), s)?
+        let loaded = crab.state.load_settings(spath)?
+        assert loaded.search_template == "https://search.test/?q=%s"
+        assert loaded.default_zoom > 1.39 && loaded.default_zoom < 1.41
+        assert loaded.download_dir == .Some("/tmp/crab-downloads")
+        assert !loaded.restore_session_on_launch
+    }
+}
+
+test "ui ops persist settings updates" {
+    provide { std.sys.Host, kit.Native } {
+        let t = std.test.TempDir.with_prefix("crab-ui-settings")?
+        defer std.test.TempDir.close_quiet(move t)
+        let support = t.path()
+        let patch = "{\"ops\":[{\"kind\":\"settings_update\",\"searchTemplate\":\"https://s.test/?q=%s\",\"defaultZoom\":1.25,\"downloadDir\":\"/tmp/crab-dl\",\"restoreSessionOnLaunch\":false}]}"
+        let root: std.json.Value = std.json.decode<std.json.Value>(patch)?
+        let w = test_workspace()
+        apply_ui_ops(mut w, root, support.clone())
+        let s = crab.state.load_settings(std.path.join(support.clone(), "settings.json"))?
+        assert s.search_template == "https://s.test/?q=%s"
+        assert s.default_zoom > 1.24 && s.default_zoom < 1.26
+        assert s.download_dir == .Some("/tmp/crab-dl")
+        assert !s.restore_session_on_launch
+    }
+}
+
+test "ui work review op persists transitions and chat event" {
+    provide { std.sys.Host, kit.Native } {
+        let t = std.test.TempDir.with_prefix("crab-ui-work")?
+        defer std.test.TempDir.close_quiet(move t)
+        let support = t.path()
+        let w = test_workspace()
+        w.work_items.push(crab.state.WorkItem { id: "work_ui", author_session_id: "agent", title: "Result", summary: "Done" })
+        let patch = "{\"ops\":[{\"kind\":\"work_review\",\"id\":\"work_ui\",\"decision\":\"changesRequested\",\"note\":\"Add sources\"}]}"
+        let root: std.json.Value = std.json.decode<std.json.Value>(patch)?
+        apply_ui_ops(mut w, root, support.clone())
+        assert w.work_items[0].state == "changesRequested"
+        assert w.work_items[0].review_comment == .Some("Add sources")
+        assert w.work_items[0].reviewer == .Some("person")
+        let chat = std.sys.Fs.read_text(std.path.join(support.clone(), "chat.jsonl")) ?? ""
+        assert chat.contains("Work review: work_ui is now changesRequested")
+    }
+}
+
+test "page sessions route person turns through select, pull and answer" {
+    provide { std.sys.Host, kit.Native } {
+        let t = std.test.TempDir.with_prefix("crab-pages")?
+        defer std.test.TempDir.close_quiet(move t)
+        let support = t.path()
+        let path = std.path.join(support.clone(), "page-sessions.json")
+        let now = std.time.wall_ns().to_f64() / 1000000000.0
+        let ctx = crab.state.PageTurnContext { url: "https://x.test/trip", title: "Trip", text: "Departure is 9:45 from the north terminal." }
+        let turn = crab.state.PageTurn { id: "pt_1", question: "What time is departure?", context: ctx, created_at: now, updated_at: now }
+        let sess = crab.state.PageSessionRecord { id: "ps_si_page", tab_id: "si_page", profile_id: "pf_personal", title: "Trip", url: "https://x.test/trip", turns: [turn], last_active_at: now }
+        let _ = crab.state.save_page_sessions(path.clone(), crab.state.PageSessionsFile { sessions: [sess] })?
+        let p = LocalProvider.new(test_workspace())
+        p.support_dir = support.clone()
+        let poller = p.execute(CallContext { session_id: "poller", grant: person_grant(), call_id: "p0", tool: "get_person_turns", arguments: "{\"limit\":5}" })
+        match poller {
+            .Ok(tr) => assert tr.data.contains("What time is departure?") && tr.data.contains("\"state\":\"received\"")
+            .Err(e) => fail e
+        }
+        let sel = p.execute(CallContext { session_id: "pages", grant: person_grant(), call_id: "p1", tool: "select_page_session", arguments: "{\"turn_id\":\"pt_1\"}" })
+        match sel {
+            .Ok(tr) => assert tr.data.contains("\"page_session_id\":\"ps_si_page\"")
+            .Err(e) => fail e
+        }
+        let polled = p.execute(CallContext { session_id: "pages", grant: person_grant(), call_id: "p2", tool: "get_person_turns", arguments: "{\"limit\":5}" })
+        match polled {
+            .Ok(tr) => {
+                assert tr.data.contains("What time is departure?")
+                assert tr.data.contains("Departure is 9:45")
+                assert tr.data.contains("\"page_session_id\":\"ps_si_page\"")
+            }
+            .Err(e) => fail e
+        }
+        let ans = "{\"turn_id\":\"pt_1\",\"answer\":\"9:45\",\"source_quotes\":\"[\\\"Departure is 9:45\\\"]\"}"
+        let answered = p.execute(CallContext { session_id: "pages", grant: person_grant(), call_id: "p3", tool: "answer_turn", arguments: ans })
+        match answered {
+            .Ok(tr) => {
+                assert tr.data.contains("\"answer\":\"9:45\"")
+                assert tr.data.contains("\"state\":\"answered\"")
+            }
+            .Err(e) => fail e
+        }
+        let stored = crab.state.load_page_sessions(path.clone(), 100)?
+        let found = crab.state.find_page_session(stored, "ps_si_page")
+        match found {
+            .Some(s) => {
+                assert s.turns.len() == 1
+                assert s.turns[0].state == "answered" && s.turns[0].answer == "9:45"
+                assert s.turns[0].source_quotes.len() == 1
+            }
+            .None => assert false
+        }
+        let chat = std.sys.Fs.read_text(std.path.join(support.clone(), "chat.jsonl")) ?? ""
+        assert chat.contains("9:45")
+        let again = p.execute(CallContext { session_id: "pages", grant: person_grant(), call_id: "p4", tool: "answer_turn", arguments: "{\"turn_id\":\"pt_1\",\"answer\":\"late\"}" })
+        match again {
+            .Ok(_) => assert false
+            .Err(e) => assert e.code == "already_answered"
+        }
+    }
+}
+
+test "disconnected restored person turns refuse answer and selection" {
+    provide { std.sys.Host, kit.Native } {
+        let t = std.test.TempDir.with_prefix("crab-pages-disconnected")?
+        defer std.test.TempDir.close_quiet(move t)
+        let support = t.path()
+        let path = std.path.join(support.clone(), "page-sessions.json")
+        let now = std.time.wall_ns().to_f64() / 1000000000.0
+        let turn = crab.state.PageTurn { id: "pt_disc", question: "Archived question", state: "disconnected", created_at: now, updated_at: now }
+        let cancelled = crab.state.PageTurn { id: "pt_cancel", question: "Cancelled question", state: "cancelled", created_at: now, updated_at: now }
+        let sess = crab.state.PageSessionRecord { id: "ps_si_disc", tab_id: "si_disc", profile_id: "pf_personal", turns: [turn, cancelled], last_active_at: now }
+        let _ = crab.state.save_page_sessions(path.clone(), crab.state.PageSessionsFile { sessions: [sess] })?
+        let p = LocalProvider.new(test_workspace())
+        p.support_dir = support.clone()
+        let answer = p.execute(CallContext { session_id: "s", grant: person_grant(), call_id: "d1", tool: "answer_turn", arguments: "{\"turn_id\":\"pt_disc\",\"answer\":\"late\"}" })
+        match answer {
+            .Ok(_) => assert false
+            .Err(e) => assert e.code == "disconnected"
+        }
+        let cancelled_answer = p.execute(CallContext { session_id: "s", grant: person_grant(), call_id: "d1b", tool: "answer_turn", arguments: "{\"turn_id\":\"pt_cancel\",\"answer\":\"late\"}" })
+        match cancelled_answer {
+            .Ok(_) => assert false
+            .Err(e) => assert e.code == "cancelled"
+        }
+        let select = p.execute(CallContext { session_id: "s", grant: person_grant(), call_id: "d2", tool: "select_page_session", arguments: "{\"turn_id\":\"pt_disc\"}" })
+        match select {
+            .Ok(_) => assert false
+            .Err(e) => assert e.code == "no_such_turn"
+        }
+        let select_cancelled = p.execute(CallContext { session_id: "s", grant: person_grant(), call_id: "d2b", tool: "select_page_session", arguments: "{\"turn_id\":\"pt_cancel\"}" })
+        match select_cancelled {
+            .Ok(_) => assert false
+            .Err(e) => assert e.code == "no_such_turn"
+        }
+        let poll = p.execute(CallContext { session_id: "s", grant: person_grant(), call_id: "d3", tool: "get_person_turns", arguments: "{\"include_answered\":true}" })
+        match poll {
+            .Ok(tr) => assert !tr.data.contains("pt_disc")
+            .Err(e) => fail e
+        }
+    }
+}
+
+test "submit_work updates, lists with cursors and records claims" {
+    provide { std.sys.Host, kit.Native } {
+        let t = std.test.TempDir.with_prefix("crab-work")?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = LocalProvider.new(test_workspace())
+        p.support_dir = t.path()
+        let grant = person_grant()
+        let first = p.execute(CallContext { session_id: "work1", grant: grant.clone(), call_id: "w1", tool: "submit_work", arguments: "{\"title\":\"Trip\",\"summary\":\"Two options\",\"tab_ids\":\"[\\\"si_agent\\\"]\"}" })
+        match first {
+            .Ok(tr) => assert tr.data.contains("\"work_id\":\"work_1\"") && tr.data.contains("\"revision\":1")
+            .Err(e) => fail e
+        }
+        assert p.workspace.work_items.len() == 1
+        assert p.workspace.work_items[0].tab_ids.len() == 1 && p.workspace.work_items[0].tab_ids[0] == "si_agent"
+        let updated = p.execute(CallContext { session_id: "work1", grant: grant.clone(), call_id: "w2", tool: "submit_work", arguments: "{\"work_id\":\"work_1\",\"title\":\"Trip v2\",\"summary\":\"Three options\"}" })
+        match updated {
+            .Ok(tr) => {
+                assert tr.data.contains("\"revision\":2")
+                assert tr.data.contains("\"claim_revision\":2")
+            }
+            .Err(e) => fail e
+        }
+        assert p.workspace.work_items[0].title == "Trip v2"
+        assert p.workspace.work_items[0].claim_revision == 2
+        let second = p.execute(CallContext { session_id: "work2", grant: grant.clone(), call_id: "w3", tool: "submit_work", arguments: "{\"title\":\"Second\",\"summary\":\"Another result\"}" })
+        match second { .Ok(tr) => assert tr.data.contains("work_2"), .Err(e) => fail e }
+        let page = p.execute(CallContext { session_id: "work1", grant: grant.clone(), call_id: "w4", tool: "list_work", arguments: "{\"limit\":1}" })
+        let cursor = ""
+        match page {
+            .Ok(tr) => {
+                assert tr.data.contains("\"has_more\":true")
+                assert tr.data.contains("\"next_cursor\":\"wcur_1\"")
+                cursor = "wcur_1"
+            }
+            .Err(e) => fail e
+        }
+        let next_args = "{\"limit\":1,\"cursor\":"
+        next_args.push(std.json.encode(cursor))
+        next_args.push("}")
+        let next = p.execute(CallContext { session_id: "work1", grant: grant.clone(), call_id: "w5", tool: "list_work", arguments: next_args })
+        match next {
+            .Ok(tr) => {
+                assert tr.data.contains("work_2")
+                assert tr.data.contains("\"has_more\":false")
+            }
+            .Err(e) => fail e
+        }
+        let wrong = p.execute(CallContext { session_id: "work3", grant: grant, call_id: "w6", tool: "submit_work", arguments: "{\"work_id\":\"work_1\",\"title\":\"Hack\",\"summary\":\"No\"}" })
+        match wrong { .Ok(_) => assert false, .Err(e) => assert e.code == "wrong_session" }
+    }
+}
+
+

@@ -1,0 +1,287 @@
+namespace crab.state
+
+pub fn Workspace.to_envelope_json(w: Workspace) -> str {
+    let env = WorkspaceEnvelope { schema_version: WORKSPACE_SCHEMA_VERSION, document: w.clone() }
+    std.json.encode(env)
+}
+
+priv fn read_schema_version(text: str) -> Option<u64> {
+    let c = std.json.Cursor.new(std.bytes.of_str(text))
+    try { c.opt_u64("schemaVersion")? } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn parse_workspace(text: str) -> Workspace fails { StateError } {
+    let _ = try { std.json.decode<std.json.Value>(text)? } catch { std.json.Bad { .. } => fail .InvalidDocument { message: "malformed JSON" } }
+    let ver = match read_schema_version(text) {
+        .Some(v) => v
+        .None => fail .InvalidDocument { message: "missing or non-integer schemaVersion" }
+    }
+    if ver != WORKSPACE_SCHEMA_VERSION { fail .UnsupportedSchemaVersion(ver) }
+    let env = try { std.json.decode<WorkspaceEnvelope>(text)? } catch { std.json.Bad { .. } => fail .InvalidDocument { message: "invalid workspace document" } }
+    env.document
+}
+
+pub fn load_workspace(path: str) -> Option<Workspace> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, StateError } {
+    if !std.sys.Fs.exists(path)? { return .None }
+    let text = std.sys.Fs.read_text(path)?
+    .Some(parse_workspace(text)?)
+}
+
+priv fn value_identity(v: std.json.Value) -> Option<str> {
+    match v {
+        .Object { keys, values } => {
+            let ks = std.buf.view_of(keys)
+            let vs = std.buf.view_of(values)
+            for i in 0..ks.len() {
+                let k = ks[i]
+                if k == "id" {
+                    match vs[i] {
+                        .Str { value } => return .Some(value.clone())
+                        .Object { keys: ik, values: iv } => {
+                            let iks = std.buf.view_of(ik)
+                            let ivs = std.buf.view_of(iv)
+                            for j in 0..iks.len() {
+                                if iks[j] == "rawValue" {
+                                    match ivs[j] {
+                                        .Str { value } => return .Some(value.clone())
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let _ = vs
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn own_value(v: std.json.Value) -> std.json.Value {
+    std.json.decode<std.json.Value>(std.json.encode(v)) ?? std.json.Value.Null
+}
+
+priv fn merge_values(move old: std.json.Value, move new: std.json.Value) -> std.json.Value {
+    match old {
+        .Object { keys: ok, values: ov } => {
+            match new {
+                .Object { keys: nk, values: nv } => {
+                    let out_k: buf<str> = std.buf.new()
+                    let out_v: buf<std.json.Value> = std.buf.new()
+                    let oks = std.buf.view_of(ok)
+                    let ovs = std.buf.view_of(ov)
+                    let nks = std.buf.view_of(nk)
+                    let nvs = std.buf.view_of(nv)
+                    for i in 0..nks.len() {
+                        let key = nks[i].clone()
+                        let found = false
+                        let fidx: u64 = 0
+                        for j in 0..oks.len() {
+                            if oks[j] == key { found = true; fidx = j; break }
+                        }
+                        let finalv: std.json.Value = if found { merge_values(move own_value(ovs[fidx]), move own_value(nvs[i])) } else { own_value(nvs[i]) }
+                        std.buf.push(mut out_k, move key)
+                        std.buf.push(mut out_v, move finalv)
+                    }
+                    for j in 0..oks.len() {
+                        let present = false
+                        for i in 0..nks.len() {
+                            if nks[i] == oks[j] { present = true; break }
+                        }
+                        if !present {
+                            std.buf.push(mut out_k, oks[j].clone())
+                            std.buf.push(mut out_v, own_value(ovs[j]))
+                        }
+                    }
+                    .Object { keys: out_k, values: out_v }
+                }
+                other => other
+            }
+        }
+        .List { items: oi } => {
+            match new {
+                .List { items: ni } => {
+                    let out: buf<std.json.Value> = std.buf.new()
+                    let ois = std.buf.view_of(oi)
+                    let nis = std.buf.view_of(ni)
+                    for i in 0..nis.len() {
+                        let item = own_value(nis[i])
+                        let id_new = value_identity(item.clone())
+                        let merged = item.clone()
+                        match id_new {
+                            .Some(id) => {
+                                for j in 0..ois.len() {
+                                    if value_identity(own_value(ois[j])) == .Some(id.clone()) {
+                                        merged = merge_values(own_value(ois[j]), item.clone())
+                                        break
+                                    }
+                                }
+                            }
+                            .None => {}
+                        }
+                        std.buf.push(mut out, move merged)
+                    }
+                    .List { items: out }
+                }
+                other => other
+            }
+        }
+        _ => new
+    }
+}
+
+pub fn merge_wire_extra(old_text: str, new_text: str) -> str {
+    let old_val: Option<std.json.Value> = try { .Some(std.json.decode<std.json.Value>(old_text)?) } catch { _ => .None }
+    let new_val: Option<std.json.Value> = try { .Some(std.json.decode<std.json.Value>(new_text)?) } catch { _ => .None }
+    match old_val {
+        .Some(old) => {
+            match new_val {
+                .Some(new) => std.json.encode(merge_values(move old, move new))
+                .None => new_text.clone()
+            }
+        }
+        .None => new_text.clone()
+    }
+}
+
+pub fn save_workspace(path: str, w: Workspace) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = Workspace.to_envelope_json(w)
+    let saved_text = if std.sys.Fs.exists(path.clone())? {
+        let old = std.sys.Fs.read_text(path.clone()) ?? ""
+        merge_wire_extra(old, text)
+    } else { text }
+    let bytes = std.bytes.of_str(saved_text)
+    std.sys.Fs.write_atomic(path, bytes)?
+    true
+}
+
+pub fn read_optional_text(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !std.sys.Fs.exists(path)? { return .None }
+    .Some(std.sys.Fs.read_text(path)?)
+}
+
+pub fn write_text_atomic(path: str, text: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(text)
+    std.sys.Fs.write_atomic(path, bytes)?
+    true
+}
+
+priv fn preserve_corrupt_store(path: str) needs { std.sys.Fs } {
+    let loaded: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path.clone())?) } catch { _ => .None }
+    let raw = match loaded { .Some(b) => b, .None => return () }
+    let parent = std.path.parent(path.clone()) ?? ""
+    let name = std.path.file_name(path.clone()) ?? "store.json"
+    let dot: Option<u64> = .None
+    for i in 0..name.len() {
+        if name.byte(i) == '.' { dot = .Some(i) }
+    }
+    let stem = match dot {
+        .Some(d) => if d > 0 { name[..d].clone() } else { name.clone() }
+        .None => name.clone()
+    }
+    let ext = match dot {
+        .Some(d) => name[d + 1..name.len()].clone()
+        .None => "json"
+    }
+    let n: u64 = 1
+    while n < 1000 {
+        let leaf = stem.clone()
+        leaf.push(".recovery-")
+        std.text.push_u64(mut leaf, n)
+        leaf.push(".")
+        leaf.push(ext.clone())
+        let candidate = std.path.join(parent.clone(), leaf)
+        if !(std.sys.Fs.exists(candidate.clone()) ?? false) {
+            let os_path = std.path.OsPath.from_str(candidate.clone())
+            let written: Option<()> = try {
+                let fd = std.sys.Fs.open_mode_os(os_path, .ReadWriteCreateTrunc, 0o600)?
+                let wrote: Option<()> = try { std.sys.Fs.write_all(fd, raw.clone())?; .Some(()) } catch { _ => .None }
+                let _ = wrote
+                std.sys.Fs.close_quiet(move fd)
+                .Some(())
+            } catch { _ => .None }
+            let _ = written
+            return ()
+        }
+        n += 1
+    }
+}
+
+pub fn load_history(path: str, limit: u64) -> History needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    match read_optional_text(path.clone())? {
+        .Some(text) => {
+            let snap = try { std.json.decode<HistorySnapshot>(text)? } catch { _ => { preserve_corrupt_store(path.clone()); return History.new(limit) } }
+            let h = History.new(limit)
+            let entries = snap.entries
+            h.entries = entries
+            if h.entries.len() > limit { h.entries = h.entries.slice(0, limit) }
+            h
+        }
+        .None => History.new(limit)
+    }
+}
+
+pub fn save_history(path: str, h: History) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let snap = HistorySnapshot { entries: h.entries.clone() }
+    let _ = write_text_atomic(path, std.json.encode(snap))?
+    true
+}
+
+pub fn load_bookmarks(path: str, limit: u64) -> Bookmarks needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    match read_optional_text(path.clone())? {
+        .Some(text) => {
+            let snap = try { std.json.decode<BookmarksSnapshot>(text)? } catch { _ => { preserve_corrupt_store(path.clone()); return Bookmarks.new(limit) } }
+            let b = Bookmarks.new(limit)
+            b.rows = snap.bookmarks
+            if b.rows.len() > limit { b.rows = b.rows.slice(0, limit) }
+            b
+        }
+        .None => Bookmarks.new(limit)
+    }
+}
+
+pub fn save_bookmarks(path: str, b: Bookmarks) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let snap = BookmarksSnapshot { bookmarks: b.rows.clone() }
+    let _ = write_text_atomic(path, std.json.encode(snap))?
+    true
+}
+
+pub fn load_downloads(path: str, limit: u64) -> Downloads needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    match read_optional_text(path.clone())? {
+        .Some(text) => {
+            let snap = try { std.json.decode<DownloadsSnapshot>(text)? } catch { _ => { preserve_corrupt_store(path.clone()); return Downloads.new(limit) } }
+            let d = Downloads.new(limit)
+            d.rows = snap.downloads
+            if d.rows.len() > limit { d.rows = d.rows.slice(0, limit) }
+            d
+        }
+        .None => Downloads.new(limit)
+    }
+}
+
+pub fn save_downloads(path: str, d: Downloads) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let snap = DownloadsSnapshot { downloads: d.rows.clone() }
+    let _ = write_text_atomic(path, std.json.encode(snap))?
+    true
+}
+
+pub fn load_settings(path: str) -> Settings needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    match read_optional_text(path.clone())? {
+        .Some(text) => {
+            let s = try { std.json.decode<Settings>(text)? } catch { _ => { preserve_corrupt_store(path.clone()); return Settings.default() } }
+            let valid = try { Settings.validate(s.clone())? } catch { _ => { preserve_corrupt_store(path.clone()); return Settings.default() } }
+            let _ = valid
+            s
+        }
+        .None => Settings.default()
+    }
+}
+
+pub fn save_settings(path: str, s: Settings) -> bool needs { std.sys.Fs } fails { std.sys.IoError, SettingsError } {
+    let _ = Settings.validate(s)?
+    write_text_atomic(path, std.json.encode(s))?
+    true
+}
