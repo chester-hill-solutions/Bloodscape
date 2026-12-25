@@ -1,0 +1,157 @@
+namespace crab.app
+
+// The body of the call stays in the provider. Only the text needed for a
+// person to decide, and the decision, travel across the UI boundary.
+@derive(std.Json)
+priv struct ApprovalCard {
+    @std.Json(rename: "sessionID")
+    session_id: str
+    request: ApprovalRequest
+    decision: str = ""
+}
+
+@derive(std.Json)
+priv struct ApprovalQueue {
+    requests: Vec<ApprovalCard> = []
+}
+
+priv struct WaitingReply {
+    approval_id: u64
+    rpc_id: str
+    tool: str
+    withdrawn: bool = false
+}
+
+priv fn read_approval_queue(path: str) -> Option<ApprovalQueue> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? true) { return .Some(ApprovalQueue {}) }
+    let raw = std.sys.Fs.read_text(path) ?? return .None
+    (try std.json.decode<ApprovalQueue>(raw)).ok()
+}
+
+priv fn update_approval_queue(support: str, session_id: str, add: Option<ApprovalRequest>) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if support.is_empty() { return false }
+    let path = std.path.join(support, "agent-approvals.json")
+    if add is .None && !(std.sys.Fs.exists(path) ?? false) { return true }
+    std.sys.Fs.with_lock("$path.lock", .Exclusive, || -> bool {
+        let queue = read_approval_queue(path) ?? return false
+        let now = now_seconds()
+        let count = queue.requests.len()
+        queue.requests = queue.requests.filter { row => row.session_id != session_id && row.request.expires_at > now }
+        if add is .Some(request) {
+            if queue.requests.len() >= 32 { return false }
+            queue.requests.push(ApprovalCard { session_id: session_id.clone(), request: request.clone() })
+        } else if count == queue.requests.len() { return true }
+        try { std.sys.write_text(path, std.json.encode(queue))?; true } catch { _ => false }
+    }) ?? false
+}
+
+priv fn wait_for_browser_approval(p: LocalProvider, mut state: McpState, rpc_id: str, error: ProviderError) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if error.code != "confirmation_required" || p.support_dir.is_empty() { return false }
+    let id = approval_id_from_target(error.target) ?? return false
+    let idx = find_parked(p.parked, id) ?? return false
+    let parked = p.parked[idx]
+    if parked.call.session_id != state.session_id { return false }
+    let coop = load_provider_cooperation(p)
+    if !session_process_alive(coop.ui_pid) || coop.agents_paused || coop.agent_epoch != p.agent_epoch || coop.control_revision != parked.control_revision { return false }
+    if !update_approval_queue(p.support_dir, state.session_id, .Some(parked.request.clone())) { return false }
+    state.waiting = .Some(WaitingReply { approval_id: id, rpc_id: rpc_id.clone(), tool: parked.call.tool.clone() })
+    true
+}
+
+priv fn complete_approval(mut p: LocalProvider, id: u64, decision: ApprovalDecision) -> Result<Option<crab.protocol.ToolResult>, ProviderError> needs { std.sys.Fs, std.sys.Clock, kit.Native } {
+    if !(decision is .Deny) && !refresh_workspace(mut p) {
+        let _ = p.resolve_approval(id, .Deny)
+        return .Err(provider_error("state_unavailable", "The workspace could not be loaded. No input was delivered."))
+    }
+    let before = p.workspace.clone()
+    let result = p.resolve_approval(id, decision)
+    if !publish_workspace(p, before) { return .Err(provider_error("state_unavailable", "Workspace changes could not be saved. Check the result before retrying.")) }
+    result
+}
+
+priv fn approval_response(result: Result<Option<crab.protocol.ToolResult>, ProviderError>, tool: str, revision: str) -> str {
+    match result {
+        .Ok(.Some(tr)) => crab.agent.success_json(tr, revision)
+        .Ok(.None) => "{}"
+        .Err(e) => failure_envelope(e.message, e.code, tool, e.retryable, e.target)
+    }
+}
+
+// Polling happens on the connection's event loop. One waiting client never
+// blocks other clients and the eventual response keeps the original RPC id.
+priv fn poll_approval(mut p: LocalProvider, mut state: McpState, coop: crab.state.CooperationFile) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, kit.Native } {
+    let waiting = state.waiting.clone() ?? return .None
+    let id = waiting.approval_id
+    let cancel = ""
+    let choice = ""
+    if p.agent_epoch != coop.agent_epoch || !p.sessions.live.contains(state.session_id) {
+        cancel = "session_ended"
+    } else if coop.agents_paused || coop.schema_version != 1 {
+        cancel = "paused"
+    } else if waiting.withdrawn {
+        choice = "deny"
+    } else if !session_process_alive(coop.ui_pid) {
+        cancel = "session_ended"
+    } else if find_parked(p.parked, id) is .Some(index) {
+        let parked = p.parked[index]
+        if parked.call.session_id != state.session_id || parked.control_revision != coop.control_revision {
+            cancel = "stale_approval"
+        } else if parked.request.expires_at <= now_seconds() {
+            // The provider records expiry before considering the decision.
+            choice = "deny"
+        } else {
+            let path = std.path.join(p.support_dir, "agent-approvals.json")
+            let queue = read_approval_queue(path) ?? ApprovalQueue {}
+            cancel = "stale_approval"
+            for row in queue.requests {
+                if row.session_id == state.session_id && row.request == parked.request {
+                    if row.decision.is_empty() { return .None }
+                    choice = row.decision.clone()
+                    cancel = ""
+                    break
+                }
+            }
+        }
+    } else { cancel = "session_ended" }
+    state.waiting = .None
+    let _ = update_approval_queue(p.support_dir, state.session_id, .None)
+    if !cancel.is_empty() {
+        let _ = p.resolve_approval(id, .Deny)
+        let env = failure_envelope("The approval was cancelled. No input was delivered.", cancel, waiting.tool, false, .None)
+        return .Some(rpc_result(waiting.rpc_id, env))
+    }
+    let decision: ApprovalDecision = match choice {
+        "allow_once" => .AllowOnce
+        "allow_session" => .AllowSession
+        _ => .Deny
+    }
+    let result = complete_approval(mut p, id, decision)
+    .Some(rpc_result(waiting.rpc_id, approval_response(result, waiting.tool, state.revision)))
+}
+
+priv fn poll_person_prompt(mut p: LocalProvider, mut state: McpState, coop: crab.state.CooperationFile) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let rpc_id = state.prompt_rpc_id.clone() ?? return .None
+    let pending = p.prompts.get_view(state.session_id) ?? return .None
+    let stopped = coop.schema_version != 1 || coop.agents_paused || p.agent_epoch != coop.agent_epoch ||
+        pending.control_revision != coop.control_revision || !p.sessions.live.contains(state.session_id)
+    let expired = now_seconds() >= pending.expires_at
+    let answer = read_prompt_answer(p.support_dir, pending.id)
+    if !stopped && !expired && answer is .None { return .None }
+    let prompt = p.prompts.remove(state.session_id) ?? return .None
+    state.prompt_rpc_id = .None
+    let result = finish_person_prompt(mut p, prompt, if stopped || expired { .None } else { answer })
+    result.call_id = .Some(prompt.call.call_id.clone())
+    result.provenance_classes = .Some([result.provenance])
+    record_audit(mut p, prompt.call, if stopped { .Denied } else { .Allowed })
+    journal_call(p, prompt.call, if stopped { "cancelled" } else { "allowed" }, now_ms(), "")
+    if prompt.capability is .Some(_) { sync_agent_sessions(p, p.support_dir) }
+    .Some(rpc_result(rpc_id, crab.agent.success_json(result, state.revision)))
+}
+
+priv fn mcp_background(mut p: LocalProvider, mut state: McpState, coop: crab.state.CooperationFile) -> Vec<str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, kit.Native } {
+    let messages: Vec<str> = []
+    if !state.initialized { return messages }
+    if poll_person_prompt(mut p, mut state, coop) is .Some(reply) { messages.push(reply) }
+    if poll_approval(mut p, mut state, coop) is .Some(reply) { messages.push(reply) }
+    messages
+}

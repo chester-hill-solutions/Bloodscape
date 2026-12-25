@@ -60,10 +60,37 @@ refused before decoding.
 `serve` writes `blood-agent.json` (Unix `socket`) or `tcp.json` (`address`, `port`,
 `auth`) with mode `0600`. TCP requires `AUTH <token>` as the first line when a
 token file is configured; non-loopback binds require `--tcp-allow-remote` and a
-token. MCP exposes `crab/approvals/list` and `crab/approvals/resolve`
-(`decision`: `deny|allow_once|allow_session`) in addition to standard methods.
-Confirmation-required calls park with `target: approval:<id>`; `crab tool --ask`
-and the native UI prompt use the AppKit approval dialog.
+token. With the browser open, a confirmation-required call waits for the
+person in **Agent → Review Request…**. The client receives its original RPC
+response after the decision. Without a browser, it gets
+`confirmation_required` with `target: approval:<id>`. A client can list its
+own requests (`crab/approvals/list`) and withdraw one
+(`crab/approvals/resolve`, `decision: deny`). Only the person can authorize a
+call. Use `crab tool --ask` for an interactive single-shot CLI decision.
+
+### Agent Sessions
+
+The sidebar shows the agent name, connection count and any requests waiting.
+Open **Agent → Agent Sessions…** (⇧⌘J) to inspect the client, session ID and
+grant. The latest 20 calls across the active session period show local time,
+outcome and tool name. The feed omits arguments, selectors and page contents.
+The Dock badge counts requests. Reviewing a request shows the agent and
+session, tool, origin, title when available, reason and time remaining.
+
+- **Allow Once** (Return) and **Deny** (Escape) decide just this call. A
+  request expires after 120 seconds. **Allow for This Session** is offered
+  only for a known, eligible origin, and ends at disconnect. For `file://`
+  this covers local files. Sensitive websites always require a fresh decision.
+- **Pause Agents** cancels pending requests, hides server discovery, closes
+  socket clients, suspends stdio access, and clears the visible activity.
+  **Resume Agents** restores the listener and existing stdio grants. Read the
+  shared page again before acting.
+- **End Sessions…** revokes the current launches, releases their tabs and
+  stops sharing. Start a new `crab mcp` or `crab serve` process to reconnect.
+  The separate `crab cooperate pause` only pauses shared-tab access.
+
+A client with `--person` can ask a question while other clients keep working.
+Call `ask_user` and `request_permission` individually, outside `run`.
 
 ## What was ported
 

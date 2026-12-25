@@ -2,6 +2,8 @@ namespace crab.agent
 
 @derive(std.Json, std.Eq, std.Show, Copy)
 pub enum AuditOutcome {
+    @std.Json(rename: "requested")
+    Requested
     @std.Json(rename: "allowed")
     Allowed
     @std.Json(rename: "denied")
@@ -169,7 +171,7 @@ pub fn AuditLog.record(mut log: AuditLog, entry: AuditEntry) -> bool needs { std
     match log.path {
         .Some(path) => {
             let line = std.json.encode(entry.clone())
-            let fd = std.sys.Fs.open(path, .Append)?
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 384)?
             defer std.sys.Fs.close_quiet(move fd)
             let payload = line
             payload.push("\n")

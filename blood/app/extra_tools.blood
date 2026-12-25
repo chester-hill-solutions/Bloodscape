@@ -680,84 +680,8 @@ pub fn extra_tool(mut p: LocalProvider, call: CallContext) -> Result<Option<crab
             }
         }
     }
-    if tool == "ask_user" {
-        let question = match required_str(args.clone(), "question") { .Ok(s) => s, .Err(e) => return .Err(e) }
-        if question.len() > 8000 { return .Err(provider_error("out_of_range", "question is too long")) }
-        if p.support_dir.is_empty() { return .Err(provider_error("state_unavailable", "No person channel is attached to this provider.")) }
-        let options = arg_str(args.clone(), "options") ?? ""
-        let timeout_ms = match arg_u64(args.clone(), "timeout_ms", 60000, 1, 120000) { .Ok(x) => x, .Err(e) => return .Err(e) }
-        let prompt_id = "q_"
-        prompt_id.push(std.text.show(std.time.wall_ns()))
-        let extra = ",\"id\":"
-        extra.push(std.json.encode(prompt_id.clone()))
-        if !options.is_empty() {
-            extra.push(",\"options\":")
-            extra.push(std.json.encode(options.clone()))
-        }
-        append_chat_event(p.support_dir.clone(), "question", question.clone(), extra)
-        match wait_for_person_answer(p.support_dir.clone(), prompt_id.clone(), timeout_ms) {
-            .Some(a) => {
-                let out = "{\"prompt_id\":"
-                out.push(std.json.encode(prompt_id))
-                out.push(",\"answer\":")
-                out.push(std.json.encode(a))
-                out.push(",\"decision\":\"answered\"}")
-                return .Ok(.Some(extra_result(call, out, "The person answered the question.", .AppState)))
-            }
-            .None => {
-                let out = "{\"prompt_id\":"
-                out.push(std.json.encode(prompt_id))
-                out.push(",\"answer\":null,\"decision\":\"cancelled\"}")
-                return .Ok(.Some(extra_result(call, out, "No answer arrived; the question was cancelled (no answer is coming).", .AppState)))
-            }
-        }
-    }
-    if tool == "request_permission" {
-        let capability_raw = match required_str(args.clone(), "capability") { .Ok(s) => s.trim().clone(), .Err(e) => return .Err(e) }
-        let reason = arg_str(args.clone(), "reason") ?? ""
-        let cap = match requestable_capability(capability_raw.clone()) {
-            .Some(c) => c
-            .None => return .Err(provider_error("unknown_value", "That capability is not offered by request_permission."))
-        }
-        let wire = crab.protocol.capability_wire(cap)
-        if crab.protocol.grant_permits(call.grant.clone(), cap) {
-            let out = "{\"capability\":"
-            out.push(std.json.encode(wire.clone()))
-            out.push(",\"decision\":\"approved\",\"granted\":true,\"already_held\":true}")
-            return .Ok(.Some(extra_result(call, out, "The session already holds '$wire'.", .AppState)))
-        }
-        if p.support_dir.is_empty() { return .Err(provider_error("state_unavailable", "No person channel is attached to this provider.")) }
-        let timeout_ms = match arg_u64(args.clone(), "timeout_ms", 60000, 1, 120000) { .Ok(x) => x, .Err(e) => return .Err(e) }
-        let prompt_id = "q_"
-        prompt_id.push(std.text.show(std.time.wall_ns()))
-        let question = "Permission requested: $wire"
-        if !reason.is_empty() { question.push(" — "); question.push(reason.clone()) }
-        let extra = ",\"id\":"
-        extra.push(std.json.encode(prompt_id.clone()))
-        extra.push(",\"kind\":\"permission\",\"capability\":")
-        extra.push(std.json.encode(wire.clone()))
-        extra.push(",\"options\":")
-        extra.push(std.json.encode("[\"Approve\",\"Decline\",\"Cancel\"]"))
-        append_chat_event(p.support_dir.clone(), "question", question.clone(), extra)
-        let answer = wait_for_person_answer(p.support_dir.clone(), prompt_id.clone(), timeout_ms)
-        let decision = match answer {
-            .Some(a) => permission_decision(a)
-            .None => "cancelled"
-        }
-        if decision == "approved" {
-            crab.app.grant_session_capability(mut p, call.session_id.clone(), cap)
-            let out = "{\"capability\":"
-            out.push(std.json.encode(wire.clone()))
-            out.push(",\"decision\":\"approved\",\"granted\":true}")
-            return .Ok(.Some(extra_result(call, out, "The person approved '$wire' for this session.", .AppState)))
-        }
-        let out = "{\"capability\":"
-        out.push(std.json.encode(wire.clone()))
-        out.push(",\"decision\":")
-        out.push(std.json.encode(decision.clone()))
-        out.push(",\"granted\":false}")
-        let note = if decision == "declined" { "The person declined the permission request." } else { "The permission request was cancelled; no capability was granted." }
-        return .Ok(.Some(extra_result(call, out, note, .AppState)))
+    if tool == "ask_user" || tool == "request_permission" {
+        return begin_person_prompt(mut p, call, args)
     }
     if tool == "fill_secret" {
         let tab_raw = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
@@ -871,39 +795,94 @@ priv fn requestable_capability(raw: str) -> Option<crab.protocol.Capability> {
 }
 
 priv fn permission_decision(answer: str) -> str {
-    let low = crab.state.lower_ascii(answer.trim())
-    if low.contains("approve") || low.contains("allow") || low == "yes" { return "approved" }
-    if low.contains("decline") || low.contains("deny") || low == "no" { return "declined" }
-    "cancelled"
+    match crab.state.lower_ascii(answer.trim()) {
+        "approve" | "allow" | "yes" => "approved"
+        "decline" | "deny" | "no" => "declined"
+        _ => "cancelled"
+    }
 }
 
-priv fn wait_for_person_answer(support: str, prompt_id: str, timeout_ms: u64) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
-    let answer_name = "prompt-"
-    answer_name.push(prompt_id.clone())
-    answer_name.push(".answer")
-    let answer_path = std.path.join(support, answer_name)
-    let answer: Option<str> = .None
+// A call waits on its own connection. Only the single-shot CLI waits on this
+// stack; the MCP event loop can keep serving other people and other clients.
+priv struct PersonPrompt {
+    id: str
+    call: CallContext
+    capability: Option<crab.protocol.Capability>
+    expires_at: f64
+    control_revision: u64
+}
+
+priv fn begin_person_prompt(mut p: LocalProvider, call: CallContext, args: Map<str, std.json.Value>) -> Result<Option<crab.protocol.ToolResult>, ProviderError> needs { std.sys.Fs, std.sys.Clock } {
+    let cap: Option<crab.protocol.Capability> = .None
+    let question = ""
+    let options = arg_str(args, "options") ?? ""
+    let extra = ""
+    if call.tool == "request_permission" {
+        let raw = match required_str(args, "capability") { .Ok(s) => s.trim().clone(), .Err(e) => return .Err(e) }
+        let requested = requestable_capability(raw) ?? return .Err(provider_error("unknown_value", "That capability is not offered by request_permission."))
+        let wire = crab.protocol.capability_wire(requested)
+        if crab.protocol.grant_permits(call.grant, requested) {
+            let out = "{\"capability\":${std.json.encode(wire)},\"decision\":\"approved\",\"granted\":true,\"already_held\":true}"
+            return .Ok(.Some(extra_result(call, out, "The session already holds '$wire'.", .AppState)))
+        }
+        cap = .Some(requested)
+        question = "Permission requested: $wire"
+        let reason = arg_str(args, "reason") ?? ""
+        if !reason.is_empty() { question.push(" — $reason") }
+        options = "[\"Approve\",\"Decline\",\"Cancel\"]"
+        extra = ",\"kind\":\"permission\",\"capability\":${std.json.encode(wire)}"
+    } else {
+        question = match required_str(args, "question") { .Ok(s) => s, .Err(e) => return .Err(e) }
+    }
+    if question.len() > 8000 || options.len() > 8000 { return .Err(provider_error("out_of_range", "The question or options are too long.")) }
+    if p.support_dir.is_empty() { return .Err(provider_error("state_unavailable", "No person channel is attached to this provider.")) }
+    let timeout_ms = match arg_u64(args, "timeout_ms", 60000, 1, 120000) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let control = load_provider_cooperation(p)
+    let id = "q_${std.os.current_pid()}_${std.time.wall_ns()}"
+    let expires_at = now_seconds() + timeout_ms.to_f64() / 1000.0
+    let prompt = PersonPrompt { id: id.clone(), call: call.clone(), capability: cap, expires_at, control_revision: control.control_revision }
+    extra.push(",\"id\":${std.json.encode(id)},\"sessionID\":${std.json.encode(call.session_id)},\"expiresAt\":$expires_at")
+    if !options.is_empty() { extra.push(",\"options\":${std.json.encode(options)}") }
+    append_chat_event(p.support_dir, "question", question, extra)
+    if p.sessions.live.contains(call.session_id) {
+        p.prompts.insert(call.session_id.clone(), prompt)
+        return .Err(provider_error("person_pending", "Waiting for the person."))
+    }
     let timer = std.time.Timer.start()
     while timer.elapsed_ms() < timeout_ms {
-        if std.sys.Fs.exists(answer_path.clone()) ?? false {
-            let text_res: Option<str> = try { .Some(std.sys.Fs.read_text(answer_path.clone())?) } catch { _ => .None }
-            match text_res {
-                .Some(t) => {
-                    answer = .Some(t)
-                    break
-                }
-                .None => {}
-            }
+        let current = load_provider_cooperation(p)
+        if current.schema_version != 1 || current.agents_paused || current.agent_epoch != p.agent_epoch || current.control_revision != prompt.control_revision { break }
+        if read_prompt_answer(p.support_dir, id) is .Some(answer) {
+            return .Ok(.Some(finish_person_prompt(mut p, prompt, .Some(answer.clone()))))
         }
         std.time.sleep(std.time.millis(100))
     }
-    match answer {
-        .Some(a) => {
-            let _rm: Option<()> = try { .Some(std.sys.Fs.remove(answer_path.clone())?) } catch { _ => .None }
-            .Some(a)
-        }
-        .None => .None
+    .Ok(.Some(finish_person_prompt(mut p, prompt, .None)))
+}
+
+priv fn read_prompt_answer(support: str, id: str) -> Option<str> needs { std.sys.Fs } {
+    let path = std.path.join(support, "prompt-$id.answer")
+    let answer = std.sys.Fs.read_text(path) ?? return .None
+    std.sys.Fs.remove(path) ?? ()
+    .Some(answer)
+}
+
+priv fn finish_person_prompt(mut p: LocalProvider, prompt: PersonPrompt, answer: Option<str>) -> crab.protocol.ToolResult needs { std.sys.Fs } {
+    let call = prompt.call
+    if answer is .None {
+        append_chat_event(p.support_dir, "cancelled", "The question was cancelled.", ",\"reply_to\":${std.json.encode(prompt.id)}")
     }
+    if prompt.capability is .Some(cap) {
+        let wire = crab.protocol.capability_wire(cap)
+        let decision = permission_decision(answer ?? "")
+        let granted = decision == "approved"
+        if granted { grant_session_capability(mut p, call.session_id, cap) }
+        let out = "{\"capability\":${std.json.encode(wire)},\"decision\":\"$decision\",\"granted\":$granted}"
+        return extra_result(call, out, "Permission for '$wire': $decision.", .AppState)
+    }
+    let decision = if answer is .Some(_) { "answered" } else { "cancelled" }
+    let out = "{\"prompt_id\":${std.json.encode(prompt.id)},\"answer\":${std.json.encode(answer)},\"decision\":\"$decision\"}"
+    extra_result(call, out, "Question $decision.", .AppState)
 }
 
 priv fn append_chat_event(support: str, role: str, text: str, extra_json: str) needs { std.sys.Fs } {
@@ -918,16 +897,9 @@ priv fn append_chat_event(support: str, role: str, text: str, extra_json: str) n
 }
 
 priv fn append_line_file(path: str, line: str) needs { std.sys.Fs } {
-    let text = ""
-    if std.sys.Fs.exists(path.clone()) ?? false {
-        let old: Option<str> = try { .Some(std.sys.Fs.read_text(path.clone())?) } catch { _ => .None }
-        match old { .Some(t) => { text = t }, .None => {} }
-    }
-    text.push(line)
-    text.push("\n")
-    let bytes = std.bytes.of_str(text)
-    let wr: Option<()> = try { .Some(std.sys.Fs.write_atomic(path, bytes)?) } catch { _ => .None }
-    let _ = wr
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 384) ?? return
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str("$line\n")) ?? ()
 }
 
 priv fn step_keep_fields(entry: std.json.Value) -> Result<Vec<str>, ProviderError> {
@@ -1008,6 +980,9 @@ priv fn run_steps(mut p: LocalProvider, call: CallContext, args: Map<str, std.js
         }
         if tool.is_empty() { return .Err(provider_error("unknown_value", "each step needs a tool name")) }
         if tool == "run" { return .Err(provider_error("unknown_value", "run cannot call itself")) }
+        if tool == "ask_user" || tool == "request_permission" {
+            return .Err(provider_error("unknown_value", "Ask the person in a separate call so they can reply or cancel."))
+        }
         if crab.protocol.capability_for_tool(tool.clone()) is .None {
             let msg = "Unknown tool: "
             msg.push(tool.clone())

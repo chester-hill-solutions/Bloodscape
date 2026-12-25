@@ -153,6 +153,9 @@ static NSTextField *gChatInput = nil;
 static NSTextField *gChatStatus = nil;
 static NSString *gChatRaw = nil;
 static NSString *gChatPendingPrompt = nil;
+static NSTimeInterval gChatPromptExpiry;
+static BOOL gChatPermission;
+static BOOL WritePrivateData(NSString *path, NSData *data);
 static NSStackView *gChatContextStack = nil;
 static NSButton *gSharePageButton = nil;
 static NSArray *gChatContextRows = nil;
@@ -557,26 +560,21 @@ static NSString *ChatLogPath(void) {
     return [gSupportPath stringByAppendingPathComponent:@"chat.jsonl"];
 }
 
-static void AppendChatLine(NSDictionary *event) {
-    if (!event) return;
-    NSString *path = ChatLogPath();
-    if (!path.length) return;
-    NSData *json = [NSJSONSerialization dataWithJSONObject:event options:0 error:nil];
-    if (!json) return;
-    NSMutableData *line = [NSMutableData dataWithData:json];
+static BOOL AppendPrivateLine(NSString *path, NSDictionary *event) {
+    if (!path.length || !event) return NO;
+    NSMutableData *line = [[NSJSONSerialization dataWithJSONObject:event options:0 error:nil] mutableCopy];
+    if (!line) return NO;
     [line appendBytes:"\n" length:1];
-    NSFileManager *fm = NSFileManager.defaultManager;
-    if (![fm fileExistsAtPath:path]) {
-        [fm createFileAtPath:path contents:nil attributes:@{NSFilePosixPermissions: @(0600)}];
-    }
-    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
-    if (!fh) return;
-    @try {
-        [fh seekToEndOfFile];
-        [fh writeData:line];
-    } @catch (__unused NSException *exception) {}
-    [fh closeFile];
-    gChatRaw = nil;
+    int fd = open(path.fileSystemRepresentation, O_APPEND | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_WRONLY, 0600);
+    if (fd < 0) return NO;
+    ssize_t n;
+    do { n = write(fd, line.bytes, line.length); } while (n < 0 && errno == EINTR);
+    close(fd);
+    return n == (ssize_t)line.length;
+}
+
+static void AppendChatLine(NSDictionary *event) {
+    if (AppendPrivateLine(ChatLogPath(), event)) gChatRaw = nil;
 }
 
 static void ScheduleSavedConversationSync(NSString *tabId);
@@ -603,7 +601,8 @@ static void RefreshChatPane(void) {
     if (!gChatText) return;
     NSString *path = ChatLogPath();
     NSString *raw = path.length ? ([NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil] ?: @"") : @"";
-    if (gChatRaw && [gChatRaw isEqualToString:raw]) return;
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    if (gChatRaw && [gChatRaw isEqualToString:raw] && (!gChatPendingPrompt || gChatPromptExpiry > now)) return;
     gChatRaw = raw;
     NSArray *lines = [raw componentsSeparatedByString:@"\n"];
     NSMutableArray *events = [NSMutableArray array];
@@ -616,9 +615,10 @@ static void RefreshChatPane(void) {
     }
     NSMutableSet *replied = [NSMutableSet set];
     for (NSDictionary *ev in events) {
-        if ([ev[@"role"] isEqual:@"person"] && [ev[@"reply_to"] isKindOfClass:NSString.class]) [replied addObject:ev[@"reply_to"]];
+        if (([ev[@"role"] isEqual:@"person"] || [ev[@"role"] isEqual:@"cancelled"]) && [ev[@"reply_to"] isKindOfClass:NSString.class]) [replied addObject:ev[@"reply_to"]];
     }
     NSString *pending = nil;
+    NSString *question = nil;
     NSMutableAttributedString *out = [[NSMutableAttributedString alloc] init];
     for (NSDictionary *ev in events) {
         NSString *role = [ev[@"role"] isKindOfClass:NSString.class] ? ev[@"role"] : @"";
@@ -630,7 +630,13 @@ static void RefreshChatPane(void) {
             label = @"Agent asks";
             roleColor = NSColor.systemOrangeColor;
             NSString *qid = [ev[@"id"] isKindOfClass:NSString.class] ? ev[@"id"] : @"";
-            if (qid.length && ![replied containsObject:qid]) pending = qid;
+            NSTimeInterval expires = [ev[@"expiresAt"] isKindOfClass:NSNumber.class] ? [ev[@"expiresAt"] doubleValue] : 0;
+            if (!pending && qid.length && ![replied containsObject:qid] && expires > now) {
+                pending = qid;
+                question = text;
+                gChatPermission = [ev[@"kind"] isEqual:@"permission"];
+                gChatPromptExpiry = expires;
+            }
             NSString *options = [ev[@"options"] isKindOfClass:NSString.class] ? ev[@"options"] : @"";
             if (options.length) {
                 NSArray *parsed = nil;
@@ -645,7 +651,8 @@ static void RefreshChatPane(void) {
                     text = [NSString stringWithFormat:@"%@\n%@", text, options];
                 }
             }
-        } else if ([role isEqual:@"activity"]) { label = @"Activity"; }
+        } else if ([role isEqual:@"cancelled"]) { label = @"Cancelled"; }
+        else if ([role isEqual:@"activity"]) { label = @"Activity"; }
         else if ([role isEqual:@"feedback"]) { label = @"Feedback"; roleColor = NSColor.systemOrangeColor; }
         else if ([role isEqual:@"work"]) { label = @"Work"; roleColor = NSColor.systemGreenColor; }
         AppendChatBlock(out, label, text, roleColor);
@@ -656,10 +663,10 @@ static void RefreshChatPane(void) {
             NSColor.tertiaryLabelColor);
     }
     if (pending.length) {
-        AppendChatBlock(out, @"WAITING", @"Reply below to answer the agent.", NSColor.systemOrangeColor);
+        AppendChatBlock(out, @"Replying to", TruncateText(question, 180), NSColor.systemOrangeColor);
     }
     gChatPendingPrompt = pending;
-    if (gChatInput) gChatInput.placeholderString = pending.length ? @"Answer the agent…" : @"Message the agent…";
+    if (gChatInput) gChatInput.placeholderString = pending.length ? (gChatPermission ? @"Approve, Decline or Cancel" : @"Answer the agent…") : @"Message the agent…";
     if (gChatStatus) gChatStatus.stringValue = pending.length ? @"Waiting for your reply" : (events.count ? @"Agent channel" : @"Idle");
     [gChatText.textStorage setAttributedString:out];
     if (out.length) [gChatText scrollRangeToVisible:NSMakeRange(out.length, 0)];
@@ -721,20 +728,7 @@ static void RecordPersonAudit(NSString *tool, NSArray<NSString *> *targetIds, NS
         @"outcome": @"allowed",
         @"initiator": @"person"
     };
-    NSData *json = [NSJSONSerialization dataWithJSONObject:entry options:0 error:nil];
-    if (!json) return;
-    NSString *path = [gSupportPath stringByAppendingPathComponent:@"audit.jsonl"];
-    NSMutableData *line = [NSMutableData dataWithData:json];
-    [line appendBytes:"\n" length:1];
-    NSFileManager *fm = NSFileManager.defaultManager;
-    if (![fm fileExistsAtPath:path]) [fm createFileAtPath:path contents:nil attributes:@{NSFilePosixPermissions: @(0600)}];
-    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
-    if (!fh) return;
-    @try {
-        [fh seekToEndOfFile];
-        [fh writeData:line];
-    } @catch (__unused NSException *exception) {}
-    [fh closeFile];
+    AppendPrivateLine([gSupportPath stringByAppendingPathComponent:@"audit.jsonl"], entry);
 }
 
 static NSString *NewLocalId(NSString *prefix);
@@ -800,9 +794,19 @@ static void SendChatMessage(NSString *raw) {
     NSString *pending = gChatPendingPrompt;
     if (pending.length) {
         ev[@"reply_to"] = pending;
-        if (gSupportPath.length) {
-            NSString *apath = [gSupportPath stringByAppendingPathComponent:[NSString stringWithFormat:@"prompt-%@.answer", pending]];
-            [text writeToFile:apath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        if (!gSupportPath.length || gChatPromptExpiry <= NSDate.date.timeIntervalSince1970 ||
+            ![pending hasPrefix:@"q_"] || [pending rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"q_0123456789"].invertedSet].location != NSNotFound) {
+            ShowError(@"This question has expired. Your draft is still here.");
+            return;
+        }
+        if (gChatPermission && ![@[@"approve", @"decline", @"cancel"] containsObject:text.lowercaseString]) {
+            ShowError(@"Reply with Approve, Decline or Cancel to decide this permission.");
+            return;
+        }
+        NSString *apath = [gSupportPath stringByAppendingPathComponent:[NSString stringWithFormat:@"prompt-%@.answer", pending]];
+        if (!WritePrivateData(apath, [text dataUsingEncoding:NSUTF8StringEncoding])) {
+            ShowError(@"Could not send the reply. Your draft is still here.");
+            return;
         }
     } else if (gActiveTab.length) {
         NSString *turnId = NewLocalId(@"pt");
@@ -1780,7 +1784,10 @@ static BOOL WithStoreLock(NSString *path, BOOL (^body)(void)) {
 
 static BOOL WritePrivateJSON(NSString *path, id root) {
     if (!path.length || ![NSJSONSerialization isValidJSONObject:root]) return NO;
-    NSData *data = [NSJSONSerialization dataWithJSONObject:root options:0 error:nil];
+    return WritePrivateData(path, [NSJSONSerialization dataWithJSONObject:root options:0 error:nil]);
+}
+
+static BOOL WritePrivateData(NSString *path, NSData *data) {
     NSString *tmp = [path stringByAppendingFormat:@".%@", NSUUID.UUID.UUIDString];
     if (!data || ![NSFileManager.defaultManager createFileAtPath:tmp contents:data attributes:@{NSFilePosixPermissions:@0600}]) return NO;
     if (rename(tmp.fileSystemRepresentation, path.fileSystemRepresentation) == 0) return YES;
@@ -1854,7 +1861,7 @@ static NSString *CooperationBadgeForTab(NSString *tid) {
     NSDictionary *share = ShareInRoot(gCooperation, tid);
     if (!share) return @"";
     NSString *state = [share[@"takenOver"] boolValue] ? @"Your turn" :
-        [gCooperation[@"paused"] boolValue] ? @"Paused" :
+        ([gCooperation[@"paused"] boolValue] || [gCooperation[@"agentsPaused"] boolValue]) ? @"Paused" :
         ConversationString(share, @"handbackNote").length ? @"Handback" : @"Shared";
     return [NSString stringWithFormat:@"%@ · #%lu", state, (unsigned long)CooperationGeneration(share)];
 }
@@ -1867,12 +1874,12 @@ static NSString *CooperationDetailForTab(NSString *tid) {
         [NSString stringWithFormat:@"Session: %@", ConversationString(share, @"sessionID")],
         ConversationString(share, @"origin"), nil];
     if ([share[@"takenOver"] boolValue]) [lines addObject:@"You have control. Hand the tab back to allow access."];
-    if ([gCooperation[@"paused"] boolValue]) [lines addObject:@"Agent sharing is paused."];
+    if ([gCooperation[@"paused"] boolValue] || [gCooperation[@"agentsPaused"] boolValue]) [lines addObject:@"Agent sharing is paused."];
     if (note.length) [lines addObject:[NSString stringWithFormat:@"Handback note: %@", note]];
     return [lines componentsJoinedByString:@"\n"];
 }
 
-static NSArray *ConnectedAgentSessions(void) {
+static NSArray *LiveAgentSessions(BOOL includeObservers) {
     if (!gSupportPath.length) return @[];
     NSString *path = [gSupportPath stringByAppendingPathComponent:@"agent-sessions.json"];
     NSData *data = [NSData dataWithContentsOfFile:path];
@@ -1883,13 +1890,17 @@ static NSArray *ConnectedAgentSessions(void) {
     for (id item in raw) {
         if (![item isKindOfClass:NSDictionary.class]) continue;
         pid_t pid = ConversationNumber(item, @"pid").intValue;
-        if (pid < 1 || (kill(pid, 0) < 0 && errno == ESRCH) || [item[@"readOnly"] boolValue]) continue;
+        if (pid < 1 || (kill(pid, 0) < 0 && errno == ESRCH)) continue;
+        if (![ConversationNumber(item, @"epoch") isEqual:ConversationNumber(gCooperation, @"agentEpoch")]) continue;
+        if (!includeObservers && [item[@"readOnly"] boolValue]) continue;
         NSString *sid = ConversationString(item, @"id");
-        if (!sid.length || [sid hasPrefix:@"mcp_read_"]) continue;
+        if (!sid.length || (!includeObservers && [sid hasPrefix:@"mcp_read_"])) continue;
         [out addObject:item];
     }
     return out;
 }
+
+static NSArray *ConnectedAgentSessions(void) { return LiveAgentSessions(NO); }
 
 static NSString *ShareActiveTabWithSession(NSString *sessionId) {
     NSString *tid = gActiveTab;
@@ -3208,6 +3219,11 @@ static NSDictionary *InsertSplit(NSDictionary *node, NSString *targetPane, NSStr
 - (void)workCheckResult:(id)sender;
 - (void)runWorkCheck:(id)sender;
 - (void)closeObservation:(id)sender;
+- (void)showAgents:(id)sender;
+- (void)changeAgent:(id)sender;
+- (void)reviewAgent:(id)sender;
+- (void)pauseAgents:(id)sender;
+- (void)endAgents:(id)sender;
 - (void)showSettings:(id)sender;
 - (void)settingsSave:(id)sender;
 - (void)settingsCancel:(id)sender;
@@ -3224,7 +3240,403 @@ static NSDictionary *InsertSplit(NSDictionary *node, NSString *targetPane, NSStr
 - (void)closeWindow:(id)sender;
 @end
 
+// Agent Mode shares only display-safe decisions across the process boundary.
+// The caller, RPC id, arguments and action stay in the process that parked them.
+static NSPanel *gAgentPanel;
+static NSButton *gAgentButton, *gAgentPause, *gAgentEnd, *gReviewButton;
+static NSPopUpButton *gAgentPicker;
+static NSTextField *gAgentSummary, *gAgentGrant, *gReviewSummary;
+static NSTextView *gAgentFeed;
+static NSAlert *gApprovalSheet;
+static NSTextField *gApprovalTimer;
+static NSArray *gAgentRows, *gApprovalRows;
+static NSSet *gCatalogueNames;
+static NSString *gVisibleRequest, *gActivitySignature;
+static NSMenuItem *gPauseMenu, *gEndMenu, *gReviewMenu;
+
+static NSString *AgentApprovalPath(void) {
+    return [gSupportPath stringByAppendingPathComponent:@"agent-approvals.json"];
+}
+
+static NSString *RequestKey(NSDictionary *row) {
+    return [NSString stringWithFormat:@"%@/%@", ConversationString(row, @"sessionID"), ConversationNumber(row[@"request"], @"id")];
+}
+
+static NSArray *LiveApprovalRows(NSArray *sessions) {
+    NSDictionary *queue = ReadJSONFile(AgentApprovalPath());
+    if (![queue[@"requests"] isKindOfClass:NSArray.class]) return @[];
+    NSSet *live = [NSSet setWithArray:[sessions valueForKey:@"id"]];
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    NSMutableArray *rows = [NSMutableArray array];
+    for (id row in queue[@"requests"]) {
+        if (![live containsObject:ConversationString(row, @"sessionID")] || ConversationString(row, @"decision").length) continue;
+        NSDictionary *request = row[@"request"];
+        if (ConversationNumber(request, @"expiresAt").doubleValue <= now) continue;
+        if (![gCatalogueNames containsObject:ConversationString(request, @"tool")]) continue;
+        [rows addObject:row];
+        if (rows.count == 32) break;
+    }
+    return rows;
+}
+
+static BOOL DecideApproval(NSString *key, NSString *decision) {
+    NSString *path = AgentApprovalPath();
+    return WithStoreLock(path, ^BOOL{
+        NSDictionary *queue = ReadJSONFile(path);
+        if (![queue[@"requests"] isKindOfClass:NSArray.class]) return NO;
+        NSMutableArray *rows = [queue[@"requests"] mutableCopy];
+        for (NSUInteger i = 0; i < rows.count; i++) {
+            if (![rows[i] isKindOfClass:NSDictionary.class] || ![RequestKey(rows[i]) isEqual:key]) continue;
+            NSMutableDictionary *row = [rows[i] mutableCopy];
+            if (ConversationString(row, @"decision").length || ConversationNumber(row[@"request"], @"expiresAt").doubleValue <= NSDate.date.timeIntervalSince1970) return NO;
+            row[@"decision"] = decision;
+            rows[i] = row;
+            return WritePrivateJSON(path, @{@"requests":rows});
+        }
+        return NO;
+    });
+}
+
+static void RegisterAgentWindow(BOOL active) {
+    if (!gSupportPath.length) return;
+    BOOL ok = UpdateCooperation(^BOOL(NSMutableDictionary *root, NSMutableArray *shares) {
+        if (!active && ConversationNumber(root, @"uiPID").intValue != getpid()) return NO;
+        if (ConversationNumber(root, @"uiPID").intValue != (active ? getpid() : 0)) {
+            root[@"controlRevision"] = @(ConversationNumber(root, @"controlRevision").unsignedLongLongValue + 1);
+        }
+        root[@"uiPID"] = @(active ? getpid() : 0);
+        if (!active) [shares removeAllObjects];
+        return YES;
+    });
+    if (active && !ok) ShowError(@"Agent controls are unavailable. Check the browser’s support folder and reopen the browser.");
+}
+
+static BOOL SetAgentControl(BOOL pause, BOOL end) {
+    return UpdateCooperation(^BOOL(NSMutableDictionary *root, NSMutableArray *shares) {
+        if (!end && [root[@"agentsPaused"] boolValue] == pause) return YES;
+        root[@"agentsPaused"] = (pause && !end) ? @YES : @NO;
+        root[@"controlRevision"] = @(ConversationNumber(root, @"controlRevision").unsignedLongLongValue + 1);
+        root[@"activitySince"] = @(NSDate.date.timeIntervalSince1970);
+        if (end) {
+            root[@"agentEpoch"] = @(ConversationNumber(root, @"agentEpoch").unsignedLongLongValue + 1);
+            [shares removeAllObjects];
+            NSMutableOrderedSet *detached = [NSMutableOrderedSet orderedSetWithArray:root[@"unclaimedTabs"] ?: @[]];
+            for (NSDictionary *writer in root[@"writers"]) {
+                NSString *tid = ConversationString(writer, @"tabID");
+                if (tid.length) [detached addObject:tid];
+            }
+            root[@"unclaimedTabs"] = detached.array;
+            root[@"writers"] = @[];
+        } else if (pause) {
+            for (NSUInteger i = 0; i < shares.count; i++) {
+                NSMutableDictionary *share = [shares[i] mutableCopy];
+                share[@"generation"] = @(CooperationGeneration(share) + 1);
+                shares[i] = share;
+            }
+        }
+        return YES;
+    });
+}
+
+static NSString *SingleLineLabel(NSString *text, NSUInteger limit) {
+    NSMutableCharacterSet *excluded = NSCharacterSet.controlCharacterSet.mutableCopy;
+    [excluded formUnionWithCharacterSet:NSCharacterSet.newlineCharacterSet];
+    [excluded addCharactersInRange:NSMakeRange(0x202A, 5)];
+    [excluded addCharactersInRange:NSMakeRange(0x2066, 4)];
+    return [[TruncateText(text, limit) componentsSeparatedByCharactersInSet:excluded] componentsJoinedByString:@" "];
+}
+
+static NSString *AgentName(NSDictionary *session) {
+    NSString *name = ConversationString(session, @"name");
+    return name.length ? SingleLineLabel(name, 80) : @"MCP";
+}
+
+static NSString *GrantLine(NSDictionary *session) {
+    if (![session[@"grants"] isKindOfClass:NSArray.class]) return @"";
+    NSMutableArray *safe = [NSMutableArray array];
+    for (id grant in session[@"grants"]) if ([grant isKindOfClass:NSString.class]) [safe addObject:grant];
+    return [safe componentsJoinedByString:@", "];
+}
+
+static void UpdateAgentGrant(void) {
+    NSDictionary *row = gAgentPicker.selectedItem.representedObject;
+    NSString *grant = GrantLine(row);
+    gAgentGrant.stringValue = grant.length ? grant : @"Connect an MCP client to see its permissions.";
+    gAgentGrant.toolTip = grant;
+    gAgentGrant.accessibilityLabel = gAgentGrant.stringValue;
+}
+
+// Read a bounded tail only while the panel is open. Construct the three
+// columns from a timestamp and two allowlists. Never render the raw line.
+static void RefreshAgentFeed(BOOL paused) {
+    if (!gAgentPanel.visible) return;
+    NSString *path = [gSupportPath stringByAppendingPathComponent:@"audit.jsonl"];
+    NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil];
+    NSTimeInterval since = ConversationNumber(gCooperation, @"activitySince").doubleValue;
+    NSTimeInterval earliest = DBL_MAX;
+    for (NSDictionary *session in gAgentRows) earliest = MIN(earliest, ConversationNumber(session, @"connectedAt").doubleValue);
+    since = MAX(since, earliest);
+    NSString *sig = [NSString stringWithFormat:@"%llu/%@/%.6f/%d", attrs.fileSize, attrs.fileModificationDate, since, paused];
+    if ([sig isEqual:gActivitySignature]) return;
+    gActivitySignature = sig;
+    NSMutableAttributedString *text = [NSMutableAttributedString new];
+    if (gAgentRows.count && !paused && attrs.fileSize) {
+        NSFileHandle *file = [NSFileHandle fileHandleForReadingFromURL:[NSURL fileURLWithPath:path] error:nil];
+        unsigned long long offset = attrs.fileSize > 131072 ? attrs.fileSize - 131072 : 0;
+        NSData *data = [file seekToOffset:offset error:nil] ? [file readDataUpToLength:131072 error:nil] : nil;
+        [file closeAndReturnError:nil];
+        NSString *raw = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
+        NSArray *lines = [raw componentsSeparatedByString:@"\n"];
+        NSISO8601DateFormatter *iso = [NSISO8601DateFormatter new];
+        iso.formatOptions = NSISO8601DateFormatWithInternetDateTime | NSISO8601DateFormatWithFractionalSeconds;
+        NSDateFormatter *time = [NSDateFormatter new];
+        time.dateFormat = @"HH:mm:ss";
+        NSDictionary *colors = @{@"allowed":NSColor.systemGreenColor, @"denied":NSColor.systemOrangeColor,
+                                 @"failed":NSColor.systemRedColor, @"requested":NSColor.systemBlueColor};
+        NSUInteger shown = 0;
+        for (NSString *line in lines.reverseObjectEnumerator) {
+            if (!line.length || line.length > 8192) continue;
+            NSDictionary *row = [NSJSONSerialization JSONObjectWithData:[line dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+            NSString *tool = ConversationString(row, @"tool");
+            NSString *outcome = ConversationString(row, @"outcome");
+            if (![ConversationString(row, @"initiator") isEqual:@"agent"] || !colors[outcome] || ![gCatalogueNames containsObject:tool]) continue;
+            NSDate *date = [iso dateFromString:ConversationString(row, @"timestamp")];
+            if (!date || date.timeIntervalSince1970 + 0.001 < since) continue;
+            NSString *stamp = [time stringFromDate:date];
+            NSMutableParagraphStyle *para = [NSMutableParagraphStyle new];
+            para.minimumLineHeight = 24;
+            NSFont *mono = [NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightRegular];
+            [text appendAttributedString:[[NSAttributedString alloc] initWithString:[stamp stringByAppendingString:@"   "] attributes:@{NSFontAttributeName:mono, NSForegroundColorAttributeName:NSColor.secondaryLabelColor, NSParagraphStyleAttributeName:para}]];
+            [text appendAttributedString:[[NSAttributedString alloc] initWithString:[outcome stringByPaddingToLength:12 withString:@" " startingAtIndex:0] attributes:@{NSFontAttributeName:mono, NSForegroundColorAttributeName:colors[outcome], NSParagraphStyleAttributeName:para}]];
+            [text appendAttributedString:[[NSAttributedString alloc] initWithString:[tool stringByAppendingString:@"\n"] attributes:@{NSFontAttributeName:mono, NSForegroundColorAttributeName:NSColor.labelColor, NSParagraphStyleAttributeName:para}]];
+            if (++shown == 20) break;
+        }
+    }
+    if (!text.length) {
+        NSString *empty = paused ? @"Activity is paused." : gAgentRows.count ? @"Connected. No calls yet." : @"Activity will appear when an agent connects.";
+        [text appendAttributedString:[[NSAttributedString alloc] initWithString:empty attributes:@{NSFontAttributeName:[NSFont systemFontOfSize:13], NSForegroundColorAttributeName:NSColor.secondaryLabelColor}]];
+    }
+    [gAgentFeed.textStorage setAttributedString:text];
+    gAgentFeed.accessibilityLabel = @"Recent activity, newest first";
+    [gAgentFeed scrollRangeToVisible:NSMakeRange(0, 0)];
+}
+
+static void RefreshAgentMode(void) {
+    if (!gAgentButton) return;
+    NSArray *sessions = LiveAgentSessions(YES);
+    BOOL paused = [gCooperation[@"agentsPaused"] boolValue];
+    BOOL changed = ![gAgentRows isEqual:sessions];
+    gAgentRows = sessions;
+    gApprovalRows = paused ? @[] : LiveApprovalRows(sessions);
+    NSUInteger n = sessions.count, pending = gApprovalRows.count;
+    NSString *count = [NSString stringWithFormat:@"%lu connected", (unsigned long)n];
+    NSString *identity = n ? AgentName(sessions.firstObject) : @"Agent";
+    NSString *status = paused ? @"Agents paused" : n ? [NSString stringWithFormat:@"%@ · %@", TruncateText(identity, 17), count] : @"No agent connected";
+    NSString *title = pending ? [NSString stringWithFormat:@"Review %lu request%@", (unsigned long)pending, pending == 1 ? @"" : @"s"] : status;
+    if (![gAgentButton.title isEqual:title] || changed) {
+        gAgentButton.title = title;
+        gAgentButton.image = SymbolImage(pending ? @"hand.raised.fill" : paused ? @"pause.circle.fill" : n ? @"person.2.fill" : @"person.2", @"Agent sessions", 14, NSFontWeightMedium, pending ? NSColor.systemOrangeColor : paused ? NSColor.systemYellowColor : n ? NSColor.systemGreenColor : NSColor.secondaryLabelColor);
+        gAgentButton.accessibilityLabel = [@"Agent sessions: " stringByAppendingString:title];
+        gAgentButton.toolTip = n ? [NSString stringWithFormat:@"%@\n%@", status, GrantLine(sessions.firstObject)] : @"Agent sessions and recent activity";
+    }
+    if (!gChatPendingPrompt.length) gChatStatus.stringValue = status;
+    NSString *badge = pending ? @(pending).stringValue : nil;
+    if (![NSApp.dockTile.badgeLabel isEqual:badge] && (badge || NSApp.dockTile.badgeLabel)) NSApp.dockTile.badgeLabel = badge;
+    gPauseMenu.title = paused ? @"Resume Agents" : @"Pause Agents";
+    BOOL launched = [NSFileManager.defaultManager fileExistsAtPath:[gSupportPath stringByAppendingPathComponent:@"blood-agent.json"]] ||
+        [NSFileManager.defaultManager fileExistsAtPath:[gSupportPath stringByAppendingPathComponent:@"tcp.json"]];
+    gPauseMenu.enabled = paused || n > 0 || launched;
+    gEndMenu.enabled = gPauseMenu.enabled;
+    gReviewMenu.enabled = pending > 0;
+    if (gAgentPanel) {
+        gAgentSummary.stringValue = paused ? @"Agent access is paused" : n ? [NSString stringWithFormat:@"%@ · this Mac", count] : @"No agent connected";
+        gAgentPause.title = gPauseMenu.title;
+        gAgentPause.enabled = gPauseMenu.enabled;
+        gAgentEnd.enabled = gEndMenu.enabled;
+        if (changed || gAgentPicker.numberOfItems != (NSInteger)MAX(1, n)) {
+            NSString *selected = ConversationString(gAgentPicker.selectedItem.representedObject, @"id");
+            [gAgentPicker removeAllItems];
+            if (!n) [gAgentPicker addItemWithTitle:@"No active sessions"];
+            for (NSDictionary *row in gAgentRows) {
+                NSString *sid = ConversationString(row, @"id");
+                NSString *mode = [row[@"readOnly"] boolValue] ? @"Read only" : @"Own tabs";
+                NSString *line = [NSString stringWithFormat:@"%@ · %@   %@", AgentName(row), mode, sid];
+                [gAgentPicker addItemWithTitle:line];
+                gAgentPicker.lastItem.representedObject = row;
+                gAgentPicker.lastItem.toolTip = line;
+                if ([sid isEqual:selected]) [gAgentPicker selectItem:gAgentPicker.lastItem];
+            }
+            gAgentPicker.enabled = n > 0;
+            UpdateAgentGrant();
+        }
+        gReviewButton.enabled = pending > 0;
+        gReviewSummary.stringValue = pending ? [NSString stringWithFormat:@"%lu waiting for your decision", (unsigned long)pending] : @"No requests waiting";
+        gReviewSummary.textColor = pending ? NSColor.systemOrangeColor : NSColor.secondaryLabelColor;
+        RefreshAgentFeed(paused);
+    }
+    if (gApprovalSheet) {
+        NSDictionary *match = nil;
+        for (NSDictionary *row in gApprovalRows) if ([RequestKey(row) isEqual:gVisibleRequest]) { match = row; break; }
+        NSTimeInterval left = ConversationNumber(match[@"request"], @"expiresAt").doubleValue - NSDate.date.timeIntervalSince1970;
+        if (!match || left <= 0) {
+            [gApprovalSheet.window.sheetParent endSheet:gApprovalSheet.window returnCode:NSModalResponseAbort];
+        } else {
+            gApprovalTimer.stringValue = [NSString stringWithFormat:@"Expires in %ld seconds", (long)ceil(left)];
+        }
+    }
+}
+
+static void ShowNextApproval(void) {
+    RefreshAgentMode();
+    if (!gApprovalRows.count || gApprovalSheet || gWindow.attachedSheet) return;
+    NSDictionary *row = gApprovalRows.firstObject;
+    NSDictionary *req = row[@"request"];
+    NSString *tool = ConversationString(req, @"tool");
+    NSString *origin = ConversationString(req, @"origin");
+    NSString *title = SingleLineLabel(ConversationString(req, @"title"), 150);
+    NSString *reason = ConversationString(req, @"reason");
+    NSString *sid = ConversationString(row, @"sessionID");
+    NSString *name = @"Agent";
+    for (NSDictionary *s in gAgentRows) if ([s[@"id"] isEqual:sid]) name = AgentName(s);
+    BOOL sensitive = [ConversationString(req, @"capability") isEqual:@"act:page"];
+    BOOL remember = origin.length && !sensitive;
+    NSString *key = RequestKey(row);
+    NSDictionary *verbs = @{@"click":@"Click on the page", @"click_at":@"Click on the page", @"fill":@"Fill a field", @"set_field":@"Change a field", @"type_text":@"Type into the page", @"navigate":@"Open a page", @"open_tab":@"Open a new tab", @"open_split":@"Open a split view"};
+    NSAlert *alert = [NSAlert new];
+    alert.alertStyle = NSAlertStyleWarning;
+    alert.messageText = [NSString stringWithFormat:@"Allow %@ to %@?", TruncateText(name, 40), [(verbs[tool] ?: [tool stringByReplacingOccurrencesOfString:@"_" withString:@" "]) lowercaseString]];
+    NSString *why = sensitive ? @"This site is sensitive. Every action here needs your approval." : [origin isEqual:@"file://"] ? @"The agent wants to open a local file. A session approval covers local files until this agent disconnects." : reason;
+    NSString *place = origin.length ? origin : @"No verified origin";
+    alert.informativeText = [NSString stringWithFormat:@"%@\n%@\n\n%@\n\nTool: %@\nSession: %@", place, title.length ? title : @"Untitled page", why, tool, sid];
+    NSButton *once = [alert addButtonWithTitle:@"Allow Once"];
+    once.keyEquivalent = @"\r";
+    if (remember) [alert addButtonWithTitle:@"Allow for This Session"];
+    NSButton *deny = [alert addButtonWithTitle:@"Deny"];
+    deny.keyEquivalent = @"\e";
+    gApprovalTimer = [NSTextField labelWithString:@"Waiting for a decision"];
+    gApprovalTimer.frame = NSMakeRect(0, 5, 192, 20);
+    gApprovalTimer.textColor = NSColor.secondaryLabelColor;
+    gApprovalTimer.font = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightRegular];
+    NSView *accessory = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 316, 30)];
+    [accessory addSubview:gApprovalTimer];
+    NSButton *pause = [NSButton buttonWithTitle:@"Pause Agents" target:gDelegate action:@selector(pauseAgents:)];
+    pause.frame = NSMakeRect(193, 0, 123, 30);
+    [accessory addSubview:pause];
+    alert.accessoryView = accessory;
+    gVisibleRequest = key;
+    gApprovalSheet = alert;
+    [gAgentPanel orderOut:nil];
+    [gWindow makeKeyAndOrderFront:nil];
+    [alert beginSheetModalForWindow:gWindow completionHandler:^(NSModalResponse response) {
+        gApprovalSheet = nil;
+        gVisibleRequest = nil;
+        gApprovalTimer = nil;
+        if (response == NSModalResponseAbort) return;
+        NSString *answer = response == NSAlertFirstButtonReturn ? @"allow_once" : (remember && response == NSAlertSecondButtonReturn) ? @"allow_session" : @"deny";
+        if (!DecideApproval(key, answer)) {
+            ShowError(@"This request expired, changed, or could not be saved. No approval was sent.");
+            return;
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{ ShowNextApproval(); });
+    }];
+    RefreshAgentMode();
+}
+
+static NSTextField *PanelLabel(NSView *parent, NSString *text, CGFloat size, NSFontWeight weight) {
+    NSTextField *label = [NSTextField labelWithString:text];
+    label.font = [NSFont systemFontOfSize:size weight:weight];
+    label.translatesAutoresizingMaskIntoConstraints = NO;
+    label.lineBreakMode = NSLineBreakByTruncatingTail;
+    [parent addSubview:label];
+    return label;
+}
+
+static void OpenAgentPanel(void) {
+    if (!gAgentPanel) {
+        gAgentPanel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 520, 540) styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable backing:NSBackingStoreBuffered defer:NO];
+        gAgentPanel.title = @"Agent Sessions";
+        gAgentPanel.minSize = NSMakeSize(480, 400);
+        gAgentPanel.releasedWhenClosed = NO;
+        NSView *view = gAgentPanel.contentView;
+        gAgentSummary = PanelLabel(view, @"", 17, NSFontWeightSemibold);
+        gAgentGrant = PanelLabel(view, @"", 12, NSFontWeightRegular);
+        gAgentGrant.textColor = NSColor.secondaryLabelColor;
+        gReviewSummary = PanelLabel(view, @"", 13, NSFontWeightMedium);
+        NSTextField *activity = PanelLabel(view, @"Recent activity", 14, NSFontWeightSemibold);
+        gAgentPicker = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+        gAgentPicker.target = gDelegate;
+        gAgentPicker.action = @selector(changeAgent:);
+        gAgentPicker.accessibilityLabel = @"Connected agent and session identifier";
+        gReviewButton = [NSButton buttonWithTitle:@"Review…" target:gDelegate action:@selector(reviewAgent:)];
+        gAgentPause = [NSButton buttonWithTitle:@"Pause Agents" target:gDelegate action:@selector(pauseAgents:)];
+        gAgentEnd = [NSButton buttonWithTitle:@"End Sessions…" target:gDelegate action:@selector(endAgents:)];
+        gAgentEnd.hasDestructiveAction = YES;
+        NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSZeroRect];
+        scroll.hasVerticalScroller = YES;
+        scroll.autohidesScrollers = YES;
+        scroll.borderType = NSBezelBorder;
+        gAgentFeed = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 470, 280)];
+        gAgentFeed.textContainerInset = NSMakeSize(8, 8);
+        gAgentFeed.editable = NO;
+        gAgentFeed.selectable = YES;
+        gAgentFeed.verticallyResizable = YES;
+        gAgentFeed.autoresizingMask = NSViewWidthSizable;
+        gAgentFeed.textContainer.widthTracksTextView = YES;
+        scroll.documentView = gAgentFeed;
+        for (NSView *v in @[gAgentPicker, gReviewButton, gAgentPause, gAgentEnd, scroll]) {
+            v.translatesAutoresizingMaskIntoConstraints = NO;
+            [view addSubview:v];
+        }
+        for (NSView *v in @[gAgentPicker, gAgentGrant, scroll]) {
+            [v.leadingAnchor constraintEqualToAnchor:view.leadingAnchor constant:20].active = YES;
+            [v.trailingAnchor constraintEqualToAnchor:view.trailingAnchor constant:-20].active = YES;
+        }
+        [NSLayoutConstraint activateConstraints:@[
+            [gAgentSummary.topAnchor constraintEqualToAnchor:view.topAnchor constant:18],
+            [gAgentSummary.leadingAnchor constraintEqualToAnchor:view.leadingAnchor constant:20],
+            [gAgentPicker.topAnchor constraintEqualToAnchor:gAgentSummary.bottomAnchor constant:12],
+            [gAgentGrant.topAnchor constraintEqualToAnchor:gAgentPicker.bottomAnchor constant:5],
+            [gReviewButton.topAnchor constraintEqualToAnchor:gAgentGrant.bottomAnchor constant:14],
+            [gReviewButton.trailingAnchor constraintEqualToAnchor:scroll.trailingAnchor],
+            [gReviewSummary.leadingAnchor constraintEqualToAnchor:scroll.leadingAnchor],
+            [gReviewSummary.centerYAnchor constraintEqualToAnchor:gReviewButton.centerYAnchor],
+            [activity.leadingAnchor constraintEqualToAnchor:scroll.leadingAnchor],
+            [activity.topAnchor constraintEqualToAnchor:gReviewButton.bottomAnchor constant:18],
+            [scroll.topAnchor constraintEqualToAnchor:activity.bottomAnchor constant:10],
+            [scroll.bottomAnchor constraintEqualToAnchor:gAgentPause.topAnchor constant:-18],
+            [gAgentPause.leadingAnchor constraintEqualToAnchor:scroll.leadingAnchor],
+            [gAgentPause.bottomAnchor constraintEqualToAnchor:view.bottomAnchor constant:-18],
+            [gAgentEnd.trailingAnchor constraintEqualToAnchor:scroll.trailingAnchor],
+            [gAgentEnd.centerYAnchor constraintEqualToAnchor:gAgentPause.centerYAnchor]
+        ]];
+        [gAgentPanel center];
+    }
+    [gAgentPanel makeKeyAndOrderFront:nil];
+    RefreshAgentMode();
+}
+
 @implementation CrabUiDelegate
+- (void)showAgents:(id)sender {
+    if (sender == gAgentButton && gApprovalRows.count) { ShowNextApproval(); return; }
+    OpenAgentPanel();
+}
+- (void)changeAgent:(id)sender { UpdateAgentGrant(); }
+- (void)reviewAgent:(id)sender { ShowNextApproval(); }
+- (void)pauseAgents:(id)sender {
+    BOOL pause = ![gCooperation[@"agentsPaused"] boolValue];
+    if (!SetAgentControl(pause, NO)) ShowError(@"Agent access could not be changed. Try again.");
+    RefreshAgentMode();
+}
+- (void)endAgents:(id)sender {
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = @"End all agent sessions?";
+    alert.informativeText = @"This cancels pending approvals and stops access to shared tabs. Your pages stay open. Agents will need to launch a new connection.";
+    [alert addButtonWithTitle:@"Cancel"];
+    [alert addButtonWithTitle:@"End Sessions"].hasDestructiveAction = YES;
+    if ([alert runModal] != NSAlertSecondButtonReturn) return;
+    if (!SetAgentControl(NO, YES)) ShowError(@"Could not end the sessions. Try again.");
+    RefreshAgentMode();
+}
 - (NSInteger)numberOfRowsInTableView:(NSTableView *)tableView {
     if (tableView == gLibraryTable) return (NSInteger)gLibraryRows.count;
     return (NSInteger)gTabs.count;
@@ -4951,7 +5363,7 @@ static BOOL ProxyMayAccess(NSDictionary *scope, NSString *tid, NSURL *destinatio
     NSDictionary *share = ShareInRoot(root, tid);
     NSDictionary *owner = FindTabOwner(tid);
     if (!share || !owner || ![[ConnectedAgentSessions() valueForKey:@"id"] containsObject:share[@"sessionID"]] ||
-        [owner[@"isIncognito"] boolValue] || [root[@"paused"] boolValue] ||
+        [owner[@"isIncognito"] boolValue] || [root[@"paused"] boolValue] || [root[@"agentsPaused"] boolValue] ||
         [share[@"takenOver"] boolValue] || ![owner[@"profileId"] isEqual:share[@"profileID"]] ||
         ![share[@"sessionID"] isEqual:scope[@"sessionID"]] ||
         CooperationGeneration(share) != (NSUInteger)ConversationString(scope, @"generation").integerValue ||
@@ -5131,6 +5543,9 @@ static NSString *ShellSnapshotJSON(NSString *op, BOOL ok, NSString *notice) {
     out[@"ok"] = @(ok);
     out[@"op"] = op ?: @"";
     out[@"window_number"] = @(gWindow.windowNumber);
+    out[@"agents"] = @{@"connected":@(gAgentRows.count), @"pending":@(gApprovalRows.count),
+        @"paused":@([gCooperation[@"agentsPaused"] boolValue]), @"panel":@(gAgentPanel.visible ? gAgentPanel.windowNumber : 0),
+        @"review":@(gApprovalSheet.window.visible ? gApprovalSheet.window.windowNumber : 0)};
     if (notice.length) out[@"notice"] = notice;
     out[@"active_tab"] = gActiveTab ?: @"";
     WKWebView *web = gActiveTab.length ? gViews[gActiveTab] : nil;
@@ -5296,6 +5711,14 @@ static NSString *HandleShellControlRequest(NSString *line) {
         BOOL collapsed = ShellArgNumber(req, @[@"collapsed"], &requested) ? requested != 0.0 : !gSidebarCollapsed;
         SetSidebarCollapsedState(collapsed);
         return ShellSnapshotJSON(op, YES, @"");
+    }
+    if ([op isEqual:@"open_agents"]) {
+        OpenAgentPanel();
+        return ShellSnapshotJSON(op, YES, @"");
+    }
+    if ([op isEqual:@"review_request"]) {
+        ShowNextApproval();
+        return ShellSnapshotJSON(op, gApprovalSheet != nil, gApprovalSheet ? @"" : @"No pending request");
     }
     if ([op isEqualToString:@"open_settings"]) {
         [gDelegate showSettings:nil];
@@ -5479,7 +5902,21 @@ uint64_t crab_ui_open_workspace(const void *stateBytes, size_t stateLen) {
             findItem.target = gDelegate;
             [editMenu addItem:findItem];
             editItem.submenu = editMenu;
-            NSMenuItem *libraryItem = [NSMenuItem new];
+            NSMenuItem *agentItem = [NSMenuItem new];
+        [main addItem:agentItem];
+        NSMenu *agentMenu = [[NSMenu alloc] initWithTitle:@"Agent"];
+        agentMenu.autoenablesItems = NO;
+        NSMenuItem *showAgent = [agentMenu addItemWithTitle:@"Agent Sessions…" action:@selector(showAgents:) keyEquivalent:@"J"];
+        showAgent.target = gDelegate;
+        gReviewMenu = [agentMenu addItemWithTitle:@"Review Request…" action:@selector(reviewAgent:) keyEquivalent:@""];
+        gReviewMenu.target = gDelegate;
+        [agentMenu addItem:NSMenuItem.separatorItem];
+        gPauseMenu = [agentMenu addItemWithTitle:@"Pause Agents" action:@selector(pauseAgents:) keyEquivalent:@""];
+        gPauseMenu.target = gDelegate;
+        gEndMenu = [agentMenu addItemWithTitle:@"End Sessions…" action:@selector(endAgents:) keyEquivalent:@""];
+        gEndMenu.target = gDelegate;
+        agentItem.submenu = agentMenu;
+        NSMenuItem *libraryItem = [NSMenuItem new];
             [main addItem:libraryItem];
             NSMenu *libraryMenu = [[NSMenu alloc] initWithTitle:@"Library"];
             NSMenuItem *historyItem = [[NSMenuItem alloc] initWithTitle:@"History" action:@selector(showHistory:) keyEquivalent:@""];
@@ -5848,12 +6285,20 @@ uint64_t crab_ui_open_workspace(const void *stateBytes, size_t stateLen) {
         [closeBtn.heightAnchor constraintEqualToConstant:28].active = YES;
         [sidebar addSubview:newBtn];
         [sidebar addSubview:closeBtn];
+        gAgentButton = [NSButton buttonWithTitle:@"" target:gDelegate action:@selector(showAgents:)];
+        gAgentButton.translatesAutoresizingMaskIntoConstraints = NO;
+        gAgentButton.bezelStyle = NSBezelStyleTexturedRounded;
+        gAgentButton.imagePosition = NSImageLeading;
+        gAgentButton.alignment = NSTextAlignmentLeft;
+        gAgentButton.lineBreakMode = NSLineBreakByTruncatingTail;
+        gAgentButton.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
+        [sidebar addSubview:gAgentButton];
         CrabSidebarFadeView *fade = [[CrabSidebarFadeView alloc] initWithFrame:NSZeroRect];
         fade.translatesAutoresizingMaskIntoConstraints = NO;
         [sidebar addSubview:fade];
         [fade.leadingAnchor constraintEqualToAnchor:sidebar.leadingAnchor].active = YES;
         [fade.trailingAnchor constraintEqualToAnchor:sidebar.trailingAnchor].active = YES;
-        [fade.bottomAnchor constraintEqualToAnchor:newBtn.topAnchor constant:-6].active = YES;
+        [fade.bottomAnchor constraintEqualToAnchor:gAgentButton.topAnchor constant:-6].active = YES;
         [fade.heightAnchor constraintEqualToConstant:18].active = YES;
 
         NSView *bar = [[NSView alloc] initWithFrame:NSMakeRect(0, 816, 1030, 44)];
@@ -6002,7 +6447,11 @@ uint64_t crab_ui_open_workspace(const void *stateBytes, size_t stateLen) {
             [scroll.leadingAnchor constraintEqualToAnchor:sidebar.leadingAnchor],
             [scroll.trailingAnchor constraintEqualToAnchor:sidebar.trailingAnchor],
             [scroll.topAnchor constraintEqualToAnchor:gProfilePopup.bottomAnchor constant:8],
-            [scroll.bottomAnchor constraintEqualToAnchor:newBtn.topAnchor constant:-8],
+            [scroll.bottomAnchor constraintEqualToAnchor:gAgentButton.topAnchor constant:-8],
+            [gAgentButton.leadingAnchor constraintEqualToAnchor:sidebar.leadingAnchor constant:10],
+            [gAgentButton.trailingAnchor constraintEqualToAnchor:sidebar.trailingAnchor constant:-10],
+            [gAgentButton.heightAnchor constraintEqualToConstant:34],
+            [gAgentButton.bottomAnchor constraintEqualToAnchor:newBtn.topAnchor constant:-8],
             [newBtn.leadingAnchor constraintEqualToAnchor:sidebar.leadingAnchor constant:10],
             [newBtn.bottomAnchor constraintEqualToAnchor:sidebar.bottomAnchor constant:-10],
             [closeBtn.trailingAnchor constraintEqualToAnchor:sidebar.trailingAnchor constant:-10],
@@ -6053,6 +6502,9 @@ uint64_t crab_ui_open_workspace(const void *stateBytes, size_t stateLen) {
         UpdateChatSaveButton();
         if ([state[@"shellControl"] boolValue] && gSupportPath.length) StartShellControlServer(gSupportPath);
         if (gSupportPath.length) StartAgentProxyServer(gSupportPath);
+        gCatalogueNames = [NSSet setWithArray:state[@"toolNames"] ?: @[]];
+        RegisterAgentWindow(YES);
+        RefreshAgentMode();
         return 1;
     }
 }
@@ -6078,10 +6530,12 @@ void crab_ui_run(void) {
                     lastDownloadPoll = now;
                     RefreshChatPane();
                     RefreshCooperation();
+                    RefreshAgentMode();
                     ProcessTabDownloads();
                 }
             }
         }
+        RegisterAgentWindow(NO);
         ShutdownShellControl();
         ShutdownAgentProxy();
     }

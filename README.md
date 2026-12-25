@@ -52,8 +52,10 @@ through our [Blood Native Kit fork](https://github.com/wra-sol/native-kit) — *
   every descriptor: page capture/text/table/grep/form/upload/waits, tab and
   split-pane operations, pinned/moved tabs, pane widths and restore-last-closed,
   plus immutable grants, policy evaluation, session registry, SHA-256 digest
-  audit, profile-scoped reads, and approval parking (native NSAlert UI +
-  `crab/approvals/list|resolve` MCP methods + `crab tool --ask`). Person channel:
+  audit and profile-scoped reads. **Agent → Agent Sessions…** shows connected
+  clients, their grants and the last 20 calls without page contents. Review
+  requests in the browser, pause agents or end sessions. Only the person can
+  approve; sensitive sites require a decision for every action. Person channel:
   the Agent chat pane and file-backed prompt channel back `ask_user`,
   `report_activity`, `send_feedback`, `submit_work`, `request_permission` and
   `fill_secret` (use `crab tool ... --person`, `crab mcp --person` or

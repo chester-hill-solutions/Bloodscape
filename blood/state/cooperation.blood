@@ -27,6 +27,12 @@ pub fn CooperationShare.read_key(s: CooperationShare) -> str {
 pub struct CooperationFile {
     pub schema_version: u32 = 1
     pub paused: bool = false
+    pub agents_paused: bool = false
+    pub agent_epoch: u64 = 0
+    pub control_revision: u64 = 0
+    pub activity_since: f64 = 0.0
+    @std.Json(rename: "uiPID")
+    pub ui_pid: u64 = 0
     pub shares: Vec<CooperationShare> = []
     @std.Json(omit_empty)
     pub unclaimed_tabs: Vec<str> = []
@@ -176,6 +182,7 @@ pub fn CooperationFile.authority(c: CooperationFile, tab_id: str, profile_id: st
     let read = crab.protocol.grant_permits(grant, .ReadPage)
     let act = crab.protocol.grant_permits(grant, .ActPage)
     if c.schema_version != 1 { return TabAuthority { state: "person", reason: "cooperation_unavailable" } }
+    if c.agents_paused { return TabAuthority { state: "person", reason: "agents_paused" } }
     if c.find_share(tab_id) is .Some(s) {
         if s.session_id != session_id {
             return TabAuthority { state: "other-session", reason: "shared_elsewhere" }

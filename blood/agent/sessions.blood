@@ -5,6 +5,7 @@ pub struct Session {
     pub id: str
     pub name: str
     pub grant: crab.protocol.SessionGrant
+    pub connected_at: f64 = 0.0
 }
 
 pub struct SessionRegistry {
@@ -16,10 +17,10 @@ pub fn SessionRegistry.new() -> SessionRegistry {
     SessionRegistry { live: Map.new(), revoked: Set.new() }
 }
 
-pub fn SessionRegistry.connect(mut r: SessionRegistry, id: str, name: str, grant: crab.protocol.SessionGrant) -> Option<Session> {
+pub fn SessionRegistry.connect(mut r: SessionRegistry, id: str, name: str, grant: crab.protocol.SessionGrant, connected_at: f64 = 0.0) -> Option<Session> {
     if r.revoked.contains(id.clone()) { return .None }
     if r.live.contains(id.clone()) { return .None }
-    let s = Session { id: id.clone(), name: name.clone(), grant: grant.clone() }
+    let s = Session { id: id.clone(), name: name.clone(), grant: grant.clone(), connected_at }
     r.live.insert(id.clone(), s.clone())
     .Some(s)
 }

@@ -192,6 +192,7 @@ pub fn make_provider(support: str) -> LocalProvider needs { std.sys.Fs, std.sys.
     let ws = load_or_init_workspace(support.clone())?
     let p = LocalProvider.new(ws)
     p.support_dir = support.clone()
+    p.agent_epoch = load_provider_cooperation(p).agent_epoch
     p.engine.permission_store = std.path.join(support.clone(), "web-permissions.json")
     let agent_storage = "agent"
     for prof in p.workspace.profiles.clone() {
@@ -1332,6 +1333,8 @@ pub fn cmd_ui(support: str, url_override: str, shell_control: bool) -> u8 needs 
     state_json.push(settings_json)
     state_json.push(",\"workItems\":")
     state_json.push(std.json.encode(w.work_items))
+    state_json.push(",\"toolNames\":")
+    state_json.push(std.json.encode(implemented_tools()))
     state_json.push(",\"shellControl\":")
     state_json.push(if shell_control { "true" } else { "false" })
     state_json.push("}")

@@ -37,6 +37,7 @@ pub struct ParkedCall {
     pub call: CallContext
     pub tab_url: Option<str> = .None
     pub share_key: Option<str> = .None
+    pub control_revision: u64 = 0
 }
 
 pub fn local_agent_grant() -> crab.protocol.SessionGrant {
@@ -152,6 +153,7 @@ pub struct LocalProvider {
     pub active_window_id: Option<str>
     pub elements_cache: Vec<crab.browser.PageElement>
     pub parked: Vec<ParkedCall>
+    prompts: Map<str, PersonPrompt> = Map.new()
     pub next_approval_id: u64
     pub session_allowed: Set<str>
     pub session_approved: Vec<(str, Vec<crab.protocol.Capability>)>
@@ -165,6 +167,7 @@ pub struct LocalProvider {
     pub page_selections: Map<str, str>
     pub row_handles: Vec<(str, str)>
     pub current_session_id: str
+    pub agent_epoch: u64 = 0
     pub shared_fresh: Set<str>
 }
 
@@ -419,6 +422,10 @@ priv fn change_writer(support: str, session_id: str, tab_id: str, change: Writer
 
 pub fn detach_session_tabs(mut provider: LocalProvider, session_id: str) needs { std.sys.Fs } {
     let _ = change_writer(provider.support_dir, session_id, "", .Detach)
+    if provider.prompts.remove(session_id) is .Some(prompt) {
+        let _ = read_prompt_answer(provider.support_dir, prompt.id)
+        let _ = finish_person_prompt(mut provider, prompt, .None)
+    }
     provider.parked = provider.parked.filter { item => item.call.session_id != session_id }
     provider.session_approved = provider.session_approved.filter { pair => pair.0 != session_id }
     let _ = provider.page_selections.remove(session_id)
@@ -1240,6 +1247,10 @@ priv fn execute_checked(mut p: LocalProvider, call: CallContext, confirmed: Opti
     if coop.schema_version != 1 && tool != "get_cooperation" && tool != "capabilities" {
         return .Err(provider_error("state_unavailable", "Cooperation state could not be read safely."))
     }
+    if coop.agent_epoch != p.agent_epoch { return .Err(provider_error("session_ended", "The person ended this agent session.")) }
+    if coop.agents_paused && tool != "get_cooperation" && tool != "capabilities" {
+        return .Err(provider_error("paused", "The person paused agents in the browser."))
+    }
     if share is .Some(s) {
         let auth = coop.authority(tab_id, s.profile_id, call.session_id, p.shared_fresh, grant)
         if auth.state != "shared" || coop.paused || !share_allows(tool, capability) {
@@ -1273,7 +1284,7 @@ priv fn execute_checked(mut p: LocalProvider, call: CallContext, confirmed: Opti
         return .Err(tab_refusal(tab_id, "foreign_item", "person_control"))
     }
     if confirmed is .Some(request) {
-        if request.share_key != share_key || request.tab_url != tab_url {
+        if request.control_revision != coop.control_revision || request.share_key != share_key || request.tab_url != tab_url {
             return .Err(tab_refusal(tab_id, "stale_approval", "The page or its authority changed. Request approval again."))
         }
     }
@@ -1312,6 +1323,9 @@ priv fn execute_checked(mut p: LocalProvider, call: CallContext, confirmed: Opti
             }
             if capability is .ActPage { allowed = false }
             if !allowed && confirmed is .None {
+                let now = now_seconds()
+                p.parked = p.parked.filter { prior => prior.request.expires_at > now || prior.call.session_id != call.session_id }
+                if p.parked.len() >= 64 { return .Err(provider_error("busy", "The approval queue is full.")) }
                 let id = p.next_approval_id
                 p.next_approval_id += 1
                 let cap_name = crab.protocol.capability_wire(capability)
@@ -1327,7 +1341,8 @@ priv fn execute_checked(mut p: LocalProvider, call: CallContext, confirmed: Opti
                 }
                 let target = "approval:"
                 std.text.push_u64(mut target, id)
-                p.parked.push(ParkedCall { request: req, call: ecall.clone(), tab_url: tab_url.clone(), share_key: share_key.clone() })
+                p.parked.push(ParkedCall { request: req, call: ecall.clone(), tab_url: tab_url.clone(), share_key: share_key.clone(), control_revision: coop.control_revision })
+                record_audit(mut p, ecall, .Requested)
                 journal_call(p.clone(), ecall.clone(), "confirmation_required", started_ms, reason.clone())
                 let err = ProviderError { code: "confirmation_required", message: reason.clone(), retryable: false, target: .Some(target) }
                 return .Err(err)
@@ -1386,6 +1401,10 @@ priv fn execute_checked(mut p: LocalProvider, call: CallContext, confirmed: Opti
             .Ok(out)
         }
         .Err(e) => {
+            if e.code == "person_pending" {
+                record_audit(mut p, ecall, .Requested)
+                return .Err(e)
+            }
             let outcome: crab.agent.AuditOutcome = if e.code == "denied" || e.code == "foreign_item" || e.code == "foreign_space" { .Denied } else { .Failed }
             record_audit(mut p, ecall.clone(), outcome)
             let out_label = if outcome is .Denied { "denied" } else { "failed" }

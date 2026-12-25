@@ -7,6 +7,8 @@ pub struct McpState {
     pub person: bool
     pub read_only: bool
     pub session_id: str
+    waiting: Option<WaitingReply> = .None
+    prompt_rpc_id: Option<str> = .None
 }
 
 pub fn McpState.new() -> McpState {
@@ -98,6 +100,8 @@ priv struct AgentSessionRow {
     pid: u64 = 0
     read_only: bool = false
     grants: Vec<str> = []
+    connected_at: f64 = 0.0
+    epoch: u64 = 0
 }
 
 @derive(std.Json)
@@ -122,8 +126,10 @@ priv fn agent_sessions(path: str) -> AgentSessions needs { std.sys.Fs } {
 
 priv fn connected_writer(support: str, id: str) -> bool needs { std.sys.Process, std.sys.Fs } {
     let rows = agent_sessions(std.path.join(support, "agent-sessions.json"))
+    let coop = crab.state.load_cooperation(std.path.join(support, "cooperation.json"))
+    if coop.schema_version != 1 || coop.agents_paused { return false }
     for row in rows.sessions {
-        if row.id == id && !row.read_only && session_process_alive(row.pid) { return true }
+        if row.epoch == coop.agent_epoch && row.id == id && !row.read_only && session_process_alive(row.pid) { return true }
     }
     false
 }
@@ -146,15 +152,16 @@ pub fn sync_agent_sessions(p: LocalProvider, support: str) needs { std.sys.Proce
         for id in p.sessions.live.keys_view() {
             let s = p.sessions.live.lookup(id) ?? continue
             let grants: Vec<str> = []
-            for cap in s.grant.capabilities { grants.push(crab.protocol.capability_wire(cap)) }
-            rows.sessions.push(AgentSessionRow { id: id.clone(), name: s.name.clone(), pid, read_only: crab.protocol.is_read_only(s.grant), grants })
+            for cap in effective_grant(p, id, s.grant).capabilities { grants.push(crab.protocol.capability_wire(cap)) }
+            rows.sessions.push(AgentSessionRow { id: id.clone(), name: s.name.clone(), pid, read_only: crab.protocol.is_read_only(s.grant), grants, connected_at: s.connected_at, epoch: p.agent_epoch })
         }
         try { std.sys.write_text(path, std.json.encode(rows))?; true } catch { _ => false }
     }) ?? false
 }
 
-priv fn disconnect_client(mut p: LocalProvider, session_id: str) needs { std.sys.Process, std.sys.Fs } {
+priv fn disconnect_client(mut p: LocalProvider, session_id: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     if !p.sessions.disconnect(session_id) { return }
+    let _ = update_approval_queue(p.support_dir, session_id, .None)
     detach_session_tabs(mut p, session_id)
     sync_agent_sessions(p, p.support_dir)
 }
@@ -233,10 +240,17 @@ pub fn mcp_handle_line(mut p: LocalProvider, line: str, mut state: McpState, sup
     if method == "ping" {
         return rpc_result(id_json, "{}")
     }
+    let control = load_provider_cooperation(p)
+    if control.agent_epoch != p.agent_epoch {
+        return rpc_error(id_json, -32003, "session_ended: the person ended this session")
+    }
+    if control.agents_paused || control.schema_version != 1 {
+        return rpc_error(id_json, -32003, "paused: agent access is on hold")
+    }
     if method == "initialize" {
         if state.initialized { return rpc_error(id_json, -32602, "Session already initialized") }
         let grant = if state.read_only { crab.protocol.observer_grant(crab.protocol.id("pf_agent"), .Stdio) } else if state.person { person_agent_grant() } else { local_agent_grant() }
-        if p.sessions.connect(state.session_id.clone(), client_label(params), grant) is .None { return rpc_error(id_json, -32003, "Session identity is unavailable or revoked") }
+        if p.sessions.connect(state.session_id.clone(), client_label(params), grant, now_seconds()) is .None { return rpc_error(id_json, -32003, "Session identity is unavailable or revoked") }
         sync_agent_sessions(p.clone(), support.clone())
         state.initialized = true
         let requested: Option<str> = match params.lookup("protocolVersion") {
@@ -251,6 +265,7 @@ pub fn mcp_handle_line(mut p: LocalProvider, line: str, mut state: McpState, sup
         return rpc_result(id_json, crab.agent.tools_list_json_mode(state.revision.clone(), state.read_only))
     }
     if method == "tools/call" {
+        if state.waiting is .Some(_) || state.prompt_rpc_id is .Some(_) { return rpc_error(id_json, -32003, "Waiting for the person to decide a previous request") }
         if !state.initialized { return rpc_error(id_json, -32602, "Initialize this session before calling tools") }
         let tool = match params.lookup("name") {
             .Some(v) => match v.as_str() { .Some(s) => s, .None => return rpc_error(id_json, -32602, "Missing tool name") }
@@ -273,6 +288,11 @@ pub fn mcp_handle_line(mut p: LocalProvider, line: str, mut state: McpState, sup
         match result {
             .Ok(tr) => return rpc_result(id_json, crab.agent.success_json(tr, state.revision.clone()))
             .Err(e) => {
+                if e.code == "person_pending" {
+                    state.prompt_rpc_id = .Some(id_json.clone())
+                    return ""
+                }
+                if wait_for_browser_approval(p, mut state, id_json, e) { return "" }
                 let env = failure_envelope(e.message.clone(), e.code.clone(), tool.clone(), e.retryable, e.target.clone())
                 return rpc_result(id_json, env)
             }
@@ -300,35 +320,22 @@ pub fn mcp_handle_line(mut p: LocalProvider, line: str, mut state: McpState, sup
             .Some(v) => v.as_str() ?? ""
             .None => ""
         }
-        let decision: ApprovalDecision = if dtype == "deny" { .Deny } else if dtype == "allow_once" { .AllowOnce } else if dtype == "allow_session" { .AllowSession } else { return rpc_error(id_json, -32602, "Unknown approval decision") }
-        if !refresh_workspace(mut p) { return rpc_error(id_json, -32003, "Workspace unavailable") }
-        let before = p.workspace.clone()
-        let result = p.resolve_approval(id, decision)
-        if !publish_workspace(p, before) { return rpc_error(id_json, -32003, "Workspace changed or could not be saved") }
-        match result {
-            .Ok(opt) => {
-                let env = match opt {
-                    .Some(tr) => crab.agent.success_json(tr, state.revision.clone())
-                    .None => "{}"
-                }
-                let out = "{\"resolved\":true,\"result\":"
-                out.push(env)
-                out.push("}")
-                return rpc_result(id_json, out)
-            }
-            .Err(e) => {
-                let env = failure_envelope(e.message.clone(), e.code.clone(), "approval", e.retryable, e.target.clone())
-                let out = "{\"resolved\":true,\"result\":"
-                out.push(env)
-                out.push("}")
-                return rpc_result(id_json, out)
-            }
+        if dtype != "deny" {
+            return rpc_error(id_json, -32003, "Only the person in the browser can approve a call. Use deny to withdraw it.")
         }
+        if state.waiting is .Some(w) && w.approval_id == id {
+            state.waiting = .Some(WaitingReply { approval_id: w.approval_id, rpc_id: w.rpc_id.clone(), tool: w.tool.clone(), withdrawn: true })
+            let _ = update_approval_queue(p.support_dir, state.session_id, .None)
+            return rpc_result(id_json, "{\"resolved\":true,\"decision\":\"denied\"}")
+        }
+        let result = complete_approval(mut p, id, .Deny)
+        let env = approval_response(result, "approval", state.revision)
+        return rpc_result(id_json, "{\"resolved\":true,\"result\":$env}")
     }
     rpc_error(id_json, -32601, "Method not found")
 }
 
-pub fn mcp_serve(support: str, rest: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, kit.Native, std.sys.Clock } {
+pub fn mcp_serve(support: str, rest: Vec<str>) -> u8 needs { std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, kit.Native, std.sys.Clock } {
     let person = false
     let read_only = false
     for arg in rest {
@@ -353,28 +360,30 @@ pub fn mcp_serve(support: str, rest: Vec<str>) -> u8 needs { std.sys.Process, st
     state.read_only = read_only
     state.session_id = new_session_id(read_only, 0)
     let buf = std.bytes.Bytes.new()
+    let poll = std.sys.Poll.open() ?? return 1
+    defer std.sys.Poll.close(mut poll) ?? ()
+    let watch = poll_watch_token(mut poll, 0, 1, std.sys.Interest.of(.Readable))
+    let ready = Vec.with_capacity(std.sys.POLL_BATCH)
     loop {
-        let n = try { std.sys.Stdio.read_in(mut buf)? } catch { _ => break }
+        let coop = load_provider_cooperation(provider)
+        for line in mcp_background(mut provider, mut state, coop) {
+            std.sys.Stdio.write_out("$line\n") ?? break
+        }
+        if coop.agent_epoch != provider.agent_epoch { break }
+        if watch {
+            let count = std.sys.Poll.wait(mut poll, mut ready, .Some(200000000)) ?? break
+            if count == 0 { continue }
+        }
+        let n = std.sys.Stdio.read_in(mut buf) ?? break
+        if buf.len() > 2 * 1024 * 1024 { break }
+        if n == 0 && !buf.is_empty() { buf.push_byte(10) }
         while find_nl(buf.view_of()) is .Some(pos) {
-            let line = try { buf.view_range(0, pos).to_str()? } catch { _ => "" }
+            let line = buf.view_range(0, pos).to_str() ?? ""
             let _ = buf.consume(pos + 1)
-            let resp = mcp_handle_line(mut provider, line, mut state, support.clone())
-            if !resp.is_empty() {
-                resp.push("\n")
-                let _ = try { std.sys.Stdio.write_out(resp.clone())? } catch { _ => () }
-            }
+            let resp = mcp_handle_line(mut provider, line, mut state, support)
+            if !resp.is_empty() { std.sys.Stdio.write_out("$resp\n") ?? break }
         }
-        if n == 0 {
-            if !buf.is_empty() {
-                let line = try { buf.view_of().to_str()? } catch { _ => "" }
-                let resp = mcp_handle_line(mut provider, line, mut state, support.clone())
-                if !resp.is_empty() {
-                    resp.push("\n")
-                    let _ = try { std.sys.Stdio.write_out(resp.clone())? } catch { _ => () }
-                }
-            }
-            break
-        }
+        if n == 0 { break }
     }
     disconnect_client(mut provider, state.session_id)
     0

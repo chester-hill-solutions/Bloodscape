@@ -1424,3 +1424,124 @@ test "cooperation invalidates parked approvals, resume reads and stale reshares"
         assert std.sys.Fs.read_text(path)? == "{broken"
     }
 }
+
+priv fn mode_session(mut p: LocalProvider, id: str) -> McpState needs { std.sys.Process, std.sys.Fs, std.sys.Clock, kit.Native } {
+    let state = McpState.new()
+    state.session_id = id.clone()
+    state.person = true
+    let support = p.support_dir.clone()
+    let response = mcp_handle_line(mut p, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}", mut state, support)
+    assert response.contains("serverInfo")
+    state
+}
+
+test "agent mode parks only the original RPC and refuses self-approval" {
+    provide { std.sys.Host, kit.Native } {
+        let t = std.test.TempDir.with_prefix("crab-mode")?
+        defer std.test.TempDir.close_quiet(move t)
+        let support = t.path()
+        let p = make_provider(support)?
+        let path = std.path.join(support, "cooperation.json")
+        let queue = std.path.join(support, "agent-approvals.json")
+        let control = crab.state.CooperationFile { ui_pid: std.os.current_pid().to_u64() }
+        assert crab.state.save_cooperation(path, control)
+        let first = mode_session(mut p, "s1")
+        let second = mode_session(mut p, "s2")
+        let call = "{\"jsonrpc\":\"2.0\",\"id\":\"original\",\"method\":\"tools/call\",\"params\":{\"name\":\"navigate\",\"arguments\":{\"tab_id\":\"si_agent\",\"url\":\"file:///private/hidden-name\"}}}"
+        assert mcp_handle_line(mut p, call, mut first, support).is_empty()
+        assert mcp_background(mut p, mut first, control).is_empty()
+        let raw = std.sys.Fs.read_text(queue)?
+        assert !raw.contains("hidden-name") && !raw.contains("original") && !raw.contains("arguments")
+        let approvals = std.json.decode<ApprovalQueue>(raw)?
+        assert approvals.requests.len() == 1 && approvals.requests[0].session_id == "s1"
+        let remaining = approvals.requests[0].request.expires_at - now_seconds()
+        assert remaining > 110.0 && remaining <= 120.0
+        let approve = "{\"id\":3,\"method\":\"crab/approvals/resolve\",\"params\":{\"id\":1,\"decision\":\"allow_once\"}}"
+        assert mcp_handle_line(mut p, approve, mut first, support).contains("Only the person")
+        assert mcp_handle_line(mut p, approve, mut second, support).contains("No pending approval")
+        assert mcp_handle_line(mut p, "{\"id\":4,\"method\":\"crab/approvals/list\"}", mut second, support).contains("\"approvals\":[]")
+        assert mcp_handle_line(mut p, "{\"id\":5,\"method\":\"tools/list\"}", mut second, support).contains("get_page_text")
+        approvals.requests[0].decision = "deny"
+        std.sys.write_text(queue, std.json.encode(approvals))?
+        let replies = mcp_background(mut p, mut first, control)
+        assert replies.len() == 1 && replies[0].contains("\"id\":\"original\"") && replies[0].contains("denied")
+        assert mcp_background(mut p, mut first, control).is_empty()
+        assert p.parked.is_empty() && p.session_allowed.is_empty()
+        assert p.audit.entries[0].outcome == .Denied && p.audit.entries[1].outcome == .Requested
+        assert !std.sys.Fs.read_text(std.path.join(support, "audit.jsonl"))?.contains("hidden-name")
+        assert mcp_handle_line(mut p, call, mut first, support).is_empty()
+        p.parked[0].request.expires_at = 1.0
+        let expired = mcp_background(mut p, mut first, control)
+        assert expired.len() == 1 && expired[0].contains("confirmation_required") && expired[0].contains("window closed")
+        assert (read_approval_queue(queue) ?? ApprovalQueue {}).requests.is_empty()
+    }
+}
+
+test "agent mode revokes parked input on pause, end, disconnect or changed card" {
+    provide { std.sys.Host, kit.Native } {
+        let t = std.test.TempDir.with_prefix("crab-stop")?
+        defer std.test.TempDir.close_quiet(move t)
+        let support = t.path()
+        let p = make_provider(support)?
+        let path = std.path.join(support, "cooperation.json")
+        let queue = std.path.join(support, "agent-approvals.json")
+        let control = crab.state.CooperationFile { ui_pid: std.os.current_pid().to_u64() }
+        assert crab.state.save_cooperation(path, control)
+        let state = mode_session(mut p, "writer")
+        let file = "{\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"navigate\",\"arguments\":{\"tab_id\":\"si_agent\",\"url\":\"file:///private/demo\"}}}"
+        for phase in 0..4 {
+            assert mcp_handle_line(mut p, file, mut state, support).is_empty()
+            let cards = std.json.decode<ApprovalQueue>(std.sys.Fs.read_text(queue)?)?
+            cards.requests[0].decision = "allow_session"
+            if phase == 0 { cards.requests[0].request.title = .Some("A different tab") }
+            std.sys.write_text(queue, std.json.encode(cards))?
+            if phase == 1 { control.agents_paused = true }
+            if phase == 2 { control.control_revision += 2 }
+            if phase == 3 { control.agent_epoch += 1 }
+            assert crab.state.save_cooperation(path, control)
+            let responses = mcp_background(mut p, mut state, control)
+            let code = if phase == 3 { "session_ended" } else if phase == 1 { "paused" } else { "stale_approval" }
+            assert responses.len() == 1 && responses[0].contains(code)
+            assert p.parked.is_empty() && p.session_allowed.is_empty() && control.writers.is_empty()
+            control.agents_paused = false
+            assert crab.state.save_cooperation(path, control)
+        }
+        assert mcp_handle_line(mut p, file, mut state, support).contains("session_ended")
+        assert !connected_writer(support, "writer")
+        let next = make_provider(support)?
+        let fresh = mode_session(mut next, "new")
+        assert mcp_handle_line(mut next, file, mut fresh, support).is_empty()
+        disconnect_client(mut next, "new")
+        assert next.parked.is_empty()
+        assert std.json.decode<ApprovalQueue>(std.sys.Fs.read_text(queue)?)?.requests.is_empty()
+    }
+}
+
+test "agent mode keeps concurrent person questions independent and rejects ambiguous grants" {
+    provide { std.sys.Host, kit.Native } {
+        let t = std.test.TempDir.with_prefix("crab-prompts")?
+        defer std.test.TempDir.close_quiet(move t)
+        let support = t.path()
+        let p = make_provider(support)?
+        let a = mode_session(mut p, "a")
+        let b = mode_session(mut p, "b")
+        let prompt = "{\"id\":42,\"method\":\"tools/call\",\"params\":{\"name\":\"ask_user\",\"arguments\":{\"question\":\"Proceed?\"}}}"
+        assert mcp_handle_line(mut p, prompt, mut a, support).is_empty()
+        assert mcp_handle_line(mut p, prompt, mut b, support).is_empty()
+        let question = p.prompts.get("a")?
+        assert question.id != p.prompts.get("b")?.id
+        std.sys.write_text(std.path.join(support, "prompt-${question.id}.answer"), "Only A")?
+        let control = load_provider_cooperation(p)
+        assert mcp_background(mut p, mut b, control).is_empty()
+        let replies = mcp_background(mut p, mut a, control)
+        assert replies.len() == 1 && replies[0].contains("Only A") && replies[0].contains("\"id\":42")
+        control.agents_paused = true
+        let cancelled = mcp_background(mut p, mut b, control)
+        assert cancelled.len() == 1 && cancelled[0].contains("cancelled") && !cancelled[0].contains("Only A")
+        assert p.prompts.is_empty()
+        assert permission_decision("do not approve") == "cancelled"
+        assert permission_decision("disallow") == "cancelled"
+        assert permission_decision(" Approve ") == "approved"
+        assert permission_decision("No") == "declined"
+    }
+}
