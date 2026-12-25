@@ -35,6 +35,8 @@ pub enum ApprovalDecision {
 pub struct ParkedCall {
     pub request: ApprovalRequest
     pub call: CallContext
+    pub tab_url: Option<str> = .None
+    pub share_key: Option<str> = .None
 }
 
 pub fn local_agent_grant() -> crab.protocol.SessionGrant {
@@ -376,55 +378,123 @@ priv fn ensure_engine_tab(mut p: LocalProvider, item_id: str) needs { std.sys.Fs
 }
 
 priv fn load_provider_cooperation(provider: LocalProvider) -> crab.state.CooperationFile needs { std.sys.Fs } {
-    if provider.support_dir.is_empty() { return crab.state.CooperationFile { schema_version: 1, paused: false, shares: [] } }
-    let path = std.path.join(provider.support_dir.clone(), "cooperation.json")
-    crab.state.load_cooperation(path)
+    if provider.support_dir.is_empty() { return crab.state.CooperationFile {} }
+    crab.state.load_cooperation(std.path.join(provider.support_dir, "cooperation.json"))
+}
+
+// Reserve before delivery, then release failed first writes. The lock never spans WebKit.
+priv enum WriterChange {
+    Claim
+    Rollback { unclaimed: bool }
+    Close
+    Detach
+}
+
+priv fn change_writer(support: str, session_id: str, tab_id: str, change: WriterChange) -> bool needs { std.sys.Fs } {
+    if support.is_empty() || session_id.is_empty() { return true }
+    let path = std.path.join(support, "cooperation.json")
+    std.sys.Fs.with_lock("$path.lock", .Exclusive, || -> bool {
+        let coop = crab.state.load_cooperation(path)
+        if coop.schema_version != 1 { return false }
+        match change {
+            .Claim => {
+                if coop.writer(tab_id) is .Some(id) { return id == session_id }
+                if !coop.claim_tab(tab_id, session_id) { return false }
+            }
+            .Detach => { if !coop.detach(session_id) { return true } }
+            .Rollback { unclaimed } => {
+                if coop.writer(tab_id) != .Some(session_id.clone()) { return true }
+                coop.forget_tab(tab_id)
+                if unclaimed { coop.unclaimed_tabs.push(tab_id.clone()) }
+            }
+            .Close => {
+                if coop.find_share(tab_id) is .Some(_) { return false }
+                if coop.writer(tab_id) is .Some(id) && id != session_id { return false }
+                coop.forget_tab(tab_id)
+            }
+        }
+        crab.state.save_cooperation(path, coop)
+    }) ?? false
+}
+
+pub fn detach_session_tabs(mut provider: LocalProvider, session_id: str) needs { std.sys.Fs } {
+    let _ = change_writer(provider.support_dir, session_id, "", .Detach)
+    provider.parked = provider.parked.filter { item => item.call.session_id != session_id }
+    provider.session_approved = provider.session_approved.filter { pair => pair.0 != session_id }
+    let _ = provider.page_selections.remove(session_id)
+    let prefix = "$session_id|"
+    for key in provider.shared_fresh.clone().items_view() {
+        if key.starts_with(prefix) { let _ = provider.shared_fresh.remove(key) }
+    }
+    for key in provider.session_allowed.clone().items_view() {
+        if key.starts_with(prefix) { let _ = provider.session_allowed.remove(key) }
+    }
 }
 
 priv fn canonical_tab_id(provider: LocalProvider, raw: str) -> str {
-    match crab.browser.tab_by_id(provider.engine.clone(), raw.clone()) {
+    match crab.browser.tab_by_id(provider.engine, raw.trim()) {
         .Some(t) => t.item_id.clone()
-        .None => raw.clone()
+        .None => raw.trim()
     }
-}
-
-priv fn shared_key(tab_id: str, session_id: str, generation: u64) -> str {
-    let out = tab_id.clone()
-    out.push("|")
-    out.push(session_id.clone())
-    out.push("|")
-    std.text.push_u64(mut out, generation)
-    out
 }
 
 priv fn resolve_tab(provider: LocalProvider, grant: crab.protocol.SessionGrant, tab_id: str) -> str needs { std.sys.Fs } fails { ProviderError } {
-    let own_pid = grant.profile_id.raw_value
-    let candidate = tab_id.clone()
-    match crab.browser.tab_by_id(provider.engine.clone(), tab_id.clone()) {
-        .Some(t) => { candidate = t.item_id.clone() }
-        .None => {}
+    let candidate = canonical_tab_id(provider, tab_id)
+    let coop = load_provider_cooperation(provider)
+    if coop.find_share(candidate) is .Some(s) {
+        let a = coop.authority(candidate, s.profile_id, provider.current_session_id, provider.shared_fresh, grant)
+        if a.state == "shared" && !coop.paused { return candidate }
+        fail tab_refusal(candidate, if coop.paused { "paused" } else { "foreign_item" }, a.reason)
     }
-    if item_owned_by_profile(provider.workspace.clone(), own_pid.clone(), candidate.clone()) { return candidate }
-    if item_exists_anywhere(provider.workspace.clone(), candidate.clone()) {
-        let session = provider.current_session_id.clone()
-        if !session.is_empty() {
-            let coop = load_provider_cooperation(provider.clone())
-            if coop.paused {
-                fail ProviderError { code: "paused", message: "The person paused agent access to shared tabs.", retryable: false, target: .Some(tab_id.clone()) }
-            }
-            match coop.find_share_for_session(candidate.clone(), session.clone()) {
-                .Some(_) => return candidate
-                .None => {}
-            }
-        }
-        fail ProviderError { code: "foreign_item", message: "The tab $tab_id is outside this session's own profile; no retry reaches it.".clone(), retryable: false, target: .Some(tab_id.clone()) }
+    if coop.schema_version != 1 || coop.person_tabs.contains(candidate) {
+        fail tab_refusal(candidate, "foreign_item", "person_control")
     }
-    fail ProviderError { code: "no_such_tab", message: "No tab with id $tab_id. Call list_tabs to see the ids that exist.".clone(), retryable: false, target: .Some(tab_id.clone()) }
+    if item_owned_by_profile(provider.workspace, grant.profile_id.raw_value, candidate) { return candidate }
+    if item_exists_anywhere(provider.workspace, candidate) {
+        fail tab_refusal(candidate, "foreign_item", "person_control")
+    }
+    fail tab_refusal(candidate, "no_such_tab", "Call list_tabs to see available tabs.")
 }
 
-priv fn build_read_context(provider: LocalProvider, own_pid: str) -> crab.agent.ReadContext {
+priv fn tab_refusal(id: str, code: str, reason: str) -> ProviderError {
+    ProviderError { code: code.clone(), message: "Tab $id: $reason", target: .Some(id.clone()) }
+}
+
+priv fn share_allows(tool: str, capability: crab.protocol.Capability) -> bool {
+    capability is .ReadPage || capability is .ActPage || tool == "get_tab" ||
+        tool == "wait_for_load_state" || tool == "wait_for_navigation" || tool == "navigate"
+}
+
+priv fn page_write(tool: str, capability: crab.protocol.Capability) -> bool {
+    if tool == "select_page_session" || tool == "open_tab" || tool == "restore_last_closed" || tool == "close_tabs" { return false }
+    capability is .ActPage || capability is .ActTabsOwn || capability is .UploadFile || capability is .UseSecret
+}
+
+@derive(std.Json)
+priv struct ProxyScope {
+    socket: str
+    tokenFile: str
+    sessionID: str
+    tabId: str
+    generation: str
+    sharedAt: str
+}
+
+priv fn scope_proxy(support: str, share: crab.state.CooperationShare) needs { kit.Native } {
+    let _ = kit.call("preview_set_proxy", std.json.encode(ProxyScope {
+        socket: std.path.join(support, "agent-tab.sock"),
+        tokenFile: std.path.join(support, "agent-tab.token"),
+        sessionID: share.session_id.clone(), tabId: share.tab_id.clone(),
+        generation: std.text.show(share.generation), sharedAt: std.text.show(share.shared_at),
+    }))
+}
+
+priv fn build_read_context(provider: LocalProvider, own_pid: str) -> crab.agent.ReadContext needs { std.sys.Fs } {
     let ctx = crab.agent.ReadContext.new(provider.workspace.clone(), own_pid.clone())
     ctx.active_window_id = provider.active_window_id.clone()
+    ctx.cooperation = load_provider_cooperation(provider.clone())
+    ctx.session_id = provider.current_session_id.clone()
+    ctx.shared_fresh = provider.shared_fresh.clone()
     for t in provider.engine.tabs.clone() {
         ctx.live_tabs.push(crab.agent.LiveTab {
             id: t.item_id.clone(),
@@ -601,6 +671,17 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext) -> Result<crab.protoco
     if call.tool == "capabilities" {
         return .Ok(capabilities_result(call.clone(), grant))
     }
+    if call.tool == "get_tab" {
+        let tid = canonical_tab_id(p, arg_str(args, "tab_id") ?? "")
+        let coop = load_provider_cooperation(p)
+        if coop.find_share_for_session(tid, call.session_id) is .Some(s) {
+            let auth = coop.authority(tid, s.profile_id, call.session_id, p.shared_fresh, grant)
+            if !auth.can_read { return .Err(tab_refusal(tid, "foreign_item", auth.reason)) }
+            let live = try { p.engine.status(tid)? } catch { e => return .Err(map_engine_error(e)) }
+            let out = "{\"tab\":{\"id\":{\"rawValue\":${std.json.encode(tid)}},\"kind\":\"tab\",\"title\":${std.json.encode(live.title)},\"url\":${std.json.encode(live.url)},\"authority\":${std.json.encode(auth)}}}"
+            return .Ok(extra_result(call, out, "The shared tab only. Read the page before acting.", .PageContent))
+        }
+    }
     if is_read_tool(call.tool.clone()) {
         let ctx = build_read_context(p.clone(), own_pid.clone())
         let res: Result<crab.protocol.ToolResult, ProviderError> = try { .Ok(crab.agent.read(call.tool.clone(), call.arguments.clone(), grant.clone(), ctx)?) } catch { e => .Err(map_read_error(e)) }
@@ -676,7 +757,7 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext) -> Result<crab.protoco
         match page {
             .Err(e) => return .Err(e)
             .Ok(pg) => {
-                sync_url(mut p, item_id.clone(), pg.url.clone())
+                if item_owned_by_profile(p.workspace, own_pid, item_id) { sync_url(mut p, item_id, pg.url) }
                 let data = "{\"tab_id\":"
                 data.push(std.json.encode(item_id.clone()))
                 data.push(",\"url\":")
@@ -1112,6 +1193,10 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext) -> Result<crab.protoco
 }
 
 pub fn LocalProvider.execute(mut p: LocalProvider, call: CallContext) -> Result<crab.protocol.ToolResult, ProviderError> needs { std.sys.Fs, std.sys.Clock, kit.Native } {
+    execute_checked(mut p, call, .None)
+}
+
+priv fn execute_checked(mut p: LocalProvider, call: CallContext, confirmed: Option<ParkedCall>) -> Result<crab.protocol.ToolResult, ProviderError> needs { std.sys.Fs, std.sys.Clock, kit.Native } {
     let started_ms = now_ms()
     p.current_session_id = call.session_id.clone()
     let capability = match crab.protocol.capability_for_tool(call.tool.clone()) {
@@ -1137,13 +1222,61 @@ pub fn LocalProvider.execute(mut p: LocalProvider, call: CallContext) -> Result<
         .Some(s) => .Some(crab.protocol.id(s))
         .None => .None
     }
-    let target_url = arg_str(args_map.clone(), "url")
+    let target_url: Option<str> = if ecall.tool == "navigate" || ecall.tool == "open_tab" || ecall.tool == "open_split" { arg_str(args_map, "url") } else { .None }
     let tab_ctx: (Option<str>, Option<str>) = match arg_str(args_map.clone(), "tab_id") {
-        .Some(tid) => owned_tab_context(p.clone(), grant.profile_id.raw_value.clone(), tid)
+        .Some(tid) => owned_tab_context(p.clone(), grant.profile_id.raw_value.clone(), tid.trim())
         .None => (Option.None, Option.None)
     }
+    let tool = ecall.tool.clone()
+    let raw_id = arg_str(args_map, "tab_id") ?? ""
+    let tab_id = canonical_tab_id(p, raw_id)
+    let write = page_write(tool, capability)
+    let coop = load_provider_cooperation(p)
+    let share = coop.find_share(tab_id)
+    let own = !tab_id.is_empty() && item_owned_by_profile(p.workspace, grant.profile_id.raw_value, tab_id)
     let tab_url = tab_ctx.0.clone()
     let tab_title = tab_ctx.1.clone()
+    let share_key: Option<str> = .None
+    if coop.schema_version != 1 && tool != "get_cooperation" && tool != "capabilities" {
+        return .Err(provider_error("state_unavailable", "Cooperation state could not be read safely."))
+    }
+    if share is .Some(s) {
+        let auth = coop.authority(tab_id, s.profile_id, call.session_id, p.shared_fresh, grant)
+        if auth.state != "shared" || coop.paused || !share_allows(tool, capability) {
+            record_audit(mut p, ecall.clone(), .Denied)
+            if auth.state != "shared" { return .Err(tab_refusal(tab_id, "foreign_item", auth.reason)) }
+            if coop.paused { return .Err(tab_refusal(tab_id, "paused", auth.reason)) }
+            return .Err(tab_refusal(tab_id, "denied", "Sharing delegates the page only."))
+        }
+        if write && auth.needs_fresh_read {
+            record_audit(mut p, ecall.clone(), .Denied)
+            return .Err(tab_refusal(tab_id, "fresh_read_required", "Read the shared page again before acting."))
+        }
+        if write && !auth.can_write || !write && !auth.can_read {
+            return .Err(tab_refusal(tab_id, "denied", "The session grant does not permit this page operation."))
+        }
+        if tool == "navigate" && crab.agent.origin_of(target_url.clone() ?? "") != .Some(s.origin.clone()) {
+            record_audit(mut p, ecall.clone(), .Denied)
+            return .Err(tab_refusal(tab_id, "origin_changed", "Sharing is limited to the approved web origin."))
+        }
+        share_key = .Some(s.read_key())
+        tab_url = .Some(s.origin.clone())
+        tab_title = .None
+    } else if own {
+        let auth = coop.authority(tab_id, grant.profile_id.raw_value, call.session_id, p.shared_fresh, grant)
+        if auth.state == "person" || (write && auth.state == "other-session") {
+            record_audit(mut p, ecall.clone(), .Denied)
+            return .Err(tab_refusal(tab_id, "foreign_item", auth.reason))
+        }
+    } else if !tab_id.is_empty() && item_exists_anywhere(p.workspace, tab_id) && (write || share_allows(tool, capability)) {
+        record_audit(mut p, ecall.clone(), .Denied)
+        return .Err(tab_refusal(tab_id, "foreign_item", "person_control"))
+    }
+    if confirmed is .Some(request) {
+        if request.share_key != share_key || request.tab_url != tab_url {
+            return .Err(tab_refusal(tab_id, "stale_approval", "The page or its authority changed. Request approval again."))
+        }
+    }
     let prelim = crab.agent.PolicyRequest { tool: ecall.tool.clone(), capability, target_profile_id: target_profile.clone(), target_url: target_url.clone(), tab_url: tab_url.clone(), opens_multiple_tabs: false }
     let capability = crab.agent.required_capability(prelim) ?? capability
     let req = crab.agent.PolicyRequest { tool: ecall.tool.clone(), capability, target_profile_id: target_profile, target_url: target_url.clone(), tab_url: tab_url.clone(), opens_multiple_tabs: false }
@@ -1177,7 +1310,8 @@ pub fn LocalProvider.execute(mut p: LocalProvider, call: CallContext) -> Result<
                 }
                 .None => {}
             }
-            if !allowed {
+            if capability is .ActPage { allowed = false }
+            if !allowed && confirmed is .None {
                 let id = p.next_approval_id
                 p.next_approval_id += 1
                 let cap_name = crab.protocol.capability_wire(capability)
@@ -1193,55 +1327,50 @@ pub fn LocalProvider.execute(mut p: LocalProvider, call: CallContext) -> Result<
                 }
                 let target = "approval:"
                 std.text.push_u64(mut target, id)
-                p.parked.push(ParkedCall { request: req, call: ecall.clone() })
+                p.parked.push(ParkedCall { request: req, call: ecall.clone(), tab_url: tab_url.clone(), share_key: share_key.clone() })
                 journal_call(p.clone(), ecall.clone(), "confirmation_required", started_ms, reason.clone())
                 let err = ProviderError { code: "confirmation_required", message: reason.clone(), retryable: false, target: .Some(target) }
                 return .Err(err)
             }
         }
     }
-    let shared_key_value = ""
-    let shared_active = false
-    match arg_str(args_map.clone(), "tab_id") {
-        .Some(tid_raw) => {
-            if !p.support_dir.is_empty() && !p.current_session_id.is_empty() {
-                let candidate = canonical_tab_id(p.clone(), tid_raw.clone())
-                if item_exists_anywhere(p.workspace.clone(), candidate.clone()) && !item_owned_by_profile(p.workspace.clone(), grant.profile_id.raw_value.clone(), candidate.clone()) {
-                    let coop = load_provider_cooperation(p.clone())
-                    match coop.find_share_for_session(candidate.clone(), p.current_session_id.clone()) {
-                        .Some(share) => {
-                            if coop.paused {
-                                let err = provider_error("paused", "The person paused agent access to shared tabs.")
-                                record_audit(mut p, ecall.clone(), .Denied)
-                                return .Err(err)
-                            }
-                            if ecall.tool == "close_tab" || ecall.tool == "close_tabs" || ecall.tool == "pin_tab" || ecall.tool == "move_tab" || ecall.tool == "open_split" || ecall.tool == "close_split" || ecall.tool == "set_pane_width" || ecall.tool == "cycle_pane_width" || ecall.tool == "restore_last_closed" || ecall.tool == "close_tab" {
-                                let err = provider_error("denied", "A shared page is not a grant to organize, split, pin, move or close tabs.")
-                                record_audit(mut p, ecall.clone(), .Denied)
-                                return .Err(err)
-                            }
-                            let key = shared_key(candidate.clone(), p.current_session_id.clone(), share.generation)
-                            let write_action = (capability is .ActPage) || (capability is .ActTabsOwn) || ecall.tool == "fill_secret" || ecall.tool == "upload_file"
-                            if write_action && !p.shared_fresh.contains(key.clone()) {
-                                let err = provider_error("fresh_read_required", "Read the shared page again before acting on it.")
-                                record_audit(mut p, ecall.clone(), .Denied)
-                                return .Err(err)
-                            }
-                            shared_key_value = key
-                            shared_active = true
-                        }
-                        .None => {}
-                    }
-                }
-            }
-        }
-        .None => {}
+    let reserve = own && write && share is .None && p.sessions.live.contains(call.session_id)
+    if reserve && !change_writer(p.support_dir, call.session_id, tab_id, .Claim) {
+        return .Err(tab_refusal(tab_id, "foreign_item", "Unable to reserve this tab for the session."))
+    }
+    if share is .Some(s) {
+        scope_proxy(p.support_dir, s)
+        let _ = p.engine.register_shared_tab(tab_id, s.origin)
     }
     let result = dispatch(mut p, ecall.clone())
+    if share is .Some(_) {
+        let _ = kit.call("preview_set_proxy", "{\"socket\":\"\"}")
+    }
+    if result is .Err(_) && reserve && coop.writer(tab_id) is .None {
+        let _ = change_writer(p.support_dir, call.session_id, tab_id, .Rollback { unclaimed: coop.unclaimed_tabs.contains(tab_id) })
+    }
     match result {
         .Ok(tr) => {
-            if shared_active && ((capability is .ReadPage) || ecall.tool == "get_tab") {
-                let _ = p.shared_fresh.insert(shared_key_value.clone())
+            if share_key is .Some(key) {
+                if capability is .ReadPage && tool != "get_dialog" && tool != "get_surfaces" {
+                    let _ = p.shared_fresh.insert(key.clone())
+                }
+                if tool == "navigate" || tool == "handle_dialog" || tool == "cancel_surface" {
+                    let _ = p.shared_fresh.remove(key)
+                }
+            }
+            if p.sessions.live.contains(call.session_id) {
+                if tool == "close_tab" || tool == "close_split" {
+                    let _ = change_writer(p.support_dir, call.session_id, tab_id, .Close)
+                } else if tool == "open_tab" || tool == "open_split" || tool == "restore_last_closed" {
+                    let data = parse_args(tr.data) ?? Map.new()
+                    if arg_str(data, "tab_id") is .Some(created) {
+                        if !change_writer(p.support_dir, call.session_id, created, .Claim) {
+                            let _ = close_own_tab(mut p, created)
+                            return .Err(tab_refusal(created, "state_unavailable", "Could not record ownership of the new tab."))
+                        }
+                    }
+                }
             }
             let out = tr.clone()
             out.call_id = .Some(ecall.call_id.clone())
@@ -1273,10 +1402,11 @@ priv fn find_parked(items: Vec<ParkedCall>, id: u64) -> Option<u64> {
     .None
 }
 
-pub fn LocalProvider.pending_approvals(p: LocalProvider) -> Vec<ApprovalRequest> needs { std.sys.Clock } {
+pub fn LocalProvider.pending_approvals(p: LocalProvider, session_id: str = "") -> Vec<ApprovalRequest> needs { std.sys.Clock } {
     let now = now_seconds()
     let out: Vec<ApprovalRequest> = []
-    for item in p.parked.clone() {
+    for item in p.parked {
+        if !session_id.is_empty() && item.call.session_id != session_id { continue }
         if item.request.expires_at > 0.0 && now >= item.request.expires_at { continue }
         out.push(item.request.clone())
     }
@@ -1314,6 +1444,8 @@ pub fn LocalProvider.resolve_approval(mut p: LocalProvider, id: u64, decision: A
         }
         .AllowOnce => resolve_dispatch(mut p, parked),
         .AllowSession => {
+            let result = resolve_dispatch(mut p, parked)
+            if result is .Err(_) || parked.request.capability == "act:page" { return result }
             match parked.request.origin.clone() {
                 .Some(o) => {
                     let key = parked.call.session_id.clone()
@@ -1323,36 +1455,15 @@ pub fn LocalProvider.resolve_approval(mut p: LocalProvider, id: u64, decision: A
                 }
                 .None => {}
             }
-            resolve_dispatch(mut p, parked)
+            result
         }
     }
 }
 
 priv fn resolve_dispatch(mut p: LocalProvider, parked: ParkedCall) -> Result<Option<crab.protocol.ToolResult>, ProviderError> needs { std.sys.Fs, std.sys.Clock, kit.Native } {
-    let started_ms = now_ms()
-    let result = dispatch(mut p, parked.call.clone())
-    match result {
-        .Ok(tr) => {
-            let out = tr.clone()
-            out.call_id = .Some(parked.call.call_id.clone())
-            out.provenance_classes = .Some([out.provenance])
-            if out.provenance is .PageContent {
-                match crab.agent.detect_injection(out.data.clone()) {
-                    .Some(sig) => { out.injection_signal = .Some(sig) }
-                    .None => {}
-                }
-            }
-            record_audit(mut p, parked.call.clone(), .Allowed)
-            journal_call(p.clone(), parked.call.clone(), "allowed", started_ms, out.data.clone())
-            .Ok(.Some(out))
-        }
-        .Err(e) => {
-            let outcome: crab.agent.AuditOutcome = if e.code == "denied" || e.code == "foreign_item" || e.code == "foreign_space" { .Denied } else { .Failed }
-            record_audit(mut p, parked.call.clone(), outcome)
-            let out_label = if outcome is .Denied { "denied" } else { "failed" }
-            journal_call(p.clone(), parked.call.clone(), out_label, started_ms, e.message.clone())
-            .Err(e)
-        }
+    match execute_checked(mut p, parked.call, .Some(parked.clone())) {
+        .Ok(tr) => .Ok(.Some(tr))
+        .Err(e) => .Err(e)
     }
 }
 

@@ -4,6 +4,7 @@
 #import <sys/socket.h>
 #import <sys/un.h>
 #import <sys/stat.h>
+#import <sys/file.h>
 #import <unistd.h>
 #import <fcntl.h>
 #import <poll.h>
@@ -1762,28 +1763,113 @@ static NSString *CooperationFilePath(void) {
     return gSupportPath.length ? [gSupportPath stringByAppendingPathComponent:@"cooperation.json"] : @"";
 }
 
-static NSMutableDictionary *LoadCooperationRoot(void) {
-    NSMutableDictionary *root = nil;
-    NSString *path = CooperationFilePath();
-    if (path.length && [[NSFileManager defaultManager] fileExistsAtPath:path]) {
-        NSData *data = [NSData dataWithContentsOfFile:path];
-        id obj = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
-        if ([obj isKindOfClass:NSDictionary.class] && [obj[@"schemaVersion"] isKindOfClass:NSNumber.class] && [obj[@"schemaVersion"] integerValue] == 1) root = [obj mutableCopy];
+// Cooperating processes lock the stable sibling, never the inode being replaced.
+static BOOL WithStoreLock(NSString *path, BOOL (^body)(void)) {
+    if (!path.length) return NO;
+    NSString *lock = [path stringByAppendingString:@".lock"];
+    int fd = open(lock.fileSystemRepresentation, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return NO;
+    BOOL ok = NO;
+    if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+        ok = body();
+        flock(fd, LOCK_UN);
     }
-    if (!root) root = [NSMutableDictionary dictionaryWithDictionary:@{@"schemaVersion": @1, @"paused": @NO, @"shares": [NSMutableArray array]}];
-    if (![root[@"shares"] isKindOfClass:NSArray.class]) root[@"shares"] = [NSMutableArray array];
-    if (![root[@"paused"] isKindOfClass:NSNumber.class]) root[@"paused"] = @NO;
+    close(fd);
+    return ok;
+}
+
+static BOOL WritePrivateJSON(NSString *path, id root) {
+    if (!path.length || ![NSJSONSerialization isValidJSONObject:root]) return NO;
+    NSData *data = [NSJSONSerialization dataWithJSONObject:root options:0 error:nil];
+    NSString *tmp = [path stringByAppendingFormat:@".%@", NSUUID.UUID.UUIDString];
+    if (!data || ![NSFileManager.defaultManager createFileAtPath:tmp contents:data attributes:@{NSFilePosixPermissions:@0600}]) return NO;
+    if (rename(tmp.fileSystemRepresentation, path.fileSystemRepresentation) == 0) return YES;
+    unlink(tmp.fileSystemRepresentation);
+    return NO;
+}
+
+static NSString *WebOrigin(NSURL *url) {
+    NSString *scheme = url.scheme.lowercaseString;
+    NSString *host = url.host.lowercaseString;
+    if (!host.length || !([scheme isEqual:@"http"] || [scheme isEqual:@"https"])) return @"";
+    NSString *origin = [NSString stringWithFormat:@"%@://%@", scheme, host];
+    if (url.port && url.port.integerValue != ([scheme isEqual:@"https"] ? 443 : 80))
+        origin = [origin stringByAppendingFormat:@":%@", url.port];
+    return origin;
+}
+
+static NSDictionary *ReadJSONFile(NSString *path) {
+    NSData *data = path.length ? [NSData dataWithContentsOfFile:path] : nil;
+    id obj = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    return [obj isKindOfClass:NSDictionary.class] ? obj : nil;
+}
+
+static NSDictionary *LoadCooperationRoot(void) {
+    NSString *path = CooperationFilePath();
+    if (![NSFileManager.defaultManager fileExistsAtPath:path]) return @{@"schemaVersion":@1, @"paused":@NO, @"shares":@[]};
+    NSDictionary *root = ReadJSONFile(path);
+    if (![ConversationNumber(root, @"schemaVersion") isEqual:@1] || ![root[@"shares"] isKindOfClass:NSArray.class] ||
+        ![root[@"paused"] isKindOfClass:NSNumber.class]) return nil;
+    for (id s in root[@"shares"]) {
+        if (!ConversationString(s, @"tabID").length || !ConversationString(s, @"sessionID").length) return nil;
+    }
     return root;
 }
 
-static BOOL SaveCooperationRoot(NSDictionary *root) {
+static NSDictionary *gCooperation = nil;
+
+static void RefreshCooperation(void) {
+    NSDictionary *latest = LoadCooperationRoot() ?: @{};
+    if ([latest isEqual:gCooperation]) return;
+    gCooperation = latest;
+    [gTable reloadData];
+}
+
+static BOOL UpdateCooperation(BOOL (^change)(NSMutableDictionary *, NSMutableArray *)) {
     NSString *path = CooperationFilePath();
-    if (!path.length || ![root isKindOfClass:NSDictionary.class]) return NO;
-    NSData *data = [NSJSONSerialization dataWithJSONObject:root options:0 error:nil];
-    if (!data) return NO;
-    if (![data writeToFile:path options:NSDataWritingAtomic error:nil]) return NO;
-    [[NSFileManager defaultManager] setAttributes:@{NSFilePosixPermissions: @0600} ofItemAtPath:path error:nil];
-    return YES;
+    BOOL ok = WithStoreLock(path, ^BOOL{
+        NSMutableDictionary *root = [LoadCooperationRoot() mutableCopy];
+        if (!root) return NO;
+        NSMutableArray *shares = [root[@"shares"] mutableCopy];
+        if (!change(root, shares)) return NO;
+        root[@"shares"] = shares;
+        return WritePrivateJSON(path, root);
+    });
+    RefreshCooperation();
+    return ok;
+}
+
+static NSDictionary *ShareInRoot(NSDictionary *root, NSString *tabId) {
+    for (NSDictionary *share in root[@"shares"]) {
+        if ([share[@"tabID"] isEqual:tabId]) return share;
+    }
+    return nil;
+}
+
+static NSUInteger CooperationGeneration(NSDictionary *share) {
+    return MAX(1, ConversationNumber(share, @"generation").unsignedIntegerValue);
+}
+
+static NSString *CooperationBadgeForTab(NSString *tid) {
+    NSDictionary *share = ShareInRoot(gCooperation, tid);
+    if (!share) return @"";
+    NSString *state = [share[@"takenOver"] boolValue] ? @"Your turn" :
+        [gCooperation[@"paused"] boolValue] ? @"Paused" :
+        ConversationString(share, @"handbackNote").length ? @"Handback" : @"Shared";
+    return [NSString stringWithFormat:@"%@ · #%lu", state, (unsigned long)CooperationGeneration(share)];
+}
+
+static NSString *CooperationDetailForTab(NSString *tid) {
+    NSDictionary *share = ShareInRoot(gCooperation, tid);
+    if (!share) return @"";
+    NSString *note = ConversationString(share, @"handbackNote");
+    NSMutableArray *lines = [NSMutableArray arrayWithObjects:CooperationBadgeForTab(tid),
+        [NSString stringWithFormat:@"Session: %@", ConversationString(share, @"sessionID")],
+        ConversationString(share, @"origin"), nil];
+    if ([share[@"takenOver"] boolValue]) [lines addObject:@"You have control. Hand the tab back to allow access."];
+    if ([gCooperation[@"paused"] boolValue]) [lines addObject:@"Agent sharing is paused."];
+    if (note.length) [lines addObject:[NSString stringWithFormat:@"Handback note: %@", note]];
+    return [lines componentsJoinedByString:@"\n"];
 }
 
 static NSArray *ConnectedAgentSessions(void) {
@@ -1796,7 +1882,8 @@ static NSArray *ConnectedAgentSessions(void) {
     NSMutableArray *out = [NSMutableArray array];
     for (id item in raw) {
         if (![item isKindOfClass:NSDictionary.class]) continue;
-        if ([item[@"readOnly"] boolValue]) continue;
+        pid_t pid = ConversationNumber(item, @"pid").intValue;
+        if (pid < 1 || (kill(pid, 0) < 0 && errno == ESRCH) || [item[@"readOnly"] boolValue]) continue;
         NSString *sid = ConversationString(item, @"id");
         if (!sid.length || [sid hasPrefix:@"mcp_read_"]) continue;
         [out addObject:item];
@@ -1805,77 +1892,60 @@ static NSArray *ConnectedAgentSessions(void) {
 }
 
 static NSString *ShareActiveTabWithSession(NSString *sessionId) {
-    NSString *tabId = gActiveTab ?: @"";
-    if (!tabId.length) return @"No active tab to share.";
-    if (!sessionId.length) return @"Choose an agent session.";
-    NSDictionary *owner = FindTabOwner(tabId);
-    if (!owner) return @"That tab is not available in this window.";
-    if ([owner[@"isIncognito"] boolValue]) return @"Private-profile tabs cannot be shared with an agent.";
-    NSMutableDictionary *root = LoadCooperationRoot();
-    NSMutableArray *shares = [NSMutableArray arrayWithArray:root[@"shares"]];
-    NSUInteger generation = 1;
-    NSMutableArray *kept = [NSMutableArray array];
-    for (id item in shares) {
-        if (![item isKindOfClass:NSDictionary.class]) continue;
-        NSDictionary *share = item;
-        if ([ConversationString(share, @"tabID") isEqualToString:tabId]) {
-            generation = [share[@"generation"] isKindOfClass:NSNumber.class] ? [share[@"generation"] unsignedLongLongValue] + 1 : 2;
-        } else {
-            [kept addObject:share];
+    NSString *tid = gActiveTab;
+    NSDictionary *owner = FindTabOwner(tid);
+    if (!owner || [owner[@"isIncognito"] boolValue]) return @"Only a nonprivate web tab can be shared.";
+    NSString *origin = WebOrigin(gViews[tid].URL);
+    if (!origin.length) return @"Open an HTTP or HTTPS page before sharing.";
+    if (![[ConnectedAgentSessions() valueForKey:@"id"] containsObject:sessionId]) return @"That agent is no longer connected.";
+    BOOL ok = UpdateCooperation(^BOOL(NSMutableDictionary *root, NSMutableArray *shares) {
+        NSDictionary *old = ShareInRoot(root, tid);
+        if (old) [shares removeObject:old];
+        [shares addObject:@{@"tabID":tid, @"profileID":owner[@"profileId"], @"sessionID":sessionId,
+            @"origin":origin, @"sharedAt":@(NSDate.date.timeIntervalSince1970), @"takenOver":@NO,
+            @"generation":@(old ? CooperationGeneration(old) + 1 : 1)}];
+        return YES;
+    });
+    return ok ? nil : @"Could not save sharing changes. Try again.";
+}
+
+static BOOL StopSharingTab(NSString *tid) {
+    return UpdateCooperation(^BOOL(NSMutableDictionary *root, NSMutableArray *shares) {
+        NSDictionary *share = ShareInRoot(root, tid);
+        if (!share) return NO;
+        [shares removeObject:share];
+        return YES;
+    });
+}
+
+static BOOL ChangeSharedControl(NSString *tid, BOOL takeOver, NSString *note) {
+    return UpdateCooperation(^BOOL(NSMutableDictionary *root, NSMutableArray *shares) {
+        NSDictionary *old = ShareInRoot(root, tid);
+        if (!old || (!takeOver && ![WebOrigin(gViews[tid].URL) isEqual:old[@"origin"]])) return NO;
+        NSMutableDictionary *share = [old mutableCopy];
+        share[@"generation"] = @(CooperationGeneration(old) + 1);
+        share[@"takenOver"] = @(takeOver);
+        share[@"sharedAt"] = @(NSDate.date.timeIntervalSince1970);
+        if (note.length && !takeOver) share[@"handbackNote"] = note;
+        else [share removeObjectForKey:@"handbackNote"];
+        shares[[shares indexOfObject:old]] = share;
+        return YES;
+    });
+}
+
+static BOOL ToggleSharedPause(void) {
+    return UpdateCooperation(^BOOL(NSMutableDictionary *root, NSMutableArray *shares) {
+        BOOL paused = ![root[@"paused"] boolValue];
+        root[@"paused"] = @(paused);
+        if (paused) {
+            for (NSUInteger i = 0; i < shares.count; i++) {
+                NSMutableDictionary *share = [shares[i] mutableCopy];
+                share[@"generation"] = @(CooperationGeneration(share) + 1);
+                shares[i] = share;
+            }
         }
-    }
-    NSMutableDictionary *share = [@{
-        @"tabID": tabId,
-        @"profileID": owner[@"profileId"] ?: @"",
-        @"sessionID": sessionId,
-        @"sharedAt": @([[NSDate date] timeIntervalSince1970]),
-        @"generation": @(generation)
-    } mutableCopy];
-    [kept addObject:share];
-    root[@"shares"] = kept;
-    if (!SaveCooperationRoot(root)) return @"Could not save cooperation state.";
-    if (gTable) [gTable reloadData];
-    return nil;
-}
-
-static BOOL StopSharingActiveTab(void) {
-    NSString *tabId = gActiveTab ?: @"";
-    if (!tabId.length) return NO;
-    NSMutableDictionary *root = LoadCooperationRoot();
-    NSMutableArray *kept = [NSMutableArray array];
-    BOOL removed = NO;
-    for (id item in root[@"shares"] ?: @[]) {
-        if (![item isKindOfClass:NSDictionary.class]) continue;
-        if ([ConversationString(item, @"tabID") isEqualToString:tabId]) { removed = YES; continue; }
-        [kept addObject:item];
-    }
-    if (!removed) return NO;
-    root[@"shares"] = kept;
-    return SaveCooperationRoot(root);
-}
-
-static NSString *HandbackActiveTab(NSString *note) {
-    NSString *tabId = gActiveTab ?: @"";
-    if (!tabId.length) return @"No active tab to hand back.";
-    NSMutableDictionary *root = LoadCooperationRoot();
-    NSMutableArray *shares = [NSMutableArray arrayWithArray:root[@"shares"]];
-    BOOL found = NO;
-    NSNumber *now = @([[NSDate date] timeIntervalSince1970]);
-    for (NSUInteger i = 0; i < shares.count; i++) {
-        if (![shares[i] isKindOfClass:NSDictionary.class]) continue;
-        if (![ConversationString(shares[i], @"tabID") isEqualToString:tabId]) continue;
-        NSMutableDictionary *sm = [shares[i] mutableCopy];
-        NSInteger generation = [sm[@"generation"] isKindOfClass:NSNumber.class] ? [sm[@"generation"] integerValue] + 1 : 2;
-        sm[@"generation"] = @(generation);
-        sm[@"sharedAt"] = now;
-        if (note.length) sm[@"handbackNote"] = note; else [sm removeObjectForKey:@"handbackNote"];
-        shares[i] = sm;
-        found = YES;
-        break;
-    }
-    if (!found) return @"This tab is not shared with an agent.";
-    root[@"shares"] = shares;
-    return SaveCooperationRoot(root) ? nil : @"Could not save cooperation state.";
+        return YES;
+    });
 }
 
 static NSDictionary *PageSessionRecordForTab(NSString *tabId) {
@@ -2529,7 +2599,7 @@ static void SaveActiveSpaceState(void) {
         NSString *tid = tab[@"id"];
         WKWebView *web = gViews[tid];
         if (web.URL.absoluteString.length) tab[@"url"] = web.URL.absoluteString;
-        if (web.title.length) tab[@"title"] = web.title;
+        if (web.title.length && ![tab[@"renamed"] boolValue]) tab[@"title"] = web.title;
     }
 }
 
@@ -2804,6 +2874,8 @@ static void CheckPendingNavigation(NSString *tabId);
         } else if ([key isEqualToString:@"URL"]) {
             MarkObservationsForTabChanged(tab, @"Page address changed after the check.");
             MarkSharedContextsStaleForTab(tab, @"address_changed");
+            NSDictionary *share = ShareInRoot(LoadCooperationRoot(), tab);
+            if (share && ![WebOrigin(gViews[tab].URL) isEqual:share[@"origin"]]) StopSharingTab(tab);
         }
         CheckPendingNavigation(tab);
     });
@@ -2820,12 +2892,25 @@ static void TrackWebView(NSString *tid, WKWebView *web) {
     gWebObservers[tid] = watcher;
     [web addObserver:watcher forKeyPath:@"loading" options:NSKeyValueObservingOptionNew context:&CrabWebKVO];
     [web addObserver:watcher forKeyPath:@"URL" options:NSKeyValueObservingOptionNew context:&CrabWebKVO];
+    [web addObserver:watcher forKeyPath:@"title" options:NSKeyValueObservingOptionNew context:&CrabWebKVO];
 }
 
 static void CheckPendingNavigation(NSString *tabId) {
     if (!tabId.length || !gViews) return;
     WKWebView *web = gViews[tabId];
     if (!web) return;
+    NSMutableDictionary *row = FindTabOwner(tabId)[@"tab"];
+    NSString *previous = row[@"url"];
+    NSString *address = web.URL.absoluteString;
+    if (address.length && ![address isEqual:previous]) row[@"url"] = address;
+    if (![row[@"renamed"] boolValue] && web.title.length && ![web.title isEqual:row[@"title"]]) {
+        row[@"title"] = web.title;
+        if (TabForId(tabId)) [gTable reloadData];
+    }
+    if ([gActiveTab isEqual:tabId]) {
+        if (!gAddress.currentEditor || [gAddress.stringValue isEqual:previous]) UpdateAddress();
+        UpdateWindowTitle();
+    }
     NSString *pending = gPendingURLs[tabId];
     if (pending.length && !web.loading) {
         NSString *current = web.URL.absoluteString ?: @"";
@@ -3061,11 +3146,15 @@ static NSDictionary *InsertSplit(NSDictionary *node, NSString *targetPane, NSStr
 @end
 
 @interface CrabTabCellView : NSTableCellView
+@property (nonatomic, strong) NSTextField *coopBadge;
 @end
 @implementation CrabTabCellView
 - (void)setBackgroundStyle:(NSBackgroundStyle)style {
     [super setBackgroundStyle:style];
     self.textField.textColor = (style == NSBackgroundStyleEmphasized) ? NSColor.alternateSelectedControlTextColor : NSColor.labelColor;
+    if (self.coopBadge && !self.coopBadge.hidden) {
+        self.coopBadge.textColor = (style == NSBackgroundStyleEmphasized) ? NSColor.alternateSelectedControlTextColor : (self.coopBadge.tag == 1 ? NSColor.systemOrangeColor : NSColor.systemBlueColor);
+    }
 }
 @end
 
@@ -3095,6 +3184,7 @@ static NSDictionary *InsertSplit(NSDictionary *node, NSString *targetPane, NSStr
 - (void)showPageThread:(id)sender;
 - (void)closePageThread:(id)sender;
 - (void)shareTabWithAgent:(id)sender;
+- (void)takeOverTab:(id)sender;
 - (void)stopSharingTab:(id)sender;
 - (void)handbackTabWithNote:(id)sender;
 - (void)togglePauseAgentShares:(id)sender;
@@ -3212,22 +3302,51 @@ static NSDictionary *InsertSplit(NSDictionary *node, NSString *targetPane, NSStr
         field.textColor = NSColor.labelColor;
         [cell addSubview:field];
         cell.textField = field;
+        NSTextField *badge = [NSTextField labelWithString:@""];
+        badge.translatesAutoresizingMaskIntoConstraints = NO;
+        badge.font = [NSFont systemFontOfSize:10 weight:NSFontWeightSemibold];
+        badge.textColor = NSColor.systemBlueColor;
+        badge.alignment = NSTextAlignmentRight;
+        badge.lineBreakMode = NSLineBreakByTruncatingTail;
+        [cell addSubview:badge];
+        cell.coopBadge = badge;
+        [field setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+        [badge setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
         [NSLayoutConstraint activateConstraints:@[
             [field.leadingAnchor constraintEqualToAnchor:cell.leadingAnchor constant:16],
-            [field.trailingAnchor constraintEqualToAnchor:cell.trailingAnchor constant:-10],
+            [field.trailingAnchor constraintLessThanOrEqualToAnchor:cell.trailingAnchor constant:-10],
             [field.centerYAnchor constraintEqualToAnchor:cell.centerYAnchor],
+            [badge.trailingAnchor constraintEqualToAnchor:cell.trailingAnchor constant:-10],
+            [badge.widthAnchor constraintLessThanOrEqualToConstant:108],
+            [badge.centerYAnchor constraintEqualToAnchor:cell.centerYAnchor],
+            [badge.leadingAnchor constraintGreaterThanOrEqualToAnchor:field.trailingAnchor constant:8],
         ]];
     }
     if (row >= 0 && (NSUInteger)row < gTabs.count) {
         NSDictionary *tab = gTabs[row];
         NSString *title = tab[@"title"] ?: @"New Tab";
+        NSString *liveTitle = gViews[tab[@"id"]].title;
+        if (liveTitle.length && ![tab[@"renamed"] boolValue]) title = liveTitle;
         if (!title.length) title = tab[@"url"] ?: @"New Tab";
         if ([tab[@"pinned"] boolValue]) title = [@"★  " stringByAppendingString:title];
         NSUInteger unread = UnreadCountForTab(tab[@"id"]);
         if (unread > 0) title = [title stringByAppendingFormat:@"  • %lu", (unsigned long)unread];
         cell.textField.stringValue = title;
+        NSString *badgeText = CooperationBadgeForTab(tab[@"id"]);
+        cell.coopBadge.stringValue = badgeText;
+        cell.coopBadge.hidden = (badgeText.length == 0);
+        BOOL attention = badgeText.length && ![badgeText hasPrefix:@"Shared"];
+        cell.coopBadge.tag = attention ? 1 : 0;
+        [cell setBackgroundStyle:cell.backgroundStyle];
+        NSString *detail = CooperationDetailForTab(tab[@"id"]);
+        cell.coopBadge.toolTip = detail;
+        cell.coopBadge.accessibilityLabel = detail;
+        cell.toolTip = detail.length ? [NSString stringWithFormat:@"%@\n%@", title, detail] : title;
     } else {
         cell.textField.stringValue = @"";
+        cell.coopBadge.stringValue = @"";
+        cell.coopBadge.hidden = YES;
+        cell.toolTip = @"";
     }
     return cell;
 }
@@ -3238,9 +3357,32 @@ static NSDictionary *InsertSplit(NSDictionary *node, NSString *targetPane, NSStr
         }
         NSDictionary *tab = TabForId(gActiveTab);
         BOOL pinned = [tab[@"pinned"] boolValue];
+        RefreshCooperation();
+        NSDictionary *share = ShareInRoot(gCooperation, gActiveTab);
+        BOOL paused = [gCooperation[@"paused"] boolValue];
+        BOOL taken = [share[@"takenOver"] boolValue];
+        BOOL canShare = ![FindTabOwner(gActiveTab)[@"isIncognito"] boolValue] && WebOrigin(gViews[gActiveTab].URL).length;
         for (NSMenuItem *item in menu.itemArray) {
             if (item.action == @selector(togglePinTab:)) {
                 item.title = pinned ? @"Unpin Tab" : @"Pin Tab";
+            } else if (item.tag == 900) {
+                item.hidden = !share;
+                item.title = CooperationBadgeForTab(gActiveTab);
+                item.toolTip = CooperationDetailForTab(gActiveTab);
+                item.enabled = NO;
+            } else if (item.action == @selector(shareTabWithAgent:)) {
+                item.enabled = canShare && ConnectedAgentSessions().count > 0;
+                item.title = share ? @"Share with Another Session…" : @"Share with Agent Session…";
+            } else if (item.action == @selector(takeOverTab:)) {
+                item.hidden = !share || taken;
+            } else if (item.action == @selector(stopSharingTab:)) {
+                item.hidden = !share;
+            } else if (item.action == @selector(handbackTabWithNote:)) {
+                item.hidden = !share;
+                item.enabled = canShare && [WebOrigin(gViews[gActiveTab].URL) isEqual:share[@"origin"]];
+            } else if (item.action == @selector(togglePauseAgentShares:)) {
+                item.title = paused ? @"Resume Agent Sharing" : @"Pause Agent Sharing";
+                item.hidden = !paused && ![gCooperation[@"shares"] count];
             }
         }
     }
@@ -3421,6 +3563,7 @@ static NSDictionary *InsertSplit(NSDictionary *node, NSString *targetPane, NSStr
     if (tab && [tab[@"existing"] boolValue]) [gClosedIds addObject:tid];
     MarkObservationsForTabChanged(tid, @"Tab was closed after the check.");
     MarkSharedContextsStaleForTab(tid, @"tab_closed");
+    if (ShareInRoot(LoadCooperationRoot(), tid)) StopSharingTab(tid);
     WebCall(@"preview_close", @{@"tabId": tid}, @"", ^(Object result) { (void)result; });
     for (NSMutableDictionary *t in gTabs) {
         if ([t[@"id"] isEqual:tid]) { [gTabs removeObject:t]; break; }
@@ -3429,6 +3572,8 @@ static NSDictionary *InsertSplit(NSDictionary *node, NSString *targetPane, NSStr
         WKWebView *web = gViews[tid];
         if (web) {
             @try { [web removeObserver:gWebObservers[tid] forKeyPath:@"loading"]; }
+            @catch (NSException *exception) { (void)exception; }
+            @try { [web removeObserver:gWebObservers[tid] forKeyPath:@"title"]; }
             @catch (NSException *exception) { (void)exception; }
             @try { [web removeObserver:gWebObservers[tid] forKeyPath:@"URL"]; }
             @catch (NSException *exception) { (void)exception; }
@@ -3461,6 +3606,7 @@ static NSDictionary *InsertSplit(NSDictionary *node, NSString *targetPane, NSStr
     NSString *name = [field.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if (!name.length) return;
     tab[@"title"] = name;
+    tab[@"renamed"] = @YES;
     AppendOp(@{@"kind": @"tab_title", @"tab_id": gActiveTab, @"title": name});
     [gTable reloadData];
     SelectTab(gActiveTab);
@@ -4415,12 +4561,12 @@ static NSDictionary *InsertSplit(NSDictionary *node, NSString *targetPane, NSStr
         return;
     }
     NSString *chosen = @"";
-    if (sessions.count == 1) {
-        chosen = ConversationString(sessions.firstObject, @"id");
-    } else {
+    NSString *tid = gActiveTab;
+    NSString *origin = WebOrigin(gViews[tid].URL);
+    {
         NSAlert *alert = [[NSAlert alloc] init];
         alert.messageText = @"Share This Tab with Agent Session";
-        alert.informativeText = @"Choose one connected session. It can read and act on this exact tab until you take over, stop sharing, pause agents, or disconnect.";
+        alert.informativeText = [NSString stringWithFormat:@"One session can read and act on this tab at %@. Take over or stop sharing at any time. Changing sites ends access.", origin];
         NSPopUpButton *popup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 320, 26) pullsDown:NO];
         for (NSDictionary *session in sessions) {
             NSString *sid = ConversationString(session, @"id");
@@ -4434,23 +4580,24 @@ static NSDictionary *InsertSplit(NSDictionary *node, NSString *targetPane, NSStr
         if ([alert runModal] != NSAlertFirstButtonReturn) return;
         chosen = [popup.selectedItem.representedObject isKindOfClass:NSString.class] ? popup.selectedItem.representedObject : @"";
     }
+    if (![gActiveTab isEqual:tid] || ![WebOrigin(gViews[tid].URL) isEqual:origin]) { ShowError(@"The page changed. Share the current page again."); return; }
     NSString *error = ShareActiveTabWithSession(chosen);
     if (error.length) ShowError(error);
 }
+- (void)takeOverTab:(id)sender {
+    if (!ChangeSharedControl(gActiveTab, YES, nil)) ShowError(@"Could not take over the tab. Check sharing and try again.");
+}
 - (void)stopSharingTab:(id)sender {
-    if (gActiveTab.length) StopSharingActiveTab();
+    if (!StopSharingTab(gActiveTab)) ShowError(@"Could not stop sharing. Check the tab and try again.");
 }
 - (void)handbackTabWithNote:(id)sender {
     if (!gActiveTab.length) return;
     NSString *note = PromptForNote(@"Hand Back Tab", @"Add a note for the agent. It must read the page again before acting.");
     if (!note) return;
-    NSString *error = HandbackActiveTab(note);
-    if (error.length) ShowError(error);
+    if (!ChangeSharedControl(gActiveTab, NO, TruncateText(note, 2000))) ShowError(@"The share or website changed. Share the current page again.");
 }
 - (void)togglePauseAgentShares:(id)sender {
-    NSMutableDictionary *root = LoadCooperationRoot();
-    root[@"paused"] = @(![root[@"paused"] boolValue]);
-    if (!SaveCooperationRoot(root)) ShowError(@"Could not save cooperation state.");
+    if (!ToggleSharedPause()) ShowError(@"Could not change sharing. Try again.");
 }
 - (void)closePageThread:(id)sender {
     if (gPageThreadPanel) [gPageThreadPanel orderOut:nil];
@@ -4798,6 +4945,21 @@ static void StartAgentProxyServer(NSString *support) {
     gAgentProxyClients = [NSMutableDictionary dictionary];
 }
 
+static BOOL ProxyMayAccess(NSDictionary *scope, NSString *tid, NSURL *destination) {
+    if (!tid.length || ![scope isKindOfClass:NSDictionary.class] || ![tid isEqual:scope[@"tabId"]]) return NO;
+    NSDictionary *root = LoadCooperationRoot();
+    NSDictionary *share = ShareInRoot(root, tid);
+    NSDictionary *owner = FindTabOwner(tid);
+    if (!share || !owner || ![[ConnectedAgentSessions() valueForKey:@"id"] containsObject:share[@"sessionID"]] ||
+        [owner[@"isIncognito"] boolValue] || [root[@"paused"] boolValue] ||
+        [share[@"takenOver"] boolValue] || ![owner[@"profileId"] isEqual:share[@"profileID"]] ||
+        ![share[@"sessionID"] isEqual:scope[@"sessionID"]] ||
+        CooperationGeneration(share) != (NSUInteger)ConversationString(scope, @"generation").integerValue ||
+        fabs(ConversationNumber(share, @"sharedAt").doubleValue - ConversationString(scope, @"sharedAt").doubleValue) > 0.000001) return NO;
+    NSString *origin = ConversationString(share, @"origin");
+    return origin.length && [origin isEqual:WebOrigin(gViews[tid].URL)] && (!destination || [origin isEqual:WebOrigin(destination)]);
+}
+
 static void ProcessAgentProxy(void) {
     if (gAgentProxyListenFd < 0) return;
     if (!gAgentProxyClients) gAgentProxyClients = [NSMutableDictionary dictionary];
@@ -4868,9 +5030,18 @@ static void ProcessAgentProxy(void) {
             AgentProxySendAndClose(cfd, @{@"ok": @NO, @"error": @"Proxy operation is not allowed"});
             continue;
         }
+        NSDictionary *scope = req[@"scope"];
+        NSString *tid = ConversationString(args, @"tabId");
+        BOOL navigate = [name isEqual:@"preview_navigate"];
+        NSURL *destination = navigate ? [NSURL URLWithString:ConversationString(args, @"url")] : nil;
+        NSDictionary *stale = @{@"ok":@NO, @"code":@"stale_authority", @"error":@"The shared page or its authority changed."};
+        if ((navigate && !destination) || !ProxyMayAccess(scope, tid, destination)) {
+            AgentProxySendAndClose(cfd, stale);
+            continue;
+        }
         WebCall(name, args, script, ^(Object result) {
             void (^finish)(void) = ^{
-                AgentProxySendAndClose(cfd, @{@"ok": @YES, @"result": result ?: @{}});
+                AgentProxySendAndClose(cfd, ProxyMayAccess(scope, tid, nil) ? @{@"ok": @YES, @"result": result ?: @{}} : stale);
             };
             if ([NSThread isMainThread]) finish(); else dispatch_async(dispatch_get_main_queue(), finish);
         });
@@ -4959,6 +5130,7 @@ static NSString *ShellSnapshotJSON(NSString *op, BOOL ok, NSString *notice) {
     NSMutableDictionary *out = [NSMutableDictionary dictionary];
     out[@"ok"] = @(ok);
     out[@"op"] = op ?: @"";
+    out[@"window_number"] = @(gWindow.windowNumber);
     if (notice.length) out[@"notice"] = notice;
     out[@"active_tab"] = gActiveTab ?: @"";
     WKWebView *web = gActiveTab.length ? gViews[gActiveTab] : nil;
@@ -4978,7 +5150,8 @@ static NSString *ShellSnapshotJSON(NSString *op, BOOL ok, NSString *notice) {
             @"id": row[@"id"] ?: @"",
             @"title": row[@"title"] ?: @"",
             @"url": row[@"url"] ?: @"",
-            @"pinned": @([row[@"pinned"] boolValue])
+            @"pinned": @([row[@"pinned"] boolValue]),
+            @"sharing": CooperationBadgeForTab(row[@"id"])
         }];
     }
     out[@"tabs"] = tabs;
@@ -5339,6 +5512,7 @@ uint64_t crab_ui_open_workspace(const void *stateBytes, size_t stateLen) {
         gSpaceChoices = [NSMutableArray array];
         gPatchPath = state[@"patch"] ?: @"";
         gSupportPath = state[@"support"] ?: @"";
+        RefreshCooperation();
         gChatDrafts = [NSMutableDictionary dictionary];
         gChatDraftEdited = [NSMutableSet set];
         gSeenTurnIds = [NSMutableSet set];
@@ -5612,13 +5786,21 @@ uint64_t crab_ui_open_workspace(const void *stateBytes, size_t stateLen) {
         scroll.contentView.drawsBackground = NO;
         gTable.backgroundColor = NSColor.clearColor;
         gTabMenu = [[NSMenu alloc] initWithTitle:@"Tab"];
+        NSMenuItem *ctxCoopStatus = [[NSMenuItem alloc] initWithTitle:@"Shared with agent" action:nil keyEquivalent:@""];
+        ctxCoopStatus.tag = 900;
+        ctxCoopStatus.hidden = YES;
+        gTabMenu.autoenablesItems = NO;
+        [gTabMenu addItem:ctxCoopStatus];
         NSMenuItem *ctxThread = [[NSMenuItem alloc] initWithTitle:@"Page Thread…" action:@selector(showPageThread:) keyEquivalent:@""];
         ctxThread.target = gDelegate;
         [gTabMenu addItem:ctxThread];
         NSMenuItem *ctxShareAgent = [[NSMenuItem alloc] initWithTitle:@"Share with Agent Session…" action:@selector(shareTabWithAgent:) keyEquivalent:@""];
         ctxShareAgent.target = gDelegate;
         [gTabMenu addItem:ctxShareAgent];
-        NSMenuItem *ctxTakeOver = [[NSMenuItem alloc] initWithTitle:@"Take Over / Stop Sharing" action:@selector(stopSharingTab:) keyEquivalent:@""];
+        NSMenuItem *ctxStopShare = [[NSMenuItem alloc] initWithTitle:@"Stop Sharing" action:@selector(stopSharingTab:) keyEquivalent:@""];
+        ctxStopShare.target = gDelegate;
+        [gTabMenu addItem:ctxStopShare];
+        NSMenuItem *ctxTakeOver = [[NSMenuItem alloc] initWithTitle:@"Take Over Tab" action:@selector(takeOverTab:) keyEquivalent:@""];
         ctxTakeOver.target = gDelegate;
         [gTabMenu addItem:ctxTakeOver];
         NSMenuItem *ctxHandback = [[NSMenuItem alloc] initWithTitle:@"Hand Back Tab with Note…" action:@selector(handbackTabWithNote:) keyEquivalent:@""];
@@ -5891,10 +6073,11 @@ void crab_ui_run(void) {
                 if (event) [NSApp sendEvent:event];
                 if (gShellListenFd >= 0) ProcessShellControl();
                 if (gAgentProxyListenFd >= 0) ProcessAgentProxy();
-                RefreshChatPane();
                 NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
                 if (now - lastDownloadPoll >= 0.35) {
                     lastDownloadPoll = now;
+                    RefreshChatPane();
+                    RefreshCooperation();
                     ProcessTabDownloads();
                 }
             }

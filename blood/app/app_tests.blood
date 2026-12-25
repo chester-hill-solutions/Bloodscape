@@ -831,12 +831,11 @@ test "mcp person opt in allows person tools" {
         let t = std.test.TempDir.with_prefix("crab-mcpperson")?
         defer std.test.TempDir.close_quiet(move t)
         let support = t.path()
-        let p = LocalProvider.new(test_workspace())
-        p.support_dir = support.clone()
+        let p = make_provider(support)?
         let state = McpState.new()
         let _ = mcp_handle_line(mut p, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}", mut state, support.clone())
         let denied = mcp_handle_line(mut p, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"report_activity\",\"arguments\":{\"status\":\"nope\"}}}", mut state, support.clone())
-        assert denied.contains("\"isError\":true")
+        assert denied.contains("\"isError\":true") && denied.contains("denied")
         let person_state = McpState.new()
         person_state.person = true
         person_state.session_id = "mcp_person"
@@ -1245,4 +1244,183 @@ test "submit_work updates, lists with cursors and records claims" {
     }
 }
 
+test "get_cooperation and read tools project full per-tab authority" {
+    provide { std.sys.Host, kit.Native } {
+        let t = std.test.TempDir.with_prefix("crab-coop-authority")?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = LocalProvider.new(test_workspace())
+        p.support_dir = t.path()
+        let path = std.path.join(t.path(), "cooperation.json")
+        let grant = crab.protocol.interaction_grant(pid("pf_agent"), .Stdio)
+        let read = p.execute(CallContext { session_id: "sess_1", grant: grant.clone(), call_id: "a1", tool: "get_cooperation", arguments: "{}" })
+        match read {
+            .Ok(tr) => {
+                assert tr.data.contains("\"tab_id\":\"si_agent\"")
+                assert tr.data.contains("\"state\":\"owned\"")
+                assert !tr.data.contains("si_personal")
+                assert tr.data.contains("\"can_write\":true")
+            }
+            .Err(e) => fail e
+        }
+        let c = crab.state.CooperationFile { schema_version: 1, paused: false, shares: [], unclaimed_tabs: [] }
+        let share = c.share("si_personal", "pf_personal", "sess_1", 10.0, "https://personal.test")
+        assert crab.state.save_cooperation(path.clone(), c.clone())
+        let fresh = p.execute(CallContext { session_id: "sess_1", grant: grant.clone(), call_id: "a2", tool: "get_cooperation", arguments: "{}" })
+        match fresh {
+            .Ok(tr) => {
+                assert tr.data.contains("\"state\":\"shared\"")
+                assert tr.data.contains("\"needs_fresh_read\":true")
+                assert tr.data.contains("\"generation\":1")
+            }
+            .Err(e) => fail e
+        }
+        let _ = p.shared_fresh.insert(share.read_key())
+        let ready = p.execute(CallContext { session_id: "sess_1", grant: grant.clone(), call_id: "a3", tool: "get_cooperation", arguments: "{}" })
+        match ready {
+            .Ok(tr) => assert tr.data.contains("\"state\":\"shared\"") && tr.data.contains("\"needs_fresh_read\":false")
+            .Err(e) => fail e
+        }
+        let other = p.execute(CallContext { session_id: "sess_2", grant: grant.clone(), call_id: "a4", tool: "get_cooperation", arguments: "{}" })
+        match other {
+            .Ok(tr) => assert !tr.data.contains("si_personal") && !tr.data.contains("sess_1")
+            .Err(e) => fail e
+        }
+        let mut_hand = c.clone()
+        assert crab.state.CooperationFile.handback(mut mut_hand, "si_personal", .Some("Fix the form"), 20.0)
+        assert crab.state.save_cooperation(path.clone(), mut_hand.clone())
+        let handed = p.execute(CallContext { session_id: "sess_1", grant: grant.clone(), call_id: "a5", tool: "get_cooperation", arguments: "{}" })
+        match handed {
+            .Ok(tr) => {
+                assert tr.data.contains("\"handback_note\":\"Fix the form\"")
+                assert tr.data.contains("\"generation\":2")
+                assert tr.data.contains("\"needs_fresh_read\":true")
+            }
+            .Err(e) => fail e
+        }
+        let paused = crab.state.CooperationFile { schema_version: 1, paused: true, shares: mut_hand.shares.clone(), unclaimed_tabs: [] }
+        assert crab.state.save_cooperation(path, paused)
+        let blocked = p.execute(CallContext { session_id: "sess_1", grant: grant.clone(), call_id: "a6", tool: "get_cooperation", arguments: "{}" })
+        match blocked {
+            .Ok(tr) => assert tr.data.contains("\"can_read\":false") && tr.data.contains("\"reason\":\"paused\"")
+            .Err(e) => fail e
+        }
+        let unclaimed = crab.state.CooperationFile { schema_version: 1, paused: false, shares: [], unclaimed_tabs: ["si_agent"] }
+        assert crab.state.save_cooperation(path, unclaimed)
+        let verify_coop = crab.state.load_cooperation(path.clone())
+        assert verify_coop.unclaimed_tabs.len() == 1
+        let next = p.execute(CallContext { session_id: "sess_3", grant: grant.clone(), call_id: "a7", tool: "get_cooperation", arguments: "{}" })
+        match next {
+            .Ok(tr) => assert tr.data.contains("\"state\":\"unclaimed\"") && tr.data.contains("session_detached")
+            .Err(e) => fail e
+        }
+        let listed = p.execute(CallContext { session_id: "sess_3", grant: grant.clone(), call_id: "a8", tool: "list_tabs", arguments: "{}" })
+        match listed {
+            .Ok(tr) => assert tr.data.contains("\"state\":\"unclaimed\"")
+            .Err(e) => fail e
+        }
+        let observer = p.execute(CallContext { session_id: "sess_3", grant: crab.protocol.observer_grant(pid("pf_agent"), .Stdio), call_id: "a9", tool: "list_tabs", arguments: "{}" })
+        match observer {
+            .Ok(tr) => assert tr.data.contains("\"state\":\"unclaimed\"") && tr.data.contains("\"can_write\":false")
+            .Err(e) => fail e
+        }
+        let _ = p.sessions.connect("sess_3", "agent", grant.clone())
+        detach_session_tabs(mut p, "sess_3")
+        let saved = crab.state.load_cooperation(path.clone())
+        assert saved.unclaimed_tabs.len() == 1 && saved.unclaimed_tabs[0] == "si_agent"
+        let _ = p.sessions.connect("sess_4", "agent", grant.clone())
+        let read_claim = p.execute(CallContext { session_id: "sess_4", grant: grant.clone(), call_id: "a10", tool: "get_tab", arguments: "{\"tab_id\":\"si_agent\"}" })
+        match read_claim { .Ok(_) => {}, .Err(e) => fail e }
+        let still_unclaimed = crab.state.load_cooperation(path.clone())
+        assert still_unclaimed.unclaimed_tabs.len() == 1
+        let write_claim = p.execute(CallContext { session_id: "sess_4", grant: grant.clone(), call_id: "a11", tool: "set_zoom", arguments: "{\"tab_id\":\"si_agent\",\"level\":1}" })
+        match write_claim { .Ok(_) => {}, .Err(e) => fail e }
+        let claimed = crab.state.load_cooperation(path.clone())
+        assert claimed.unclaimed_tabs.len() == 0
+    }
+}
 
+test "cooperation reserves one writer, releases only its own tabs, and leaves failed writes unclaimed" {
+    provide { std.sys.Host, kit.Native } {
+        let t = std.test.TempDir.with_prefix("crab-owner")?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = LocalProvider.new(test_workspace())
+        p.support_dir = t.path()
+        let grant = local_agent_grant()
+        let observer = crab.protocol.observer_grant(pid("pf_agent"), .Stdio)
+        let _ = p.sessions.connect("first", "first", grant)
+        let _ = p.sessions.connect("second", "second", grant)
+        let _ = p.sessions.connect("reader", "reader", observer)
+        let path = std.path.join(p.support_dir, "cooperation.json")
+        assert crab.state.save_cooperation(path, crab.state.CooperationFile { unclaimed_tabs: ["si_agent"] })
+        let invalid = CallContext { session_id: "first", grant: grant.clone(), call_id: "bad", tool: "pin_tab", arguments: "{\"tab_id\":\"si_agent\"}" }
+        assert p.execute(invalid) is .Err(_)
+        let after = crab.state.load_cooperation(path)
+        assert after.unclaimed_tabs.contains("si_agent") && after.writer("si_agent") is .None
+        let pin = CallContext { session_id: "first", grant: grant.clone(), call_id: "pin", tool: "pin_tab", arguments: "{\"tab_id\":\"si_agent\",\"pinned\":true}" }
+        let ro = pin.clone()
+        ro.session_id = "reader"
+        ro.grant = observer
+        assert p.execute(ro) is .Err(_)
+        assert crab.state.load_cooperation(path).writer("si_agent") is .None
+        assert p.execute(pin) is .Ok(_)
+        assert crab.state.load_cooperation(path).writer("si_agent") == .Some("first")
+        let other = pin.clone()
+        other.session_id = "second"
+        let conflict = p.execute(other)
+        match conflict { .Err(e) => assert e.code == "foreign_item", _ => assert false }
+        let list = p.execute(CallContext { session_id: "second", grant: grant.clone(), call_id: "list", tool: "get_cooperation", arguments: "{}" })
+        match list {
+            .Ok(r) => assert r.data.contains("\"state\":\"other-session\"") && r.data.contains("\"can_write\":false")
+            .Err(e) => fail e
+        }
+        let bulk = p.execute(CallContext { session_id: "second", grant: grant.clone(), call_id: "bulk", tool: "close_tabs", arguments: "{\"space_id\":\"sp_agent\"}" })
+        match bulk {
+            .Ok(r) => assert r.data.contains("\"closed\":[]") && r.data.contains("foreign_item")
+            .Err(e) => fail e
+        }
+        disconnect_client(mut p, "reader")
+        assert crab.state.load_cooperation(path).writer("si_agent") == .Some("first")
+        disconnect_client(mut p, "first")
+        assert crab.state.load_cooperation(path).unclaimed_tabs.contains("si_agent")
+        assert p.execute(other) is .Ok(_)
+        assert crab.state.load_cooperation(path).writer("si_agent") == .Some("second")
+    }
+}
+
+test "cooperation invalidates parked approvals, resume reads and stale reshares" {
+    provide { std.sys.Host, kit.Native } {
+        let t = std.test.TempDir.with_prefix("crab-recheck")?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = LocalProvider.new(test_workspace())
+        p.support_dir = t.path()
+        let grant = local_agent_grant()
+        let _ = p.sessions.connect("writer", "client", grant)
+        let path = std.path.join(p.support_dir, "cooperation.json")
+        let c = crab.state.CooperationFile {}
+        let share = c.share("si_personal", "pf_personal", "writer", 10.0, "https://mail.google.com")
+        let _ = p.shared_fresh.insert(share.read_key())
+        assert crab.state.save_cooperation(path, c)
+        let act = CallContext { session_id: "writer", grant: grant.clone(), call_id: "sensitive", tool: "click", arguments: "{\"tab_id\":\"si_personal\",\"selector\":\"button\"}" }
+        match p.execute(act) { .Err(e) => assert e.code == "confirmation_required", _ => assert false }
+        c.set_paused(true)
+        c.set_paused(false)
+        assert crab.state.save_cooperation(path, c)
+        match p.resolve_approval(1, .AllowSession) { .Err(e) => assert e.code == "fresh_read_required", _ => assert false }
+        assert p.session_allowed.is_empty()
+        assert c.remove_share("si_personal")
+        let replacement = c.share("si_personal", "pf_personal", "writer", 20.0, "https://mail.google.com")
+        assert replacement.generation == 1 && replacement.read_key() != share.read_key()
+        assert crab.state.save_cooperation(path, c)
+        match p.execute(act) { .Err(e) => assert e.code == "fresh_read_required", _ => assert false }
+        let _ = p.shared_fresh.insert(replacement.read_key())
+        match p.execute(act) { .Err(e) => assert e.code == "confirmation_required", _ => assert false }
+        assert c.take_over("si_personal")
+        assert crab.state.save_cooperation(path, c)
+        match p.resolve_approval(2, .AllowOnce) { .Err(e) => assert e.code == "foreign_item", _ => assert false }
+        assert p.parked.is_empty()
+        std.sys.write_text(path, "{broken")?
+        let broken = crab.state.load_cooperation(path)
+        assert broken.paused && !crab.state.save_cooperation(path, broken)
+        assert std.sys.Fs.read_text(path)? == "{broken"
+    }
+}

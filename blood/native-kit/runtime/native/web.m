@@ -11,13 +11,14 @@ void Append(NSMutableArray *events, id entry) {
 
 static NSMutableDictionary<NSString *,BNKTab *> *tabs;
 static NSString *ProxySocketPath, *ProxyTokenPath;
+static NSDictionary *ProxyScope;
 NSView *BNKView(NSString *tab) { return tabs[tab ?: @"default"].web; }
 
 static Object ProxyForward(NSString *name, Object args, NSString *script) {
-    if (!ProxySocketPath.length) return Problem(@"unknown_tab", @"Unknown tab");
+    if (!ProxySocketPath.length || ![ProxyScope[@"tabId"] isEqual:args[@"tabId"]]) return Problem(@"unknown_tab", @"Unknown tab");
     NSString *token = ProxyTokenPath.length ? ([NSString stringWithContentsOfFile:ProxyTokenPath encoding:NSUTF8StringEncoding error:nil] ?: @"") : @"";
     token = [token stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    NSDictionary *request = @{@"token": token ?: @"", @"name": name ?: @"", @"args": args ?: @{}, @"script": script ?: @""};
+    NSDictionary *request = @{@"scope": ProxyScope, @"token": token ?: @"", @"name": name ?: @"", @"args": args ?: @{}, @"script": script ?: @""};
     NSData *body = [NSJSONSerialization dataWithJSONObject:request options:0 error:nil];
     if (!body) return Failure(@"Could not encode proxy request");
     struct sockaddr_un addr;
@@ -28,6 +29,9 @@ static Object ProxyForward(NSString *name, Object args, NSString *script) {
     strlcpy(addr.sun_path, cpath, sizeof(addr.sun_path));
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return Failure(@"Shared tab proxy unavailable");
+    struct timeval timeout = { 20, 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
         close(fd);
         return Problem(@"proxy_unavailable", @"Shared tab proxy unavailable");
@@ -59,7 +63,7 @@ static Object ProxyForward(NSString *name, Object args, NSString *script) {
         id result = obj[@"result"];
         return [result isKindOfClass:NSDictionary.class] ? result : @{@"value": result ?: NSNull.null};
     }
-    return Failure(obj[@"error"] ?: @"Shared tab proxy failed");
+    return Problem(obj[@"code"] ?: @"proxy_unavailable", obj[@"error"] ?: @"Shared tab proxy failed");
 }
 
 @implementation BNKTab
@@ -230,12 +234,13 @@ void WebCall(NSString *name, Object args, NSString *script, Reply done) {
     if ([name isEqual:@"preview_set_proxy"]) {
         NSString *socketPath = [args[@"socket"] isKindOfClass:NSString.class] ? args[@"socket"] : @"";
         NSString *tokenPath = [args[@"tokenFile"] isKindOfClass:NSString.class] ? args[@"tokenFile"] : @"";
+        ProxyScope = socketPath.length ? args : nil;
         ProxySocketPath = socketPath.length ? socketPath : nil;
         ProxyTokenPath = tokenPath.length ? tokenPath : nil;
         return done(@{@"configured": @(ProxySocketPath.length > 0)});
     }
     if ([name isEqual:@"preview_open"]) return Open(key,args,script,timeout,done);
-    if (!tab && ProxySocketPath.length) {
+    if (ProxySocketPath.length && [ProxyScope[@"tabId"] isEqual:key]) {
         Object forwarded = ProxyForward(name, args, script);
         return done(forwarded);
     }

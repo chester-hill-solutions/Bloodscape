@@ -192,12 +192,6 @@ pub fn make_provider(support: str) -> LocalProvider needs { std.sys.Fs, std.sys.
     let ws = load_or_init_workspace(support.clone())?
     let p = LocalProvider.new(ws)
     p.support_dir = support.clone()
-    let proxy_args = "{\"socket\":"
-    proxy_args.push(std.json.encode(std.path.join(support.clone(), "agent-tab.sock")))
-    proxy_args.push(",\"tokenFile\":")
-    proxy_args.push(std.json.encode(std.path.join(support.clone(), "agent-tab.token")))
-    proxy_args.push("}")
-    let _ = kit.call("preview_set_proxy", proxy_args)
     p.engine.permission_store = std.path.join(support.clone(), "web-permissions.json")
     let agent_storage = "agent"
     for prof in p.workspace.profiles.clone() {
@@ -273,7 +267,10 @@ pub fn cmd_tool(support: str, rest: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.
         }
     }
     let grant = if person { person_agent_grant() } else { local_agent_grant() }
-    let call = CallContext { session_id: "cli", grant: grant, call_id: "call_cli_1", tool: name.clone(), arguments: args_json.clone() }
+    let id = new_session_id(false, 0)
+    let _ = p.sessions.connect(id, "CLI", grant)
+    defer detach_session_tabs(mut p, id)
+    let call = CallContext { session_id: id.clone(), grant: grant, call_id: "call_cli_1", tool: name.clone(), arguments: args_json.clone() }
     let result = p.execute(call)
     match result {
         .Ok(tr) => {
@@ -1203,6 +1200,9 @@ pub fn cmd_ui(support: str, url_override: str, shell_control: bool) -> u8 needs 
                     tabs_json.push(std.json.encode(tid.clone()))
                     tabs_json.push(",\"title\":")
                     tabs_json.push(std.json.encode(it.title()))
+                    tabs_json.push(",\"renamed\":")
+                    let title = it.custom_title.clone() ?? ""
+                    tabs_json.push(if !title.is_empty() && title != "New Tab" { "true" } else { "false" })
                     tabs_json.push(",\"url\":")
                     tabs_json.push(std.json.encode(url.clone()))
                     tabs_json.push(",\"pinned\":")
@@ -1347,10 +1347,15 @@ pub fn cmd_ui(support: str, url_override: str, shell_control: bool) -> u8 needs 
         let patch_text = std.sys.Fs.read_text(patch_path.clone()) ?? ""
         let wid = w.windows[wi].id.clone()
         let sid = crab.protocol.id(initial_sid.clone())
-        apply_ui_patch(mut w, patch_text, wid, sid, support.clone())
-        strip_incognito_profiles(mut w)
-        let res: Option<bool> = try { .Some(crab.state.save_workspace(workspace_path(support.clone()), w.clone())?) } catch { _ => .None }
-        let _ = res
+        let path = workspace_path(support)
+        let saved = std.sys.Fs.with_lock("$path.lock", .Exclusive, || -> bool {
+            let loaded = crab.state.load_workspace(path) ?? return false
+            let latest = loaded ?? return false
+            apply_ui_patch(mut latest, patch_text, wid, sid, support)
+            strip_incognito_profiles(mut latest)
+            crab.state.save_workspace(path, latest) ?? false
+        }) ?? false
+        if !saved { std.sys.Stdio.eprintln("crab: workspace save failed; changes remain in ui-patch.json"); return 1 }
     }
     for id in opened_ids { close_native_tab(id) }
     0
@@ -1547,8 +1552,14 @@ pub fn cmd_settings(support: str, rest: Vec<str>) -> u8 needs { std.sys.Fs, std.
     2
 }
 
-pub fn cmd_cooperate(support: str, rest: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
-    let path = std.path.join(support.clone(), "cooperation.json")
+pub fn cmd_cooperate(support: str, rest: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let path = std.path.join(support, "cooperation.json")
+    std.sys.Fs.with_lock("$path.lock", .Exclusive, || -> u8 {
+        cooperate_locked(support, rest, path)
+    }) ?? 1
+}
+
+priv fn cooperate_locked(support: str, rest: Vec<str>, path: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let coop = crab.state.load_cooperation(path.clone())
     if rest.is_empty() || rest[0] == "list" {
         let line = std.json.encode(coop)
@@ -1561,6 +1572,7 @@ pub fn cmd_cooperate(support: str, rest: Vec<str>) -> u8 needs { std.sys.Fs, std
     if op == "share" && rest.len() >= 3 {
         let tab_id = rest[1].clone()
         let session_id = rest[2].clone()
+        if !connected_writer(support, session_id) { std.sys.Stdio.eprintln("crab: choose a connected, writable agent session"); return 2 }
         let w = match load_workspace_or_report(support.clone()) { .Some(x) => x, .None => return 1 }
         let profile_id = match crab.state.item_location(w.clone(), tab_id.clone()) {
             .Some(loc) => w.windows[loc.0].spaces[loc.1].profile_id.raw_value.clone(),
@@ -1571,7 +1583,12 @@ pub fn cmd_cooperate(support: str, rest: Vec<str>) -> u8 needs { std.sys.Fs, std
             if p.id.raw_value == profile_id && p.is_incognito { mut_incognito = true }
         }
         if mut_incognito { std.sys.Stdio.eprintln("crab: private-profile tabs cannot be shared"); return 2 }
-        let share = coop.share(tab_id, profile_id, session_id, now)
+        let loc = crab.state.item_location(w, tab_id) ?? return 2
+        let item = crab.state.space_item(w.windows[loc.0].spaces[loc.1], loc.2, loc.3) ?? return 2
+        let url = item.url() ?? ""
+        if !crab.state.is_http_url(url) { std.sys.Stdio.eprintln("crab: only web pages with an HTTP or HTTPS origin can be shared"); return 2 }
+        let origin = crab.agent.origin_of(url) ?? return 2
+        let share = coop.share(tab_id, profile_id, session_id, now, origin)
         if !crab.state.save_cooperation(path.clone(), coop.clone()) { std.sys.Stdio.eprintln("crab: could not write cooperation.json"); return 1 }
         let line = std.json.encode(share)
         line.push("\n")
@@ -1579,9 +1596,9 @@ pub fn cmd_cooperate(support: str, rest: Vec<str>) -> u8 needs { std.sys.Fs, std
         return 0
     }
     if (op == "takeover" || op == "stop") && rest.len() >= 2 {
-        let removed = coop.remove_share(rest[1].clone())
+        let removed = if op == "takeover" { coop.take_over(rest[1]) } else { coop.remove_share(rest[1]) }
         if !crab.state.save_cooperation(path.clone(), coop.clone()) { std.sys.Stdio.eprintln("crab: could not write cooperation.json"); return 1 }
-        let line = "{\"removed\":"
+        let line = if op == "takeover" { "{\"taken_over\":" } else { "{\"removed\":" }
         line.push(if removed { "true" } else { "false" })
         line.push("}\n")
         let _ = try { std.sys.Stdio.write_out(line)? } catch { _ => () }
@@ -1592,7 +1609,8 @@ pub fn cmd_cooperate(support: str, rest: Vec<str>) -> u8 needs { std.sys.Fs, std
         let i = 2
         while i < rest.len() {
             if rest[i] == "--note" && i + 1 < rest.len() {
-                let raw = rest[i + 1].clone()
+                let raw = rest[i + 1].trim()
+                if raw.len() > 8000 { std.sys.Stdio.eprintln("crab: handback note exceeds 8000 bytes"); return 2 }
                 if !raw.is_empty() { note = .Some(raw) }
                 i += 2
                 continue
@@ -1607,9 +1625,9 @@ pub fn cmd_cooperate(support: str, rest: Vec<str>) -> u8 needs { std.sys.Fs, std
         return 0
     }
     if op == "pause" || op == "resume" {
-        let next = crab.state.CooperationFile { schema_version: 1, paused: op == "pause", shares: coop.shares.clone() }
-        if !crab.state.save_cooperation(path.clone(), next.clone()) { std.sys.Stdio.eprintln("crab: could not write cooperation.json"); return 1 }
-        let line = std.json.encode(next)
+        coop.set_paused(op == "pause")
+        if !crab.state.save_cooperation(path.clone(), coop.clone()) { std.sys.Stdio.eprintln("crab: could not write cooperation.json"); return 1 }
+        let line = std.json.encode(coop)
         line.push("\n")
         let _ = try { std.sys.Stdio.write_out(line)? } catch { _ => () }
         return 0
@@ -1827,7 +1845,7 @@ pub fn cmd_conversations(support: str, rest: Vec<str>) -> u8 needs { std.sys.Fs,
     2
 }
 
-pub fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Signals, kit.Native, std.sys.Clock, crab.ui.Ui } fails { std.sys.IoError, std.Malformed, crab.state.StateError, std.json.Bad, ProviderError, std.NotFound } {
+pub fn run_cli() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Signals, kit.Native, std.sys.Clock, crab.ui.Ui } fails { std.sys.IoError, std.Malformed, crab.state.StateError, std.json.Bad, ProviderError, std.NotFound } {
     let raw = std.os.args()
     let pair = support_from_args(raw)
     let support = pair.0

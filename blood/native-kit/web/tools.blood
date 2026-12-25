@@ -33,6 +33,6 @@ pub fn tools() -> Vec<contract.Tool> {
         contract.Tool { name: "preview_secret_get", description: "Read one credential value from the OS Keychain in-process.", required: ["service", "account"], optional: [] },
         contract.Tool { name: "preview_secret_list", description: "List credential account names for a Keychain service without reading values.", required: ["service"], optional: [] },
         contract.Tool { name: "preview_secret_delete", description: "Delete one credential item from the OS Keychain.", required: ["service", "account"], optional: [] },
-        contract.Tool { name: "preview_set_proxy", description: "Configure the authenticated UI-process proxy for shared-tab calls.", required: ["socket"], optional: ["tokenFile"] },
+        contract.Tool { name: "preview_set_proxy", description: "Configure the authenticated UI-process proxy for shared-tab calls.", required: ["socket"], optional: ["tokenFile", "sessionID", "tabId", "generation", "sharedAt"] },
     ]
 }

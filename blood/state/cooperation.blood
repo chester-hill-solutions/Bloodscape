@@ -13,6 +13,13 @@ pub struct CooperationShare {
     pub generation: u64 = 1
     @std.Json(omit_empty)
     pub handback_note: Option<str> = .None
+    pub origin: str = ""
+    pub taken_over: bool = false
+}
+
+// The timestamp distinguishes a new share after Stop from generation 1 of the old share.
+pub fn CooperationShare.read_key(s: CooperationShare) -> str {
+    "${s.session_id}|${s.tab_id}|${s.generation}|${s.shared_at}"
 }
 
 @derive(std.Json, std.Eq, std.Show)
@@ -21,71 +28,186 @@ pub struct CooperationFile {
     pub schema_version: u32 = 1
     pub paused: bool = false
     pub shares: Vec<CooperationShare> = []
+    @std.Json(omit_empty)
+    pub unclaimed_tabs: Vec<str> = []
+    @std.Json(omit_empty)
+    pub writers: Vec<TabWriter> = []
+    @std.Json(omit_empty)
+    pub person_tabs: Vec<str> = []
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TabWriter {
+    @std.Json(rename: "tabID")
+    pub tab_id: str
+    @std.Json(rename: "sessionID")
+    pub session_id: str
 }
 
 pub fn load_cooperation(path: str) -> CooperationFile needs { std.sys.Fs } {
-    let empty = CooperationFile { schema_version: 1, paused: false, shares: [] }
-    if !(std.sys.Fs.exists(path.clone()) ?? false) { return empty }
-    let raw_res: Option<str> = try { .Some(std.sys.Fs.read_text(path.clone())?) } catch { _ => .None }
-    let raw = match raw_res { .Some(t) => t, .None => return empty }
-    let decoded: Option<CooperationFile> = try { .Some(std.json.decode<CooperationFile>(raw.clone())?) } catch { _ => .None }
-    match decoded {
-        .Some(c) => if c.schema_version == 1 { c } else { empty }
-        .None => empty
-    }
+    // A damaged or newer file may hold a pause or takeover. Never replace it with a grant.
+    let unavailable = CooperationFile { schema_version: 0, paused: true }
+    if !(std.sys.Fs.exists(path) ?? true) { return CooperationFile {} }
+    let raw = std.sys.Fs.read_text(path) ?? return unavailable
+    let c = std.json.decode<CooperationFile>(raw) ?? return unavailable
+    if c.schema_version != 1 { return unavailable }
+    c
 }
 
 pub fn save_cooperation(path: str, snap: CooperationFile) -> bool needs { std.sys.Fs } {
-    let encoded = std.json.encode(snap)
-    let ok: Option<bool> = try { .Some(write_text_atomic(path, encoded)?) } catch { _ => .None }
-    ok is .Some(true)
+    if snap.schema_version != 1 { return false }
+    try { std.sys.write_text(path, std.json.encode(snap))?; true } catch { _ => false }
 }
 
 pub fn CooperationFile.find_share(c: CooperationFile, tab_id: str) -> Option<CooperationShare> {
-    for s in c.shares.clone() {
+    for s in c.shares {
         if s.tab_id == tab_id { return .Some(s.clone()) }
     }
     .None
 }
 
 pub fn CooperationFile.find_share_for_session(c: CooperationFile, tab_id: str, session_id: str) -> Option<CooperationShare> {
-    for s in c.shares.clone() {
-        if s.tab_id == tab_id && s.session_id == session_id { return .Some(s.clone()) }
+    let s = c.find_share(tab_id) ?? return .None
+    if s.session_id == session_id { .Some(s) } else { .None }
+}
+
+pub fn CooperationFile.writer(c: CooperationFile, tab_id: str) -> Option<str> {
+    for w in c.writers {
+        if w.tab_id == tab_id { return .Some(w.session_id.clone()) }
     }
     .None
 }
 
-pub fn CooperationFile.share(mut c: CooperationFile, tab_id: str, profile_id: str, session_id: str, now: f64) -> CooperationShare {
-    let generation: u64 = 1
-    let keep: Vec<CooperationShare> = []
-    for s in c.shares.clone() {
-        if s.tab_id == tab_id { generation = s.generation + 1 } else { keep.push(s.clone()) }
-    }
-    let share = CooperationShare { tab_id: tab_id.clone(), profile_id: profile_id.clone(), session_id: session_id.clone(), shared_at: now, generation: generation, handback_note: .None }
-    keep.push(share.clone())
-    c.shares = keep
+pub fn CooperationFile.forget_tab(mut c: CooperationFile, tab_id: str) {
+    c.writers = c.writers.filter { w => w.tab_id != tab_id }
+    c.person_tabs = c.person_tabs.filter { id => id != tab_id }
+    c.unclaimed_tabs = c.unclaimed_tabs.filter { id => id != tab_id }
+    c.shares = c.shares.filter { s => s.tab_id != tab_id }
+}
+
+pub fn CooperationFile.share(mut c: CooperationFile, tab_id: str, profile_id: str, session_id: str, now: f64, origin: str = "") -> CooperationShare {
+    let generation = match c.find_share(tab_id) { .Some(s) => s.generation + 1, .None => 1 }
+    c.forget_tab(tab_id)
+    let share = CooperationShare { tab_id: tab_id.clone(), profile_id: profile_id.clone(), session_id: session_id.clone(), shared_at: now, generation, origin: origin.clone() }
+    c.shares.push(share.clone())
     share
 }
 
+pub fn CooperationFile.take_over(mut c: CooperationFile, tab_id: str) -> bool {
+    for i in 0..c.shares.len() {
+        if c.shares[i].tab_id == tab_id {
+            c.shares[i].taken_over = true
+            c.shares[i].handback_note = .None
+            c.shares[i].generation += 1
+            return true
+        }
+    }
+    false
+}
+
 pub fn CooperationFile.handback(mut c: CooperationFile, tab_id: str, note: Option<str>, now: f64) -> bool {
-    let found = false
     for i in 0..c.shares.len() {
         if c.shares[i].tab_id == tab_id {
             c.shares[i].generation += 1
             c.shares[i].shared_at = now
             c.shares[i].handback_note = note.clone()
-            found = true
+            c.shares[i].taken_over = false
+            return true
         }
     }
-    found
+    false
+}
+
+pub fn CooperationFile.set_paused(mut c: CooperationFile, paused: bool) {
+    if c.paused == paused { return }
+    c.paused = paused
+    if paused {
+        for i in 0..c.shares.len() { c.shares[i].generation += 1 }
+    }
 }
 
 pub fn CooperationFile.remove_share(mut c: CooperationFile, tab_id: str) -> bool {
-    let kept: Vec<CooperationShare> = []
-    let removed = false
-    for s in c.shares.clone() {
-        if s.tab_id == tab_id { removed = true } else { kept.push(s.clone()) }
+    let share = c.find_share(tab_id) ?? return false
+    c.forget_tab(tab_id)
+    if share.profile_id == "pf_agent" { c.person_tabs.push(tab_id.clone()) }
+    true
+}
+
+pub fn CooperationFile.claim_tab(mut c: CooperationFile, tab_id: str, session_id: str) -> bool {
+    if c.person_tabs.contains(tab_id) || c.find_share(tab_id) is .Some(_) { return false }
+    if c.writer(tab_id) is .Some(id) { return id == session_id }
+    c.unclaimed_tabs = c.unclaimed_tabs.filter { id => id != tab_id }
+    c.writers.push(TabWriter { tab_id: tab_id.clone(), session_id: session_id.clone() })
+    true
+}
+
+pub fn CooperationFile.detach(mut c: CooperationFile, session_id: str) -> bool {
+    let changed = false
+    for w in c.writers.clone() {
+        if w.session_id != session_id { continue }
+        c.forget_tab(w.tab_id)
+        c.unclaimed_tabs.push(w.tab_id.clone())
+        changed = true
     }
-    c.shares = kept
-    removed
+    for s in c.shares.clone() {
+        if s.session_id == session_id {
+            let _ = c.remove_share(s.tab_id)
+            changed = true
+        }
+    }
+    changed
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TabAuthority {
+    pub state: str
+    pub reason: str
+    pub can_read: bool = false
+    pub can_write: bool = false
+    pub needs_fresh_read: bool = false
+    @std.Json(omit_empty)
+    pub session_id: Option<str> = .None
+    pub generation: u64 = 0
+    @std.Json(omit_empty)
+    pub handback_note: Option<str> = .None
+}
+
+pub fn CooperationFile.authority(c: CooperationFile, tab_id: str, profile_id: str, session_id: str, reads: Set<str>, grant: crab.protocol.SessionGrant) -> TabAuthority {
+    let read = crab.protocol.grant_permits(grant, .ReadPage)
+    let act = crab.protocol.grant_permits(grant, .ActPage)
+    if c.schema_version != 1 { return TabAuthority { state: "person", reason: "cooperation_unavailable" } }
+    if c.find_share(tab_id) is .Some(s) {
+        if s.session_id != session_id {
+            return TabAuthority { state: "other-session", reason: "shared_elsewhere" }
+        }
+        if s.taken_over || s.profile_id != profile_id || s.origin.is_empty() {
+            return TabAuthority { state: "person", reason: if s.taken_over { "person_takeover" } else { "reshare_required" }, generation: s.generation }
+        }
+        let needs_read = !reads.contains(s.read_key())
+        return TabAuthority {
+            state: "shared",
+            reason: if c.paused { "paused" } else if needs_read { "fresh_read_required" } else { "explicit_share" },
+            can_read: read && !c.paused,
+            can_write: act && !c.paused && !needs_read,
+            needs_fresh_read: needs_read,
+            session_id: .Some(session_id.clone()),
+            generation: s.generation,
+            handback_note: s.handback_note.clone(),
+        }
+    }
+    if profile_id != grant.profile_id.raw_value || c.person_tabs.contains(tab_id) {
+        return TabAuthority { state: "person", reason: "person_control" }
+    }
+    let owner = c.writer(tab_id)
+    if owner is .Some(id) && id != session_id {
+        return TabAuthority { state: "other-session", reason: "other_writer", can_read: read }
+    }
+    let detached = c.unclaimed_tabs.contains(tab_id)
+    TabAuthority {
+        state: if detached { "unclaimed" } else { "owned" },
+        reason: if detached { "session_detached" } else { "agent_profile" },
+        can_read: read,
+        can_write: act || crab.protocol.grant_permits(grant, .ActTabsOwn),
+        session_id: owner,
+    }
 }

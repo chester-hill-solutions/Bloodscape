@@ -71,6 +71,8 @@ through our [Blood Native Kit fork](https://github.com/wra-sol/native-kit) — *
   camera/microphone permission surfaces/site memory, Keychain-backed write-only
   credentials (`crab credentials`), explicit shared-tab cooperation over the
   authenticated UI IPC proxy, and the `--agent-ui` `shell-control.sock` are present.
+  The sidebar shows who has control of a shared tab and when it was handed
+  back. Each tab has a single writer. Read-only clients cannot claim tabs.
 - **Endpoints** — `crab mcp` over stdio; `crab serve` over Unix socket and TCP
   with token auth, 0600 discovery files and MCP `approvals` methods.
 
@@ -107,6 +109,5 @@ including the `--person` opt-in, sensitive-site approvals, session grants,
 redacted journal and prompt-injection signals. Remaining gaps reconciled against
 the original ADRs/docs/plans are tracked in
 [blood/RECONCILIATION.md](blood/RECONCILIATION.md): request-addressed notifications,
-geolocation/clear-permission UI, MCP notifications/SSE, full cooperation state
-lookups, multi-window and settings/chrome parity, download pause/resume,
+geolocation/clear-permission UI, MCP notifications/SSE, multi-window and settings/chrome parity, download pause/resume,
 full-page screenshot stitching, and distribution signing/notarization/real-profile acceptance.

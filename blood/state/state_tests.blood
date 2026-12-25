@@ -204,12 +204,57 @@ test "work item review transitions" {
     assert item.state == "done" && item.revision == 3
 }
 
+test "cooperation authority projects owned, shared, unclaimed, person, other-session and pause" {
+    provide { std.sys.Host } {
+        let c = CooperationFile { schema_version: 1, paused: false, shares: [], unclaimed_tabs: [] }
+        let grant = crab.protocol.acting_grant(crab.protocol.id("pf_agent"), .Stdio)
+        let observer = crab.protocol.observer_grant(crab.protocol.id("pf_agent"), .Stdio)
+        let sidebar_only = crab.protocol.read_only_grant(crab.protocol.id("pf_agent"), .Stdio)
+        let share = c.share("si_personal", "pf_personal", "sess_1", 10.0, "https://personal.test")
+        let reads: Set<str> = Set.new()
+        let owned = c.authority("si_agent", "pf_agent", "sess_1", reads, grant.clone())
+        assert owned.state == "owned" && owned.can_read && owned.can_write && !owned.needs_fresh_read
+        assert owned.generation == 0 && owned.session_id == .None
+        let shared = c.authority("si_personal", "pf_personal", "sess_1", reads, grant.clone())
+        assert shared.state == "shared" && shared.can_read && !shared.can_write && shared.needs_fresh_read
+        assert shared.session_id == .Some("sess_1") && shared.generation == 1
+        assert reads.insert(share.read_key())
+        let ready = c.authority("si_personal", "pf_personal", "sess_1", reads, grant.clone())
+        assert ready.state == "shared" && ready.can_write && !ready.needs_fresh_read
+        let other = c.authority("si_personal", "pf_personal", "sess_2", reads, grant.clone())
+        assert other.state == "other-session" && !other.can_read && !other.can_write
+        assert other.session_id == .None && other.handback_note == .None
+        assert c.handback("si_personal", .Some("Check the form"), 20.0)
+        let handed = c.authority("si_personal", "pf_personal", "sess_1", reads, grant.clone())
+        assert handed.handback_note == .Some("Check the form") && handed.generation == 2
+        let paused = CooperationFile { schema_version: 1, paused: true, shares: c.shares.clone(), unclaimed_tabs: [] }
+        let blocked = paused.authority("si_personal", "pf_personal", "sess_1", reads, grant.clone())
+        assert blocked.state == "shared" && !blocked.can_read && !blocked.can_write
+        let person = c.authority("si_other", "pf_personal", "sess_1", reads, grant.clone())
+        assert person.state == "person" && !person.can_read && !person.can_write
+        let ro = c.authority("si_agent", "pf_agent", "sess_1", reads, observer.clone())
+        assert ro.state == "owned" && ro.can_read && !ro.can_write
+        let sidebar = c.authority("si_agent", "pf_agent", "sess_1", reads, sidebar_only.clone())
+        assert sidebar.state == "owned" && !sidebar.can_read && !sidebar.can_write
+        let detached = CooperationFile { schema_version: 1, paused: false, shares: [], unclaimed_tabs: ["si_agent"] }
+        let unclaimed = detached.authority("si_agent", "pf_agent", "sess_2", reads, grant.clone())
+        assert unclaimed.state == "unclaimed" && unclaimed.can_read && unclaimed.can_write
+        assert detached.claim_tab("si_agent", "sess_2")
+        assert detached.authority("si_agent", "pf_agent", "sess_2", reads, grant.clone()).state == "owned"
+        assert detached.detach("sess_2")
+        assert detached.unclaimed_tabs.contains("si_agent")
+        assert handed.needs_fresh_read && !handed.can_write
+        assert c.take_over("si_personal")
+        assert c.authority("si_personal", "pf_personal", "sess_1", reads, grant).state == "person"
+    }
+}
+
 test "cooperation shares preserve generation, handback note and pause" {
     provide { std.sys.Host } {
         let t = std.test.TempDir.with_prefix("crab-coop")?
         defer std.test.TempDir.close_quiet(move t)
         let path = std.path.join(t.path(), "cooperation.json")
-        let c = CooperationFile { schema_version: 1, paused: false, shares: [] }
+        let c = CooperationFile { schema_version: 1, paused: false, shares: [], unclaimed_tabs: [] }
         let first = c.share("si_personal", "pf_personal", "sess_1", 10.0)
         assert first.generation == 1 && first.session_id == "sess_1"
         let second = c.share("si_personal", "pf_personal", "sess_2", 20.0)

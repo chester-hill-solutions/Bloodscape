@@ -69,10 +69,13 @@ pub struct ReadContext {
     pub agent_profile_id: str
     pub live_tabs: Vec<LiveTab> = []
     pub active_window_id: Option<str> = .None
+    pub cooperation: crab.state.CooperationFile = crab.state.CooperationFile {}
+    pub session_id: str = ""
+    pub shared_fresh: Set<str> = Set.new()
 }
 
 pub fn ReadContext.new(workspace: crab.state.Workspace, agent_profile_id: str) -> ReadContext {
-    ReadContext { workspace: workspace.clone(), agent_profile_id: agent_profile_id.clone(), live_tabs: [], active_window_id: .None }
+    ReadContext { workspace: workspace.clone(), agent_profile_id: agent_profile_id.clone(), live_tabs: [], active_window_id: .None, cooperation: crab.state.CooperationFile {}, session_id: "", shared_fresh: Set.new() }
 }
 
 priv fn quoted(s: str) -> str {
@@ -330,13 +333,9 @@ priv fn item_payload(ctx: ReadContext, it: crab.state.SidebarItem, tier: u64, wi
     out.push(quoted(profile_id))
     out.push(",\"is_archived\":")
     out.push(if it.is_archived { "true" } else { "false" })
-    let can_read = crab.protocol.grant_permits(grant.clone(), .ReadPage)
-    let can_write = crab.protocol.grant_permits(grant.clone(), .ActPage)
-    out.push(",\"authority\":{\"state\":\"owned\",\"reason\":\"agent tab in own profile\",\"can_read\":")
-    out.push(if can_read { "true" } else { "false" })
-    out.push(",\"can_write\":")
-    out.push(if can_write { "true" } else { "false" })
-    out.push(",\"needs_fresh_read\":false}")
+    let authority = ctx.cooperation.authority(it.id.raw_value, profile_id, ctx.session_id, ctx.shared_fresh, grant)
+    out.push(",\"authority\":")
+    out.push(std.json.encode(authority))
     out.push("}")
     out
 }
@@ -623,7 +622,7 @@ pub fn read(tool: str, args_json: str, grant: crab.protocol.SessionGrant, ctx: R
                                 .None => {}
                             }
                             out.push("}")
-                            return result(tool, .PageContent, out, "One tab in this session's own profile, with live state when the engine reports it.")
+                            return result(tool, .PageContent, out, "One permitted tab, with live state when the engine reports it.")
                         }
                     }
                 }

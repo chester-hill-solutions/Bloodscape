@@ -23,44 +23,6 @@ priv fn send_line(fd: std.os.Fd, line: str) needs { std.sys.Net } {
     let _ = try { std.sys.Net.send(fd, bytes)? } catch { _ => () }
 }
 
-priv fn serve_connection(mut provider: LocalProvider, move fd: std.os.Fd, support: str, required_token: Option<str>, person: bool) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, kit.Native } {
-    defer std.sys.Net.close_quiet(move fd)
-    let buf = std.bytes.Bytes.new()
-    let state = McpState.new()
-    state.person = person
-    let authenticated = match required_token.clone() { .Some(_) => false, .None => true }
-    loop {
-        let n = try { std.sys.Net.recv(fd, mut buf)? } catch { _ => break }
-        if n == 0 { break }
-        while find_newline(buf.view_of()) is .Some(pos) {
-            let line = try { buf.view_range(0, pos).to_str_ascii()? } catch { _ => "" }
-            let _ = buf.consume(pos + 1)
-            if !authenticated {
-                match required_token.clone() {
-                    .Some(token) => {
-                        let expected = "AUTH "
-                        expected.push(token)
-                        if line.trim() == expected {
-                            // authenticate once and confirm
-                            let ok = "{\"auth\":\"ok\"}"
-                            send_line(fd, ok)
-                            authenticated = true
-                        } else {
-                            let err = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32001,\"message\":\"unauthorized\"}}"
-                            send_line(fd, err)
-                            return ()
-                        }
-                    }
-                    .None => {}
-                }
-                continue
-            }
-            let resp = mcp_handle_line(mut provider, line, mut state, support.clone())
-            if !resp.is_empty() { send_line(fd, resp) }
-        }
-    }
-}
-
 pub const POLL_LISTENER: u64 = 9223372036854775808
 pub const POLL_SIGNAL: u64 = 9223372036854775807
 pub const POLL_READ_LISTENER: u64 = 9223372036854775806
@@ -119,16 +81,18 @@ priv fn poll_accept_one(listener: i32, unix: bool) -> Option<i32> needs { std.sy
     }
 }
 
-priv fn poll_drop_client(mut provider: LocalProvider, mut conns: Map<i32, ServeClient>, mut poll: std.sys.Poller, fd: i32) needs { std.sys.Poll, std.sys.Net } {
+priv fn poll_drop_client(mut provider: LocalProvider, mut conns: Map<i32, ServeClient>, mut poll: std.sys.Poller, fd: i32) needs { std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Fs } {
     match conns.remove(fd) {
-        .Some(c) => { let _ = provider.sessions.disconnect(c.state.session_id.clone()) }
+        .Some(c) => {
+            disconnect_client(mut provider, c.state.session_id)
+        }
         .None => {}
     }
     std.sys.Poll.deregister(mut poll, fd) ?? ()
     poll_close_fd(fd)
 }
 
-pub fn serve_poll(mut provider: LocalProvider, move listener: std.os.Fd, support: str, required_token: Option<str>, unix: bool, disc_path: str, socket_cleanup: str, person: bool, read_listener_raw: i32) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Signals, std.sys.Clock, kit.Native } {
+pub fn serve_poll(mut provider: LocalProvider, move listener: std.os.Fd, support: str, required_token: Option<str>, unix: bool, disc_path: str, socket_cleanup: str, person: bool, read_listener_raw: i32) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Signals, std.sys.Clock, kit.Native } {
     let raw_listener = std.os.into_raw(move listener)
     let poll_res: Result<std.sys.Poller, std.sys.IoError> = try { .Ok(std.sys.Poll.open()?) } catch { e => .Err(e) }
     let queue = match poll_res {
@@ -172,6 +136,7 @@ pub fn serve_poll(mut provider: LocalProvider, move listener: std.os.Fd, support
     }
     let conns: Map<i32, ServeClient> = Map.new()
     let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+    let serial: u64 = 0
     let running = true
     while running {
         let wait_res: Result<u64, std.sys.IoError> = try {
@@ -199,10 +164,8 @@ pub fn serve_poll(mut provider: LocalProvider, move listener: std.os.Fd, support
                             let fresh = McpState.new()
                             fresh.read_only = observer
                             fresh.person = person && !observer
-                            fresh.session_id = if observer { "mcp_read_" } else { "mcp_" }
-                            fresh.session_id.push(std.text.show(std.os.current_pid()))
-                            fresh.session_id.push("_")
-                            std.text.push_u64(mut fresh.session_id, client_fd.to_u64())
+                            serial += 1
+                            fresh.session_id = new_session_id(observer, serial)
                             conns.insert(client_fd, ServeClient { inbox: std.bytes.Bytes.with_capacity(4096), state: fresh, authenticated: required_token is .None })
                         } else {
                             poll_close_fd(client_fd)
@@ -229,20 +192,15 @@ pub fn serve_poll(mut provider: LocalProvider, move listener: std.os.Fd, support
                 e => .Err(e)
             }
             let _ = std.os.into_raw(move f)
-            let n = match recv_res {
-                .Ok(v) => v
-                .Err(_) => {
-                    poll_drop_client(mut provider, mut conns, mut queue, fd)
-                    continue
-                }
-            }
-            if n == 0 {
+            let n = match recv_res { .Ok(v) => v, .Err(_) => 0 }
+            if n == 0 || c.inbox.len() > 2 * 1024 * 1024 {
+                conns.insert(fd, c)
                 poll_drop_client(mut provider, mut conns, mut queue, fd)
                 continue
             }
             let open = true
             while find_newline(c.inbox.view_of()) is .Some(pos) {
-                let line = try { c.inbox.view_range(0, pos).to_str_ascii()? } catch { _ => "" }
+                let line = try { c.inbox.view_range(0, pos).to_str()? } catch { _ => "" }
                 let _ = c.inbox.consume(pos + 1)
                 if !c.authenticated {
                     match required_token.clone() {
@@ -265,16 +223,14 @@ pub fn serve_poll(mut provider: LocalProvider, move listener: std.os.Fd, support
                 let resp = mcp_handle_line(mut provider, line, mut c.state, support.clone())
                 if !resp.is_empty() { poll_send_line(fd, resp) }
             }
-            if open {
-                conns.insert(fd, c)
-            } else {
+            conns.insert(fd, c)
+            if !open {
                 poll_drop_client(mut provider, mut conns, mut queue, fd)
             }
         }
     }
-    for key in conns.keys() {
-        poll_close_fd(key)
-    }
+    let remaining = conns.keys()
+    for key in remaining { poll_drop_client(mut provider, mut conns, mut queue, key) }
     std.sys.Poll.close(mut queue) ?? ()
     let _closed: Result<(), std.sys.IoError> = try {
         std.sys.Signals.close(move watcher)?
@@ -291,7 +247,7 @@ pub fn serve_poll(mut provider: LocalProvider, move listener: std.os.Fd, support
     0
 }
 
-pub fn cmd_serve(support: str, rest: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Signals, kit.Native, std.sys.Clock } fails { std.sys.IoError } {
+pub fn cmd_serve(support: str, rest: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Signals, kit.Native, std.sys.Clock } fails { std.sys.IoError } {
     let socket_path: Option<str> = .None
     let tcp_addr: Option<str> = .None
     let token_file: Option<str> = .None

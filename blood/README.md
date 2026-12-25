@@ -124,17 +124,26 @@ and the native UI prompt use the AppKit approval dialog.
   `equalize_panes`, `resize_split`, `focus_page`, `move_tab`,
   `move_tab_beside`, `toggle_sidebar`, `open_settings`, `quit`.
   Compatible with `scripts/shell-control.py` argument aliases.
-- **Explicit tab cooperation (decision B)**: `crab cooperate` and the tab
-  context menu share one personal non-private tab with one connected session,
-  stop/take over, hand back with a note (incrementing generation so a fresh read
-  is required), and pause/resume agent access. `cooperation.json` is runtime
-  state; the UI writes `agent-tab.sock` + `agent-tab.token` (both 0600) and the
-  provider's native-kit proxy forwards shared-tab `preview_*` calls to the UI
-  process after token auth, restricted to page operations (not open/close/
-  handoff/cookies). `get_cooperation` reports pause, shares, handback notes and
-  per-tab authority with `needs_fresh_read`; shared tabs require a fresh
-  `read:page` before `act:page`/navigate, refuse tab-model verbs, and are
-  revoked immediately by stop/takeover/pause/disconnect.
+- **Explicit tab cooperation (decision B)**: connect a writer, then use the
+  tab menu’s **Share with Agent Session…** on a nonprivate HTTP(S) page. The
+  sidebar shows the generation and **Shared**, **Your turn**, **Handback**
+  or **Paused**. Hover for the session, origin and handback note. **Take Over
+  Tab** suspends access until handback; **Stop Sharing** ends the grant.
+  The CLI offers `crab cooperate list|share|takeover|handback|stop|pause|resume`.
+  `share TAB_ID SESSION_ID` uses a live writer ID from `agent-sessions.json`.
+  A CLI share uses the saved tab address; the native menu uses the live page.
+- `get_cooperation` exposes Agent-space tabs and only the personal tabs shared
+  with the caller. Its `authority` fields are `state`, `reason`, `can_read`,
+  `can_write` and `needs_fresh_read`. A handback note belongs to its recipient.
+  The states are `owned`, `shared`, `person`, `unclaimed` and `other-session`.
+  A disconnected writer leaves its own tabs `unclaimed`. The next successful
+  authorized write claims one. Reads, failed writes and observer calls do not.
+- The authenticated local `agent-tab.sock` and `agent-tab.token` (0600) route
+  page calls to WebKit in the UI process. Each call is bound to the live tab,
+  exact origin, profile, session and generation. Read the page after sharing,
+  handback, resume and navigation before acting. Shared access excludes tab
+  organization, credentials, cookie export and other tabs. Crossing origins,
+  stopping a share or disconnecting ends access.
 - **CLI utilities**: `crab settings [get|reset|set KEY VALUE]` manages
   `settings.json` (search template, default zoom, download directory, session
   restore); the in-app **Settings…** panel (`⌘,`) edits the same values and
@@ -208,12 +217,9 @@ written to the shared stores, and private profiles/spaces are stripped from
 
 - **Documented parity gaps**: [RECONCILIATION.md](RECONCILIATION.md) is the
   authoritative matrix. Major open areas: request-addressed notifications,
-  geolocation and clear-permission settings UI, full cooperation state
-  projections, MCP notifications/SSE and
-  hosted MCP Events, shell-control socket, multi-window/settings/omnibox/
-  command-palette/native chrome parity, and keychain credentials. Page dialogs,
-  file chooser/HTTP-auth surfaces, corrupt-store recovery copies, read-only
-  observer transport and per-tab authority diagnostics are now implemented.
+  geolocation and clear-permission settings UI, MCP notifications/SSE,
+  multi-window support, and settings, omnibox and command-palette parity.
+  Agent event delivery stays local to this Mac.
 - **Download resume**: transfers can be canceled and revealed, but pause/resume
   and a persistent live-transfer ledger across relaunch are not implemented yet.
 - **Private sessions**: the private space is session-only and openly labelled in

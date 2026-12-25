@@ -54,6 +54,32 @@ priv fn close_own_tab(mut p: LocalProvider, item_id: str) -> bool needs { std.sy
     }
 }
 
+@derive(std.Json)
+priv struct CooperationTab {
+    tab_id: str
+    profile_id: str
+    authority: crab.state.TabAuthority
+}
+
+@derive(std.Json)
+priv struct ShareSummary {
+    tab_id: str
+    profile_id: str
+    session_id: str
+    shared_at: f64
+    generation: u64
+    taken_over: bool
+    @std.Json(omit_empty)
+    handback_note: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct CooperationSummary {
+    paused: bool
+    shares: Vec<ShareSummary>
+    tabs: Vec<CooperationTab>
+}
+
 pub fn extra_tool(mut p: LocalProvider, call: CallContext) -> Result<Option<crab.protocol.ToolResult>, ProviderError> needs { std.sys.Fs, std.sys.Clock, kit.Native } {
     let args_res: Result<Map<str, std.json.Value>, ProviderError> = try { .Ok(parse_args(call.arguments.clone())?) } catch { e => .Err(e) }
     let args = match args_res { .Ok(a) => a, .Err(e) => return .Err(e) }
@@ -111,89 +137,33 @@ pub fn extra_tool(mut p: LocalProvider, call: CallContext) -> Result<Option<crab
         return .Ok(.Some(extra_result(call, out, "This session's own recent journal entries, oldest first. Arguments and previews are redacted at write.", .PageContent)))
     }
     if tool == "get_cooperation" {
-        let coop = load_provider_cooperation(p.clone())
-        let out = "{\"paused\":"
-        out.push(if coop.paused { "true" } else { "false" })
-        out.push(",\"shares\":[")
-        let shared_out: u64 = 0
-        for s in coop.shares.clone() {
-            if s.session_id != call.session_id { continue }
-            if shared_out > 0 { out.push(",") }
-            shared_out += 1
-            out.push("{\"tab_id\":")
-            out.push(std.json.encode(s.tab_id.clone()))
-            out.push(",\"profile_id\":")
-            out.push(std.json.encode(s.profile_id.clone()))
-            out.push(",\"session_id\":")
-            out.push(std.json.encode(s.session_id.clone()))
-            out.push(",\"shared_at\":")
-            out.push(std.text.show(s.shared_at))
-            out.push(",\"generation\":")
-            std.text.push_u64(mut out, s.generation)
-            match s.handback_note.clone() {
-                .Some(note) => {
-                    out.push(",\"handback_note\":")
-                    out.push(std.json.encode(note))
-                }
-                .None => {}
-            }
-            out.push("}")
-        }
-        out.push("],\"tabs\":[")
-        let count: u64 = 0
-        for w in p.workspace.windows.clone() {
-            for s in w.spaces.clone() {
-                if s.profile_id.raw_value != own_pid { continue }
-                let tiers: Vec<(u64, Vec<crab.state.SidebarItem>)> = [(0, s.top_apps.clone()), (1, s.pinned.clone()), (2, s.unpinned.clone())]
-                for pair in tiers {
-                    for it in pair.1 {
-                        if !(it.content.kind is .Tab) { continue }
-                        if count > 0 { out.push(",") }
-                        count += 1
-                        out.push("{\"tab_id\":")
-                        out.push(std.json.encode(it.id.raw_value.clone()))
-                        out.push(",\"authority\":{\"state\":\"owned\",\"reason\":\"agent tab in own profile\",\"can_read\":true,\"can_write\":true,\"needs_fresh_read\":false}}")
+        let coop = load_provider_cooperation(p)
+        let tabs: Vec<CooperationTab> = []
+        let shares: Vec<ShareSummary> = []
+        let emitted: Set<str> = Set.new()
+        // Personal spaces (including private spaces) are never an enumeration surface.
+        for w in p.workspace.windows {
+            for sp in w.spaces {
+                if sp.profile_id.raw_value != own_pid { continue }
+                for tier in [sp.top_apps.clone(), sp.pinned.clone(), sp.unpinned.clone()] {
+                    for it in tier {
+                        if !(it.content.kind is .Tab) || !emitted.insert(it.id.raw_value.clone()) { continue }
+                        let authority = coop.authority(it.id.raw_value, own_pid, call.session_id, p.shared_fresh, grant)
+                        tabs.push(CooperationTab { tab_id: it.id.raw_value.clone(), profile_id: own_pid.clone(), authority })
                     }
                 }
             }
         }
-        for s in coop.shares.clone() {
+        for s in coop.shares {
             if s.session_id != call.session_id { continue }
-            let key = shared_key(s.tab_id.clone(), call.session_id.clone(), s.generation)
-            let needs_fresh = !p.shared_fresh.contains(key)
-            if count > 0 { out.push(",") }
-            count += 1
-            out.push("{\"tab_id\":")
-            out.push(std.json.encode(s.tab_id.clone()))
-            out.push(",\"profile_id\":")
-            out.push(std.json.encode(s.profile_id.clone()))
-            match s.handback_note.clone() {
-                .Some(note) => {
-                    out.push(",\"handback_note\":")
-                    out.push(std.json.encode(note))
-                }
-                .None => {}
+            let authority = coop.authority(s.tab_id, s.profile_id, call.session_id, p.shared_fresh, grant)
+            if emitted.insert(s.tab_id.clone()) {
+                tabs.push(CooperationTab { tab_id: s.tab_id.clone(), profile_id: s.profile_id.clone(), authority: authority.clone() })
             }
-            out.push(",\"authority\":{\"state\":\"shared\",\"reason\":")
-            out.push(std.json.encode(if coop.paused { "agent sharing paused by the person" } else { "explicitly shared to this session" }))
-            out.push(",\"can_read\":")
-            out.push(if coop.paused { "false" } else { "true" })
-            out.push(",\"can_write\":")
-            out.push(if coop.paused { "false" } else { "true" })
-            out.push(",\"needs_fresh_read\":")
-            out.push(if needs_fresh { "true" } else { "false" })
-            out.push("}")
-            match s.handback_note.clone() {
-                .Some(note) => {
-                    out.push(",\"handback_note\":")
-                    out.push(std.json.encode(note))
-                }
-                .None => {}
-            }
-            out.push("}")
+            shares.push(ShareSummary { tab_id: s.tab_id.clone(), profile_id: s.profile_id.clone(), session_id: s.session_id.clone(), shared_at: s.shared_at, generation: s.generation, handback_note: authority.handback_note.clone(), taken_over: s.taken_over })
         }
-        out.push("]}")
-        return .Ok(.Some(extra_result(call, out, "Cooperation state for this session's own and explicitly shared tabs.", .AppState)))
+        let out = std.json.encode(CooperationSummary { paused: coop.paused, shares, tabs })
+        return .Ok(.Some(extra_result(call, out, "Agent tabs and explicit shares for this session.", .AppState)))
     }
     if tool == "list_work" {
         let limit = match arg_u64(args.clone(), "limit", 20, 1, 50) { .Ok(x) => x, .Err(e) => return .Err(e) }

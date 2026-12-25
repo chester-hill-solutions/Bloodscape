@@ -12,6 +12,10 @@ native link step can see their C/Objective-C sources.
 
 Fork improvements carried here:
 
+- `preview_set_proxy` scopes a single shared tab call to the person’s local UI
+  socket, tab ID, session, generation and share time. The UI checks the live
+  origin and scope before dispatch and again before returning results.
+
 - `preview_text`: bounded, UTF-8-byte-limited rendered body text with
   `truncated` and `totalBytes`.
 - `preview_zoom`: set/query WebKit page zoom (0.25 to 4.0); status reports

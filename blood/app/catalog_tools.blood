@@ -912,25 +912,31 @@ pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.
         let skipped_json = "["
         let closed_count: u64 = 0
         let skipped_count: u64 = 0
+        let before = load_provider_cooperation(p)
         for i in 0..candidates.len() {
             let c = candidates[i].clone()
-            if i >= limit {
+            let eligible = closed_count < limit && change_writer(p.support_dir, call.session_id, c.0, .Claim)
+            if !eligible {
                 if skipped_count > 0 { skipped_json.push(",") }
                 skipped_json.push("{\"tab_id\":")
                 skipped_json.push(std.json.encode(c.0.clone()))
-                skipped_json.push(",\"reason\":\"limit\"}")
+                skipped_json.push(if closed_count >= limit { ",\"reason\":\"limit\"}" } else { ",\"reason\":\"foreign_item\"}" })
                 skipped_count += 1
                 continue
             }
-            let _ = p.engine.close_tab(c.0.clone())
             let res: Result<bool, ProviderError> = try { .Ok(crab.state.close_tab(mut p.workspace, crab.protocol.id(c.1.clone()), crab.protocol.id(c.2.clone()), crab.protocol.id(c.0.clone()), true, 0.0)?) } catch { e => .Err(map_state_error(e)) }
             match res {
                 .Ok(_) => {
+                    let _ = p.engine.close_tab(c.0.clone())
+                    let _ = change_writer(p.support_dir, call.session_id, c.0, .Close)
                     if closed_count > 0 { closed_json.push(",") }
                     closed_json.push(std.json.encode(c.0.clone()))
                     closed_count += 1
                 }
                 .Err(e) => {
+                    if before.writer(c.0) is .None {
+                        let _ = change_writer(p.support_dir, call.session_id, c.0, .Rollback { unclaimed: before.unclaimed_tabs.contains(c.0) })
+                    }
                     if skipped_count > 0 { skipped_json.push(",") }
                     skipped_json.push("{\"tab_id\":")
                     skipped_json.push(std.json.encode(c.0.clone()))
