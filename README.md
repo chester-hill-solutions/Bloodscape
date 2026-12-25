@@ -9,6 +9,16 @@ The Blood workspace lives at the root:
 - [`blood/`](blood/README.md) — the CrabScape packages, vendored Blood Native Kit runtime, tests and notes
 - `rust/` — the previous Rust implementation, kept as reference only
 
+## Screenshots
+
+| Workspace | Split panes |
+|---|---|
+| ![Bloodscape workspace](docs/screenshots/workspace.png) | ![Split panes](docs/screenshots/split.png) |
+
+| Profiles & spaces | Long page / agent workspace |
+|---|---|
+| ![Profiles and spaces](docs/screenshots/profiles.png) | ![Long page](docs/screenshots/long-page.png) |
+
 ## What runs today
 
 `crab` is an own-tab browser and agent surface built in Blood on embedded WebKit
