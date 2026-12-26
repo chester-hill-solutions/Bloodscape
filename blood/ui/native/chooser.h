@@ -114,6 +114,14 @@ static NSString *CommandSymbol(NSString *key, NSMenuItem *item) {
     return symbols[key] ?: ([item.menu.title isEqual:@"Agent"] ? @"person.2" : @"command");
 }
 
+// The palette closes before sending a command. A page review still checks
+// the key window, composition and the current requests at dispatch.
+static BOOL PaletteCommandAvailable(CrabWindowController *ui, NSMenuItem *item) {
+    if (item.hidden || item.target != ui || (!item.menu.autoenablesItems && !item.enabled)) return NO;
+    if (item.action == @selector(showPageRequests:)) return ui->_pageRequests.count && CanUseTabCommands(ui);
+    return [ui validateMenuItem:item];
+}
+
 static NSArray *ChoiceRows(CrabWindowController *ui, CrabChoiceMode mode) {
     NSMutableArray *rows = [NSMutableArray array];
     BOOL private = ActiveProfileIncognito(ui);
@@ -125,7 +133,7 @@ static NSArray *ChoiceRows(CrabWindowController *ui, CrabChoiceMode mode) {
                 NSString *key = NSStringFromSelector(item.action);
                 if (![gCommandSelectors containsObject:key] || [seen containsObject:key]) continue;
                 [seen addObject:key];
-                BOOL enabled = [ui validateMenuItem:item] && (item.menu.autoenablesItems || item.enabled);
+                BOOL enabled = PaletteCommandAvailable(ui,item);
                 [rows addObject:@{@"title":item.title,@"detail":item.menu.title,@"hint":Shortcut(item),
                     @"symbol":CommandSymbol(key,item),@"item":item,@"enabled":@(enabled),
                     @"usage":private ? @{} : gCommandUsage[key] ?: @{}}];
@@ -170,22 +178,74 @@ static NSArray *ChoiceRows(CrabWindowController *ui, CrabChoiceMode mode) {
 @property(nonatomic,strong) NSScrollView *scroll;
 @property(nonatomic,copy) NSArray *candidates, *results, *batch, *rankRows;
 @property(nonatomic,copy) NSString *space;
+@property(nonatomic,weak) NSView *returnView;
+@property(nonatomic,copy) NSString *returnText;
+@property(nonatomic) NSRange returnSelection;
+@property(nonatomic) BOOL editedAddress;
 @property(nonatomic) BOOL pending;
+- (BOOL)ownsFocus;
 - (void)filter;
 - (void)accept:(id)sender;
 - (void)showOrder:(NSArray *)order;
 - (BOOL)handle:(SEL)command;
 @end
 
+// AppKit reuses the window's field editor for the search box. Keep the
+// owning control and its UTF-16 selection, never the borrowed editor.
+static void RememberChooserFocus(CrabWindowController *ui, CrabChooser *chooser) {
+    CrabChooser *previous = ui->_chooser;
+    if (previous.mode != ChoiceAddress && previous.ownsFocus) {
+        chooser.returnView = previous.returnView;
+        chooser.returnText = previous.returnText;
+        chooser.returnSelection = previous.returnSelection;
+        chooser.editedAddress = previous.editedAddress;
+        return;
+    }
+    NSResponder *focus = ui->_window.firstResponder;
+    for (NSTextField *field in @[ui->_address,ui->_findField,ui->_chatInput]) {
+        if (field.currentEditor != focus) continue;
+        chooser.returnView = field;
+        chooser.returnText = field.currentEditor.string;
+        chooser.returnSelection = field.currentEditor.selectedRange;
+        chooser.editedAddress = field == ui->_address && ui->_addressEdited;
+        return;
+    }
+    if ([focus isKindOfClass:NSView.class]) chooser.returnView = (NSView *)focus;
+}
+
+static void RestoreChooserFocus(CrabWindowController *ui, CrabChooser *chooser) {
+    NSView *target = chooser.returnView;
+    if (target.window != ui->_window || target.hiddenOrHasHiddenAncestor) return;
+    if (!chooser.returnText) { [ui->_window makeFirstResponder:target]; return; }
+    NSTextField *field = (id)target;
+    if (!field.enabled || !field.editable) return;
+    if (chooser.editedAddress) {
+        NSString *draft = ActiveBrowserPage(ui).addressDraft;
+        if (![chooser.returnText isEqual:draft ?: @""] && ![chooser.returnText isEqual:field.stringValue]) return;
+    } else if (![chooser.returnText isEqual:field.stringValue]) return;
+    if (![ui->_window makeFirstResponder:field] || !field.currentEditor) return;
+    if (chooser.editedAddress) {
+        field.stringValue = chooser.returnText;
+        ui->_addressEdited = YES;
+        ui->_resumeAddress.hidden = YES;
+    }
+    if (NSMaxRange(chooser.returnSelection) <= field.currentEditor.string.length) {
+        field.currentEditor.selectedRange = chooser.returnSelection;
+        [field.currentEditor scrollRangeToVisible:chooser.returnSelection];
+    }
+}
+
 static void DismissChooser(CrabWindowController *ui, BOOL restore) {
     if (!ui || !ui->_chooser) return;
     CrabChooser *chooser = ui->_chooser;
+    BOOL ownsFocus = restore && chooser.ownsFocus;
     ui->_chooser = nil;
     [chooser removeFromSuperview];
-    if (restore) {
-        if (chooser.mode == ChoiceAddress) DiscardAddressEdit(ui);
-        [ui->_window makeFirstResponder:ui->_activeTab.length ? gViews[ui->_activeTab] : nil];
-    }
+    if (!ownsFocus || !CanUseTabCommands(ui)) return;
+    if (chooser.mode == ChoiceAddress) {
+        DiscardAddressEdit(ui);
+        [ui->_window makeFirstResponder:ActiveBrowserPage(ui)];
+    } else RestoreChooserFocus(ui,chooser);
 }
 
 static BOOL ChooserContainsClick(CrabWindowController *ui, NSEvent *event) {
@@ -194,12 +254,18 @@ static BOOL ChooserContainsClick(CrabWindowController *ui, NSEvent *event) {
     NSPoint p = event.locationInWindow;
     if ((!chooser.hidden && NSPointInRect([chooser convertPoint:p fromView:nil],chooser.bounds)) ||
         NSPointInRect([chooser.input convertPoint:p fromView:nil],chooser.input.bounds)) return YES;
-    // A click outside address suggestions belongs to the clicked control.
-    // Escape is the explicit request to discard the address edit.
-    DismissChooser(ui,chooser.mode != ChoiceAddress);
+    // The click chooses the next responder. Only Escape or toggling the
+    // palette asks to return to an earlier field.
+    DismissChooser(ui,NO);
     return NO;
 }
 @implementation CrabChooser
+- (BOOL)ownsFocus {
+    CrabWindowController *ui = self.owner;
+    if (!ui || ui->_chooser != self) return NO;
+    NSResponder *focus = ui->_window.firstResponder;
+    return focus && (focus == _input.currentEditor || focus == _table);
+}
 - (BOOL)isFlipped { return YES; }
 - (void)drawRect:(NSRect)dirty {
     (void)dirty;
@@ -329,12 +395,21 @@ static BOOL ChooserContainsClick(CrabWindowController *ui, NSEvent *event) {
     self.needsDisplay=YES;
 }
 - (void)controlTextDidChange:(NSNotification *)note { (void)note; [self filter]; }
+- (void)controlTextDidEndEditing:(NSNotification *)note {
+    // Tab can leave the search field. Let a click select a result first.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        CrabWindowController *ui = self.owner;
+        if (ui && ui->_chooser == self && !self.ownsFocus) DismissChooser(ui,NO);
+    });
+}
 - (BOOL)control:(NSControl *)control textView:(NSTextView *)view doCommandBySelector:(SEL)command {
-    (void)control; (void)view;
+    if (control != _input || view != _input.currentEditor || view.hasMarkedText) return NO;
     return [self handle:command];
 }
 - (BOOL)handle:(SEL)command {
-    if (command==@selector(cancelOperation:)) { DismissChooser(self.owner,YES); return YES; }
+    CrabWindowController *ui = self.owner;
+    if (!ui || ui->_chooser != self || !CanUseTabCommands(ui) || _input.currentEditor != ui->_window.firstResponder) return NO;
+    if (command==@selector(cancelOperation:)) { DismissChooser(ui,YES); return YES; }
     if (command==@selector(insertNewline:)) {
         if (_mode == ChoiceAddress && _table.selectedRow < 0) return NO;
         [self accept:_input];
@@ -354,14 +429,21 @@ static BOOL ChooserContainsClick(CrabWindowController *ui, NSEvent *event) {
 }
 - (void)accept:(id)sender {
     CrabWindowController *ui = self.owner;
-    if (!ui || ui->_retired || ui->_chooser != self || ![_space isEqual:ui->_space[@"id"]] ||
-        !ChosenWindow(ui->_window) || [(NSTextView *)_input.currentEditor hasMarkedText]) return;
+    if (!self.ownsFocus || !CanUseTabCommands(ui) || ![_space isEqual:ui->_space[@"id"]] ||
+        (sender != _table && (sender != _input || !_input.currentEditor))) return;
     NSInteger i = sender==_table ? _table.clickedRow : _table.selectedRow;
     if (_pending || i<0 || (NSUInteger)i>=_results.count) return;
     NSDictionary *row = _results[(NSUInteger)i];
     NSMenuItem *item = row[@"item"];
-    if (item && (item.target != ui || ![ui validateMenuItem:item] || (!item.menu.autoenablesItems && !item.enabled))) {
-        PanelNotice(ui->_window, @"This command is no longer available."); return;
+    // Validation can change a command's meaning (Pin → Unpin). Keep the
+    // search and show the new choices; don't dispatch a different action.
+    if ((item && (![row[@"enabled"] boolValue] || !PaletteCommandAvailable(ui,item) ||
+        ![item.title isEqual:row[@"title"]])) || (row[@"tab"] && !TabForId(ui,row[@"tab"]))) {
+        PanelNotice(ui->_window,item ? @"This command is no longer available." : @"That tab has closed or moved.");
+        _candidates = ChoiceRows(ui,_mode);
+        _rankRows = _batch = nil;
+        [self filter];
+        return;
     }
     DismissChooser(ui,YES);
     if (item) [NSApp sendAction:item.action to:ui from:item];
@@ -375,9 +457,10 @@ static BOOL ChooserContainsClick(CrabWindowController *ui, NSEvent *event) {
 
 static void OpenChooser(CrabWindowController *ui, CrabChoiceMode mode) {
     if (!ui || ui->_retired || ui->_window.attachedSheet || ui->_pageConsent || ui->_markup) return;
-    if (mode != ChoiceAddress && !ChosenWindow(ui->_window)) return;
-    DismissChooser(ui,NO);
+    if (mode != ChoiceAddress && !CanUseTabCommands(ui)) return;
     CrabChooser *chooser = [CrabChooser new];
+    if (mode != ChoiceAddress) RememberChooserFocus(ui,chooser);
+    DismissChooser(ui,NO);
     chooser.owner=ui;
     chooser.mode=mode;
     ui->_chooser=chooser;
@@ -390,7 +473,7 @@ static void OpenChooser(CrabWindowController *ui, CrabChoiceMode mode) {
 
 static void RankChoices(CrabWindowController *ui) {
     CrabChooser *chooser = ui->_chooser;
-    if (!chooser.pending || gUiRequest) return;
+    if (!chooser.pending || gUiRequest || !chooser.ownsFocus || !CanUseTabCommands(ui)) return;
     if (![chooser.space isEqual:ui->_space[@"id"]]) { DismissChooser(ui,NO); return; }
     if (!chooser.rankRows) {
         NSMutableArray *rows = [NSMutableArray arrayWithCapacity:chooser.candidates.count];
@@ -421,7 +504,8 @@ static void RankChoices(CrabWindowController *ui) {
                               @"limit":@(chooser.mode==ChoiceAddress ? 8 : 0)};
     NSData *data = [NSJSONSerialization dataWithJSONObject:request options:0 error:nil];
     if (QueueUIRequest(data, ^(NSDictionary *result) {
-        if (ui->_retired || ui->_chooser != chooser || !ChosenWindow(ui->_window)) return;
+        if (ui->_retired || ui->_chooser != chooser || chooser.pending) return;
+        if (!chooser.ownsFocus || !CanUseTabCommands(ui)) { chooser.pending = YES; return; }
         if ([result[@"order"] isKindOfClass:NSArray.class]) [chooser showOrder:result[@"order"]];
         else DismissChooser(ui, NO);
     })) chooser.pending = NO;

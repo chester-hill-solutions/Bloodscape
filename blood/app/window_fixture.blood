@@ -1,8 +1,9 @@
 namespace crab.app
 
-// The offscreen account panel and the production UI dispatcher run in
-// separate processes. Only Google events from the fixture cross this pipe.
-pub fn google_fixture() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, kit.Native, crab.ui.Ui } {
+// Each offscreen UI test has its own dispatcher and accepts only the
+// event type selected at launch. No real workspace is opened.
+pub fn ui_fixture(expected: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, kit.Native, crab.ui.Ui } {
+    if expected != "google" && expected != "suggestions" { return 2 }
     let google = google_link()
     let inbox = WorkInbox {}
     let buf = std.bytes.Bytes.new()
@@ -12,7 +13,7 @@ pub fn google_fixture() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, st
             let line = buf.view_range(0, pos).to_str() ?? return 1
             let _ = buf.consume(pos + 1)
             let kind = std.json.Cursor.new(std.bytes.of_str(line)).opt_str("kind") ?? return 1
-            if kind != .Some("google") { return 1 }
+            if kind != .Some(expected.clone()) { return 1 }
             let reply = ui_response(mut inbox, mut google, "", line)
             std.sys.Stdio.write_out("$reply\n") ?? return 1
         }

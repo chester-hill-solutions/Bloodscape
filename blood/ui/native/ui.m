@@ -4887,7 +4887,11 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     if (self->_chooser.mode == ChoiceCommands) DismissChooser(self,YES);
     else OpenChooser(self,ChoiceCommands);
 }
-- (void)showTabs:(id)sender { if (CanUseTabCommands(self)) OpenChooser(self,ChoiceTabs); }
+- (void)showTabs:(id)sender {
+    if (!CanUseTabCommands(self)) return;
+    if (_chooser.mode == ChoiceTabs) DismissChooser(self,YES);
+    else OpenChooser(self,ChoiceTabs);
+}
 - (void)nextTab:(id)sender {
     NSUInteger index = TabIndex(self,_activeTab);
     ChooseTabAt(self,index == NSNotFound || index+1 >= _tabs.count ? 0 : index+1);
@@ -5418,8 +5422,9 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     if (note.object != self->_window) return;
     _menuTab = nil;
     ++gInputRevision;
-    // Dismissing suggestions on blur is not a request to cancel the edit.
-    DismissChooser(self,NO);
+    // Hide suggestions without cancelling an address edit. A typed search
+    // owns its own editor; removing it here also ends IME composition.
+    if (_chooser.mode == ChoiceAddress || !_chooser.ownsFocus || !EditingText(_window)) DismissChooser(self,NO);
     CrabWebView *web = self->_activeTab ? (CrabWebView *)gViews[self->_activeTab] : nil;
     [web clearLinkInput];
 }

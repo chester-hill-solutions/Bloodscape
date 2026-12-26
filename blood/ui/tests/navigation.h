@@ -100,7 +100,22 @@ static void TestPageReview(CrabWindowController *ui, CrabWebView *web, NSWindow 
                 CHECK(allow ? [value isEqual:@"deliberate"] : !value);
                 replies++;
             }];
-        review();
+        if (allow) Choose(window,^{
+            RefreshSiteRequests(ui);
+            [ui showCommands:nil];
+            CrabChooser *commands = ui->_chooser;
+            RankChoices(ui);
+            NSUInteger index = [commands.batch indexOfObjectPassingTest:^BOOL(NSDictionary *entry, NSUInteger i, BOOL *stop) {
+                (void)i; (void)stop;
+                return [entry[@"item"] action] == @selector(showPageRequests:);
+            }];
+            CHECK(index != NSNotFound && [commands.batch[index][@"enabled"] boolValue] && !confirmation);
+            CompleteCommand(@{@"order":@[@(index)]});
+            CHECK(!confirmation && commands.input.currentEditor == window.firstResponder);
+            [commands.input.currentEditor doCommandBySelector:@selector(insertNewline:)];
+            CHECK(!ui->_chooser && confirmation && tab.dialogId);
+        });
+        else review();
         [(NSTextField *)confirmation.accessoryView setStringValue:@"deliberate"];
         if (allow) {
             finishingParent = window;
@@ -692,6 +707,169 @@ static void TestTabKeys(CrabWindowController *ui) {
     ui->_chatPane.hidden = hidden;
     CHECK(!NSApp.active && !gUiRequest && !confirmation);
     puts("Tab keys: sidebar order, wraparound, numbered tabs, close, IME, address draft, live page and window ownership passed.");
+}
+
+// Round-trip the actual ranked menu or tabs through Blood. Neither target
+// objects nor handles to WebKit, windows or controls leave AppKit.
+static void RankInFixture(CrabWindowController *ui, NSTask *fixture) {
+    RankChoices(ui);
+    NSDictionary *message = PendingCommand(@"suggestions");
+    for (NSDictionary *row in message[@"rows"]) CHECK(!row[@"item"] && !row[@"tab"] && !row[@"url"]);
+    SendLine(fixture.standardInput,message);
+    CompleteCommand(ReceiveLine(fixture.standardOutput,[NSMutableData data],NULL));
+}
+
+static void TestChooserFocus(CrabWindowController *ui) {
+    NSWindow *window = ui->_window;
+    NSString *initial = ui->_activeTab;
+    CrabWebView *page = ActiveBrowserPage(ui);
+    CHECK(ui->_tabs.count == 1 && !gUiRequest && !ui->_chooser && !confirmation);
+    NSEventModifierFlags command = NSEventModifierFlagCommand, shift = NSEventModifierFlagShift;
+    NSTask *fixture = [NSTask new];
+    fixture.executableURL = [NSURL fileURLWithPath:@"fixture"];
+    fixture.arguments = @[@"suggestions"];
+    fixture.standardInput = [NSPipe pipe];
+    fixture.standardOutput = [NSPipe pipe];
+    CHECK([fixture launchAndReturnError:nil]);
+    NewBrowserTab(ui,nil,YES);
+    NSMutableDictionary *target = ui->_tabs.lastObject;
+    target[@"title"] = @"Café notes";
+    target[@"renamed"] = @YES;
+    NSString *address = @"an 😀 address";
+    NSRange selection = NSMakeRange(3,2);
+    Choose(window,^{
+        CHECK(TabKey(window,@"l",command));
+        NSTextView *editor = (id)ui->_address.currentEditor;
+        [editor insertText:address replacementRange:editor.selectedRange];
+        editor.selectedRange = selection;
+        CHECK(ui->_chooser.mode == ChoiceAddress && TabKey(window,@"k",command));
+        CrabChooser *commands = ui->_chooser;
+        CHECK(commands.mode == ChoiceCommands && commands.input.currentEditor == window.firstResponder);
+        CHECK([page.addressDraft isEqual:address] && !ui->_address.currentEditor);
+        RankInFixture(ui,fixture);
+        CHECK(commands.results.count && commands.table.selectedRow == 0);
+        [commands.input.currentEditor doCommandBySelector:@selector(cancelOperation:)];
+        CHECK(!ui->_chooser && ui->_address.currentEditor == window.firstResponder);
+        CHECK([ui->_address.stringValue isEqual:address] && NSEqualRanges(ui->_address.currentEditor.selectedRange,selection));
+
+        CHECK(TabKey(window,@"k",command) && TabKey(window,@"O",command|shift));
+        CrabChooser *tabs = ui->_chooser;
+        CHECK(tabs.mode == ChoiceTabs && tabs.input.currentEditor == window.firstResponder);
+        CHECK(![commands handle:@selector(cancelOperation:)] && ui->_chooser == tabs);
+        NSTextView *search = (id)tabs.input.currentEditor;
+        [search setMarkedText:@"日本" selectedRange:NSMakeRange(1,0) replacementRange:search.selectedRange];
+        NSRange mark = search.markedRange;
+        for (NSString *selector in @[@"moveDown:",@"insertNewline:",@"cancelOperation:"]) {
+            CHECK(![tabs control:tabs.input textView:search doCommandBySelector:NSSelectorFromString(selector)]);
+            CHECK(ui->_chooser == tabs && search.hasMarkedText && NSEqualRanges(mark,search.markedRange));
+        }
+        RankChoices(ui);
+        CHECK(!gUiRequest && tabs.pending);
+        [ui windowDidResignKey:[NSNotification notificationWithName:NSWindowDidResignKeyNotification object:window]];
+        CHECK(ui->_chooser == tabs && search == window.firstResponder && search.hasMarkedText && NSEqualRanges(mark,search.markedRange));
+        [search unmarkText];
+        [search doCommandBySelector:@selector(cancelOperation:)];
+        CHECK(!ui->_chooser && window.firstResponder == ui->_address.currentEditor);
+        CHECK([ui->_address.stringValue isEqual:address] && NSEqualRanges(ui->_address.currentEditor.selectedRange,selection));
+        [ui->_address.currentEditor doCommandBySelector:@selector(cancelOperation:)];
+        CHECK(!page.addressDraft && window.firstResponder == page);
+
+        [ui showFind:nil];
+        NSTextView *find = (id)ui->_findField.currentEditor;
+        [find insertText:@"an 😀 query" replacementRange:find.selectedRange];
+        find.selectedRange = selection;
+        CHECK(TabKey(window,@"k",command) && ui->_chooser && TabKey(window,@"k",command));
+        CHECK(!ui->_chooser && ui->_findField.currentEditor == window.firstResponder);
+        CHECK([ui->_findField.stringValue isEqual:@"an 😀 query"] && NSEqualRanges(ui->_findField.currentEditor.selectedRange,selection));
+        [ui closeFind:nil];
+    });
+    BOOL hidden = ui->_chatPane.hidden;
+    ui->_chatPane.hidden = NO;
+    Choose(window,^{
+        CHECK([window makeFirstResponder:ui->_chatInput]);
+        NSTextView *chat = (id)ui->_chatInput.currentEditor;
+        [chat insertText:@"an 😀 unsent reply" replacementRange:chat.selectedRange];
+        chat.selectedRange = selection;
+        CHECK(TabKey(window,@"O",command|shift));
+        CrabChooser *tabs = ui->_chooser;
+        RankInFixture(ui,fixture);
+        CHECK(tabs.results.count == 2 && !gViews[target[@"id"]]);
+        [tabs.input.currentEditor doCommandBySelector:@selector(cancelOperation:)];
+        CHECK(!ui->_chooser && window.firstResponder == ui->_chatInput.currentEditor);
+        CHECK([ui->_chatInput.stringValue isEqual:@"an 😀 unsent reply"] && NSEqualRanges(ui->_chatInput.currentEditor.selectedRange,selection));
+        [ui->_chatInput.currentEditor selectAll:nil];
+        [ui->_chatInput.currentEditor delete:nil];
+        CHECK([window makeFirstResponder:page] && !ui->_chatInput.stringValue.length);
+
+        // A click outside the palette belongs to the clicked control. A
+        // late action or ranking must leave the new editor untouched.
+        CHECK(TabKey(window,@"k",command));
+        CrabChooser *old = ui->_chooser;
+        RankChoices(ui);
+        PendingCommand(@"suggestions");
+        CHECK([window makeFirstResponder:ui->_chatInput]);
+        NSTextView *typing = (id)ui->_chatInput.currentEditor;
+        NSEvent *click = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:NSMakePoint(-1,-1)
+            modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:window.windowNumber
+            context:nil eventNumber:1 clickCount:1 pressure:1];
+        CHECK(!ChooserContainsClick(ui,click) && !ui->_chooser && typing == window.firstResponder);
+        CompleteCommand(@{@"order":@[@0]});
+        [old accept:old.input];
+        CHECK(!ui->_chooser && typing == window.firstResponder && !gUiRequest);
+
+        // A menu title can change between ranking and Return. The person
+        // never selected the inverse command.
+        CHECK([window makeFirstResponder:page]);
+        NSMutableDictionary *row = (id)TabForId(ui,initial);
+        BOOL pinned = [row[@"pinned"] boolValue];
+        CHECK(TabKey(window,@"k",command));
+        CrabChooser *palette = ui->_chooser;
+        NSTextView *query = (id)palette.input.currentEditor;
+        [query insertText:pinned ? @"Unpin Tab" : @"Pin Tab" replacementRange:query.selectedRange];
+        RankInFixture(ui,fixture);
+        CHECK([palette.results.firstObject[@"item"] action] == @selector(togglePinTab:));
+        row[@"pinned"] = @(!pinned);
+        [query doCommandBySelector:@selector(insertNewline:)];
+        CHECK([row[@"pinned"] boolValue] != pinned && ui->_chooser == palette && query == window.firstResponder);
+        row[@"pinned"] = @(pinned);
+        [query doCommandBySelector:@selector(cancelOperation:)];
+        CHECK(window.firstResponder == page);
+
+        CHECK(TabKey(window,@"O",command|shift));
+        tabs = ui->_chooser;
+        NSTextView *search = (id)tabs.input.currentEditor;
+        [search insertText:@"CAFE" replacementRange:search.selectedRange];
+        RankInFixture(ui,fixture);
+        CHECK(tabs.results.count == 1 && [tabs.results[0][@"tab"] isEqual:target[@"id"]] && !gViews[target[@"id"]]);
+        minimized = window;
+        [tabs accept:tabs.input];
+        minimized = nil;
+        CHECK(!gViews[target[@"id"]] && search == window.firstResponder);
+        [search doCommandBySelector:@selector(insertNewline:)];
+        CHECK(!ui->_chooser && [ui->_activeTab isEqual:target[@"id"]] && window.firstResponder == ActiveBrowserPage(ui));
+        CHECK(TabKey(window,@"k",command));
+        palette = ui->_chooser;
+        query = (id)palette.input.currentEditor;
+        [query insertText:@"Show Previous Tab" replacementRange:query.selectedRange];
+        RankInFixture(ui,fixture);
+        CHECK([palette.results.firstObject[@"item"] action] == @selector(previousTab:));
+        [query doCommandBySelector:@selector(insertNewline:)];
+        CHECK(!ui->_chooser && [ui->_activeTab isEqual:initial] && window.firstResponder == page);
+        CHECK(TabKey(window,@"k",command));
+        palette = ui->_chooser;
+        query = (id)palette.input.currentEditor;
+        [query insertText:@"Show Next Tab" replacementRange:query.selectedRange];
+        RankInFixture(ui,fixture);
+        CHECK([palette.results.firstObject[@"item"] action] == @selector(nextTab:));
+        [query doCommandBySelector:@selector(insertNewline:)];
+        CHECK(!ui->_chooser && [ui->_activeTab isEqual:target[@"id"]]);
+        CHECK(TabKey(window,@"w",command) && [ui->_activeTab isEqual:initial] && window.firstResponder == page);
+    });
+    ui->_chatPane.hidden = hidden;
+    [[fixture.standardInput fileHandleForWriting] closeFile];
+    Until(^BOOL{ return !fixture.running; });
+    CHECK(!fixture.terminationStatus && !gUiRequest && !NSApp.active && !confirmation);
+    puts("Chooser: Blood ranking, tab search, command palette, address, Find, chat, selection and composition passed.");
 }
 
 // Exercise the actual menu targets, WebKit delegate, KVO, history and

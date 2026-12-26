@@ -648,6 +648,13 @@ their weight halving every two weeks. `command-usage.json` stores action
 names, counts and timestamps. Private spaces skip that file and offer only
 open tabs as address suggestions.
 
+In the command palette or tab search, press **Escape** or repeat the
+shortcut to return to your previous control. If you were editing the
+address, Find or an unsent message, your selection returns with you.
+While you’re composing text, the input method keeps the arrow keys,
+Return and Escape. If a command changes while you search, CrabScape
+shows the current choices and waits for you to choose again.
+
 - **⌘F** searches as you type. Return and ⇧Return move forward and back.
   Escape closes Find. Each open tab keeps its own query in memory. If the
   page changes while you type, Find keeps your edit and clears the old

@@ -4,7 +4,9 @@ namespace crab.app.fixture
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } {
     let arg = std.sys.Env.arg(0) ?? ""
     if arg == "navigation" || arg == "website" { return crab.app.navigation_fixture(arg == "website") }
-    if arg == "google" { provide { kit.Native, crab.ui.Ui } { return crab.app.google_fixture() } }
+    if arg == "google" || arg == "suggestions" {
+        provide { kit.Native, crab.ui.Ui } { return crab.app.ui_fixture(arg) }
+    }
     if !arg.is_empty() { return crab.app.window_fixture(arg) }
     let hooks: Vec<str> = [kit.embedded_page_hook(), kit.embedded_page_hook("preview_frames")]
     std.sys.Stdio.write_out(std.json.encode(hooks)) ?? return 1
