@@ -984,11 +984,15 @@ static NSDate *gNextPageExpiry;
 static NSMutableDictionary *gPrivatePageSessions;
 static BOOL WritePrivateJSON(NSString *path, id root);
 
+static NSDictionary *StoreStamp(NSString *path) {
+    NSDictionary *file = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil];
+    return file ? @{@"i":file[NSFileSystemFileNumber], @"size":file[NSFileSize], @"time":file[NSFileModificationDate]} : @{};
+}
+
 static NSMutableDictionary *LoadPageSessionsRoot(void) {
     NSString *path = PageSessionsPath();
-    NSDictionary *file = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil];
-    NSDictionary *stamp = file ? @{@"i":file[NSFileSystemFileNumber], @"size":file[NSFileSize], @"time":file[NSFileModificationDate]} : @{};
-    if (file && [stamp isEqual:gPageStamp] && gPageSnapshot) return [gPageSnapshot mutableCopy];
+    NSDictionary *stamp = StoreStamp(path);
+    if (stamp.count && [stamp isEqual:gPageStamp] && gPageSnapshot) return [gPageSnapshot mutableCopy];
     NSData *data;
     if (!BNKReadStore(path, 16 * 1024 * 1024, &data)) return nil;
     id obj = data ? [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:nil] : nil;
@@ -2620,8 +2624,7 @@ static void PresentWorkInbox(CrabWindowController *ui, NSDictionary *reply);
 static void SyncWorkInbox(CrabWindowController *ui, BOOL acknowledge) {
     if (!ui || ui->_retired || gLocked || gUiRequest || !gSupportPath.length) return;
     NSString *path = [gSupportPath stringByAppendingPathComponent:@"workspace.json"];
-    NSDictionary *file = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil];
-    NSDictionary *stamp = file ? @{@"i":file[NSFileSystemFileNumber], @"size":file[NSFileSize], @"time":file[NSFileModificationDate]} : @{};
+    NSDictionary *stamp = StoreStamp(path);
     BOOL refresh = ![stamp isEqual:gWorkStamp] || (acknowledge && gWorkLoadError.length);
     BOOL due = gWorkNextUpdate > 0 && NSDate.date.timeIntervalSince1970 >= gWorkNextUpdate;
     if (!refresh && !acknowledge && !due) return;
@@ -3937,24 +3940,26 @@ static void UpdateAgentGrant(CrabWindowController *ui) {
 // Read a bounded tail only while the panel is open. Construct the three
 // columns from a timestamp and two allowlists. Never render the raw line.
 static void RefreshAgentFeed(CrabWindowController *ui, BOOL paused) {
-    if (!ui->_agentPanel.visible) return;
+    NSTextView *feed = ui->_agentFeed;
+    if (!feed || !ui->_agentPanel.visible) return;
     NSString *path = [gSupportPath stringByAppendingPathComponent:@"audit.jsonl"];
-    NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil];
+    NSDictionary *stamp = StoreStamp(path);
+    unsigned long long size = [stamp[@"size"] unsignedLongLongValue];
     NSTimeInterval since = ConversationNumber(gCooperation, @"activitySince").doubleValue;
     NSTimeInterval earliest = DBL_MAX;
     for (NSDictionary *session in gAgentRows) earliest = MIN(earliest, ConversationNumber(session, @"connectedAt").doubleValue);
     since = MAX(since, earliest);
-    NSString *sig = [NSString stringWithFormat:@"%llu/%@/%.6f/%d", attrs.fileSize, attrs.fileModificationDate, since, paused];
-    if ([sig isEqual:ui->_activitySignature]) return;
+    NSDictionary *sig = @{@"file":stamp, @"since":@(since), @"paused":@(paused)};
+    NSDictionary *previous = ui->_activitySignature;
+    BOOL reading = feed.selectedRange.length || NSMinY(feed.visibleRect) > 1;
+    if ([sig isEqual:previous] && (reading || ui->_latestActivity.hidden)) return;
     ui->_activitySignature = sig;
     NSMutableAttributedString *text = [NSMutableAttributedString new];
-    if (gAgentRows.count && !paused && attrs.fileSize) {
+    if (gAgentRows.count && !paused && size) {
         NSFileHandle *file = [NSFileHandle fileHandleForReadingFromURL:[NSURL fileURLWithPath:path] error:nil];
-        unsigned long long offset = attrs.fileSize > 131072 ? attrs.fileSize - 131072 : 0;
+        unsigned long long offset = size > 131072 ? size - 131072 : 0;
         NSData *data = [file seekToOffset:offset error:nil] ? [file readDataUpToLength:131072 error:nil] : nil;
         [file closeAndReturnError:nil];
-        NSString *raw = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
-        NSArray *lines = [raw componentsSeparatedByString:@"\n"];
         NSISO8601DateFormatter *iso = [NSISO8601DateFormatter new];
         iso.formatOptions = NSISO8601DateFormatWithInternetDateTime | NSISO8601DateFormatWithFractionalSeconds;
         NSDateFormatter *time = [NSDateFormatter new];
@@ -3962,9 +3967,17 @@ static void RefreshAgentFeed(CrabWindowController *ui, BOOL paused) {
         NSDictionary *colors = @{@"allowed":NSColor.systemGreenColor, @"denied":NSColor.systemOrangeColor,
                                  @"failed":NSColor.systemRedColor, @"requested":NSColor.systemBlueColor};
         NSUInteger shown = 0;
-        for (NSString *line in lines.reverseObjectEnumerator) {
+        // Split before decoding. The first bytes may be the middle of
+        // a UTF-8 character, and a torn record mustn't hide later calls.
+        const unsigned char *bytes = data.bytes;
+        NSUInteger end = data.length;
+        while (end) {
+            NSUInteger start = end;
+            while (start && bytes[start-1] != '\n') start--;
+            NSRange line = NSMakeRange(start, end-start);
+            end = start ? start-1 : 0;
             if (!line.length || line.length > 8192) continue;
-            NSDictionary *row = [NSJSONSerialization JSONObjectWithData:[line dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+            NSDictionary *row = [NSJSONSerialization JSONObjectWithData:[data subdataWithRange:line] options:0 error:nil];
             NSString *tool = ConversationString(row, @"tool");
             NSString *outcome = ConversationString(row, @"outcome");
             if (![ConversationString(row, @"initiator") isEqual:@"agent"] || !colors[outcome] || ![gCatalogueNames containsObject:tool]) continue;
@@ -3980,13 +3993,19 @@ static void RefreshAgentFeed(CrabWindowController *ui, BOOL paused) {
             if (++shown == 20) break;
         }
     }
+    // New rows arrive at the top. Hold the page while someone is reading
+    // it, but never keep the previous session's activity after a reset.
+    BOOL same = [sig[@"since"] isEqual:previous[@"since"]] && [sig[@"paused"] isEqual:previous[@"paused"]] &&
+        [stamp[@"i"] isEqual:previous[@"file"][@"i"]] && size >= [previous[@"file"][@"size"] unsignedLongLongValue];
     if (!text.length) {
         NSString *empty = paused ? @"Activity is paused." : gAgentRows.count ? @"Connected. No calls yet." : @"Activity will appear when an agent connects.";
         [text appendAttributedString:[[NSAttributedString alloc] initWithString:empty attributes:@{NSFontAttributeName:[NSFont systemFontOfSize:13], NSForegroundColorAttributeName:NSColor.secondaryLabelColor}]];
     }
-    [ui->_agentFeed.textStorage setAttributedString:text];
-    ui->_agentFeed.accessibilityLabel = @"Recent activity, newest first";
-    [ui->_agentFeed scrollRangeToVisible:NSMakeRange(0, 0)];
+    BOOL unchanged = same && [text.string isEqual:feed.string];
+    ui->_latestActivity.hidden = !same || !reading || unchanged;
+    if (unchanged || !ui->_latestActivity.hidden) return;
+    RefreshReadingText(feed, text, NO, NO);
+    feed.selectedRange = NSMakeRange(0,0);
 }
 
 static void RefreshPageRequests(CrabWindowController *ui, BOOL sessionsChanged) {
@@ -4126,10 +4145,17 @@ static void RefreshAgentMode(CrabWindowController *ui) {
     }
 }
 
-static void ShowNextApproval(CrabWindowController *ui) {
-    if (!ui || ui->_retired || ui->_window.miniaturized) return;
-    NSWindow *host = ChosenWindow(ui->_agentPanel) ? ui->_agentPanel : ui->_window;
-    if (!ChosenWindow(host)) return;
+static NSWindow *AgentControlHost(CrabWindowController *ui, id sender) {
+    if (!ui || ui->_retired || ui->_window.miniaturized) return nil;
+    NSWindow *host = NSApp.keyWindow;
+    if (host != ui->_agentPanel && host != ui->_window) return nil;
+    if ([sender isKindOfClass:NSView.class] && [sender window] != host) return nil;
+    return ChosenWindow(host) ? host : nil;
+}
+
+static void ShowNextApproval(CrabWindowController *ui, id sender) {
+    NSWindow *host = AgentControlHost(ui, sender);
+    if (!host) return;
     RefreshAgentMode(ui);
     if (!ui->_approvalRows.count || ui->_approvalSheet || ui->_window.attachedSheet) return;
     NSDictionary *row = ui->_approvalRows.firstObject;
@@ -4194,7 +4220,7 @@ static NSTextField *PanelLabel(NSView *parent, NSString *text, CGFloat size, NSF
     return label;
 }
 
-static void OpenAgentPanel(CrabWindowController *ui) {
+static NSPanel *AgentPanel(CrabWindowController *ui) {
     if (!ui->_agentPanel) {
         ui->_agentPanel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 520, 540) styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable backing:NSBackingStoreBuffered defer:NO];
         ui->_agentPanel.title = @"Agent Sessions";
@@ -4209,6 +4235,9 @@ static void OpenAgentPanel(CrabWindowController *ui) {
         ui->_agentGrant.textColor = NSColor.secondaryLabelColor;
         ui->_reviewSummary = PanelLabel(view, @"", 13, NSFontWeightMedium);
         NSTextField *activity = PanelLabel(view, @"Recent activity", 14, NSFontWeightSemibold);
+        ui->_latestActivity = [NSButton buttonWithTitle:@"Show Latest" target:ui action:@selector(showLatestActivity:)];
+        ui->_latestActivity.hidden = YES;
+        ui->_latestActivity.toolTip = @"Show new calls and return to the top of Recent activity";
         NSButton *keep = [NSButton buttonWithTitle:@"Keep Agent Tab…" target:ui action:@selector(keepAgentTab:)];
         keep.translatesAutoresizingMaskIntoConstraints = NO;
         [view addSubview:keep];
@@ -4225,6 +4254,7 @@ static void OpenAgentPanel(CrabWindowController *ui) {
         scroll.autohidesScrollers = YES;
         scroll.borderType = NSBezelBorder;
         ui->_agentFeed = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 470, 280)];
+        ui->_agentFeed.accessibilityLabel = @"Recent activity, newest first";
         ui->_agentFeed.textContainerInset = NSMakeSize(8, 8);
         ui->_agentFeed.editable = NO;
         ui->_agentFeed.selectable = YES;
@@ -4232,7 +4262,7 @@ static void OpenAgentPanel(CrabWindowController *ui) {
         ui->_agentFeed.autoresizingMask = NSViewWidthSizable;
         ui->_agentFeed.textContainer.widthTracksTextView = YES;
         scroll.documentView = ui->_agentFeed;
-        for (NSView *v in @[ui->_agentPicker, ui->_reviewButton, ui->_agentPause, ui->_agentEnd, scroll]) {
+        for (NSView *v in @[ui->_agentPicker, ui->_reviewButton, ui->_agentPause, ui->_agentEnd, ui->_latestActivity, scroll]) {
             v.translatesAutoresizingMaskIntoConstraints = NO;
             [view addSubview:v];
         }
@@ -4254,6 +4284,9 @@ static void OpenAgentPanel(CrabWindowController *ui) {
             [ui->_reviewSummary.centerYAnchor constraintEqualToAnchor:ui->_reviewButton.centerYAnchor],
             [activity.leadingAnchor constraintEqualToAnchor:scroll.leadingAnchor],
             [activity.topAnchor constraintEqualToAnchor:ui->_reviewButton.bottomAnchor constant:18],
+            [ui->_latestActivity.leadingAnchor constraintEqualToAnchor:activity.trailingAnchor constant:10],
+            [ui->_latestActivity.centerYAnchor constraintEqualToAnchor:activity.centerYAnchor],
+            [ui->_latestActivity.trailingAnchor constraintLessThanOrEqualToAnchor:keep.leadingAnchor constant:-8],
             [keep.trailingAnchor constraintEqualToAnchor:scroll.trailingAnchor],
             [keep.centerYAnchor constraintEqualToAnchor:activity.centerYAnchor],
             [scroll.topAnchor constraintEqualToAnchor:activity.bottomAnchor constant:10],
@@ -4265,7 +4298,11 @@ static void OpenAgentPanel(CrabWindowController *ui) {
         ]];
         [ui->_agentPanel center];
     }
-    ShowWithoutActivation(ui->_agentPanel);
+    return ui->_agentPanel;
+}
+
+static void OpenAgentPanel(CrabWindowController *ui) {
+    ShowWithoutActivation(AgentPanel(ui));
     RefreshAgentMode(ui);
 }
 
@@ -4507,25 +4544,47 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     RequestAgentTabs(self, @{@"kind":@"agent_tabs"});
 }
 - (void)showAgents:(id)sender {
-    if (sender == self->_agentButton && self->_approvalRows.count) { ShowNextApproval(self); return; }
+    if (sender == self->_agentButton && self->_approvalRows.count) { ShowNextApproval(self, sender); return; }
     OpenAgentPanel(self);
 }
 - (void)changeAgent:(id)sender { UpdateAgentGrant(self); }
-- (void)reviewAgent:(id)sender { ShowNextApproval(self); }
+- (void)showLatestActivity:(id)sender {
+    if (_retired || !ChosenWindow(_agentPanel) || _latestActivity.hidden) return;
+    _agentFeed.selectedRange = NSMakeRange(0,0);
+    [_agentFeed scrollPoint:NSZeroPoint];
+    RefreshCooperation();
+    RefreshAgentMode(self);
+}
+- (void)reviewAgent:(id)sender { ShowNextApproval(self, sender); }
 - (void)pauseAgents:(id)sender {
-    BOOL pause = ![gCooperation[@"agentsPaused"] boolValue];
+    // Pause inside an approval is a one-way stop, even if another
+    // window has already paused access while the sheet was open.
+    BOOL reviewing = _approvalSheet && !_retired && !_window.miniaturized &&
+        [sender isKindOfClass:NSButton.class] && [sender window] == _approvalSheet.window &&
+        ChosenWindow(_approvalSheet.window);
+    if (!reviewing && !AgentControlHost(self, sender)) return;
+    BOOL pause = reviewing || ![gCooperation[@"agentsPaused"] boolValue];
     if (!SetAgentControl(pause, NO)) ShowError(@"Agent access could not be changed. Try again.");
     RefreshAgentMode(self);
 }
 - (void)endAgents:(id)sender {
+    NSWindow *host = AgentControlHost(self, sender);
+    if (!host) return;
+    NSNumber *epoch = ConversationNumber(gCooperation, @"agentEpoch");
     NSAlert *alert = [NSAlert new];
     alert.messageText = @"End all agent sessions?";
     alert.informativeText = @"This cancels pending approvals and stops access to shared tabs. Your pages stay open. Agents will need to launch a new connection.";
     [alert addButtonWithTitle:@"Cancel"];
     [alert addButtonWithTitle:@"End Sessions"].hasDestructiveAction = YES;
-    if ([alert runModal] != NSAlertSecondButtonReturn) return;
-    if (!SetAgentControl(NO, YES)) ShowError(@"Could not end the sessions. Try again.");
-    RefreshAgentMode(self);
+    [alert beginSheetModalForWindow:host completionHandler:^(NSModalResponse choice) {
+        if (choice != NSAlertSecondButtonReturn) return;
+        AfterSheet(self, host, alert, ^{
+            // A lock or another window can already have ended this launch.
+            if (![epoch isEqual:ConversationNumber(gCooperation, @"agentEpoch")]) return;
+            if (!SetAgentControl(NO, YES)) ShowError(@"Could not end the sessions. Try again.");
+            RefreshAgentMode(self);
+        });
+    }];
 }
 - (NSInteger)numberOfRowsInTableView:(NSTableView *)tableView {
     if (tableView == self->_libraryTable) return (NSInteger)self->_libraryRows.count;

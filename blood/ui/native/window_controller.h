@@ -142,7 +142,8 @@
     NSAlert *_approvalSheet;
     NSTextField *_approvalTimer;
     NSDictionary *_visibleRequest;
-    NSString *_activitySignature;
+    NSDictionary *_activitySignature;
+    NSButton *_latestActivity;
     NSPopover *_pageConsent;
     NSButton *_snipButton;
     CrabMarkup *_markup;
@@ -216,6 +217,7 @@
 - (void)keepAgentTab:(id)sender;
 - (void)showSetup:(id)sender;
 - (void)changeAgent:(id)sender;
+- (void)showLatestActivity:(id)sender;
 - (void)reviewAgent:(id)sender;
 - (void)pauseAgents:(id)sender;
 - (void)endAgents:(id)sender;

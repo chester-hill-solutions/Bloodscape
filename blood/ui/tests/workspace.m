@@ -221,7 +221,7 @@ static void TestAttention(void) {
     CHECK([one->_chatText.string containsString:@"Second?"]);
     CHECK(NSEqualRanges(one->_chatText.selectedRange, reading));
     [two showPageRequests:nil];
-    ShowNextApproval(two);
+    [two reviewAgent:nil];
     CHECK(![Shell(@"review_request", @"two")[@"ok"] boolValue]);
     CHECK(!replies && !two->_approvalSheet && !two->_window.attachedSheet && !one->_window.attachedSheet);
     RefuseEdits(@"two");
@@ -660,6 +660,7 @@ int main(int argc, char **argv) {
         TestApprovalBridge([NSString stringWithUTF8String:argv[2]]);
         TestAttention();
         TestAgentApproval();
+        TestAgentActivity();
         TestDelayedCommands();
         TestWorkReplies();
         id activity = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
@@ -667,6 +668,7 @@ int main(int argc, char **argv) {
         TestWebsiteData();
         [NSProcessInfo.processInfo endActivity:activity];
         TestAuthentication();
+        TestEndSessions();
         gPatchPath = [gSupportPath stringByAppendingPathComponent:@"ui-patch.json"];
         TestSeparation();
         RegisterAgentWindow(NO);

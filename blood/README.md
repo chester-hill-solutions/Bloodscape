@@ -221,6 +221,8 @@ The sidebar shows the agent name, connection count and any requests waiting.
 Open **Agent → Agent Sessions…** (⇧⌘J) to inspect the client, session ID and
 grant. The latest 20 calls across the active session period show local time,
 outcome and tool name. The feed omits arguments, selectors and page contents.
+Select text or scroll down to hold your place as new calls arrive. Choose
+**Show Latest** to catch up, or clear the selection and scroll to the top.
 The Dock badge counts requests. Reviewing a request shows the agent and
 session, tool, origin, title when available, reason and time remaining.
 
@@ -235,8 +237,9 @@ session, tool, origin, title when available, reason and time remaining.
   socket clients, suspends stdio access, and clears the visible activity.
   **Resume Agents** restores the listener and existing stdio grants. Read the
   shared page again before acting.
-- **End Sessions…** revokes the current launches, releases their tabs and
-  stops sharing. Start a new `crab mcp` or `crab serve` process to reconnect.
+- **End Sessions…** asks for confirmation in the window where you chose it.
+  Confirming revokes the current launches, releases their tabs and stops
+  sharing. Start a new `crab mcp` or `crab serve` process to reconnect.
   The separate `crab cooperate pause` only pauses shared-tab access.
 
 A client with `--person` can ask a question while other clients keep working.

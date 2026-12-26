@@ -143,7 +143,9 @@ static void TestAgentApproval(void) {
     CHECK(WritePrivateJSON(AgentApprovalPath(), queue));
     CHECK([ReadJSONFile(AgentApprovalPath()) isEqual:queue]);
     void (^review)(void) = ^{
-        Choose(two->_window, ^{ ShowNextApproval(two); });
+        RefreshAgentMode(two);
+        CHECK(two->_approvalRows.count && two->_agentButton.window == two->_window);
+        Choose(two->_window, ^{ [two showAgents:two->_agentButton]; });
         CHECK(confirmation && two->_approvalSheet == confirmation && !one->_approvalSheet);
         CHECK(!ShellMayEdit());
         CHECK([confirmation.informativeText containsString:@"https://example.test"]);
@@ -152,10 +154,10 @@ static void TestAgentApproval(void) {
         CHECK(confirmation.window.defaultButtonCell != confirmation.buttons[0].cell);
         CHECK(!confirmation.buttons[0].keyEquivalent.length && [confirmation.buttons[1].title isEqual:@"Deny"]);
     };
-    Choose(one->_window, ^{ ShowNextApproval(two); });
+    Choose(one->_window, ^{ [two reviewAgent:nil]; });
     CHECK(!confirmation);
     minimized = two->_window;
-    Choose(two->_window, ^{ ShowNextApproval(two); });
+    Choose(two->_window, ^{ [two reviewAgent:nil]; });
     CHECK(!confirmation);
     minimized = nil;
     review();
@@ -194,11 +196,163 @@ static void TestAgentApproval(void) {
     CHECK([ReadJSONFile(AgentApprovalPath())[@"requests"][0][@"decision"] isEqual:@"allow_session"]);
     CHECK(!panel.dismissed && !two->_approvalSheet);
     two->_agentPanel = nil;
+    CHECK(WritePrivateJSON(AgentApprovalPath(), queue));
+    review();
+    NSButton *pause = confirmation.accessoryView.subviews.lastObject;
+    NSWindow *sheet = confirmation.window;
+    CHECK(pause.window == sheet && pause.action == @selector(pauseAgents:));
+    Choose(one->_window, ^{ [two pauseAgents:pause]; });
+    CHECK(![gCooperation[@"agentsPaused"] boolValue]);
+    // The sheet stays offscreen, including when its Pause button is used.
+    Method visible = class_getInstanceMethod(sheet.class, @selector(isVisible));
+    BOOL (*wasVisible)(id, SEL) = (void *)method_getImplementation(visible);
+    IMP shown = imp_implementationWithBlock(^BOOL(NSWindow *window) {
+        return window == sheet ? window == chosenWindow : wasVisible(window, @selector(isVisible));
+    });
+    method_setImplementation(visible, shown);
+    Choose(sheet, ^{
+        [two pauseAgents:pause];
+        CHECK([gCooperation[@"agentsPaused"] boolValue] && !two->_approvalRows.count);
+        [two pauseAgents:pause];
+        CHECK([gCooperation[@"agentsPaused"] boolValue]);
+    });
+    method_setImplementation(visible, (IMP)wasVisible);
+    imp_removeBlock(shown);
+    AnswerPicker(two->_window, NSModalResponseAbort);
+    CHECK([ReadJSONFile(AgentApprovalPath()) isEqual:queue]);
+    CHECK(WritePrivateJSON(AgentApprovalPath(), @{@"requests":@[]}));
+    Choose(two->_window, ^{ [two pauseAgents:nil]; });
+    CHECK(![gCooperation[@"agentsPaused"] boolValue]);
     CHECK([two->_activeTab isEqual:tab] && [one->_chatInput.stringValue isEqual:@"Unsent reply"]);
     CHECK(WritePrivateJSON(sessions, original));
     RefreshAgentMode(two);
     CHECK(!two->_approvalRows.count && !confirmation);
     puts("Agent approvals: window ownership, replaced request, disconnect, credential consent and session scope passed.");
+}
+
+static void TestAgentActivity(void) {
+    CrabWindowController *ui = WindowWithID(@"two");
+    NSString *sessions = [gSupportPath stringByAppendingPathComponent:@"agent-sessions.json"];
+    NSString *log = [gSupportPath stringByAppendingPathComponent:@"audit.jsonl"];
+    NSDictionary *original = ReadJSONFile(sessions);
+    NSDate *start = [NSDate dateWithTimeIntervalSinceNow:1];
+    NSDictionary *agent = @{@"id":@"reading", @"pid":@(getpid()), @"connectedAt":@(start.timeIntervalSince1970)};
+    CHECK(WritePrivateJSON(sessions, @{@"sessions":@[agent]}));
+    NSISO8601DateFormatter *iso = [NSISO8601DateFormatter new];
+    iso.formatOptions = NSISO8601DateFormatWithInternetDateTime | NSISO8601DateFormatWithFractionalSeconds;
+    void (^append)(NSInteger, NSString *) = ^(NSInteger second, NSString *tool) {
+        CHECK(AppendPrivateLine(log, (@{@"timestamp":[iso stringFromDate:[start dateByAddingTimeInterval:second]],
+            @"initiator":@"agent", @"outcome":@"allowed", @"tool":tool, @"targetSelector":@"private-fixture"})));
+    };
+    for (NSInteger i = 0; i < 20; i++) append(i, i == 14 ? @"navigate" : @"open_tab");
+    // Position the 128 KiB read boundary in the second byte of é. A
+    // clipped earlier line must not hide a tail full of complete entries.
+    NSData *records = [NSData dataWithContentsOfFile:log];
+    CHECK(records.length < 131068);
+    NSString *padding = [@"" stringByPaddingToLength:131068-records.length withString:@" " startingAtIndex:0];
+    NSMutableData *tail = [[@"{\"note\":\"é" dataUsingEncoding:NSUTF8StringEncoding] mutableCopy];
+    [tail appendData:[padding dataUsingEncoding:NSUTF8StringEncoding]];
+    [tail appendData:[@"\"}\n" dataUsingEncoding:NSUTF8StringEncoding]];
+    [tail appendData:records];
+    CHECK(((const unsigned char *)tail.bytes)[tail.length-131072] == 0xA9);
+    CHECK(BNKWritePrivateData(log, tail));
+    // Mount the actual Agent Sessions content in an offscreen host at
+    // its minimum size. The only synthetic signals are key and visible.
+    NSPanel *panel = AgentPanel(ui);
+    TestWorkPanel *host = [TestWorkPanel new];
+    ui->_agentPanel = host;
+    [host setContentSize:panel.minSize];
+    NSView *content = panel.contentView;
+    panel.contentView = nil;
+    host.contentView = content;
+    [content layoutSubtreeIfNeeded];
+    NSTextView *feed = ui->_agentFeed;
+    RefreshAgentMode(ui);
+    [feed.layoutManager ensureLayoutForTextContainer:feed.textContainer];
+    NSString *before = feed.string.copy;
+    CHECK([before componentsSeparatedByString:@"\n"].count == 21 && ![before containsString:@"private-fixture"]);
+    NSRange reading = [before rangeOfString:@"navigate"];
+    CHECK(reading.location != NSNotFound);
+    feed.selectedRange = reading;
+    [feed scrollPoint:NSMakePoint(0, 90)];
+    NSPoint position = feed.visibleRect.origin;
+    CHECK(position.y > 0);
+    append(20, @"private-fixture");
+    RefreshAgentMode(ui);
+    CHECK(NSEqualRanges(feed.selectedRange, reading) && ui->_latestActivity.hidden);
+    NSDictionary *peer = @{@"id":@"second", @"pid":@(getpid()), @"connectedAt":@(start.timeIntervalSince1970+10)};
+    CHECK(WritePrivateJSON(sessions, (@{@"sessions":@[peer,agent]})));
+    RefreshAgentMode(ui);
+    CHECK([ui->_agentPicker.selectedItem.representedObject[@"id"] isEqual:@"reading"]);
+    CHECK([feed.string isEqual:before] && NSEqualPoints(feed.visibleRect.origin, position));
+    Choose(ui->_window, ^{ [ui pauseAgents:ui->_agentPause]; [ui endAgents:ui->_agentEnd]; });
+    CHECK(![gCooperation[@"agentsPaused"] boolValue] && !confirmation);
+    append(20, @"fill_secret");
+    RefreshAgentMode(ui);
+    CHECK(NSEqualRanges(feed.selectedRange, reading) && [feed.string isEqual:before]);
+    CHECK(NSEqualPoints(feed.visibleRect.origin, position));
+    CHECK(!ui->_latestActivity.hidden && !ui->_latestActivity.hasAmbiguousLayout);
+    Choose(ui->_window, ^{ [ui showLatestActivity:nil]; });
+    CHECK([feed.string isEqual:before] && !ui->_latestActivity.hidden);
+    Choose(host, ^{ [ui showLatestActivity:ui->_latestActivity]; });
+    CHECK(ui->_latestActivity.hidden && !feed.selectedRange.length && !NSMinY(feed.visibleRect));
+    CHECK([[feed.string componentsSeparatedByString:@"\n"].firstObject containsString:@"fill_secret"]);
+    [feed scrollPoint:position];
+    append(21, @"navigate");
+    RefreshAgentMode(ui);
+    CHECK(!ui->_latestActivity.hidden && NSEqualPoints(feed.visibleRect.origin, position));
+    [feed scrollPoint:NSZeroPoint];
+    RefreshAgentMode(ui);
+    CHECK(ui->_latestActivity.hidden && [[feed.string componentsSeparatedByString:@"\n"].firstObject containsString:@"navigate"]);
+    feed.selectedRange = [feed.string rangeOfString:@"navigate"];
+    append(22, @"open_tab");
+    RefreshAgentMode(ui);
+    CHECK(!ui->_latestActivity.hidden && feed.selectedRange.length);
+    Choose(WindowWithID(@"one")->_window, ^{ [ui pauseAgents:nil]; [ui endAgents:nil]; });
+    CHECK(!confirmation && ![gCooperation[@"agentsPaused"] boolValue]);
+    Choose(host, ^{ [ui pauseAgents:ui->_agentPause]; });
+    CHECK(ui->_latestActivity.hidden && !feed.selectedRange.length && [feed.string isEqual:@"Activity is paused."]);
+    Choose(host, ^{ [ui pauseAgents:ui->_agentPause]; });
+    CHECK([feed.string containsString:@"open_tab"]);
+    feed.selectedRange = [feed.string rangeOfString:@"open_tab"];
+    Choose(host, ^{ [ui endAgents:ui->_agentEnd]; });
+    CHECK(confirmation && confirmation.buttons[1].hasDestructiveAction);
+    AnswerPicker(ui->_window, NSAlertSecondButtonReturn);
+    CHECK(LiveAgentSessions(YES).count == 2 && feed.selectedRange.length);
+    CHECK(WritePrivateJSON(sessions, @{@"sessions":@[peer]}));
+    RefreshAgentMode(ui);
+    CHECK([feed.string componentsSeparatedByString:@"\n"].count == 14 && !feed.selectedRange.length);
+    CHECK([ui->_agentPicker.selectedItem.representedObject[@"id"] isEqual:@"second"]);
+    feed.selectedRange = [feed.string rangeOfString:@"open_tab"];
+    CHECK(WritePrivateJSON(sessions, @{@"sessions":@[]}));
+    RefreshAgentMode(ui);
+    CHECK(!feed.selectedRange.length && ![feed.string containsString:@"navigate"]);
+    CHECK([feed.string containsString:@"when an agent connects"] && ui->_latestActivity.hidden);
+    CHECK(WritePrivateJSON(sessions, original));
+    host.contentView = nil;
+    panel.contentView = content;
+    ui->_agentPanel = panel;
+    RefreshAgentMode(ui);
+    puts("Agent Sessions: incoming activity preserves selected text and reading position.");
+}
+
+static void TestEndSessions(void) {
+    CrabWindowController *ui = WindowWithID(@"one");
+    NSUInteger epoch = [gCooperation[@"agentEpoch"] unsignedIntegerValue];
+    NSString *sessions = [gSupportPath stringByAppendingPathComponent:@"agent-sessions.json"];
+    CHECK(WritePrivateJSON(sessions, (@{@"sessions":@[@{@"id":@"end", @"pid":@(getpid()), @"epoch":@(epoch)}]})));
+    Choose(ui->_window, ^{ [ui endAgents:nil]; });
+    AnswerPicker(ui->_window, NSAlertFirstButtonReturn);
+    CHECK(LiveAgentSessions(YES).count == 1);
+    Choose(ui->_window, ^{ [ui endAgents:nil]; });
+    CHECK(SetAgentControl(NO, YES));
+    epoch++;
+    CHECK(WritePrivateJSON(sessions, (@{@"sessions":@[@{@"id":@"reconnected", @"pid":@(getpid()), @"epoch":@(epoch)}]})));
+    FinishPicker(ui->_window, ui->_window);
+    CHECK(LiveAgentSessions(YES).count == 1);
+    Choose(ui->_window, ^{ [ui endAgents:nil]; });
+    FinishPicker(ui->_window, ui->_window);
+    CHECK(!LiveAgentSessions(YES).count && [gCooperation[@"agentEpoch"] unsignedIntegerValue] == epoch+1);
 }
 
 static void TestDelayedCommands(void) {
