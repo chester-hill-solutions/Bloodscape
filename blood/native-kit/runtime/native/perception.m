@@ -17,6 +17,7 @@ void PageScript(BNKTab *tab, NSString *body, Object args, BOOL isolated, Reply d
                 return done(Problem(@"no_such_frame",@"The frame document changed. Call list_frames again."));
             if ([message containsString:@"BNK_FRAME_TARGET"]) return done(Problem(@"not_actionable",@"Choose the target inside the frame with list_frames and get_element_handles."));
             if ([message containsString:@"BNK_MISSING_HANDLE"]) return done(Problem(@"no_such_handle",@"That element no longer exists. Read the document again."));
+            if ([message containsString:@"BNK_NOT_A_TABLE"]) return done(Problem(@"not_a_table",@"The selector matched a non-table element."));
             if ([message containsString:@"BNK_INVALID_SELECTOR"]) return done(Problem(@"invalid_selector",@"The CSS selector is invalid."));
             if ([message containsString:@"BNK_ORIGIN_CHANGED"]) return done(Problem(@"origin_changed",@"The frame origin changed."));
             if (error) return done(Problem(@"javascript",error.userInfo[@"WKJavaScriptExceptionMessage"] ?: error.localizedDescription));

@@ -463,6 +463,32 @@ WebKit view. `playing` describes media playback, including silent movies.
 `set_muted` requires `act:tabs(own)`, an Agent tab ID and a boolean `muted`.
 It cannot change a shared personal tab.
 
+### Wait for what the page needs
+
+`wait_for_navigation` waits for WebKit to stop loading. For finer control,
+`wait_for_load_state` accepts `loading`, `settled`, `domcontentloaded` and
+`complete`. A page can be interactive while an image is still loading.
+`state` reports WebKit's loading flag (`loading` or `settled`), and `met`
+answers whether it reached `requested_state`. The last two conditions also
+report `ready_state` and `dom_content_loaded` when the document responds.
+`get_tab.live.document_title` preserves the page title when the sidebar tab
+has a custom name.
+
+- `wait_for_selector` waits for a match with a positive-size box. A hidden
+  element can return `matched: true` and `addressable: false` on timeout.
+- `wait_for_rows` totals a table's own body rows across all `tbody` sections.
+  The header, footer and any nested table are excluded.
+- `wait_for_content_quiet` watches child and text mutations for `quiet_ms`
+  (50–2,000; default 300). It starts over on a new document. A quiet DOM
+  can still change later. Use `navigate` with `wait_for: "content_quiet"`
+  to start this observation after WebKit finishes navigation.
+
+The last three waits accept `frame_id`. The default budget is 30 seconds
+(`timeout_ms`: 1–120,000). Check `timed_out` and `observed` before using
+a result. A client can send `notifications/cancelled` with the original
+`requestId`. Other sessions keep running between observations. A wait
+cannot satisfy the fresh page read required after handback.
+
 ### Work inside an embedded page
 
 Call `list_frames` for an open tab, then pass a returned `frame_id` to

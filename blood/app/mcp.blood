@@ -14,6 +14,7 @@ pub struct McpState {
     limiter: ratelimit.Limiter
     waiting: Option<WaitingReply> = .None
     prompt_rpc_id: Option<str> = .None
+    wait_rpc_id: Option<str> = .None
     page_stamp: i64 = 0
     page_inode: u64 = 0
     notified_turns: Set<str> = Set.new()
@@ -212,13 +213,14 @@ priv fn client_label(params: Map<str, std.json.Value>) -> str {
     crab.agent.redact_shapes(name)
 }
 
-priv fn execute_mcp(mut p: LocalProvider, call: CallContext) -> Result<crab.protocol.ToolResult, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
+priv fn execute_mcp(mut p: LocalProvider, call: CallContext, deferred: bool = false) -> Result<crab.protocol.ToolResult, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
     if !refresh_workspace(mut p) {
         return .Err(provider_error("state_unavailable", "Could not safely load the workspace."))
     }
     let before = p.workspace.clone()
-    let result = p.execute(call)
+    let result = execute_checked(mut p, call, .None, deferred)
     if !publish_workspace(p, before) {
+        let _ = p.waits.remove(call.session_id)
         return .Err(provider_error("state_unavailable", "The workspace changed or could not be saved. Check the current state before retrying."))
     }
     workspace_notices(mut p, before)
@@ -237,6 +239,18 @@ pub fn mcp_handle_line(mut p: LocalProvider, line: str, mut state: McpState, sup
     }
     let req = match message {
         .Request { request } => request
+        .Notification { notification } => {
+            if notification.method == "notifications/cancelled" && state.wait_rpc_id is .Some(id) {
+                let params = parse_args(notification.params ?? "{}") ?? return ""
+                if params.lookup("requestId") is .Some(value) && std.json.encode(value) == id {
+                    if p.waits.remove(state.session_id) is .Some(w) {
+                        w.cancelled = true
+                        p.waits.insert(state.session_id.clone(), move w)
+                    }
+                }
+            }
+            return ""
+        }
         _ => return ""
     }
     let id_json = std.json.encode(req.id)
@@ -296,7 +310,8 @@ pub fn mcp_handle_line(mut p: LocalProvider, line: str, mut state: McpState, sup
         return rpc_result(id_json, crab.agent.tools_list_json_mode(state.revision.clone(), state.read_only))
     }
     if method == "tools/call" {
-        if state.waiting is .Some(_) || state.prompt_rpc_id is .Some(_) { return rpc_error(id_json, -32003, "Waiting for the person to decide a previous request") }
+        if state.wait_rpc_id.is_some() { return rpc_error(id_json, -32003, "This session has a pending request.") }
+        if session_busy(state) { return rpc_error(id_json, -32003, "Waiting for the person to decide a previous request") }
         if !state.initialized { return rpc_error(id_json, -32602, "Initialize this session before calling tools") }
         let tool = match params.lookup("name") {
             .Some(v) => match v.as_str() { .Some(s) => s, .None => return rpc_error(id_json, -32602, "Missing tool name") }
@@ -316,7 +331,7 @@ pub fn mcp_handle_line(mut p: LocalProvider, line: str, mut state: McpState, sup
         let session = p.sessions.get(state.session_id) ?? return rpc_error(id_json, -32003, "Session ended")
         let grant = session.grant
         let call = CallContext { session_id: state.session_id.clone(), grant, call_id: cid.clone(), tool: tool.clone(), arguments: args_json.clone() }
-        let result = execute_mcp(mut p, call)
+        let result = execute_mcp(mut p, call, true)
         match result {
             .Ok(tr) => {
                 if tr.tool == "get_person_turns" {
@@ -325,6 +340,10 @@ pub fn mcp_handle_line(mut p: LocalProvider, line: str, mut state: McpState, sup
                 return rpc_result(id_json, crab.agent.success_json(tr, state.revision))
             }
             .Err(e) => {
+                if e.code == "wait_pending" && p.waits.contains(state.session_id) {
+                    state.wait_rpc_id = .Some(id_json.clone())
+                    return ""
+                }
                 if e.code == "person_pending" {
                     state.prompt_rpc_id = .Some(id_json.clone())
                     return ""
@@ -422,7 +441,7 @@ pub fn mcp_serve(support: str, rest: Vec<str>) -> u8 needs { std.sys.Random, std
         if (busy && !session_busy(state)) || coop.agents_paused { state.last_request_ns = std.sys.Clock.now() }
         if coop.agent_epoch != provider.agent_epoch { break }
         if watch {
-            let count = std.sys.Poll.wait(mut poll, mut ready, .Some(200000000)) ?? break
+            let count = std.sys.Poll.wait(mut poll, mut ready, .Some(page_poll_ns(provider))) ?? break
             if count == 0 { continue }
         }
         let n = std.sys.Stdio.read_in(mut buf) ?? break

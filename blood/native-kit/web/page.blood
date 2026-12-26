@@ -87,6 +87,48 @@ pub fn script(name: str) -> str {
               }, true);
               addEventListener('pageshow', e => { if (e.isTrusted && !id) start(); }, true);
               const current = wanted => !!id && id === wanted && document === initialDocument;
+              // DOMContentLoaded is later than readyState=interactive when
+              // deferred scripts are still running. Ignore synthetic events.
+              let parsed = document.readyState === 'complete';
+              addEventListener('DOMContentLoaded', e => { if (e.isTrusted) parsed = true; }, true);
+              let observer, release, generation = 0, changed = 0;
+              const stopObserving = () => {
+                observer?.disconnect();
+                observer = null;
+                clearTimeout(release);
+              };
+              addEventListener('pagehide', e => { if (e.isTrusted) stopObserving(); }, true);
+              const observe = (condition, selector) => {
+                if (!current(id)) return null;
+                const ready = document.readyState;
+                const result = {ready, parsed: parsed || ready === 'complete'};
+                if (condition === 'content_quiet') {
+                  if (!observer) {
+                    changed = performance.now();
+                    observer = new MutationObserver(() => { generation++; changed = performance.now(); });
+                    observer.observe(document,{childList:true, characterData:true, subtree:true});
+                  }
+                  // An abandoned wait leaves no permanent work in this document.
+                  clearTimeout(release);
+                  release = setTimeout(stopObserving, 1000);
+                  result.generation = generation;
+                  result.quietForMs = Math.max(0,Math.floor(performance.now()-changed));
+                } else if (condition === 'selector' || condition === 'rows') {
+                  let el;
+                  try { el = document.querySelector(selector); }
+                  catch { throw Error('BNK_INVALID_SELECTOR'); }
+                  result.matched = !!el;
+                  if (condition === 'selector') {
+                    const r = el?.getBoundingClientRect();
+                    result.addressable = !!r && r.width > 0 && r.height > 0;
+                  } else {
+                    if (el && !(el instanceof HTMLTableElement)) throw Error('BNK_NOT_A_TABLE');
+                    result.rows = 0;
+                    if (el) for (const body of el.tBodies) result.rows += body.rows.length;
+                  }
+                } else if (condition !== 'load_state') throw Error('Invalid observation');
+                return result;
+              };
               const roleOf = locator => refs.get(locator?.slice(9))?.role || '';
               const matches = (wanted, expected, locator) => {
                 if (!current(wanted) || (locator?.startsWith('aria-ref=') && !lookup(locator))) return false;
@@ -124,12 +166,13 @@ pub fn script(name: str) -> str {
                 const y = box.y + owner.clientTop + parseFloat(style.paddingTop) + point.y;
                 return document.elementFromPoint(x,y) === owner ? {x,y} : null;
               };
-              Object.defineProperty(globalThis,'__bnkFrame',{value:Object.freeze({current, describe, translate, remember, lookup, matches, roleOf})});
+              Object.defineProperty(globalThis,'__bnkFrame',{value:Object.freeze({current, describe, translate, remember, lookup, matches, roleOf, observe})});
               start();
             })();
         "#,
         "preview_wait_for" => r#"
             const {condition,value} = options;
+            if (options.sample) return globalThis.__bnkFrame?.observe(condition,value) ?? null;
             if (condition!=='network_idle' && !value) throw Error('Expected value');
             if (condition==='selector') return !!document.querySelector(value);
             if (condition==='text') return document.body?.innerText.includes(value) || false;
@@ -328,7 +371,9 @@ pub fn validate(a: std.json.Cursor) -> str fails { std.json.Bad } {
     let height = a.u64_or("height", 768)?
     if width < 1 || height < 1 || width > 4096 || height > 4096 { return "Viewport must be in 1..4096" }
     let timeout = a.u64_or("timeoutMs", 15000)?
-    if timeout < 100 || timeout > 60000 { return "Use timeoutMs in 100..60000" }
+    if a.get_field("sample")?.is_some() {
+        if timeout < 1 || timeout > 1000 { return "Use a probe timeout in 1..1000 ms" }
+    } else if timeout < 100 || timeout > 60000 { return "Use timeoutMs in 100..60000" }
     let point = a.get_field("x")?.is_some()
     let locator = a.get_field("locator")?.is_some()
     if point != a.get_field("y")?.is_some() || (point && locator) { return "Pass a locator or both x and y" }

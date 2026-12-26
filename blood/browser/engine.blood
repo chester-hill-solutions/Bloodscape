@@ -5,6 +5,8 @@ pub enum EngineError {
     NoSuchTab { id: str }
     NoSuchHandle { handle: str }
     NoSuchFrame
+    NotATable
+    StaleAuthority
     OriginChanged
     OutOfRange { field: str, reason: str }
     InvalidSelector { selector: str }
@@ -18,6 +20,8 @@ pub fn EngineError.code(e: EngineError) -> str {
     match e {
         .NoSuchTab { .. } => "no_such_tab"
         .NoSuchHandle { .. } => "no_such_handle"
+        .NotATable => "not_a_table"
+        .StaleAuthority => "stale_authority"
         .NoSuchFrame => "no_such_frame"
         .OriginChanged => "origin_changed"
         .OutOfRange { .. } => "out_of_range"
@@ -32,6 +36,8 @@ pub fn EngineError.code(e: EngineError) -> str {
 pub fn EngineError.message(e: EngineError) -> str {
     match e {
         .NoSuchTab { id } => "No tab with id $id."
+        .NotATable => "The selector matched a non-table element."
+        .StaleAuthority => "The shared page or its authority changed."
         .NoSuchFrame => "The frame is no longer available. Call list_frames again."
         .OriginChanged => "The web origin changed or is outside this share."
         .NoSuchHandle { handle } => "No element handle $handle in this document."
@@ -222,6 +228,8 @@ priv fn map_error(resp: str, action: str, handle: str) -> Option<EngineError> {
         .Some(msg) => {
             let c = std.json.Cursor.new(std.bytes.of_str(resp))
             let code = (c.opt_str("code") ?? .None) ?? ""
+            if code == "not_a_table" { return .Some(.NotATable) }
+            if code == "stale_authority" { return .Some(.StaleAuthority) }
             if code == "no_such_frame" { return .Some(.NoSuchFrame) }
             if code == "origin_changed" { return .Some(.OriginChanged) }
             if code == "not_actionable" { return .Some(.NotActionable { handle: handle.clone() }) }
@@ -936,11 +944,43 @@ pub fn Engine.capture(e: Engine, tab_id: str) -> str needs { kit.Native } fails 
     resp
 }
 
-pub fn Engine.wait_for_navigation(mut e: Engine, tab_id: str) -> TabState needs { kit.Native } fails { EngineError } {
-    let meta = match tab_by_id(e.clone(), tab_id.clone()) {
-        .Some(t) => t
-        .None => fail .NoSuchTab { id: tab_id.clone() }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct DocumentObservation {
+    pub ready: str
+    pub parsed: bool
+    pub matched: bool = false
+    pub addressable: bool = false
+    pub rows: u64 = 0
+    pub generation: u64 = 0
+    pub quiet_for_ms: u64 = 0
+}
+
+@derive(std.Json)
+priv struct ProbeReply {
+    status: StatusReply
+    value: Option<DocumentObservation>
+}
+
+pub struct ObservationQuery {
+    pub condition: str
+    pub selector: str
+    pub frame: str
+    pub budget_ms: u64
+}
+
+/// One bounded sample. A missing document observation during a provisional
+/// navigation or a renderer timeout is distinct from a negative match.
+pub fn Engine.observe(mut e: Engine, tab_id: str, query: ObservationQuery) -> (TabState, Option<DocumentObservation>) needs { kit.Native } fails { EngineError } {
+    if query.condition == "settled" || query.condition == "loading" {
+        if query.budget_ms >= 4 { kit.Native.pump() }
+        return (e.status(tab_id)?, .None)
     }
-    wait_idle(meta.item_id.clone())
-    Engine.status(mut e, meta.item_id.clone())?
+    let args = "{\"tabId\":${quoted(tab_id)},\"condition\":${quoted(query.condition)},\"value\":${quoted(query.selector)}"
+    args.push(frame_args(query.frame))
+    args.push(",\"sample\":true,\"timeoutMs\":${query.budget_ms}}")
+    let resp = kit.call("preview_wait_for", args)
+    if map_error(resp, "observe", query.selector) is .Some(error) { fail error }
+    let probe = std.json.decode<ProbeReply>(resp) ?? fail .Unavailable { reason: "Invalid observation from WebKit." }
+    (apply_status(mut e, tab_id, probe.status, "status")?, probe.value)
 }

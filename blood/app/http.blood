@@ -90,7 +90,7 @@ priv struct HttpSession {
 }
 
 priv fn session_busy(state: McpState) -> bool {
-    state.waiting is .Some(_) || state.prompt_rpc_id is .Some(_)
+    state.wait_rpc_id.is_some() || state.waiting.is_some() || state.prompt_rpc_id.is_some()
 }
 
 priv fn timed_out(state: McpState, now: u64, timeout: u64) -> bool {
@@ -168,7 +168,8 @@ priv fn http_background(mut p: LocalProvider, mut sessions: Map<str, HttpSession
             continue
         }
         if session.pending != 0 && clients.remove(session.pending) is .Some(post) {
-            let answer = poll_person_prompt(mut p, mut session.state, coop)
+            let answer = poll_page_wait(mut p, mut session.state, coop)
+            if answer is .None { answer = poll_person_prompt(mut p, mut session.state, coop) }
             if answer is .None { answer = poll_approval(mut p, mut session.state, coop) }
             if answer is .Some(reply) {
                 http_reply(mut post.outbox, 200, reply)

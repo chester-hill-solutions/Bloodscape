@@ -31,6 +31,10 @@ Fork improvements carried here:
   socket, tab ID, session, generation and share time. The UI checks the live
   origin and scope before dispatch and again before returning results.
 
+- `preview_wait_for(sample: true)` returns a single bounded observation and
+  the tab status together. During provisional navigation or an unresponsive
+  renderer the document observation is null. The host owns the overall
+  deadline. DOM readiness and mutation counters live in the isolated world.
 - `preview_frames` registers documents in the isolated client world and
   addresses each with a WebKit frame token and a separate random ID. The
   bounded tree uses the live hierarchy of browsing contexts. Snapshots,

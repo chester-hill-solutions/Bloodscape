@@ -397,6 +397,24 @@ void WebCall(NSString *name, Object args, NSString *script, Reply done) {
         });
         return Input(tab,args,script,finish);
     }
+    if ([name isEqual:@"preview_wait_for"] && [args[@"sample"] boolValue]) {
+        // Keep one probe bounded even if a JS dialog, hung renderer or
+        // navigation prevents the isolated world from replying. Blood owns
+        // the overall deadline and yields between probes to other sessions.
+        NSUInteger revision = tab.navigationRevision;
+        Reply observation = Deadline(timeout, ^(Object result) {
+            if (tab.web.navigationDelegate != tab) return done(Problem(@"unknown_tab",@"The tab closed."));
+            if (revision != tab.navigationRevision || tab.provisional || [result[@"code"] isEqual:@"timeout"]) {
+                if (args[@"frameId"] && (tab.provisional || revision != tab.navigationRevision))
+                    return done(Problem(@"no_such_frame",@"The frame's page changed. Call list_frames again."));
+                return done(@{@"status":tab.status,@"value":NSNull.null});
+            }
+            if (result[@"error"]) return done(result);
+            done(@{@"status":tab.status,@"value":result[@"value"] ?: NSNull.null});
+        });
+        if (tab.provisional) return observation(@{});
+        return PageScript(tab,script,args,YES,observation);
+    }
     done = Deadline(timeout,done);
     if ([name isEqual:@"preview_evaluate"]) {
         NSString *body = [NSString stringWithFormat:@"return await (\n%@\n);",args[@"expression"]];

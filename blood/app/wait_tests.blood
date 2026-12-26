@@ -1,0 +1,98 @@
+namespace crab.app
+
+test "WebKit waits measure the requested state and return the last observed DOM on timeout" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let tab = "si_agent"
+        let _ = p.engine.open_tab(tab, "about:blank", .None)?
+        defer { let _ = p.engine.close_tab(tab) }
+        let _ = p.engine.evaluate_value(tab, r#"(() => {
+          document.title = "Hillside";
+          document.body.innerHTML = `<div id="hidden" hidden>Leaves</div>
+            <table id="report"><thead><tr><th>Species</th></tr></thead>
+            <tbody><tr><td>Hawk<table><tr><td>Nested</td></tr></table></td></tr></tbody>
+            <tbody><tr><td>Heron</td></tr></tbody><tfoot><tr><td>2 birds</td></tr></tfoot></table>`;
+          return true;
+        })()"#)?
+        let args = "{\"tab_id\":\"$tab\""
+        for state in ["settled", "domcontentloaded", "complete"] {
+            let reply = frame_call(mut p, "wait_for_load_state", "$args,\"state\":\"$state\",\"timeout_ms\":1000}")?
+            assert reply.contains("\"met\":true") && reply.contains("\"timed_out\":false") && reply.contains("Hillside")
+            assert reply.contains("\"state\":\"settled\"") && reply.contains("\"observed_at\":")
+        }
+        assert frame_call(mut p, "get_tab", "$args}")?.contains("\"document_title\":\"Hillside\"")
+        let settled = frame_call(mut p, "wait_for_navigation", "$args,\"timeout_ms\":300}")?
+        assert settled.contains("\"is_loading\":false") && settled.contains("\"timed_out\":false")
+        let started = std.sys.Clock.now()
+        let pending = frame_call(mut p, "wait_for_load_state", "$args,\"state\":\"loading\",\"timeout_ms\":50}")?
+        assert std.sys.Clock.now() - started >= 50000000
+        assert pending.contains("\"is_loading\":false") && pending.contains("\"timed_out\":true") && pending.contains("\"met\":false")
+        assert (try frame_call(mut p, "wait_for_load_state", "$args,\"state\":\"networkidle\"}")).is_err()
+        assert (try frame_call(mut p, "wait_for_load_state", "$args}")).is_err()
+        for invalid in ["0", "120001", "null", "true", "\"10\""] {
+            assert (try frame_call(mut p, "wait_for_navigation", "$args,\"timeout_ms\":$invalid}")).is_err()
+        }
+        let hidden = frame_call(mut p, "wait_for_selector", "$args,\"selector\":\"#hidden\",\"timeout_ms\":110}")?
+        assert hidden.contains("\"matched\":true") && hidden.contains("\"addressable\":false") && hidden.contains("\"timed_out\":true")
+        let missing = frame_call(mut p, "wait_for_selector", "$args,\"selector\":\".absent\",\"timeout_ms\":1}")?
+        assert missing.contains("\"timed_out\":true")
+        let both = "$args,\"selector\":\"#missing, #report\""
+        let rows = frame_call(mut p, "wait_for_rows", "$both,\"min_rows\":2,\"timeout_ms\":120000}")?
+        assert rows.contains("\"rows\":2") && rows.contains("\"met\":true")
+        let short = frame_call(mut p, "wait_for_rows", "$both,\"min_rows\":3,\"timeout_ms\":100}")?
+        assert short.contains("\"rows\":2") && short.contains("\"timed_out\":true") && short.contains("\"met\":false")
+        match call(mut p, "wait_for_rows", "$args,\"selector\":\"[\"}", "invalid") {
+            .Ok(_) => assert false
+            .Err(e) => assert e.code == "invalid_selector"
+        }
+        match call(mut p, "wait_for_rows", "$args,\"selector\":\"div\"}", "wrong") {
+            .Ok(_) => assert false
+            .Err(e) => assert e.code == "not_a_table"
+        }
+        let _ = p.engine.evaluate_value(tab, "setTimeout(()=>document.querySelector('#hidden').hidden=false,60),true")?
+        let found = frame_call(mut p, "wait_for_selector", "$args,\"selector\":\"#hidden\",\"timeout_ms\":2000}")?
+        assert found.contains("\"addressable\":true") && found.contains("\"timed_out\":false")
+        let _ = p.engine.evaluate_value(tab, "window.ticks=setInterval(()=>document.body.firstElementChild.textContent=String(performance.now()),15),true")?
+        let busy = frame_call(mut p, "wait_for_content_quiet", "$args,\"quiet_ms\":100,\"timeout_ms\":230}")?
+        assert busy.contains("\"settled\":false") && busy.contains("\"timed_out\":true")
+        let _ = p.engine.evaluate_value(tab, "clearInterval(window.ticks),true")?
+        let quiet = frame_call(mut p, "wait_for_content_quiet", "$args,\"quiet_ms\":80,\"timeout_ms\":1500}")?
+        assert quiet.contains("\"settled\":true") && quiet.contains("\"timed_out\":false")
+        assert (std.json.Value.parse(quiet)?.get("quiet_for_ms")?.as_u64() ?? 0) >= 80
+        assert (try frame_call(mut p, "navigate", "$args,\"url\":\"about:blank\",\"wait_for\":\"unknown\"}")).is_err()
+        assert p.engine.status(tab)?.title == "Hillside"
+        let new_page = frame_call(mut p, "navigate", "$args,\"url\":\"about:blank\",\"wait_for\":\"content_quiet\",\"timeout_ms\":70}")?
+        assert new_page.contains("\"timed_out\":true") && new_page.contains("\"settled\":false")
+    }
+}
+
+test "MCP page waits yield to other sessions and stop on cancellation takeover and disconnect" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let _ = p.engine.open_tab("si_agent", "about:blank", .None)?
+        defer { let _ = p.engine.close_tab("si_agent") }
+        let one = mode_session(mut p, "one")
+        let two = mode_session(mut p, "two")
+        let request = r#"{"jsonrpc":"2.0","id":"original","method":"tools/call","params":{"name":"wait_for_selector","arguments":{"tab_id":"si_agent","selector":".absent","timeout_ms":120000}}}"#
+        let cancel = r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"original"}}"#
+        let coop = crab.state.CooperationFile {}
+        assert mcp_handle_line(mut p, request, mut one, "").is_empty()
+        assert p.waits.len() == 1 && session_busy(one) && !session_busy(two)
+        let tabs = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"list_tabs","arguments":{}}}"#
+        assert mcp_handle_line(mut p, tabs, mut two, "").contains("si_agent")
+        assert mcp_handle_line(mut p, tabs, mut one, "").contains("pending request")
+        assert mcp_handle_line(mut p, cancel, mut two, "").is_empty()
+        assert poll_page_wait(mut p, mut one, coop).is_none()
+        assert mcp_handle_line(mut p, cancel, mut one, "").is_empty()
+        let reply = poll_page_wait(mut p, mut one, coop) ?? ""
+        assert reply.contains("original") && reply.contains("cancelled") && p.waits.is_empty()
+        assert poll_page_wait(mut p, mut one, coop).is_none()
+        assert mcp_handle_line(mut p, request, mut one, "").is_empty()
+        coop.person_tabs = ["si_agent"]
+        let revoked = poll_page_wait(mut p, mut one, coop) ?? ""
+        assert revoked.contains("stale_authority") && !revoked.contains("observed_at")
+        assert mcp_handle_line(mut p, request, mut one, "").is_empty()
+        disconnect_client(mut p, one.session_id)
+        assert p.waits.is_empty() && page_poll_ns(p) == 200000000
+    }
+}

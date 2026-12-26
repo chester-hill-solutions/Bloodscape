@@ -19,7 +19,7 @@ pub fn tools() -> Vec<contract.Tool> {
         contract.Tool { name: "preview_receive", description: "Drain local page messages sent through window.webkit.messageHandlers.native.", required: [], optional: ["tabId"] },
         contract.Tool { name: "preview_events", description: "Drain typed tab events including popup and download results.", required: [], optional: ["tabId"] },
         contract.Tool { name: "preview_handoff", description: "Show or hide the same persistent WebKit view for human interaction.", required: ["show"], optional: ["tabId"] },
-        contract.Tool { name: "preview_wait_for", description: "Wait for a CSS locator, text, URL substring or network idle.", required: ["condition"], optional: ["frameId", "tabId", "value", "timeoutMs"] },
+        contract.Tool { name: "preview_wait_for", description: "Wait for a CSS locator, text, URL substring or network idle. Set sample to take one isolated observation of a selector, table rows, DOM quiet time or load state.", required: ["condition"], optional: ["sample", "frameId", "tabId", "value", "timeoutMs"] },
         contract.Tool { name: "preview_back", description: "Navigate back.", required: [], optional: ["tabId", "timeoutMs"] },
         contract.Tool { name: "preview_forward", description: "Navigate forward.", required: [], optional: ["tabId", "timeoutMs"] },
         contract.Tool { name: "preview_reload", description: "Reload the current page.", required: [], optional: ["tabId", "timeoutMs"] },

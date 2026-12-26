@@ -1,0 +1,229 @@
+namespace crab.app
+
+// A wait carries the original authority and the last observation, never a
+// document or a suspended script. Only one probe runs per poll turn.
+priv struct PageWait {
+    call: CallContext
+    tab: str
+    frame: str
+    share_key: Option<str>
+    condition: str
+    selector: str = ""
+    requested: str = ""
+    minimum: u64 = 0
+    budget: u64
+    started: u64 = 0
+    started_ms: f64
+    deadline: u64 = 0
+    next: u64 = 0
+    observed_at: f64 = 0.0
+    sample_ms: u64 = 0
+    doc: Option<crab.browser.DocumentObservation> = .None
+    loading: bool = false
+    url: str = ""
+    title: str = ""
+    cancelled: bool = false
+}
+
+priv fn page_wait_tool(tool: str) -> bool {
+    match tool {
+        "wait_for_navigation" | "wait_for_load_state" | "wait_for_rows" |
+        "wait_for_selector" | "wait_for_content_quiet" => true
+        _ => false
+    }
+}
+
+priv fn wait_number(args: Map<str, std.json.Value>, name: str, default_value: u64, min: u64, max: u64) -> u64 fails { ProviderError } {
+    if args.contains(name) && arg_value(args, name) is .None { fail provider_error("unknown_value", "Send an integer for $name.") }
+    match arg_u64(args, name, default_value, min, max) {
+        .Ok(value) => value
+        .Err(e) => fail e
+    }
+}
+
+priv fn new_wait(call: CallContext, args: Map<str, std.json.Value>, tab: str, frame: str, key: Option<str>) -> PageWait needs { std.sys.Clock } fails { ProviderError } {
+    let budget = wait_number(args, "timeout_ms", 30000, 1, 120000)?
+    let w = PageWait { call: call.clone(), tab: tab.clone(), frame: frame.clone(), share_key: key.clone(),
+        condition: "", started_ms: now_ms(), budget: budget * 1000000 }
+    match call.tool {
+        "wait_for_navigation" | "wait_for_load_state" => {
+            w.requested = if call.tool == "wait_for_navigation" { "settled" } else {
+                match required_str(args, "state") { .Ok(s) => s, .Err(e) => fail e }
+            }
+            w.condition = match w.requested {
+                "loading" | "settled" => w.requested.clone()
+                "domcontentloaded" | "complete" => "load_state"
+                _ => fail provider_error("unknown_value", "Use loading, settled, domcontentloaded or complete.")
+            }
+        }
+        "wait_for_selector" | "wait_for_rows" => {
+            w.selector = match required_str(args, "selector") { .Ok(s) => s, .Err(e) => fail e }
+            if w.selector.len() > 65536 || w.selector.contains("\x00") { fail provider_error("invalid_selector", "Use a CSS selector up to 64 KiB.") }
+            w.condition = if call.tool == "wait_for_selector" { "selector" } else { "rows" }
+            if w.condition == "rows" { w.minimum = wait_number(args, "min_rows", 1, 1, 500)? }
+        }
+        "navigate" | "wait_for_content_quiet" => {
+            w.condition = "content_quiet"
+            w.minimum = wait_number(args, "quiet_ms", 300, 50, 2000)?
+        }
+        _ => fail provider_error("unknown_tool", "Unknown wait.")
+    }
+    w
+}
+
+priv fn PageWait.met(w: PageWait, now: u64) -> bool {
+    if w.condition == "loading" { return w.loading }
+    if w.condition == "settled" { return !w.loading }
+    let d = w.doc.clone() ?? return false
+    match w.condition {
+        "selector" => d.addressable
+        "rows" => d.rows >= w.minimum
+        "content_quiet" => d.parsed && d.quiet_for_ms >= w.minimum && now - w.started >= w.minimum * 1000000
+        "load_state" => if w.requested == "complete" { d.ready == "complete" } else { d.parsed }
+        _ => false
+    }
+}
+
+priv fn PageWait.result(w: PageWait, met: bool) -> crab.protocol.ToolResult needs { std.sys.Clock } {
+    let elapsed = (std.sys.Clock.now() - w.started) / 1000000
+    let timed_out = !met
+    let observed = w.doc.is_some() || w.condition == "loading" || w.condition == "settled"
+    let out = "{\"tab_id\":${std.json.encode(w.tab)},\"timed_out\":$timed_out,\"observed\":$observed,\"elapsed_ms\":$elapsed,\"observed_at\":${w.observed_at}"
+    if !w.frame.is_empty() { out.push(",\"frame_id\":${std.json.encode(w.frame)}") }
+    let d = w.doc.clone() ?? crab.browser.DocumentObservation { ready: "", parsed: false }
+    if !w.selector.is_empty() { out.push(",\"selector\":${std.json.encode(w.selector)},\"matched\":${d.matched}") }
+    if w.call.tool == "navigate" { out.push(",\"url\":${std.json.encode(w.url)},\"wait_for\":\"content_quiet\"") }
+    match w.condition {
+        "selector" => out.push(",\"addressable\":${d.addressable}")
+        "rows" => out.push(",\"rows\":${d.rows},\"min_rows\":${w.minimum},\"met\":$met")
+        "content_quiet" => {
+            let quiet_for = std.num.min(w.sample_ms, d.quiet_for_ms)
+            out.push(",\"settled\":$met,\"quiet_ms\":${w.minimum},\"quiet_for_ms\":$quiet_for,\"mutation_generation\":${d.generation}")
+        }
+        _ => {
+            let actual = if w.loading { "loading" } else { "settled" }
+            out.push(",\"url\":${std.json.encode(w.url)},\"title\":${std.json.encode(w.title)},\"is_loading\":${w.loading}")
+            out.push(",\"state\":\"$actual\",\"requested_state\":\"${w.requested}\",\"met\":$met")
+            if w.doc.is_some() { out.push(",\"ready_state\":${std.json.encode(d.ready)},\"dom_content_loaded\":${d.parsed}") }
+        }
+    }
+    out.push("}")
+    let note = if met { "The requested condition was observed." } else { "The wait budget expired. Check observed and the last sample before acting." }
+    extra_result(w.call, out, note, .PageContent)
+}
+
+priv fn PageWait.probe(mut w: PageWait, mut p: LocalProvider) -> Option<crab.protocol.ToolResult> needs { std.sys.Clock, kit.Native } fails { ProviderError } {
+    let now = std.sys.Clock.now()
+    if w.next != 0 && now >= w.deadline { return .Some(w.result(false)) }
+    if now < w.next { return .None }
+    let remaining = if now < w.deadline { w.deadline - now } else { 1 }
+    let budget = std.num.min(100, (remaining + 999999) / 1000000)
+    let query = crab.browser.ObservationQuery {
+        condition: w.condition.clone(), selector: w.selector.clone(), frame: w.frame.clone(), budget_ms: budget
+    }
+    let (page, doc) = try { p.engine.observe(w.tab, query)? } catch { e => fail map_engine_error(e) }
+    // A final probe can run out of time before WebKit responds. Preserve
+    // the previous sample and its timestamp, but only let a new observation
+    // satisfy a wait. In particular, missing replies never prove DOM quiet.
+    let sampled = doc.is_some() || w.condition == "loading" || w.condition == "settled"
+    let end = std.sys.Clock.now()
+    if sampled || w.doc.is_none() {
+        w.loading = page.loading
+        w.url = page.url
+        w.title = page.title
+        w.doc = doc
+        w.observed_at = now_seconds()
+        w.sample_ms = (end - w.started) / 1000000
+    }
+    if end >= w.deadline { return .Some(w.result(false)) }
+    if sampled && w.met(end) { return .Some(w.result(true)) }
+    let delay: u64 = 35000000
+    if sampled && w.condition == "content_quiet" && w.doc is .Some(d) {
+        let quiet = std.num.min(w.sample_ms, d.quiet_for_ms)
+        if quiet < w.minimum { delay = std.num.min(delay, (w.minimum - quiet) * 1000000) }
+    }
+    // Leave a final opportunity for a short wait to see a late change.
+    if w.deadline - end > 8000000 { delay = std.num.min(delay, w.deadline - end - 4000000) }
+    w.next = std.num.min(w.deadline, end + delay)
+    .None
+}
+
+priv fn run_wait(mut p: LocalProvider, request: PageWait, deferred: bool) -> Result<crab.protocol.ToolResult, ProviderError> needs { std.sys.Clock, std.sys.Fs, kit.Native } {
+    let w = request.clone()
+    w.started = std.sys.Clock.now()
+    w.deadline = w.started + w.budget
+    loop {
+        let result = try { w.probe(mut p)? } catch { e => return .Err(e) }
+        if result is .Some(r) { return .Ok(r) }
+        if deferred {
+            p.waits.insert(w.call.session_id.clone(), move w)
+            return .Err(provider_error("wait_pending", "Waiting for the browser."))
+        }
+        let now = std.sys.Clock.now()
+        if w.next > now { std.time.sleep(std.time.nanos(w.next - now)) }
+        if wait_revoked(p, w, load_provider_cooperation(p)) { return .Err(wait_authority_error(w)) }
+    }
+}
+
+priv fn wait_revoked(p: LocalProvider, w: PageWait, coop: crab.state.CooperationFile) -> bool {
+    if coop.schema_version != 1 || coop.agents_paused || coop.agent_epoch != p.agent_epoch { return true }
+    if coop.find_share(w.tab) is .Some(s) {
+        return coop.paused || s.taken_over || s.session_id != w.call.session_id || w.share_key != .Some(s.read_key())
+    }
+    w.share_key.is_some() || coop.person_tabs.contains(w.tab) || !item_owned_by_profile(p.workspace, w.call.grant.profile_id.raw_value, w.tab)
+}
+
+priv fn wait_authority_error(w: PageWait) -> ProviderError {
+    tab_refusal(w.tab, "stale_authority", "The page or session changed during the wait.")
+}
+
+// The poll timeout follows the earliest pending sample, including a budget
+// shorter than the usual 200 ms idle interval. No timer fires after detach.
+priv fn page_poll_ns(p: LocalProvider) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let interval: u64 = 200000000
+    for key in p.waits.keys_view() {
+        if p.waits.get_view(key) is .Some(w) {
+            if w.next <= now { return 0 }
+            interval = std.num.min(interval, w.next - now)
+        }
+    }
+    interval
+}
+
+priv fn poll_page_wait(mut p: LocalProvider, mut state: McpState, coop: crab.state.CooperationFile) -> Option<str> needs { std.sys.Clock, std.sys.Fs, kit.Native } {
+    let id = state.wait_rpc_id.clone() ?? return .None
+    let w = p.waits.remove(state.session_id) ?? {
+        state.wait_rpc_id = .None
+        return .Some(rpc_error(id, -32003, "The pending wait was withdrawn."))
+    }
+    let outcome: Result<crab.protocol.ToolResult, ProviderError> = try {
+        if w.cancelled { fail provider_error("cancelled", "The client cancelled its wait.") }
+        if !p.sessions.live.contains(state.session_id) || wait_revoked(p, w, coop) { fail wait_authority_error(w) }
+        if std.sys.Clock.now() < w.next {
+            p.waits.insert(state.session_id.clone(), move w)
+            return .None
+        }
+        if coop.find_share(w.tab) is .Some(s) { scope_proxy(p.support_dir, s) }
+        let shared = w.share_key.is_some()
+        defer { if shared { let _ = kit.call("preview_set_proxy", "{\"socket\":\"\"}") } }
+        let reply = w.probe(mut p)?
+        if reply is .Some(r) {
+            if wait_revoked(p, w, load_provider_cooperation(p)) { fail wait_authority_error(w) }
+            .Ok(r)
+        } else {
+            p.waits.insert(state.session_id.clone(), move w)
+            return .None
+        }
+    } catch { e => .Err(e) }
+    state.wait_rpc_id = .None
+    let body = match outcome {
+        .Ok(r) => crab.agent.success_json(finish_tool(mut p, w.call, r, w.started_ms), state.revision)
+        .Err(e) => {
+            record_audit(mut p, w.call, .Failed)
+            journal_call(p, w.call, "failed", w.started_ms, e.message)
+            failure_envelope(e.message, e.code, w.call.tool, e.retryable, e.target)
+        }
+    }
+    .Some(rpc_result(id, body))
+}

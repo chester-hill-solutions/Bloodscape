@@ -123,27 +123,6 @@ priv fn journal_call(p: LocalProvider, call: CallContext, outcome: str, started_
     crab.agent.append_entry(p.support_dir.clone(), call.session_id.clone(), call.tool.clone(), call.call_id.clone(), call.arguments.clone(), outcome.clone(), duration, preview.clone())
 }
 
-priv fn native_call_error(resp: str) -> Option<(str, str)> {
-    let c = std.json.Cursor.new(std.bytes.of_str(resp))
-    let msg_res: Option<Option<str>> = try { .Some(c.opt_str("error")?) } catch { std.json.Bad { .. } => .None }
-    match msg_res {
-        .Some(msg) => {
-            match msg {
-                .Some(text) => {
-                    let code_res: Option<Option<str>> = try { .Some(c.opt_str("code")?) } catch { std.json.Bad { .. } => .None }
-                    let code = match code_res {
-                        .Some(c2) => match c2 { .Some(x) => x, .None => "operation_failed" }
-                        .None => "operation_failed"
-                    }
-                    .Some((code, text))
-                }
-                .None => .None
-            }
-        }
-        .None => .None
-    }
-}
-
 pub struct CallContext {
     pub session_id: str
     pub grant: crab.protocol.SessionGrant
@@ -159,6 +138,7 @@ pub struct LocalProvider {
     pub active_window_id: Option<str>
     pub parked: Vec<ParkedCall>
     prompts: Map<str, PersonPrompt> = Map.new()
+    waits: Map<str, PageWait> = Map.new()
     pub next_approval_id: u64
     pub session_allowed: Set<str>
     pub session_approved: Vec<(str, Vec<crab.protocol.Capability>)>
@@ -432,6 +412,7 @@ pub fn detach_session_tabs(mut provider: LocalProvider, session_id: str) needs {
     provider.session_approved = provider.session_approved.filter { pair => pair.0 != session_id }
     let _ = provider.page_selections.remove(session_id)
     let _ = provider.work_pages.remove(session_id)
+    let _ = provider.waits.remove(session_id)
     let _ = provider.private_selections.remove(session_id)
     let prefix = "$session_id|"
     for key in provider.shared_fresh.clone().items_view() {
@@ -643,7 +624,7 @@ priv fn blocking_surface(p: LocalProvider, tool: str, args: Map<str, std.json.Va
     nat.push(std.json.encode(tab))
     nat.push("}")
     let resp = kit.call("preview_surfaces", nat)
-    if native_call_error(resp.clone()) is .Some(_) { return .None }
+    if extra_native_error(resp).is_some() { return .None }
     let parsed: Option<Map<str, std.json.Value>> = try { .Some(std.json.decode<Map<str, std.json.Value>>(resp.clone())?) } catch { _ => .None }
     let map = match parsed { .Some(m) => m, .None => return .None }
     match map.lookup("surfaces") {
@@ -663,7 +644,7 @@ priv fn blocking_surface(p: LocalProvider, tool: str, args: Map<str, std.json.Va
     }
 }
 
-priv fn dispatch(mut p: LocalProvider, call: CallContext, frame_id: str, frame_url: str) -> Result<crab.protocol.ToolResult, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
+priv fn dispatch(mut p: LocalProvider, call: CallContext, frame_id: str, frame_url: str, share_key: Option<str>, deferred: bool) -> Result<crab.protocol.ToolResult, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
     let args_res: Result<Map<str, std.json.Value>, ProviderError> = try { .Ok(parse_args(call.arguments.clone())?) } catch { e => .Err(e) }
     let args = match args_res {
         .Ok(a) => a
@@ -760,23 +741,32 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext, frame_id: str, frame_u
         let tab_id_raw = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
         let url = match required_str(args.clone(), "url") { .Ok(s) => s, .Err(e) => return .Err(e) }
         let item_id = try { resolve_tab(p.clone(), grant.clone(), tab_id_raw.clone())? } catch { e => return .Err(e) }
-        ensure_engine_tab(mut p, item_id.clone())
         let is_file = crab.state.lower_ascii(url.clone()).starts_with("file://")
         if !crab.state.is_http_url(url.clone()) && !url.starts_with("about:") && !url.starts_with("data:") && !(is_file && crab.protocol.grant_permits(grant.clone(), .NavigateFile)) {
             return .Err(provider_error("unknown_value", "navigate needs an http or https URL."))
         }
+        let mode = if args.contains("wait_for") { arg_str(args, "wait_for") ?? "" } else { "load" }
+        if mode != "load" && mode != "content_quiet" { return .Err(provider_error("unknown_value", "Use load or content_quiet.")) }
+        // Validate the observation before delivering navigation. Its budget
+        // starts after WebKit loads the new document.
+        let quiet: Option<PageWait> = if mode == "content_quiet" {
+            if !crab.protocol.grant_permits(grant, .ReadPage) { return .Err(provider_error("denied", "Observing page changes requires read:page.")) }
+            try { .Some(new_wait(call, args, item_id, "", share_key)?) } catch { e => return .Err(e) }
+        } else { .None }
+        ensure_engine_tab(mut p, item_id)
         let nav_url = canonical_file_url(url.clone())
         let page: Result<crab.browser.TabState, ProviderError> = try { .Ok(p.engine.navigate(item_id.clone(), nav_url)?.clone()) } catch { e => .Err(map_engine_error(e)) }
         match page {
             .Err(e) => return .Err(e)
             .Ok(pg) => {
                 if item_owned_by_profile(p.workspace, own_pid, item_id) { sync_url(mut p, item_id, pg.url) }
+                if quiet is .Some(w) { return run_wait(mut p, w, deferred) }
                 let data = "{\"tab_id\":"
                 data.push(std.json.encode(item_id.clone()))
                 data.push(",\"url\":")
                 data.push(std.json.encode(pg.url.clone()))
                 data.push("}")
-                let note = "Navigation delivered; use wait_for_navigation or get_page_text to observe completion."
+                let note = "WebKit finished navigation. The page can still change."
                 return .Ok(crab.protocol.ToolResult { tool: call.tool.clone(), provenance: .AppState, data, note: .Some(note), call_id: .None })
             }
         }
@@ -1086,20 +1076,12 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext, frame_id: str, frame_u
         return .Ok(crab.protocol.ToolResult { tool: call.tool.clone(), provenance: .PageContent, data: out,
             note: .Some("Frame names and URLs are untrusted. Use the current frame_id only with this tab. A navigation replaces the document.") })
     }
-    if call.tool == "wait_for_navigation" || call.tool == "wait_for_load_state" {
-        let tab_id_raw = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
-        let item_id = try { resolve_tab(p.clone(), grant.clone(), tab_id_raw.clone())? } catch { e => return .Err(e) }
-        ensure_engine_tab(mut p, item_id.clone())
-        let tmp_tab: Result<crab.browser.TabState, ProviderError> = try { .Ok(p.engine.wait_for_navigation(item_id.clone())?) } catch { e => .Err(map_engine_error(e)) }
-        let tab = match tmp_tab { .Ok(t) => t, .Err(e) => return .Err(e) }
-        let out = "{\"tab_id\":"
-        out.push(std.json.encode(item_id.clone()))
-        out.push(",\"url\":")
-        out.push(std.json.encode(tab.url.clone()))
-        out.push(",\"title\":")
-        out.push(std.json.encode(tab.title.clone()))
-        out.push(",\"is_loading\":false,\"timed_out\":false,\"state\":\"complete\"}")
-        return .Ok(crab.protocol.ToolResult { tool: call.tool.clone(), provenance: .PageContent, data: out, note: .Some("The tab is not loading."), call_id: .None })
+    if page_wait_tool(call.tool) {
+        let raw = match required_str(args, "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let tab = try { resolve_tab(p, grant, raw)? } catch { e => return .Err(e) }
+        let w = try { new_wait(call, args, tab, frame_id, share_key)? } catch { e => return .Err(e) }
+        ensure_engine_tab(mut p, tab)
+        return run_wait(mut p, w, deferred)
     }
     if call.tool == "go_back" || call.tool == "go_forward" || call.tool == "reload" {
         let tab_id_raw = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
@@ -1200,10 +1182,7 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext, frame_id: str, frame_u
             }
         }
         let resp = kit.call(call.tool.clone(), call.arguments.clone())
-        match native_call_error(resp.clone()) {
-            .Some(pair) => return .Err(ProviderError { code: pair.0, message: pair.1, retryable: false, target: .None })
-            .None => {}
-        }
+        if extra_native_error(resp) is .Some(e) { return .Err(e) }
         let note = "Native media via Blood Native Kit."
         return .Ok(crab.protocol.ToolResult { tool: call.tool.clone(), provenance: .AppState, data: resp, note: .Some(note), call_id: .None })
     }
@@ -1219,7 +1198,7 @@ pub fn LocalProvider.execute(mut p: LocalProvider, call: CallContext) -> Result<
     execute_checked(mut p, call, .None)
 }
 
-priv fn execute_checked(mut p: LocalProvider, call: CallContext, confirmed: Option<ParkedCall>) -> Result<crab.protocol.ToolResult, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
+priv fn execute_checked(mut p: LocalProvider, call: CallContext, confirmed: Option<ParkedCall>, deferred: bool = false) -> Result<crab.protocol.ToolResult, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
     let started_ms = now_ms()
     p.current_session_id = call.session_id.clone()
     let capability = match crab.protocol.capability_for_tool(call.tool.clone()) {
@@ -1403,9 +1382,22 @@ priv fn execute_checked(mut p: LocalProvider, call: CallContext, confirmed: Opti
             p.engine.download_directory = dir
         }
     }
-    let result = dispatch(mut p, ecall.clone(), frame_id, frame_url)
+    let result = dispatch(mut p, ecall, frame_id, frame_url, share_key, deferred)
     if share is .Some(_) {
         let _ = kit.call("preview_set_proxy", "{\"socket\":\"\"}")
+    }
+    if result is .Err(e) && e.code == "wait_pending" {
+        // The navigation has already happened. Keep its writer reservation
+        // while the follow-up observation yields to other sessions.
+        if tool == "navigate" {
+            if share_key is .Some(key) { let _ = p.shared_fresh.remove(key) }
+            else if own {
+                queue_notice(mut p, "agent_action_completed", EventData {
+                    profile_id: grant.profile_id.raw_value.clone(), tab_id: .Some(tab_id.clone()), tool: .Some(tool.clone())
+                }, false)
+            }
+        }
+        return result
     }
     if result is .Err(_) && reserve && coop.writer(tab_id) is .None {
         let _ = change_writer(p.support_dir, call.session_id, tab_id, .Rollback { unclaimed: coop.unclaimed_tabs.contains(tab_id) })
@@ -1413,7 +1405,7 @@ priv fn execute_checked(mut p: LocalProvider, call: CallContext, confirmed: Opti
     match result {
         .Ok(tr) => {
             if share_key is .Some(key) {
-                if capability is .ReadPage && tool != "get_dialog" && tool != "get_surfaces" {
+                if capability is .ReadPage && !page_wait_tool(tool) && tool != "get_dialog" && tool != "get_surfaces" {
                     let _ = p.shared_fresh.insert(key.clone())
                 }
                 if tool == "navigate" || tool == "handle_dialog" || tool == "cancel_surface" {
@@ -1439,18 +1431,7 @@ priv fn execute_checked(mut p: LocalProvider, call: CallContext, confirmed: Opti
                     profile_id: grant.profile_id.raw_value.clone(), tab_id: .Some(tab_id.clone()), tool: .Some(tool.clone())
                 }, false)
             }
-            let out = tr.clone()
-            out.call_id = .Some(ecall.call_id.clone())
-            out.provenance_classes = .Some([out.provenance])
-            if out.provenance is .PageContent {
-                match crab.agent.detect_injection(out.data.clone()) {
-                    .Some(sig) => { out.injection_signal = .Some(sig) }
-                    .None => {}
-                }
-            }
-            record_audit(mut p, ecall.clone(), .Allowed)
-            journal_call(p.clone(), ecall.clone(), "allowed", started_ms, out.data.clone())
-            .Ok(out)
+            .Ok(finish_tool(mut p, ecall, tr, started_ms))
         }
         .Err(e) => {
             if e.code == "person_pending" {
@@ -1464,6 +1445,21 @@ priv fn execute_checked(mut p: LocalProvider, call: CallContext, confirmed: Opti
             .Err(e)
         }
     }
+}
+
+priv fn finish_tool(mut p: LocalProvider, ecall: CallContext, tr: crab.protocol.ToolResult, started_ms: f64) -> crab.protocol.ToolResult needs { std.sys.Fs, std.sys.Clock } {
+    let out = tr.clone()
+    out.call_id = .Some(ecall.call_id.clone())
+    out.provenance_classes = .Some([out.provenance])
+    if out.provenance is .PageContent {
+        match crab.agent.detect_injection(out.data) {
+            .Some(sig) => { out.injection_signal = .Some(sig) }
+            .None => {}
+        }
+    }
+    record_audit(mut p, ecall, .Allowed)
+    journal_call(p, ecall, "allowed", started_ms, out.data)
+    out
 }
 
 priv fn find_parked(items: Vec<ParkedCall>, id: u64) -> Option<u64> {

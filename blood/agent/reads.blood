@@ -251,6 +251,7 @@ priv fn panes_json(space: crab.state.Space) -> str {
 pub fn live_payload(t: LiveTab) -> str {
     let out = "{\"is_loading\":"
     out.push(if t.is_loading { "true" } else { "false" })
+    out.push(",\"document_title\":${std.json.encode(t.title)}")
     out.push(",\"can_go_back\":")
     out.push(if t.can_go_back { "true" } else { "false" })
     out.push(",\"can_go_forward\":")

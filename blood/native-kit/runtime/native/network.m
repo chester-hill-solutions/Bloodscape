@@ -59,16 +59,24 @@ BOOL Permitted(NSURL *url, NSURL *origin, BOOL local) {
     });
 }
 - (void)webView:(WKWebView *)view didStartProvisionalNavigation:(WKNavigation *)nav {
+    self.provisional = nav;
+    self.navigationRevision++;
     [self resetPermissionRequest];
     [self event:@"navigation.started" data:@{@"url":view.URL.absoluteString ?: @""}];
 }
+- (void)webView:(WKWebView *)view didCommitNavigation:(WKNavigation *)nav {
+    if (self.provisional == nav) self.provisional = nil;
+    self.navigationRevision++;
+}
 - (void)webView:(WKWebView *)view didFinishNavigation:(WKNavigation *)nav {
+    if (self.provisional == nav) self.provisional = nil;
     [self event:@"navigation.finished" data:self.status];
     if (!self.pending || self.pending != nav) return;
     self.pending = nil;
     self.navigation(self.status);
 }
 - (void)webView:(WKWebView *)view didFailNavigation:(WKNavigation *)nav withError:(NSError *)error {
+    if (self.provisional == nav) self.provisional = nil;
     // A policy cancellation or a download conversion is handled at its source.
     if (!([error.domain isEqual:NSURLErrorDomain] && error.code == NSURLErrorCancelled) &&
         !([error.domain isEqual:@"WebKitErrorDomain"] && error.code == 102)) {
@@ -85,6 +93,8 @@ BOOL Permitted(NSURL *url, NSURL *origin, BOOL local) {
 }
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)view {
     [self resetPermissionRequest];
+    self.provisional = nil;
+    self.navigationRevision++;
     [self.documents removeAllObjects];
     self.frameRoutes = nil;
     self.mainDocument = nil;

@@ -496,26 +496,35 @@ A connected client that ignores notifications can still miss an event. The brows
 over the connection; it cannot say the agent attended to it, and it does not ask the person to make the
 agent listen.
 
-**`wait_for_navigation` — the blocking helper, and why it still exists next to a stream.** Both transports
-can now be *told* that a navigation finished, so the helper is no longer the only way to learn it. It
-remains a **tool** for a caller that wants to wait inside one call rather than correlate an event, sharing
-the new `AgentNavigationObserving` seam, and it returns §5's evidence — `url`, `title`, `is_loading`,
-`timed_out`, and a timestamp — where `timed_out` is a field of its own rather than something a caller
-deduces from `is_loading`. A budget running out is an observation, never an error: a caller that had to
-catch an exception to learn "still loading" would treat a slow page as a broken tool. It is scoped like
-every other read (SR-2 — a session does not wait on the user's tabs), and it is `read:sidebar`, because
-blocking is not acting.
+**Observed waits in Blood/WebKit.** The waiting tools use a monotonic budget of 1–120,000 ms
+(default 30,000). They return `observed_at` (Unix seconds), `elapsed_ms`, `observed` and
+`timed_out`. An unresponsive or changing document can yield `observed: false`; do not
+interpret default counts or flags in that case. A timeout reports the last sample.
+MCP holds the originating request open and samples on the connection loop. Other sessions
+can continue between samples. The client can cancel with `notifications/cancelled` and
+the original `requestId`. Authority is checked again on each turn. A wait never replaces
+the page read required after sharing, handback or resumption.
 
-**`wait_for_content_quiet` and `wait_for_rows`**, the postback waits (`FIELD-NOTES-12.md` §5).
-`settled` measures transport: after a postback a server list can swap rows while the tab reports
-`is_loading: false` and the body still holds only the footer. The quiet wait polls the **document's
-own mutation generation** (the counter the page-side `MutationObserver` bumps per child-list/text
-batch) and resolves when no mutation arrives for the quiet window (50–2,000 ms, default 300): a
-silent page is never reported quiet, and a navigation resets the clock. The rows wait polls
-`read_table`'s total **data**-row count and resolves at `min_rows` — a `<tfoot>` row never counts.
-Both return the observed count/state with `timed_out` as an observation. `navigate` can also take
-`wait_for: "content_quiet"` to chain the wait onto the dispatch; the default (`load`) is the
-acknowledge-immediately behaviour every caller already saw.
+- `wait_for_navigation` waits for `settled`. `wait_for_load_state` accepts `loading`,
+  `settled`, `domcontentloaded` and `complete`. Both expose `url`, `title`, `is_loading`,
+  `state` (WebKit loading or settled), `requested_state` and `met`. For the two document
+  milestones the isolated client world observes a trusted DOMContentLoaded event and
+  `document.readyState`. A provisional navigation suspends document observations until
+  commit. An interactive document can still have outstanding resources. The public API
+  makes no network-idle guarantee. Both tools require `read:sidebar`.
+- `wait_for_selector` distinguishes `matched` from `addressable` (a positive-area box).
+  Zero-area matches continue waiting. Invalid CSS returns `invalid_selector`.
+- `wait_for_content_quiet` uses an isolated `MutationObserver` on the document's child
+  lists and character data. It reports `quiet_for_ms` and `mutation_generation`; success
+  requires a parsed document and a full window (50–2,000 ms, default 300) without changes.
+  Navigation starts a new window. `navigate(wait_for: "content_quiet")` waits for WebKit
+  navigation, then applies the DOM quiet budget. Ordinary `navigate` waits for WebKit.
+- `wait_for_rows` measures one table's direct `tbody` rows using the same sections as
+  `read_table`. It returns `rows`, `min_rows` and `met`. Nested tables and header/footer
+  rows are excluded. An absent table can appear later; a non-table match is `not_a_table`.
+
+The selector, quiet and row waits require `read:page` and accept an optional `frame_id`.
+The document must remain live and accessible for the duration of a frame-specific wait.
 
 ## 6. Safety — the part that decides whether this is a feature or a breach
 
@@ -838,7 +847,8 @@ URL of third-party and opaque documents. An origin is checked against WebKit's s
 origin and the isolated world's serialized origin, including the effective port.
 
 Use `frame_id` with `get_page_text`, `get_distilled_dom`, `get_dom_outline`,
-`get_element_handles`, `read_table`, `grep_page`, `wait_for_selector`, `get_field`,
+`get_element_handles`, `read_table`, `grep_page`, `wait_for_selector`, `wait_for_rows`,
+`wait_for_content_quiet`, `get_field`,
 `set_field`, `check`, `select_option` or `upload_file`. Omission selects the top document.
 Frame navigation expires the old ID (`no_such_frame`); an inaccessible origin is
 `origin_changed`. Neither failure retries the operation in the top document.

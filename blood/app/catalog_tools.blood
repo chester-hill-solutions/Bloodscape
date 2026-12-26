@@ -107,30 +107,6 @@ priv fn ct_eval_obj(p: LocalProvider, item_id: str, js: str, frame: str = "") ->
     try { .Ok(p.engine.evaluate_value(item_id, js, frame, true)?) } catch { e => .Err(map_engine_error(e)) }
 }
 
-priv fn ct_wait_native(p: LocalProvider, item_id: str, condition: str, value: str, timeout_ms: u64, frame: str = "") -> Result<bool, ProviderError> needs { kit.Native } {
-    let a = "{\"tabId\":"
-    a.push(std.json.encode(item_id.clone()))
-    a.push(crab.browser.frame_args(frame))
-    a.push(",\"condition\":")
-    a.push(std.json.encode(condition.clone()))
-    if !value.is_empty() {
-        a.push(",\"value\":")
-        a.push(std.json.encode(value.clone()))
-    }
-    a.push(",\"timeoutMs\":")
-    std.text.push_u64(mut a, timeout_ms)
-    a.push("}")
-    let resp = kit.call("preview_wait_for", a)
-    match extra_native_error(resp.clone()) {
-        .Some(e) => {
-            let low = crab.state.lower_ascii(e.message.clone())
-            if e.code == "timeout" || low.contains("timed out") { return .Ok(false) }
-            if low.contains("syntax") || low.contains("selector") { return .Err(provider_error("invalid_selector", e.message.clone())) }
-            .Err(e)
-        }
-        .None => .Ok(true)
-    }
-}
 
 priv fn ct_coord(args: Map<str, std.json.Value>, key: str) -> Result<f64, ProviderError> {
     match arg_value(args, key) {
@@ -447,91 +423,6 @@ pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.
         out.push(std.json.encode(match obj_get_extra(res, "target") { .Some(v) => v, .None => std.json.Value.Null }))
         out.push("}")
         return .Ok(.Some(extra_result(call, out, "Element under the viewport point.", .PageContent)))
-    }
-    if tool == "wait_for_selector" {
-        let tab_id = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
-        let item = try { resolve_tab(p.clone(), grant.clone(), tab_id.clone())? } catch { e => return .Err(e) }
-        ensure_engine_tab(mut p, item.clone())
-        let selector = match required_str(args.clone(), "selector") { .Ok(s) => s, .Err(e) => return .Err(e) }
-        let timeout_ms = match arg_u64(args.clone(), "timeout_ms", 30000, 1, 120000) { .Ok(x) => x, .Err(e) => return .Err(e) }
-        let matched = match ct_wait_native(p.clone(), item.clone(), "selector", selector.clone(), timeout_ms, frame_id) { .Ok(b) => b, .Err(e) => return .Err(e) }
-        let addressable = false
-        if matched {
-            let js = "(() => { const el = document.querySelector("
-            js.push(std.json.encode(selector.clone()))
-            js.push("); if (!el) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; })()")
-            match ct_eval_obj(p, item, js, frame_id) {
-                .Ok(v) => {
-                    match v {
-                        .Bool { value } => { addressable = value }
-                        _ => {}
-                    }
-                }
-                .Err(e) => return .Err(e)
-            }
-        }
-        let out = "{\"tab_id\":"
-        out.push(std.json.encode(item.clone()))
-        out.push(",\"selector\":")
-        out.push(std.json.encode(selector.clone()))
-        out.push(",\"matched\":")
-        out.push(if matched { "true" } else { "false" })
-        out.push(",\"addressable\":")
-        out.push(if addressable { "true" } else { "false" })
-        out.push(",\"timed_out\":")
-        out.push(if matched { "false" } else { "true" })
-        out.push("}")
-        return .Ok(.Some(extra_result(call, out, if matched { "Selector matched." } else { "Selector wait timed out." }, .PageContent)))
-    }
-    if tool == "wait_for_content_quiet" {
-        let tab_id = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
-        let item = try { resolve_tab(p.clone(), grant.clone(), tab_id.clone())? } catch { e => return .Err(e) }
-        ensure_engine_tab(mut p, item.clone())
-        let quiet_ms = match arg_u64(args.clone(), "quiet_ms", 300, 50, 2000) { .Ok(x) => x, .Err(e) => return .Err(e) }
-        let timeout_ms = match arg_u64(args.clone(), "timeout_ms", 30000, 1, 120000) { .Ok(x) => x, .Err(e) => return .Err(e) }
-        let quiet = match ct_wait_native(p.clone(), item.clone(), "network_idle", "", timeout_ms) { .Ok(b) => b, .Err(e) => return .Err(e) }
-        let out = "{\"tab_id\":"
-        out.push(std.json.encode(item.clone()))
-        out.push(",\"settled\":")
-        out.push(if quiet { "true" } else { "false" })
-        out.push(",\"timed_out\":")
-        out.push(if quiet { "false" } else { "true" })
-        out.push(",\"quiet_ms\":")
-        std.text.push_u64(mut out, quiet_ms)
-        out.push("}")
-        return .Ok(.Some(extra_result(call, out, if quiet { "Content is quiet." } else { "Content quiet wait timed out." }, .PageContent)))
-    }
-    if tool == "wait_for_rows" {
-        let tab_id = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
-        let item = try { resolve_tab(p.clone(), grant.clone(), tab_id.clone())? } catch { e => return .Err(e) }
-        ensure_engine_tab(mut p, item.clone())
-        let selector = match required_str(args.clone(), "selector") { .Ok(s) => s, .Err(e) => return .Err(e) }
-        let min_rows = match arg_u64(args.clone(), "min_rows", 1, 1, 500) { .Ok(x) => x, .Err(e) => return .Err(e) }
-        let timeout_ms = match arg_u64(args.clone(), "timeout_ms", 30000, 1, 120000) { .Ok(x) => x, .Err(e) => return .Err(e) }
-        let query = selector.clone()
-        query.push(":has(tbody tr:nth-child(")
-        std.text.push_u64(mut query, min_rows)
-        query.push("))")
-        let met_wait = match ct_wait_native(p.clone(), item.clone(), "selector", query, timeout_ms) { .Ok(b) => b, .Err(e) => return .Err(e) }
-        let count_js = "(() => { const t = document.querySelector("
-        count_js.push(std.json.encode(selector.clone()))
-        count_js.push("); if (!t) return 0; return t.querySelectorAll('tbody tr').length; })()")
-        let rows_val = match ct_eval_obj(p.clone(), item.clone(), count_js) { .Ok(v) => v, .Err(e) => return .Err(e) }
-        let rows = ct_val_u64(rows_val) ?? 0
-        let out = "{\"tab_id\":"
-        out.push(std.json.encode(item.clone()))
-        out.push(",\"selector\":")
-        out.push(std.json.encode(selector.clone()))
-        out.push(",\"rows\":")
-        std.text.push_u64(mut out, rows)
-        out.push(",\"min_rows\":")
-        std.text.push_u64(mut out, min_rows)
-        out.push(",\"met\":")
-        out.push(if rows >= min_rows { "true" } else { "false" })
-        out.push(",\"timed_out\":")
-        out.push(if met_wait { "false" } else { "true" })
-        out.push("}")
-        return .Ok(.Some(extra_result(call, out, if rows >= min_rows { "Table row count reached." } else { "Table row wait timed out." }, .PageContent)))
     }
     if tool == "type_text" {
         let tab_id = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }

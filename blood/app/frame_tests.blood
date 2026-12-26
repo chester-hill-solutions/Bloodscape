@@ -99,6 +99,10 @@ test "WebKit frame tree reads and trusted actions bind the exact tab document an
         assert frame_call(mut p, "get_field", "$field}")?.contains("changed")
         assert frame_call(mut p, "get_field", "{\"tab_id\":\"$tab\",\"selector\":\"#value\"}")?.contains("main")
         assert frame_call(mut p, "read_table", "$args,\"include_row_handles\":true}")?.contains("ehrow_")
+        let waited = frame_call(mut p, "wait_for_rows", "$args,\"selector\":\"table\",\"timeout_ms\":500}")?
+        assert waited.contains("\"rows\":1") && waited.contains("\"met\":true") && waited.contains(id)
+        let quiet = frame_call(mut p, "wait_for_content_quiet", "$args,\"quiet_ms\":60,\"timeout_ms\":600}")?
+        assert quiet.contains("\"settled\":true") && quiet.contains(id)
         let click = "{\"tab_id\":\"$tab\",\"handle\":\"$button\"}"
         let _ = frame_call(mut p, "click", click)?
         assert frame_call(mut p, "get_page_text", "$args}")?.contains("true")

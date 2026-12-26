@@ -203,7 +203,7 @@ priv fn serve_poll(mut p: LocalProvider, listener: i32, observer: i32, ep: Endpo
             else { clients.insert(key, c) }
         }
         if ended { break }
-        let count = std.sys.Poll.wait(mut poll, mut ready, .Some(200000000)) ?? break
+        let count = std.sys.Poll.wait(mut poll, mut ready, .Some(page_poll_ns(p))) ?? break
         for i in 0..count {
             let ev = ready[i]
             let key = ev.token.raw

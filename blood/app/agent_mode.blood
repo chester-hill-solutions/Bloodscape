@@ -161,6 +161,7 @@ priv fn poll_person_prompt(mut p: LocalProvider, mut state: McpState, coop: crab
 priv fn mcp_background(mut p: LocalProvider, mut state: McpState, coop: crab.state.CooperationFile) -> Vec<str> needs { std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Clock, kit.Native } {
     let messages: Vec<str> = []
     if !state.initialized { return messages }
+    if poll_page_wait(mut p, mut state, coop) is .Some(reply) { messages.push(reply) }
     if poll_person_prompt(mut p, mut state, coop) is .Some(reply) { messages.push(reply) }
     if poll_approval(mut p, mut state, coop) is .Some(reply) { messages.push(reply) }
     drain_notices(mut p, state.session_id, coop, mut messages)
