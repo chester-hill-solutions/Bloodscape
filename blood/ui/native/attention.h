@@ -21,6 +21,10 @@ static BOOL BrowserWindowReady(CrabWindowController *ui) {
     return ui && !ui->_retired && ChosenWindow(ui->_window) && !ui->_chooser && !ui->_markup && !ui->_pageConsent;
 }
 
+static BOOL PanelReady(CrabWindowController *ui, NSWindow *panel) {
+    return ui && !ui->_retired && !ui->_window.miniaturized && !ui->_window.attachedSheet && ChosenWindow(panel);
+}
+
 static BOOL EditingText(NSWindow *window) {
     NSResponder *responder = window.firstResponder;
     if (![responder isKindOfClass:NSTextView.class]) return NO;
@@ -31,7 +35,7 @@ static BOOL EditingText(NSWindow *window) {
 // Feedback stays in the panel that received the action. Never create a
 // second window or take the field editor away from the person typing.
 static void PanelNotice(NSWindow *host, NSString *message) {
-    if (!ChosenWindow(host)) return;
+    if (!ChosenWindow(host) || ![message isKindOfClass:NSString.class] || !message.length) return;
     host.subtitle = message;
     if (!EditingText(host))
         NSAccessibilityPostNotificationWithUserInfo(host, NSAccessibilityAnnouncementRequestedNotification,

@@ -169,15 +169,112 @@ static void TestSnip(CrabWindowController *ui, TestCapturePage *page) {
 @property(copy) NSString *nameFieldStringValue, *message;
 @property(copy) NSArray *allowedFileTypes;
 @property(copy) NSURL *URL, *directoryURL;
+@property BOOL canChooseFiles, canChooseDirectories, canCreateDirectories, allowsMultipleSelection;
 @property(copy) void (^finish)(NSModalResponse);
 @end
 @implementation TestSavePanel
 - (void)beginSheetModalForWindow:(NSWindow *)window completionHandler:(void (^)(NSModalResponse))handler {
     CHECK(NSApp.active && chosenWindow == window && !self.finish);
-    CHECK([self.allowedFileTypes isEqual:@[@"pdf"]] && [self.nameFieldStringValue isEqual:@"Page.pdf"]);
+    if (self.canChooseDirectories) CHECK(!self.canChooseFiles && !self.allowsMultipleSelection && self.canCreateDirectories);
+    else CHECK([self.allowedFileTypes isEqual:@[@"pdf"]] && [self.nameFieldStringValue isEqual:@"Page.pdf"]);
     self.finish = handler;
 }
 @end
+
+static void TestSettingsPanels(void) {
+    CrabWindowController *ui = WindowWithID(@"one"), *other = WindowWithID(@"two");
+    NSWindow *window = ui->_window;
+    CHECK(!ui->_settingsPanel && !ui->_permissionPanel && !confirmation);
+    TestWorkPanel *settings = [TestWorkPanel new];
+    ui->_settingsPanel = settings;
+    ui->_settingsDownloadField = [NSTextField new];
+    ui->_settingsDownloadField.stringValue = @"/original";
+    ui->_settingsSearchField = [NSTextField new];
+    ui->_settingsSearchField.stringValue = @"https://%s.example.test";
+    Choose(other->_window, ^{ [ui settingsSave:nil]; [ui settingsChooseDownload:nil]; });
+    CHECK(!settings.subtitle.length);
+    Choose(settings, ^{ [ui settingsSave:nil]; [ui showSettings:nil]; });
+    CHECK([settings.subtitle containsString:@"after the host"] && [ui->_settingsDownloadField.stringValue isEqual:@"/original"]);
+    TestSavePanel *picker = [TestSavePanel new];
+    picker.URL = [NSURL fileURLWithPath:@"/chosen" isDirectory:YES];
+    Method open = class_getClassMethod(NSOpenPanel.class, @selector(openPanel));
+    IMP fixture = imp_implementationWithBlock(^id(id type) { (void)type; return picker; });
+    IMP original = method_setImplementation(open, fixture);
+    void (^choose)(NSWindow *, NSModalResponse, NSString *) = ^(NSWindow *parent, NSModalResponse response, NSString *edit) {
+        Choose(settings, ^{ [ui settingsChooseDownload:nil]; });
+        CHECK(picker.finish && [picker.directoryURL.path isEqual:ui->_settingsDownloadField.stringValue]);
+        if (edit) ui->_settingsDownloadField.stringValue = edit;
+        Choose(parent, ^{ picker.finish(response); });
+        picker.finish = nil;
+    };
+    choose(other->_window, NSModalResponseOK, nil);
+    choose(settings, NSModalResponseCancel, nil);
+    CHECK([ui->_settingsDownloadField.stringValue isEqual:@"/original"]);
+    choose(settings, NSModalResponseOK, @"/change");
+    CHECK([ui->_settingsDownloadField.stringValue isEqual:@"/change"]);
+    choose(settings, NSModalResponseOK, nil);
+    CHECK([ui->_settingsDownloadField.stringValue isEqual:@"/chosen"]);
+    method_setImplementation(open, original);
+    imp_removeBlock(fixture);
+    ui->_settingsDownloadField = ui->_settingsSearchField = nil;
+    ui->_settingsPanel = nil;
+
+    TestWorkPanel *permissions = [TestWorkPanel new];
+    ui->_permissionPanel = permissions;
+    ui->_permissionProfile = [NSPopUpButton new];
+    ui->_permissionSite = [NSPopUpButton new];
+    ui->_permissionStatus = [NSTextField new];
+    ui->_permissionClear = [NSButton new];
+    ui->_permissionForget = [NSButton new];
+    NSString *support = gSupportPath;
+    gSupportPath = [[NSURL fileURLWithPath:support].path stringByAppendingPathComponent:@"permission-test"];
+    CHECK([NSFileManager.defaultManager createDirectoryAtPath:gSupportPath withIntermediateDirectories:NO attributes:nil error:nil]);
+    NSMutableDictionary *profile = ProfileForId(@"sample");
+    NSString *old = profile[@"uuid"], *scope = NativeProfileUUID(@"sample");
+    profile[@"uuid"] = scope;
+    NSDictionary *sites = @{@"https://example.test":@{@"camera":@"allowed",@"microphone":@"denied"}};
+    NSDictionary *store = @{@"schemaVersion":@1, @"scopes":@{scope:sites, @"other":sites}};
+    CHECK(WritePrivateJSON(SitePermissionPath(), store));
+    LoadPermissionProfiles(ui);
+    CHECK(ui->_permissionRows.count == 2 && [ui->_permissionProfile.selectedItem.representedObject isEqual:scope]);
+    void (^ask)(void) = ^{
+        Choose(permissions, ^{ [ui forgetSitePermission:ui->_permissionClear]; });
+        CHECK(confirmation && [confirmation.messageText containsString:@"Sample"] &&
+            [confirmation.buttons.firstObject.title isEqual:@"Cancel"] && confirmation.buttons.lastObject.hasDestructiveAction &&
+            !confirmation.buttons.lastObject.keyEquivalent.length);
+    };
+    Choose(other->_window, ^{ [ui forgetSitePermission:ui->_permissionClear]; });
+    minimized = window;
+    Choose(permissions, ^{ [ui forgetSitePermission:ui->_permissionClear]; });
+    minimized = nil;
+    CHECK(!confirmation);
+    ask(); AnswerPicker(other->_window, NSAlertSecondButtonReturn);
+    ask(); AnswerPicker(permissions, NSAlertFirstButtonReturn);
+    ask(); RefreshSitePermissions(ui, nil); AnswerPicker(permissions, NSAlertSecondButtonReturn);
+    CHECK([ui->_permissionStatus.stringValue containsString:@"changed"]);
+    ask(); profile[@"uuid"] = @"changed"; AnswerPicker(permissions, NSAlertSecondButtonReturn);
+    profile[@"uuid"] = scope;
+    LoadPermissionProfiles(ui);
+    CHECK([ReadJSONFile(SitePermissionPath()) isEqual:store]);
+    Choose(permissions, ^{ [ui forgetSitePermission:ui->_permissionForget]; });
+    [ui->_permissionSite selectItemAtIndex:1];
+    AnswerPicker(permissions, NSAlertSecondButtonReturn);
+    CHECK(ui->_permissionRows.count == 2);
+    Choose(permissions, ^{ [ui forgetSitePermission:ui->_permissionForget]; });
+    AnswerPicker(permissions, NSAlertSecondButtonReturn);
+    CHECK(ui->_permissionRows.count == 1 && [ui->_permissionRows.firstObject[@"kind"] isEqual:@"camera"]);
+    ask(); FinishPicker(permissions, permissions);
+    CHECK(!ui->_permissionRows.count && [ReadJSONFile(SitePermissionPath())[@"scopes"][@"other"] isEqual:sites]);
+    profile[@"uuid"] = old;
+    ui->_permissionPanel = nil;
+    ui->_permissionProfile = ui->_permissionSite = nil;
+    ui->_permissionStatus = nil;
+    ui->_permissionClear = ui->_permissionForget = nil;
+    ui->_permissionRows = nil;
+    CHECK([NSFileManager.defaultManager removeItemAtPath:gSupportPath error:nil]);
+    gSupportPath = support;
+    puts("Settings: quiet validation, folder selection, permission snapshots, owner changes and explicit deletion passed.");
+}
 
 static void TestExport(CrabWindowController *ui, TestCapturePage *page) {
     NSWindow *window = ui->_window, *other = WindowWithID(@"one")->_window;
@@ -361,6 +458,18 @@ static void TestFollowUp(CrabWindowController *ui, TestWorkPanel *review, NSDict
     turns = PageSessionRecordForTab(tab)[@"turns"];
     CHECK(follow.sending && turns.count == 3 && !turns[2][@"revisionOf"]);
     CHECK([turns[2][@"recipientSessionID"] isEqual:@"reader"] && [ui->_chatInput.stringValue isEqual:@"Keep this draft"]);
+    NSMenuItem *cancel = [NSMenuItem new];
+    NSMutableDictionary *changed = [turns[2] mutableCopy];
+    changed[@"recipientSessionID"] = @"replacement";
+    cancel.representedObject = changed;
+    Choose(host, ^{ [ui cancelTurnFromMenu:cancel]; });
+    CHECK([host.subtitle containsString:@"changed"] && [PageSessionRecordForTab(tab)[@"turns"] isEqual:turns]);
+    cancel.representedObject = turns[2];
+    Choose(ui->_window, ^{ [ui cancelTurnFromMenu:cancel]; });
+    CHECK([PageSessionRecordForTab(tab)[@"turns"] isEqual:turns]);
+    Choose(host, ^{ [ui cancelTurnFromMenu:cancel]; });
+    NSArray *after = PageSessionRecordForTab(tab)[@"turns"];
+    CHECK(!host.subtitle.length && [after[1] isEqual:turns[1]] && [after[2][@"state"] isEqual:@"cancelled"]);
     ui->_chatInput.stringValue = @"";
     ui->_pageThreadPanel = nil;
     ui->_pageThreadTabId = nil;

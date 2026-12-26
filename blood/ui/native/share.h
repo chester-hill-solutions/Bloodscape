@@ -712,7 +712,7 @@ static CrabPointRead *ReadPoint(CrabWindowController *ui, WKWebView *web, NSDict
         if (!current() || !BrowserWindowReady(ui)) return;
         CrabPointRead *click = weakRead;
         if (!CaptureCurrent(ui,click.source,self,intent)) return;
-        if (!click.destination) { NSBeep(); return; }
+        if (!click.destination) { PanelNotice(ui->_window, @"This link can’t be opened."); return; }
         RequestLink(self,click.destination,window ? @"menu_window" : @"menu_tab",@"GET",nil);
     };
     if (read.finished) open(read.result);
@@ -775,8 +775,8 @@ static CrabPointRead *ReadPoint(CrabWindowController *ui, WKWebView *web, NSDict
 static void ShareSelection(CrabWindowController *ui, id sender) {
     if (!BrowserWindowReady(ui)) return;
     WKWebView *web = ui->_activeTab.length ? gViews[ui->_activeTab] : nil;
-    if (TransientAddress(web.URL.absoluteString)) { ShowError(@"Finish signing in before sharing this page."); return; }
-    if (!web || web.loading || !gSharePoint.length) { NSBeep(); return; }
+    if (TransientAddress(web.URL.absoluteString)) { PanelNotice(ui->_window, @"Finish signing in before sharing this page."); return; }
+    if (!web || web.loading || !gSharePoint.length) { PanelNotice(ui->_window, @"Wait for the page to load before sharing."); return; }
     CrabPointRead *read = [sender isKindOfClass:NSMenuItem.class] ? [sender representedObject] : nil;
     if (!read) read = ReadPoint(ui, web, @{});
     NSDictionary *source = read.source;
@@ -785,7 +785,7 @@ static void ShareSelection(CrabWindowController *ui, id sender) {
     void (^review)(NSDictionary *) = ^(NSDictionary *value) {
         if (!current() || !BrowserWindowReady(ui) || !CaptureCurrent(ui, source, web, intent)) return;
         if (gClipDrafts[ui->_activeTab].stale) {
-            ShowError(@"The attached snip is from a previous page. Remove it or retake it before sharing.");
+            PanelNotice(ui->_window, @"The attached snip is from a previous page. Remove it or retake it before sharing.");
             return;
         }
         NSString *quote = ConversationString(value, @"text");
@@ -797,7 +797,7 @@ static void ShareSelection(CrabWindowController *ui, id sender) {
             item[@"element"] = element;
         }
         if (!item.count) {
-            ShowError(@"Highlight text or choose a page element outside a form field to share it.");
+            PanelNotice(ui->_window, @"Highlight text or choose a page element outside a form field to share it.");
             return;
         }
         CrabClipDraft *draft = DraftForPage(source);
@@ -813,7 +813,7 @@ static void ShareSelection(CrabWindowController *ui, id sender) {
             if (draft.items.count > 4 || ![draft contentsAsElements:draft.asElements]) {
                 [draft.items removeLastObject];
                 if (!draft.items.count && !draft.note.length && !draft.snip) DiscardClips(ui->_activeTab);
-                ShowError(@"Choose up to four items of the same format and 16,000 bytes. Review or remove existing attachments in Agent → Review Attachments.");
+                PanelNotice(ui->_window, @"Choose up to four items of the same format and 16,000 bytes. Review or remove existing attachments in Agent → Review Attachments.");
                 return;
             }
         }

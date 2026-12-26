@@ -232,6 +232,13 @@ static void TestAttention(void) {
     CHECK([snapshot[@"ok"] boolValue] && [snapshot[@"address"] isEqual:@""]);
     CHECK([one->_chatInput.stringValue isEqual:@"Unsent reply"] && [gChatDrafts[@"one"] isEqual:@"Unsent reply"]);
     CHECK([one->_chatPendingPrompt isEqual:@"original"] && [gDraftQuestions[@"one"] isEqual:@"original"]);
+    // Error feedback belongs to the chosen window. Never interrupt a
+    // composition, show an alert, or move focus back to the source field.
+    NSString *before = one->_window.subtitle;
+    Choose(two->_window, ^{ [one chatSend:nil]; [one toggleMute:nil]; [one showCommands:nil]; });
+    CHECK([one->_window.subtitle isEqual:before] && !one->_chooser);
+    Choose(one->_window, ^{ PanelNotice(one->_window, @"Draft retained"); });
+    CHECK([one->_window.subtitle isEqual:@"Draft retained"] && !confirmation);
     CHECK(editor == one->_window.firstResponder && [editor.string isEqual:text]);
     CHECK(editor.hasMarkedText && NSEqualRanges(mark, editor.markedRange) && NSEqualRanges(selection, editor.selectedRange));
     BNKCancelPageRequests(@"two");
@@ -670,6 +677,7 @@ int main(int argc, char **argv) {
         TestNamingSheets();
         TestHistoryReview();
         TestSavedConversations([NSString stringWithUTF8String:argv[2]]);
+        TestSettingsPanels();
         @autoreleasepool { TestPageActions(); }
         TestWorkReplies();
         id activity = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep

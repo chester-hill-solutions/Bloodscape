@@ -19,9 +19,9 @@ cc=(xcrun clang -fobjc-arc -Wall -Wextra -Werror -framework AppKit -framework We
 kit=native-kit/runtime
 
 # Launch, recovery, attachments and page callbacks must never force activation.
-if grep -nE 'activateIgnoringOtherApps|activateWithOptions:|activateFromApplication:|\[NSApp activate|requestUserAttention:|orderFrontRegardless' \
+if grep -nE 'activateIgnoringOtherApps|activateWithOptions:|activateFromApplication:|\[NSApp activate|requestUserAttention:|orderFrontRegardless|runModal|NSBeep' \
     ui/native/*.[hm] "$kit"/native/*.[hm]; then
-    echo "Do not activate the browser or demand attention in the background." >&2
+    echo "Use passive feedback or a window-owned sheet. Never activate, beep or run an app-wide modal loop." >&2
     exit 1
 fi
 

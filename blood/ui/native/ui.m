@@ -271,18 +271,6 @@ static NSDictionary *TabForId(CrabWindowController *ui, NSString *tabId) {
     return nil;
 }
 
-static void ShowError(NSString *message) {
-    if (gLocked || !NSApp.active) {
-        fprintf(stderr, "crab: %s\n", gLocked ? "Browser locked" : message.UTF8String);
-        return;
-    }
-    NSAlert *alert = [[NSAlert alloc] init];
-    alert.messageText = @"CrabScape";
-    alert.informativeText = message ?: @"Operation failed";
-    [alert addButtonWithTitle:@"OK"];
-    [alert runModal];
-}
-
 static NSString *RowProfileId(NSDictionary *row) {
     NSDictionary *pid = row[@"profileID"];
     if ([pid isKindOfClass:NSDictionary.class]) return pid[@"rawValue"] ?: @"";
@@ -820,6 +808,7 @@ static void ClearSentDraft(CrabWindowController *ui, NSString *tabId) {
 static void PreparePageRequest(CrabWindowController *ui, NSString *question, NSString *recipient);
 
 static void SendChatMessage(CrabWindowController *ui, NSString *raw) {
+    if (!BrowserWindowReady(ui) || [(NSTextView *)ui->_chatInput.currentEditor hasMarkedText]) return;
     NSString *text = [raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     NSString *pending = ui->_chatPendingPrompt;
     // Keep the target of a draft fixed through asynchronous inbox changes.
@@ -827,7 +816,7 @@ static void SendChatMessage(CrabWindowController *ui, NSString *raw) {
     NSString *target = ui->_activeTab ? gDraftQuestions[ui->_activeTab] : nil;
     if (target && !target.length) pending = nil;
     if (target.length && ![target isEqual:pending]) {
-        ShowError(@"The question you were answering has closed. Your draft is still here. Clear it to start a new reply.");
+        PanelNotice(ui->_window, @"The question you were answering has closed. Your draft is still here. Clear it to start a new reply.");
         return;
     }
     if (!pending.length && ReviewClips(ui, text)) return;
@@ -838,17 +827,17 @@ static void SendChatMessage(CrabWindowController *ui, NSString *raw) {
     }
     if (!gSupportPath.length || ui->_chatPromptExpiry <= NSDate.date.timeIntervalSince1970 ||
         ![pending hasPrefix:@"q_"] || [pending rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"q_0123456789"].invertedSet].location != NSNotFound) {
-        ShowError(@"This question has expired. Your draft is still here.");
+        PanelNotice(ui->_window, @"This question has expired. Your draft is still here.");
         return;
     }
     if (ui->_chatPermission && ![@[@"approve", @"decline", @"cancel"] containsObject:text.lowercaseString]) {
-        ShowError(@"Reply with Approve, Decline or Cancel to decide this permission.");
+        PanelNotice(ui->_window, @"Reply with Approve, Decline or Cancel to decide this permission.");
         return;
     }
     if (ActiveProfileIncognito(ui)) {
         NSDictionary *event = gPrivateQuestions[pending];
         if (!event || event[@"reply"] || ![event[@"page_session_id"] isEqual:[@"ps_" stringByAppendingString:ui->_activeTab ?: @""]]) {
-            ShowError(@"This question is no longer waiting. Your draft is still here.");
+            PanelNotice(ui->_window, @"This question is no longer waiting. Your draft is still here.");
             return;
         }
         NSMutableDictionary *answered = [event mutableCopy];
@@ -856,7 +845,7 @@ static void SendChatMessage(CrabWindowController *ui, NSString *raw) {
         gPrivateQuestions[pending] = answered;
         if (!WakePrivateRecipients()) {
             gPrivateQuestions[pending] = event;
-            ShowError(@"The agent could not be reached. Your draft is still here.");
+            PanelNotice(ui->_window, @"The agent could not be reached. Your draft is still here.");
             return;
         }
         ClearSentDraft(ui, ui->_activeTab);
@@ -866,7 +855,7 @@ static void SendChatMessage(CrabWindowController *ui, NSString *raw) {
     }
     NSString *apath = [gSupportPath stringByAppendingPathComponent:[NSString stringWithFormat:@"prompt-%@.answer", pending]];
     if (!BNKWritePrivateData(apath, [text dataUsingEncoding:NSUTF8StringEncoding])) {
-        ShowError(@"Could not send the reply. Your draft is still here.");
+        PanelNotice(ui->_window, @"Could not send the reply. Your draft is still here.");
         return;
     }
     AppendChatLine(ui, @{@"role":@"person", @"text":text, @"reply_to":pending, @"page_session_id":ui->_chatPromptPage ?: @""});
@@ -1251,26 +1240,26 @@ static void ShareTabWithPageChat(CrabWindowController *ui, NSString *sourceTabId
     NSDictionary *sourceOwner = FindTabOwner(sourceTabId);
     NSDictionary *targetOwner = FindTabOwner(targetTabId);
     if (!sourceOwner || !targetOwner) {
-        ShowError(@"That page is not open in this window.");
+        PanelNotice(ui->_window, @"That page is not open in this window.");
         return;
     }
     NSString *profileId = targetOwner[@"profileId"] ?: @"";
     if (![sourceOwner[@"profileId"] ?: @"" isEqual:profileId]) {
-        ShowError(@"Shared page context must come from the same profile.");
+        PanelNotice(ui->_window, @"Shared page context must come from the same profile.");
         return;
     }
     BOOL isPrivate = [targetOwner[@"isIncognito"] boolValue];
     if ([sourceOwner[@"isIncognito"] boolValue] != isPrivate) {
-        ShowError(@"Shared page context cannot cross private and persistent profiles.");
+        PanelNotice(ui->_window, @"Shared page context cannot cross private and persistent profiles.");
         return;
     }
     WKWebView *web = gViews[sourceTabId];
     if (!web) {
-        ShowError(@"That page is not loaded in this window.");
+        PanelNotice(ui->_window, @"That page is not loaded in this window.");
         return;
     }
     NSString *expectedURL = web.URL.absoluteString ?: @"";
-    if (TransientAddress(expectedURL)) { ShowError(@"Finish signing in before sharing this page."); return; }
+    if (TransientAddress(expectedURL)) { PanelNotice(ui->_window, @"Finish signing in before sharing this page."); return; }
     NSString *sourceProfile = sourceOwner[@"profileId"] ?: @"";
     NSString *sourceSpace = sourceOwner[@"spaceId"] ?: @"";
     NSNumber *docVersion = gTabDocumentVersions[sourceTabId] ?: @0;
@@ -1289,13 +1278,13 @@ static void ShareTabWithPageChat(CrabWindowController *ui, NSString *sourceTabId
                 web != gViews[sourceTabId] || ![expectedURL isEqual:web.URL.absoluteString ?: @""] ||
                 ![docVersion isEqual:gTabDocumentVersions[sourceTabId] ?: @0]) return;
             if (error || ![result isKindOfClass:NSString.class]) {
-                ShowError(@"The page could not be read for sharing.");
+                PanelNotice(ui->_window, @"The page could not be read for sharing.");
                 return;
             }
             NSData *data = [(NSString *)result dataUsingEncoding:NSUTF8StringEncoding];
             id parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
             if (![parsed isKindOfClass:NSDictionary.class]) {
-                ShowError(@"The page could not be read for sharing.");
+                PanelNotice(ui->_window, @"The page could not be read for sharing.");
                 return;
             }
             NSDictionary *nowOwner = FindTabOwner(sourceTabId);
@@ -1304,11 +1293,11 @@ static void ShareTabWithPageChat(CrabWindowController *ui, NSString *sourceTabId
             if (!nowOwner || ![nowProfile isEqual:sourceProfile] || ![nowSpace isEqual:sourceSpace] ||
                 [nowOwner[@"isIncognito"] boolValue] != isPrivate) return;
             NSString *url = [parsed[@"url"] isKindOfClass:NSString.class] ? parsed[@"url"] : @"";
-            if (TransientAddress(url)) { ShowError(@"Finish signing in before sharing this page."); return; }
+            if (TransientAddress(url)) { PanelNotice(ui->_window, @"Finish signing in before sharing this page."); return; }
             NSString *title = PageTitle(parsed[@"title"]);
             NSString *text = [parsed[@"text"] isKindOfClass:NSString.class] ? parsed[@"text"] : @"";
             if (web.loading || [parsed[@"ready"] isEqual:@"loading"] || ![expectedURL isEqual:url]) {
-                ShowError(@"The page was still loading or changed before it could be shared.");
+                PanelNotice(ui->_window, @"The page was still loading or changed before it could be shared.");
                 return;
             }
             NSDictionary *nowTarget = FindTabOwner(targetTabId);
@@ -1334,7 +1323,7 @@ static void ShareTabWithPageChat(CrabWindowController *ui, NSString *sourceTabId
             NSString *targetTitle = WebTitle(targetWeb, targetTab[@"title"] ?: @"");
             NSString *targetURL = targetWeb.URL.absoluteString ?: (targetTab[@"url"] ?: @"");
             if (!SaveSharedContextsForSession(psid, updated, isPrivate, targetTab, profileId, targetTitle, targetURL)) {
-                ShowError(@"Could not save the shared page context.");
+                PanelNotice(ui->_window, @"Could not save the shared page context.");
                 return;
             }
             if (!isPrivate) RecordPersonAudit(@"share_page_context", @[psid, sourceTabId], @[
@@ -1955,62 +1944,42 @@ static NSString *PageTurnStateLabel(NSString *state) {
     return state.length ? state : @"Unknown";
 }
 
-static NSString *CancelPersonTurn(CrabWindowController *ui, NSString *turnId) {
-    if (!turnId.length) return @"No request was selected.";
-    BOOL private = [turnId hasPrefix:@"pt_private_"];
-    NSMutableDictionary *root = private ? [@{@"sessions":gPrivatePageSessions.allValues ?: @[]} mutableCopy] : LoadPageSessionsRoot();
-    NSMutableArray *sessions = [root[@"sessions"] isKindOfClass:NSArray.class] ? [root[@"sessions"] mutableCopy] : [NSMutableArray array];
-    NSString *foundSessionId = @"";
-    NSString *foundTabId = @"";
-    NSString *foundQuestion = @"";
-    BOOL cancelled = NO;
-    for (NSUInteger si = 0; si < sessions.count && !cancelled; si++) {
-        if (![sessions[si] isKindOfClass:NSDictionary.class]) continue;
-        NSDictionary *session = sessions[si];
-        NSMutableArray *turns = [session[@"turns"] isKindOfClass:NSArray.class] ? [session[@"turns"] mutableCopy] : [NSMutableArray array];
-        for (NSUInteger ti = 0; ti < turns.count; ti++) {
-            if (![turns[ti] isKindOfClass:NSDictionary.class]) continue;
-            NSDictionary *turn = turns[ti];
-            if (![ConversationString(turn, @"id") isEqualToString:turnId]) continue;
-            NSString *state = ConversationString(turn, @"state");
-            if (![state isEqualToString:@"pending"] && ![state isEqualToString:@"received"]) {
-                return @"That request is no longer waiting.";
-            }
-            NSMutableDictionary *tm = [turn mutableCopy];
-            tm[@"state"] = @"cancelled";
-            tm[@"updatedAt"] = @([[NSDate date] timeIntervalSince1970]);
-            turns[ti] = tm;
-            NSMutableDictionary *sm = [session mutableCopy];
-            sm[@"turns"] = turns;
-            sm[@"lastActiveAt"] = tm[@"updatedAt"];
-            sessions[si] = sm;
-            foundSessionId = ConversationString(session, @"id");
-            foundTabId = ConversationString(session, @"tabId");
-            foundQuestion = ConversationString(turn, @"question");
-            cancelled = YES;
-            break;
-        }
+static NSString *CancelPersonTurn(CrabWindowController *ui, NSDictionary *reviewed) {
+    NSString *tab = ui->_pageThreadTabId, *turnId = ConversationString(reviewed, @"id");
+    NSString *stale = @"This request changed. Review the current thread and try again.";
+    if (!tab.length || !turnId.length || !WaitingTurn(reviewed) || ![tab isEqual:ui->_activeTab]) return stale;
+    BOOL private = ActiveProfileIncognito(ui);
+    NSString *page = [@"ps_" stringByAppendingString:tab];
+    NSMutableDictionary *root = private ? nil : LoadPageSessionsRoot();
+    NSMutableArray *sessions = [root[@"sessions"] mutableCopy];
+    NSUInteger index = private ? NSNotFound : [[sessions valueForKey:@"id"] indexOfObject:page];
+    NSDictionary *session = private ? gPrivatePageSessions[page] : index < sessions.count ? sessions[index] : nil;
+    if (![session[@"tabId"] isEqual:tab] || ![session[@"id"] isEqual:page] ||
+        ![session[@"profileId"] isEqual:ui->_space[@"profileId"]] || private != [session[@"isPrivate"] boolValue]) return stale;
+    NSMutableArray *turns = [session[@"turns"] mutableCopy];
+    NSUInteger position = [turns indexOfObject:reviewed];
+    if (position >= turns.count) return stale;
+    NSMutableDictionary *cancelled = [reviewed mutableCopy], *updated = [session mutableCopy];
+    cancelled[@"state"] = @"cancelled";
+    cancelled[@"updatedAt"] = @(NSDate.date.timeIntervalSince1970);
+    turns[position] = cancelled;
+    updated[@"turns"] = turns;
+    updated[@"lastActiveAt"] = cancelled[@"updatedAt"];
+    if (private) gPrivatePageSessions[page] = updated;
+    else {
+        sessions[index] = updated;
+        root[@"sessions"] = sessions;
+        if (!SavePageSessionsRoot(root)) return stale;
+        NSString *snippet = TruncateText(ConversationString(reviewed, @"question"), 80);
+        NSString *text = snippet.length ? [@"Request cancelled: " stringByAppendingString:snippet] : @"Request cancelled";
+        AppendChatLine(ui, @{@"role":@"activity", @"text":text, @"turn_id":turnId, @"page_session_id":page});
+        RecordPersonAudit(@"person_turn", @[page, tab, turnId], @[
+            @[@"action", @"cancel"], @[@"page_session_id", page], @[@"tab_id", tab], @[@"turn_id", turnId]
+        ]);
+        ScheduleSavedConversationSync(ui, tab);
     }
-    if (!cancelled) return @"No waiting request matching that id was found.";
-    if (private) {
-        for (NSDictionary *session in sessions) if ([session[@"id"] isEqual:foundSessionId]) gPrivatePageSessions[foundSessionId] = session;
-        [gSentSnips removeObjectForKey:turnId];
-        ui->_chatRaw = nil;
-        return nil;
-    }
-    root[@"sessions"] = sessions;
-    if (!SavePageSessionsRoot(root)) return @"The thread changed before it could be cancelled. Review it again.";
     [gSentSnips removeObjectForKey:turnId];
-    NSString *snippet = TruncateText(foundQuestion, 80);
-    NSString *chatText = snippet.length ? [NSString stringWithFormat:@"Request cancelled: %@", snippet] : @"Request cancelled";
-    AppendChatLine(ui, @{@"role": @"activity", @"text": chatText, @"turn_id": turnId, @"page_session_id": foundSessionId ?: @""});
-    RecordPersonAudit(@"person_turn", @[foundSessionId ?: @"", foundTabId ?: @""], @[
-        @[@"action", @"cancel"],
-        @[@"page_session_id", foundSessionId ?: @""],
-        @[@"tab_id", foundTabId ?: @""],
-        @[@"turn_id", turnId]
-    ]);
-    if (foundTabId.length) ScheduleSavedConversationSync(ui, foundTabId);
+    ui->_chatRaw = nil;
     return nil;
 }
 
@@ -2113,7 +2082,7 @@ static void RefreshPageThreadPanel(CrabWindowController *ui) {
 }
 
 static void OpenPageThreadPanel(CrabWindowController *ui) {
-    if (!ui->_activeTab.length) return;
+    if (!BrowserWindowReady(ui) || !ui->_activeTab.length || ui->_pageThreadPanel.attachedSheet) return;
     if (![ui->_pageThreadTabId isEqual:ui->_activeTab]) ui->_pageThreadText.string = @"";
     ui->_pageThreadTabId = ui->_activeTab;
     if (!ui->_pageThreadPanel) {
@@ -2201,12 +2170,10 @@ static void OpenPageThreadPanel(CrabWindowController *ui) {
             [closeButton.widthAnchor constraintEqualToConstant:80],
         ]];
     }
-    if (!gSeenTurnIds) gSeenTurnIds = [NSMutableSet set];
-    MarkAnsweredTurnsSeenForTab(ui->_pageThreadTabId);
-    if (ui->_table) [ui->_table reloadData];
-    RefreshPageThreadPanel(ui);
-    [ui->_pageThreadPanel center];
+    if (!ui->_pageThreadPanel.visible) [ui->_pageThreadPanel center];
+    ui->_pageThreadPanel.subtitle = @"";
     ShowWithoutActivation(ui->_pageThreadPanel);
+    RefreshPageThreadPanel(ui);
 }
 
 static void RecordHistoryVisit(NSString *tid, NSString *url, NSString *title) {
@@ -2794,7 +2761,7 @@ static BOOL RequestQuit(void) {
     if (gSaving) return NO;
     gSaving = YES;
     if (!SavePatch()) {
-        ShowError(@"CrabScape couldn’t save the windows. Check the support folder and available disk space, then quit again.");
+        PanelNotice(NSApp.keyWindow, @"CrabScape couldn’t save the windows. Check the support folder and available disk space, then quit again.");
         gSaving = NO;
         return NO;
     }
@@ -2872,6 +2839,8 @@ static void RememberLinkInput(CrabBrowserWindow *window, NSEvent *event);
 @implementation CrabBrowserWindow
 - (void)sendEvent:(NSEvent *)event {
     if (gLocked) return;
+    if (self.subtitle.length && (event.type == NSEventTypeKeyDown || event.type == NSEventTypeLeftMouseDown))
+        self.subtitle = @"";
     if (event.type == NSEventTypeLeftMouseDown || event.type == NSEventTypeRightMouseDown ||
         (event.type == NSEventTypeOtherMouseDown && event.buttonNumber == 2)) {
         CrabWindowController *ui = (id)self.delegate;
@@ -3444,6 +3413,9 @@ static NSDictionary *InsertSplit(NSDictionary *node, NSString *targetPane, NSStr
 static void ReadPlayback(NSString *tid, NSNumber *setMuted) {
     CrabWebView *web = (CrabWebView *)gViews[tid];
     if (![web isKindOfClass:CrabWebView.class] || web.changingPlayback) return;
+    CrabWindowController *owner = setMuted ? ControllerForTab(tid) : nil;
+    if (setMuted && (!BrowserWindowReady(owner) || !TabForId(owner, tid))) return;
+    InteractionCheck current = owner ? TrackInteraction(owner, owner->_window, nil) : nil;
     NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
     if (!setMuted && (web.mediaDue > now || web.loading || !WebOrigin(web.URL).length)) return;
     web.mediaDue = now+1.5;
@@ -3454,7 +3426,8 @@ static void ReadPlayback(NSString *tid, NSNumber *setMuted) {
         if (web!=gViews[tid] || token!=web.mediaRequest) return;
         web.changingPlayback = NO;
         if (result[@"error"]) {
-            if (setMuted) ShowError(@"Couldn’t change playback in this tab. Try again after the page loads.");
+            if (current && current() && owner == ControllerForTab(tid))
+                PanelNotice(owner->_window, @"Couldn’t change playback. Try again after the page loads.");
             return;
         }
         BOOL muted = [result[@"muted"] boolValue];
@@ -3727,15 +3700,15 @@ static void PreparePageRequest(CrabWindowController *ui, NSString *question, NSS
     if (!PageReviewReady(ui, host)) return;
     NSDictionary *writer = setup ? PersonRecipient(recipient) : nil;
     if (setup && !writer) return;
-    if ([question lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 8000) { ShowError(@"Shorten the question to 8,000 bytes or less."); return; }
+    if ([question lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 8000) { PanelNotice(host, @"Shorten the question to 8,000 bytes or less."); return; }
     if (!PersonRecipients().count) {
-        ShowError(@"Connect an agent with questions enabled in Agent → Connect an Agent. Your draft is still here.");
+        PanelNotice(host, @"Connect an agent with questions enabled in Agent → Connect an Agent. Your draft is still here.");
         return;
     }
     NSString *tab = ui->_activeTab;
     WKWebView *web = gViews[tab];
-    if (!web || web.loading) { ShowError(@"Wait for the page to finish loading, then send the question again."); return; }
-    if (TransientAddress(web.URL.absoluteString)) { ShowError(@"Finish signing in before sharing this page."); return; }
+    if (!web || web.loading) { PanelNotice(host, @"Wait for the page to finish loading, then send the question again."); return; }
+    if (TransientAddress(web.URL.absoluteString)) { PanelNotice(host, @"Finish signing in before sharing this page."); return; }
     NSUInteger intent = ++ui->_captureIntent;
     if (setup) { ui->_setupPanel.reading = intent; [ui->_setupPanel refresh]; }
     NSString *originalDraft = setup ? ui->_setupPanel.question.stringValue : ui->_chatInput.stringValue;
@@ -3752,11 +3725,11 @@ static void PreparePageRequest(CrabWindowController *ui, NSString *question, NSS
             if (![recipient isEqual:ui->_setupPanel.chosen] || ![writer isEqual:PersonRecipient(recipient)]) return;
         }
         if (!current() || !PageReviewReady(ui, host) || !CaptureCurrent(ui, context, web, intent)) return;
-        if (error || ![value isKindOfClass:NSDictionary.class] || ![value[@"text"] isKindOfClass:NSString.class]) { ShowError(@"Couldn’t read this page. Your question was not sent."); return; }
+        if (error || ![value isKindOfClass:NSDictionary.class] || ![value[@"text"] isKindOfClass:NSString.class]) { PanelNotice(host, @"Couldn’t read this page. Your question was not sent."); return; }
         NSMutableDictionary *ctx = [context mutableCopy];
         ctx[@"text"] = Excerpt(value[@"text"], 16000);
         if (setup && ![ctx[@"text"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length) {
-            ShowError(@"This page has no readable text. Open a page with text and review the excerpt again.");
+            PanelNotice(host, @"This page has no readable text. Open a page with text and review the excerpt again.");
             return;
         }
         if ([value[@"selected"] boolValue]) ctx[@"selectedText"] = ctx[@"text"];
@@ -4057,7 +4030,7 @@ static void ShowNextApproval(CrabWindowController *ui, id sender) {
             BOOL saved = DecideApproval(ui, row, answer);
             RefreshAgentMode(ui);
             if (!saved && [ui->_approvalRows containsObject:row])
-                ShowError(@"Couldn’t save your decision. Review the request again to retry.");
+                PanelNotice(host, @"Couldn’t save your decision. Review the request again to retry.");
         });
     }];
     RefreshAgentMode(ui);
@@ -4247,7 +4220,7 @@ static void NewBrowserTab(CrabWindowController *ui, NSString *address, BOOL back
 #import "popups.h"
 
 static BOOL LibraryReady(CrabWindowController *ui) {
-    return ui && !ui->_retired && !ui->_window.miniaturized && ChosenWindow(ui->_libraryPanel);
+    return ui && PanelReady(ui, ui->_libraryPanel);
 }
 
 // The archive remains readable when the source tab is gone, the person is
@@ -4418,7 +4391,7 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
         if (!private) gWorkStamp = nil;
         if (error.length || ![item isKindOfClass:NSDictionary.class] || !ConversationString(item, @"id").length ||
             private != [item[@"isPrivate"] boolValue] || (reviewed && ![reviewed[@"id"] isEqual:item[@"id"]])) {
-            if (present) ShowError(error.length ? error : @"Couldn’t save your review. Read the latest work and try again.");
+            if (present) PanelNotice(host, error.length ? error : @"Couldn’t save your review. Read the latest work and try again.");
             return;
         }
         if (private) {
@@ -4432,7 +4405,7 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
                 [items addObject:item];
             }
             if (items.count > 100 || [NSJSONSerialization dataWithJSONObject:items options:0 error:nil].length > 4 * 1024 * 1024) {
-                if (present) ShowError(@"The private work inbox is full.");
+                if (present) PanelNotice(host, @"The private work inbox is full.");
                 return;
             }
             gPrivateWork[page] = items;
@@ -4468,6 +4441,7 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     UpdateControlAvailability(self);
 }
 - (void)toggleMute:(id)sender {
+    if (!BrowserWindowReady(self)) return;
     NSString *tid = [sender isKindOfClass:NSButton.class] ? [sender identifier] : self->_activeTab;
     if (!tid.length || !TabForId(self,tid)) return;
     CrabWebView *web = (CrabWebView *)gViews[tid];
@@ -4575,9 +4549,10 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     BOOL reviewing = _approvalSheet && !_retired && !_window.miniaturized &&
         [sender isKindOfClass:NSButton.class] && [sender window] == _approvalSheet.window &&
         ChosenWindow(_approvalSheet.window);
-    if (!reviewing && !AgentControlHost(self, sender)) return;
+    NSWindow *host = reviewing ? _approvalSheet.window : AgentControlHost(self, sender);
+    if (!host) return;
     BOOL pause = reviewing || ![gCooperation[@"agentsPaused"] boolValue];
-    if (!SetAgentControl(pause, NO)) ShowError(@"Agent access could not be changed. Try again.");
+    if (!SetAgentControl(pause, NO)) PanelNotice(host, @"Agent access could not be changed. Try again.");
     RefreshAgentMode(self);
 }
 - (void)endAgents:(id)sender {
@@ -4594,7 +4569,7 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
         AfterSheet(self, host, alert.window, ^{
             // A lock or another window can already have ended this launch.
             if (![epoch isEqual:ConversationNumber(gCooperation, @"agentEpoch")]) return;
-            if (!SetAgentControl(NO, YES)) ShowError(@"Could not end the sessions. Try again.");
+            if (!SetAgentControl(NO, YES)) PanelNotice(host, @"Could not end the sessions. Try again.");
             RefreshAgentMode(self);
         });
     }];
@@ -4882,7 +4857,7 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
 - (void)windowDidBecomeMain:(NSNotification *)note { BindWindowCommands(self); }
 - (BOOL)windowShouldClose:(NSWindow *)sender {
     if (sender != self->_window) return YES;
-    if (sender.attachedSheet) { NSBeep(); return NO; }
+    if (sender.attachedSheet) return NO;
     return gWindows.count > 1 || RequestQuit();
 }
 - (void)windowWillClose:(NSNotification *)note {
@@ -4938,7 +4913,8 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
 - (void)moveTabToWindow:(NSMenuItem *)sender {
     NSString *wid = sender.representedObject;
     if (!wid.length) { NewBrowserWindow(self, self->_activeTab, nil); return; }
-    if (!MoveBrowserTab(self, self->_activeTab, WindowWithID(wid), nil, -1)) NSBeep();
+    if (!MoveBrowserTab(self, self->_activeTab, WindowWithID(wid), nil, -1))
+        PanelNotice(_window, @"This tab can’t be moved to that window.");
 }
 - (void)windowDidResignKey:(NSNotification *)note {
     if (note.object != self->_window) return;
@@ -4993,7 +4969,7 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     if (!web || !self->_address) return;
     NSString *raw = [self->_address.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if (!raw.length) return;
-    if (gUiRequest) { NSBeep(); return; }
+    if (gUiRequest) { PanelNotice(_window, @"Another browser update is in progress. Try again."); return; }
     // Route typed addresses, including configurable search queries and
     // loopback hosts, through the same resolver as the rest of the browser.
     NSData *request = [NSJSONSerialization dataWithJSONObject:@{@"kind":@"address", @"input":raw,
@@ -5013,7 +4989,7 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     WKWebView *web = gViews[self->_activeTab];
     NSURL *url = [NSURL URLWithString:reply[@"address"]];
     if (!web || url.user || url.password || (!WebOrigin(url).length && ![url.absoluteString isEqual:@"about:blank"])) {
-        ShowError(@"Enter an HTTP or HTTPS address, or type words to search.");
+        PanelNotice(_window, @"Enter an HTTP or HTTPS address, or type words to search.");
         return;
     }
     self->_address.stringValue = [url.absoluteString isEqual:@"about:blank"] ? @"" : url.absoluteString;
@@ -5048,7 +5024,7 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
 }
 - (void)reopenTab:(id)sender {
     NSMutableArray *closed = self->_space[@"recentlyClosed"];
-    if (!closed.count || self->_window.attachedSheet || ActiveProfileIncognito(self)) { NSBeep(); return; }
+    if (!closed.count || self->_window.attachedSheet || ActiveProfileIncognito(self)) return;
     NSMutableDictionary *tab = closed.lastObject;
     [closed removeLastObject];
     [self->_tabs addObject:tab];
@@ -5442,6 +5418,7 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     if (self->_activeTab.length) ShareTabWithPageChat(self, self->_activeTab, self->_activeTab);
 }
 - (void)removeSharedContext:(id)sender {
+    if (!BrowserWindowReady(self)) return;
     NSButton *button = [sender isKindOfClass:NSButton.class] ? (NSButton *)sender : nil;
     NSString *tabId = self->_activeTab ?: @"";
     if (!button || !tabId.length || !self->_chatContextRows) return;
@@ -5461,7 +5438,7 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     NSString *title = WebTitle(web, targetTab[@"title"] ?: @"");
     NSString *url = web.URL.absoluteString ?: (targetTab[@"url"] ?: @"");
     if (!SaveSharedContextsForSession(psid, updated, isPrivate, targetTab, self->_space[@"profileId"] ?: @"", title, url)) {
-        ShowError(@"Could not remove the shared page context.");
+        PanelNotice(_window, @"Could not remove the shared page context.");
         return;
     }
     NSString *sourceTabId = [ctx[@"tabId"] isKindOfClass:NSString.class] ? ctx[@"tabId"] : @"";
@@ -5648,13 +5625,13 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     for (NSDictionary *window in gReopenWindows) {
         if ([gClosedWindows containsObject:window[@"id"]]) continue;
         if ([[window[@"spaces"] valueForKey:@"profileId"] containsObject:pid]) {
-            ShowError(@"A saved window uses this profile. Reopen that window and close it before deleting the profile.");
+            PanelNotice(_window, @"A saved window uses this profile. Reopen that window and close it before deleting the profile.");
             return;
         }
     }
     for (NSDictionary *s in profile[@"spaces"]) {
         if (![s[@"windowId"] isEqual:self->_windowId]) {
-            ShowError(@"Close other windows using this profile before deleting it.");
+            PanelNotice(_window, @"Close other windows using this profile before deleting it.");
             return;
         }
     }
@@ -5663,7 +5640,7 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
         NSDictionary *owner = ProfileForId(other[@"profileId"]);
         if (owner != profile && ![owner[@"isIncognito"] boolValue]) { fallback = other; break; }
     }
-    if (!fallback) { ShowError(@"Keep at least one regular profile in this window."); return; }
+    if (!fallback) { PanelNotice(_window, @"Keep at least one regular profile in this window."); return; }
     SwitchToSpace(self, fallback);
     for (NSDictionary *space in profile[@"spaces"]) {
         for (NSDictionary *tab in space[@"tabs"]) ReleaseBrowserTab(self, tab[@"id"]);
@@ -5678,40 +5655,53 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     if (self->_settingsPanel) [self->_settingsPanel orderOut:nil];
 }
 - (void)settingsChooseDownload:(id)sender {
+    NSPanel *host = _settingsPanel;
+    if (!PanelReady(self, host)) return;
+    NSTextField *field = _settingsDownloadField;
+    if ([(NSTextView *)field.currentEditor hasMarkedText]) return;
+    NSUInteger intent = _captureIntent;
     NSOpenPanel *panel = [NSOpenPanel openPanel];
     panel.canChooseFiles = NO;
     panel.canChooseDirectories = YES;
     panel.allowsMultipleSelection = NO;
     panel.canCreateDirectories = YES;
-    if (!self->_settingsPanel) return;
-    NSString *current = self->_settingsDownloadField.stringValue ?: @"";
+    NSString *current = field.stringValue;
     if (current.length && current.isAbsolutePath) panel.directoryURL = [NSURL fileURLWithPath:current isDirectory:YES];
-    [panel beginSheetModalForWindow:self->_settingsPanel completionHandler:^(NSModalResponse result) {
-        if (result == NSModalResponseOK && panel.URL.path.length) self->_settingsDownloadField.stringValue = panel.URL.path;
+    [panel beginSheetModalForWindow:host completionHandler:^(NSModalResponse result) {
+        if (result != NSModalResponseOK) return;
+        NSURL *choice = panel.URL;
+        AfterSheet(self, host, panel, ^{
+            if (!choice.isFileURL || !choice.path.isAbsolutePath || !PanelReady(self, host) ||
+                host != self->_settingsPanel || intent != self->_captureIntent || field != self->_settingsDownloadField ||
+                ![current isEqual:field.stringValue] || [(NSTextView *)field.currentEditor hasMarkedText]) return;
+            field.stringValue = choice.path;
+        });
     }];
 }
 - (void)settingsSave:(id)sender {
+    if (!PanelReady(self, _settingsPanel)) return;
+    if ([_settingsPanel.firstResponder isKindOfClass:NSTextView.class] && [(NSTextView *)_settingsPanel.firstResponder hasMarkedText]) return;
     NSString *search = [self->_settingsSearchField.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     NSURL *example = [NSURL URLWithString:[search stringByReplacingOccurrencesOfString:@"%s" withString:@"test"]];
     NSURL *other = [NSURL URLWithString:[search stringByReplacingOccurrencesOfString:@"%s" withString:@"other"]];
     if (![search containsString:@"%s"] || !WebOrigin(example).length || example.user || example.password ||
         ![WebOrigin(example) isEqual:WebOrigin(other)]) {
-        ShowError(@"Use an HTTP or HTTPS address with %s after the host. Leave out usernames and passwords.");
+        PanelNotice(_settingsPanel, @"Use an HTTP or HTTPS address with %s after the host. Leave out usernames and passwords.");
         return;
     }
     NSString *zoomText = [self->_settingsZoomField.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     NSScanner *scanner = [NSScanner scannerWithString:zoomText];
     double zoom = 0;
     if (![scanner scanDouble:&zoom] || !scanner.isAtEnd || !(zoom >= 0.25 && zoom <= 5.0)) {
-        ShowError(@"Default zoom must be a number between 0.25 and 5.0.");
+        PanelNotice(_settingsPanel, @"Default zoom must be a number between 0.25 and 5.0.");
         return;
     }
     NSString *dir = [self->_settingsDownloadField.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if (dir.length) {
-        if (!dir.isAbsolutePath) { ShowError(@"Download directory must be an absolute path."); return; }
+        if (!dir.isAbsolutePath) { PanelNotice(_settingsPanel, @"Download directory must be an absolute path."); return; }
         NSError *error = nil;
         if (![NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:&error]) {
-            ShowError([NSString stringWithFormat:@"Could not use download directory: %@", error.localizedDescription ?: dir]);
+            PanelNotice(_settingsPanel, [NSString stringWithFormat:@"Could not use download directory: %@", error.localizedDescription ?: dir]);
             return;
         }
     }
@@ -5759,10 +5749,21 @@ static void RefreshSitePermissions(CrabWindowController *ui, NSString *result) {
     ui->_permissionStatus.stringValue = result;
 }
 
+static NSString *PermissionScopeForProfile(NSDictionary *profile) {
+    return [profile[@"isIncognito"] boolValue] ? @"private" : ConversationString(profile, @"uuid");
+}
+
+static id PermissionOwner(NSString *scope) {
+    if (!scope.length) return nil;
+    for (NSDictionary *profile in gProfiles)
+        if ([scope isEqual:PermissionScopeForProfile(profile)]) return profile;
+    return [scope isEqual:gAgentPermissionScope] ? gAgentPermissionScope : nil;
+}
+
 static void LoadPermissionProfiles(CrabWindowController *ui) {
     [ui->_permissionProfile removeAllItems];
     for (NSDictionary *profile in gProfiles) {
-        NSString *scope = [profile[@"isIncognito"] boolValue] ? @"private" : ConversationString(profile, @"uuid");
+        NSString *scope = PermissionScopeForProfile(profile);
         if (!scope.length) continue;
         NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:ProfileDisplayName(profile) action:nil keyEquivalent:@""];
         item.representedObject = scope;
@@ -5783,22 +5784,35 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
 }
 - (void)permissionProfileChanged:(id)sender { RefreshSitePermissions(self, nil); }
 - (void)forgetSitePermission:(id)sender {
-    NSString *scope = self->_permissionProfile.selectedItem.representedObject;
-    NSDictionary *item = self->_permissionSite.selectedItem.representedObject;
-    if (!scope.length || !item) return;
-    BOOL all = sender == self->_permissionClear;
-    NSArray *rows = all ? self->_permissionRows : @[item];
+    NSPanel *host = _permissionPanel;
+    if (!PanelReady(self, host) || (sender != _permissionClear && sender != _permissionForget)) return;
+    NSMenuItem *choice = _permissionProfile.selectedItem;
+    NSString *scope = choice.representedObject;
+    id owner = PermissionOwner(scope);
+    NSDictionary *item = _permissionSite.selectedItem.representedObject;
+    if (!owner || !item || ![_permissionRows containsObject:item]) return;
+    BOOL all = sender == _permissionClear;
+    NSArray *snapshot = _permissionRows;
+    NSArray *rows = all ? snapshot : @[item];
+    NSUInteger intent = _captureIntent;
     NSAlert *alert = [NSAlert new];
-    alert.messageText = all ? [NSString stringWithFormat:@"Forget all site decisions for %@?", self->_permissionProfile.titleOfSelectedItem] :
+    alert.messageText = all ? [NSString stringWithFormat:@"Forget all site decisions for %@?", choice.title] :
         [NSString stringWithFormat:@"Forget the %@ decision for %@?", BNKPermissionLabel(item[@"kind"]).lowercaseString, item[@"origin"]];
-    alert.informativeText = @"Sites will be able to ask for access again. This leaves other profiles and macOS privacy settings unchanged.";
+    alert.informativeText = [NSString stringWithFormat:@"Sites can ask for access again in %@. Other profiles and macOS privacy settings stay unchanged.", choice.title];
+    [alert addButtonWithTitle:@"Cancel"].keyEquivalent = @"\e";
     [alert addButtonWithTitle:all ? @"Forget All" : @"Forget"].hasDestructiveAction = YES;
-    [alert addButtonWithTitle:@"Cancel"];
-    [alert beginSheetModalForWindow:self->_permissionPanel completionHandler:^(NSModalResponse response) {
-        if (response != NSAlertFirstButtonReturn || ![scope isEqual:self->_permissionProfile.selectedItem.representedObject]) return;
-        BOOL changed = BNKForgetSitePermissions(SitePermissionPath(),scope,rows);
-        RefreshSitePermissions(self, changed ? @"Decision removed. Reload the page to let the site ask again." :
-            @"The decisions changed or couldn’t be saved. Check the current list and try again.");
+    [alert beginSheetModalForWindow:host completionHandler:^(NSModalResponse response) {
+        if (response != NSAlertSecondButtonReturn) return;
+        AfterSheet(self, host, alert.window, ^{
+            if (host != self->_permissionPanel || !PanelReady(self, host) || intent != self->_captureIntent ||
+                choice != self->_permissionProfile.selectedItem || ![scope isEqual:choice.representedObject]) return;
+            if (owner != PermissionOwner(scope)) { LoadPermissionProfiles(self); return; }
+            BOOL reviewed = snapshot == self->_permissionRows &&
+                (all || [item isEqual:self->_permissionSite.selectedItem.representedObject]);
+            BOOL changed = reviewed && BNKForgetSitePermissions(SitePermissionPath(), scope, rows);
+            RefreshSitePermissions(self, changed ? @"Reload the page to let the site ask again." :
+                @"The decisions changed or couldn’t be saved. Check the current list and try again.");
+        });
     }];
 }
 - (void)closePermissions:(id)sender {
@@ -5807,6 +5821,8 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
     self->_permissionRows = nil;
 }
 - (void)showPermissions:(id)sender {
+    NSWindow *parent = [sender isKindOfClass:NSView.class] && [sender window] == _settingsPanel ? _settingsPanel : _window;
+    if (!PanelReady(self, parent) || _permissionPanel.attachedSheet) return;
     if (!self->_permissionPanel) {
         self->_permissionPanel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 545, 240)
             styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable
@@ -5869,6 +5885,12 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
 }
 
 - (void)showSettings:(id)sender {
+    if (_retired || gLocked || gClosed || _window.miniaturized || _window.attachedSheet || _settingsPanel.attachedSheet) return;
+    if (NSApp.active && !ChosenWindow(_window) && !ChosenWindow(_settingsPanel)) return;
+    if (_settingsPanel.visible) {
+        if (NSApp.active && !ChosenWindow(_settingsPanel)) ShowWithoutActivation(_settingsPanel);
+        return;
+    }
     if (!self->_settingsPanel) {
         self->_settingsPanel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 560, 290)
             styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
@@ -5954,6 +5976,7 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
             [cancelButton.widthAnchor constraintEqualToConstant:80],
         ]];
     }
+    _settingsPanel.subtitle = @"";
     self->_settingsSearchField.stringValue = SettingsString(@"searchTemplate", @"https://duckduckgo.com/?q=%s");
     self->_settingsZoomField.stringValue = [NSString stringWithFormat:@"%.2f", SettingsDefaultZoom()];
     id d = gSettings[@"downloadDir"];
@@ -6057,7 +6080,7 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
             if (intent != self->_captureIntent || ![tab isEqual:self->_activeTab] ||
                 ![tab isEqual:self->_pageThreadTabId] || private != ActiveProfileIncognito(self)) return;
             if (gUiRequest || ![turn isEqual:LatestAnswer(PageSessionRecordForTab(tab)[@"turns"])]) {
-                ShowError(@"The reply changed. Read it again before keeping it."); return;
+                PanelNotice(host, @"The reply changed. Read it again before keeping it."); return;
             }
             NSDictionary *request = @{@"kind":@"keep_reply", @"turn":turn[@"id"], @"tab":tab,
                 @"author":ConversationString(turn, @"recipientSessionID"), @"title":TruncateText(ConversationString(turn, @"question"), 200),
@@ -6097,7 +6120,7 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
         AfterSheet(self, host, sheet.window, ^{
             if (intent != self->_captureIntent || private != ActiveProfileIncognito(self)) return;
             if (gUiRequest || (private && ![gPrivateWork[page] containsObject:item])) {
-                ShowError(@"The work changed. Review the current claim and try again.");
+                PanelNotice(host, @"The work changed. Review the current claim and try again.");
                 return;
             }
             NSMutableDictionary *request = [@{@"id":item[@"id"], @"author":item[@"authorSessionID"] ?: @"",
@@ -6426,20 +6449,18 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
     [editor present];
 }
 - (void)showCancelTurnMenu:(id)sender {
+    if (!PanelReady(self, _pageThreadPanel) || ![_activeTab isEqual:_pageThreadTabId]) return;
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Cancel Request"];
     NSDictionary *session = PageSessionRecordForTab(self->_pageThreadTabId ?: @"");
     NSArray *turns = [session[@"turns"] isKindOfClass:NSArray.class] ? session[@"turns"] : @[];
     for (NSDictionary *turn in turns) {
         if (![turn isKindOfClass:NSDictionary.class]) continue;
-        NSString *state = ConversationString(turn, @"state");
-        if (![state isEqualToString:@"pending"] && ![state isEqualToString:@"received"]) continue;
-        NSString *tid = ConversationString(turn, @"id");
-        if (!tid.length) continue;
+        if (!WaitingTurn(turn) || !ConversationString(turn, @"id").length) continue;
         NSString *question = SingleLineLabel(RequestSummary(turn), 60);
         NSString *title = question.length ? [NSString stringWithFormat:@"Cancel: %@", question] : @"Cancel waiting request";
         NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title action:@selector(cancelTurnFromMenu:) keyEquivalent:@""];
         item.target = self;
-        item.representedObject = tid;
+        item.representedObject = turn.copy;
         [menu addItem:item];
     }
     if (!menu.itemArray.count) {
@@ -6451,10 +6472,12 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
     if (button) [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, button.bounds.size.height) inView:button];
 }
 - (void)cancelTurnFromMenu:(id)sender {
-    NSString *turnId = [sender isKindOfClass:NSMenuItem.class] ? ((NSMenuItem *)sender).representedObject : nil;
-    if (![turnId isKindOfClass:NSString.class] || !turnId.length) return;
-    NSString *error = CancelPersonTurn(self, turnId);
-    if (error.length) ShowError(error);
+    if (!PanelReady(self, _pageThreadPanel) || ![_activeTab isEqual:_pageThreadTabId]) return;
+    NSDictionary *reviewed = [sender isKindOfClass:NSMenuItem.class] ? ((NSMenuItem *)sender).representedObject : nil;
+    if (![reviewed isKindOfClass:NSDictionary.class]) return;
+    NSString *error = CancelPersonTurn(self, reviewed);
+    if (error.length) PanelNotice(_pageThreadPanel, error);
+    else _pageThreadPanel.subtitle = @"";
     if (self->_table) [self->_table reloadData];
     RefreshPageThreadPanel(self);
 }
@@ -6463,14 +6486,13 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
 - (void)workDiscard:(id)sender { [self submitWorkReview:@"discarded" label:@"Discard"]; }
 - (void)workDone:(id)sender { [self submitWorkReview:@"done" label:@"Done"]; }
 - (void)handoff:(id)sender {
-    StopMarkup(self);
-    if (!self->_activeTab.length) return;
+    if (!BrowserWindowReady(self) || !self->_activeTab.length) return;
     NSString *tid = self->_activeTab;
     NSDictionary *tab = TabForId(self, tid);
-    if (self->_profileUUID.length == 0 || !tab) { ShowError(@"Handoff requires a persistent profile tab"); return; }
+    if (self->_profileUUID.length == 0 || !tab) { PanelNotice(_window, @"Handoff requires a persistent profile tab"); return; }
     BOOL show = !self->_handoffActive;
     WebCall(@"preview_handoff", @{@"tabId": tid, @"show": @(show)}, @"", ^(Object result) {
-        if (result[@"error"]) { ShowError(result[@"error"]); return; }
+        if (result[@"error"]) { PanelNotice(_window, result[@"error"]); return; }
         self->_handoffActive = show;
         self->_handoffButton.title = show ? @"Return from Handoff" : @"Handoff";
         if (!show) {
@@ -6511,6 +6533,7 @@ static void SelectTab(CrabWindowController *ui, NSString *tabId) {
         FitChatDraft(ui);
     }
     if (![ui->_activeTab isEqual:tabId]) {
+        ui->_window.subtitle = @"";
         if (ui->_activeTab) [(CrabWebView *)gViews[ui->_activeTab] clearLinkInput];
         StopMarkup(ui);
         [ui->_pageConsent close];
@@ -6564,7 +6587,7 @@ static void AssignTabToPane(CrabWindowController *ui, NSString *paneId, NSString
 
 static void SplitActive(CrabWindowController *ui, BOOL rowSplit) {
     if (!ui->_activePane.length || !ui->_paneViews[ui->_activePane]) {
-        ShowError(@"Select a pane to split");
+        PanelNotice(ui->_window, @"Select a pane to split");
         return;
     }
     WKWebView *current = ui->_activeTab ? gViews[ui->_activeTab] : nil;
@@ -7367,7 +7390,8 @@ static NSString *HandleShellControlRequest(CrabWindowController *ui, NSString *l
         return ShellSnapshotJSON(ui, op, YES, @"Settings opened");
     }
     if ([op isEqualToString:@"quit"]) {
-        return ShellSnapshotJSON(ui, op, RequestQuit(), @"quitting");
+        BOOL ok = RequestQuit();
+        return ShellSnapshotJSON(ui, op, ok, ok ? @"quitting" : @"Couldn’t save the windows. Check available space and try again.");
     }
     return ShellSnapshotJSON(ui, op, NO, @"Unknown op");
 }

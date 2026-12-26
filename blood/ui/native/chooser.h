@@ -3,6 +3,7 @@
 // index back into an action or a tab. No keystrokes go to a search provider.
 typedef NS_ENUM(NSInteger, CrabChoiceMode) { ChoiceAddress, ChoiceCommands, ChoiceTabs };
 static NSMutableDictionary *gCommandUsage;
+static NSString *gCommandUsageNotice;
 static NSSet<NSString *> *gCommandSelectors;
 
 static NSString *CommandUsagePath(void) {
@@ -31,7 +32,7 @@ static NSString *CommandUsagePath(void) {
         gCommandUsage[key] = @{@"uses":@(n+1),@"last":@(NSDate.date.timeIntervalSince1970)};
         if (!WritePrivateJSON(CommandUsagePath(), gCommandUsage)) {
             gCommandUsage = nil;
-            ShowError(@"Couldn’t save command rankings. Check support folder permissions and free space.");
+            gCommandUsageNotice = @"Couldn’t save command rankings. Check support folder permissions and free space.";
         }
     }
     return handled;
@@ -50,16 +51,16 @@ static void LoadCommandUsage(void) {
     gCommandSelectors = keys;
     NSData *data;
     if (!BNKReadStore(CommandUsagePath(), 1024 * 1024, &data)) {
-        ShowError(@"Couldn’t read command-usage.json. Command rankings won’t be saved this session.");
+        gCommandUsageNotice = @"Couldn’t read command-usage.json. Command rankings won’t be saved this session.";
         return;
     }
     id saved = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : @{};
     if (![saved isKindOfClass:NSDictionary.class]) {
         if (!BNKPreserveStore(CommandUsagePath(), data)) {
-            ShowError(@"Couldn’t back up command-usage.json. Command rankings won’t be saved this session.");
+            gCommandUsageNotice = @"Couldn’t back up command-usage.json. Command rankings won’t be saved this session.";
             return;
         }
-        ShowError(@"CrabScape saved a recovery copy of command-usage.json. Command rankings will start fresh.");
+        gCommandUsageNotice = @"CrabScape saved a recovery copy of command-usage.json. Command rankings will start fresh.";
         saved = @{};
     }
     gCommandUsage = [NSMutableDictionary dictionary];
@@ -284,7 +285,6 @@ static BOOL ChooserContainsClick(CrabWindowController *ui, NSEvent *event) {
     [root addSubview:self];
     [self filter];
     if (!address) {
-        if (NSApp.active && !NSApp.keyWindow) [ui->_window makeKeyWindow];
         [ui->_window makeFirstResponder:_input];
     }
 }
@@ -349,13 +349,14 @@ static BOOL ChooserContainsClick(CrabWindowController *ui, NSEvent *event) {
 }
 - (void)accept:(id)sender {
     CrabWindowController *ui = self.owner;
-    if (!ui || ui->_chooser != self || ![_space isEqual:ui->_space[@"id"]] || ui->_window.attachedSheet) return;
+    if (!ui || ui->_retired || ui->_chooser != self || ![_space isEqual:ui->_space[@"id"]] ||
+        !ChosenWindow(ui->_window) || [(NSTextView *)_input.currentEditor hasMarkedText]) return;
     NSInteger i = sender==_table ? _table.clickedRow : _table.selectedRow;
-    if (_pending || i<0 || (NSUInteger)i>=_results.count) { NSBeep(); return; }
+    if (_pending || i<0 || (NSUInteger)i>=_results.count) return;
     NSDictionary *row = _results[(NSUInteger)i];
     NSMenuItem *item = row[@"item"];
     if (item && (item.target != ui || ![ui validateMenuItem:item] || (!item.menu.autoenablesItems && !item.enabled))) {
-        NSBeep(); return;
+        PanelNotice(ui->_window, @"This command is no longer available."); return;
     }
     DismissChooser(ui,YES);
     if (item) [NSApp sendAction:item.action to:ui from:item];
@@ -369,12 +370,17 @@ static BOOL ChooserContainsClick(CrabWindowController *ui, NSEvent *event) {
 
 static void OpenChooser(CrabWindowController *ui, CrabChoiceMode mode) {
     if (!ui || ui->_retired || ui->_window.attachedSheet || ui->_pageConsent || ui->_markup) return;
+    if (mode != ChoiceAddress && !ChosenWindow(ui->_window)) return;
     DismissChooser(ui,NO);
     CrabChooser *chooser = [CrabChooser new];
     chooser.owner=ui;
     chooser.mode=mode;
     ui->_chooser=chooser;
     [chooser present];
+    if (mode == ChoiceCommands && gCommandUsageNotice) {
+        PanelNotice(ui->_window, gCommandUsageNotice);
+        gCommandUsageNotice = nil;
+    }
 }
 
 static void RankChoices(CrabWindowController *ui) {

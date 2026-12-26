@@ -151,13 +151,13 @@ static void CheckProfileLinkBeforeDeletion(CrabWindowController *ui) {
     ProfileKeychain(scope, @"preview_secret_list", nil, ^(NSDictionary *result) {
         if (!BrowserWindowReady(ui) || input != gInputRevision || intent != ui->_captureIntent ||
             links != gLinkRevision || ![scope isEqual:AccountScope(ui)]) return;
-        if (gAccount) { ShowError(@"Finish reviewing Account & Security first."); return; }
+        if (gAccount) { PanelNotice(ui->_window, @"Finish reviewing Account & Security first."); return; }
         if (result[@"error"] || ![result[@"accounts"] isKindOfClass:NSArray.class]) {
-            ShowError(@"Couldn’t check this profile’s Google link. Check Keychain access before deleting the profile.");
+            PanelNotice(ui->_window, @"Couldn’t check this profile’s Google link. Check Keychain access before deleting the profile.");
             return;
         }
         if ([result[@"accounts"] count]) {
-            ShowError(@"Unlink this profile’s Google account in Account & Security before deleting the profile.");
+            PanelNotice(ui->_window, @"Unlink this profile’s Google account in Account & Security before deleting the profile.");
             return;
         }
         [ui deleteConfirmedProfile];
@@ -457,7 +457,7 @@ static NSURL *SiteHome(CrabWindowController *ui) {
         AfterSheet(self, self->_window, sheet.window, ^{
             if (!BrowserWindowReady(self) || ![scope isEqual:AccountScope(self)] || ![tid isEqual:self->_activeTab] ||
                 web != gViews[tid] || ![document isEqual:gTabDocumentVersions[tid]] || ![home isEqual:SiteHome(self)]) return;
-            if (![NSWorkspace.sharedWorkspace openURL:home]) ShowError(@"Couldn’t open this site. Check the default browser in System Settings.");
+            if (![NSWorkspace.sharedWorkspace openURL:home]) PanelNotice(self->_window, @"Couldn’t open this site. Check the default browser in System Settings.");
         });
     }];
 }

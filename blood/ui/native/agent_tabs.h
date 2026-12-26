@@ -20,7 +20,7 @@ static void ShowAgentResults(CrabWindowController *ui, NSMutableDictionary *targ
         [ui->_spaceChoices indexOfObjectIdenticalTo:target] == NSNotFound) return;
     BOOL present = current && BrowserWindowReady(ui) && !EditingText(ui->_window);
     if (result[@"problem"]) {
-        if (present) ShowError(result[@"problem"]);
+        if (present) PanelNotice(ui->_window, result[@"problem"]);
         return;
     }
     NSDictionary *kept = result[@"kept"];
@@ -106,8 +106,8 @@ static void ShowAgentResults(CrabWindowController *ui, NSMutableDictionary *targ
 }
 
 static void RequestAgentTabs(CrabWindowController *ui, NSDictionary *request) {
-    if (gUiRequest) { ShowError(@"A browser update is still in progress. Try again in a moment."); return; }
-    if (ActiveProfileIncognito(ui)) { ShowError(@"Switch to a regular space to keep an Agent tab."); return; }
+    if (gUiRequest) { PanelNotice(ui->_window, @"A browser update is still in progress. Try again in a moment."); return; }
+    if (ActiveProfileIncognito(ui)) { PanelNotice(ui->_window, @"Switch to a regular space to keep an Agent tab."); return; }
     NSMutableDictionary *target = ui->_space;
     NSData *data = [NSJSONSerialization dataWithJSONObject:request options:0 error:nil];
     RequestForWindow(ui, ui->_window, data, ^(NSDictionary *result, BOOL current) {

@@ -383,7 +383,6 @@ static void BeginSnip(CrabWindowController *ui);
             NSRect area = NSMakeRect(v[0],v[1],v[2],v[3]);
             if (!valid || v[2]<4 || v[3]<4 || !NSContainsRect(self.bounds,area)) {
                 self.hint.stringValue = @"Area must fit within the page.";
-                NSBeep();
                 return;
             }
             self.crop = area;
@@ -500,7 +499,7 @@ static void BeginSnip(CrabWindowController *ui);
         NSUInteger count = gSentSnips.count;
         for (CrabClipDraft *item in gClipDrafts.allValues) if (item.snip) count++;
         if (count >= 24) {
-            ShowError(@"There are 24 open snips. Remove a draft snip or cancel a waiting request, then try again.");
+            PanelNotice(ui->_window, @"There are 24 open snips. Remove a draft snip or cancel a waiting request, then try again.");
             return;
         }
     }
@@ -601,13 +600,13 @@ static void BeginSnip(CrabWindowController *ui) {
     if (!ui || ui->_retired || !ChosenWindow(ui->_window) || ui->_pageConsent || ui->_chooser) return;
     if (ui->_markup) { StopMarkup(ui); return; }
     CrabWebView *web = ui->_activeTab.length ? (id)gViews[ui->_activeTab] : nil;
-    if (TransientAddress(web.URL.absoluteString)) { ShowError(@"Finish signing in before sharing this page."); return; }
+    if (TransientAddress(web.URL.absoluteString)) { PanelNotice(ui->_window, @"Finish signing in before sharing this page."); return; }
     if (web.window != ui->_window || web.loading || !WebOrigin(web.URL).length) {
-        ShowError(@"Open a web page and let it finish loading before using Snip.");
+        PanelNotice(ui->_window, @"Open a web page and let it finish loading before using Snip.");
         return;
     }
     if (NSWidth(web.bounds)<386 || NSHeight(web.bounds)<240) {
-        ShowError(@"Make the page pane larger to use Snip.");
+        PanelNotice(ui->_window, @"Make the page pane larger to use Snip.");
         return;
     }
     PageError(ui, web, nil);

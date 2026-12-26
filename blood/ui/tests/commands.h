@@ -525,6 +525,25 @@ static void TestDelayedCommands(void) {
 
     CrabWebView *web = (CrabWebView *)gViews[@"one"];
     Until(^BOOL{ return !web.loading && [web.URL.absoluteString isEqual:@"about:blank"]; });
+    NSUInteger media = web.mediaRequest;
+    Choose(two->_window, ^{ [one toggleMute:nil]; });
+    CHECK(web.mediaRequest == media && !web.muted);
+    Choose(window, ^{ [one toggleMute:nil]; });
+    CHECK([window makeFirstResponder:one->_address]);
+    NSTextView *entry = (id)one->_address.currentEditor;
+    entry.string = @"A new edit";
+    entry.selectedRange = NSMakeRange(2,3);
+    Until(^BOOL{ return !web.changingPlayback; });
+    CHECK(web.muted && entry == window.firstResponder && NSEqualRanges(entry.selectedRange, NSMakeRange(2,3)));
+    Choose(window, ^{ [one toggleMute:nil]; });
+    Until(^BOOL{ return !web.changingPlayback; });
+    CHECK(!web.muted && [entry.string isEqual:@"A new edit"] && [window makeFirstResponder:web]);
+    gCommandUsageNotice = @"Command rankings unavailable";
+    Choose(two->_window, ^{ [one showCommands:nil]; });
+    CHECK(!one->_chooser && gCommandUsageNotice);
+    Choose(window, ^{ [one showCommands:nil]; });
+    CHECK(one->_chooser && !gCommandUsageNotice && [window.subtitle containsString:@"Command rankings"]);
+    DismissChooser(one,YES);
     NSURL *destination = [NSURL URLWithString:@"https://example.invalid/ignored"];
     NSUInteger count = one->_tabs.count;
     Choose(window, ^{ RequestLink(web, destination, @"link", @"GET", nil); });
@@ -543,7 +562,7 @@ static void TestDelayedCommands(void) {
     });
     CHECK(one->_tabs.count == count + 1 && [one->_activeTab isEqual:@"one"]);
     CHECK(!gViews[one->_tabs.lastObject[@"id"]] && [one->_tabs.lastObject[@"url"] isEqual:destination.absoluteString]);
-    puts("Delayed commands: sheets, inactive and minimized windows, tab and space changes, IME, suggestions and explicit open passed.");
+    puts("Delayed commands: sheets, inactive windows, playback, IME, passive errors, suggestions and explicit open passed.");
 }
 
 static void TestWorkReplies(void) {

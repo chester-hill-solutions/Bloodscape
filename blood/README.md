@@ -121,6 +121,8 @@ If you switch windows or resume typing while a command is pending, a late
 reply leaves your current tab, selection and draft alone. Leaving the
 address bar hides its suggestions without cancelling the edit. Work that
 arrives while the browser is in the background stays unread.
+Errors stay in the window where you acted. A failed save or a late page
+reply won’t interrupt another window with an alert or a sound.
 Naming a tab, space or profile opens a sheet in its own window. If the
 document changes during a tab rename, the new page keeps its title.
 
@@ -313,6 +315,8 @@ Call `ask_user`, `request_permission` and `fill_secret` individually, outside `r
   shows the last browser decision for 30 seconds; macOS can still refuse
   device access. Choose that control or **Settings → Site Permissions…** to
   inspect one profile, forget a decision or clear the displayed decisions.
+  Confirm in the same panel. A change to the profile or the displayed list
+  cancels that review.
   Reload the page to ask again. Clearing leaves macOS privacy settings alone.
 - Saved decisions use a profile UUID, origin (including non-default port)
   and permission kind. The browser locks and atomically replaces
