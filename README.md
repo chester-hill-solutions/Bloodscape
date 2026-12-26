@@ -65,8 +65,9 @@ through our [Blood Native Kit fork](https://github.com/wra-sol/native-kit) — *
   per-session redacted journal; page-content envelopes carry `injection_signal`
   and `provenanceClasses`; read-only observer sockets, corrupt-store recovery
   copies, native page dialog/file/auth surfaces, settings/setup utilities and
-  per-page person-request threads (`page-sessions.json`, `get_person_turns`,
-  `answer_turn`, page-thread UI with unread badge and cancellation), explicit
+  addressed page requests with a preview, a recipient picker, local id-only
+  notifications, private in-memory delivery, unread counts and cancellation,
+  follow-ups and exact-passage revisions, explicit
   shared page-context snapshots with stale/remove UI and
   person audit rows, reviewable work items (`crab work review`), the
   opt-in bounded `conversations.json` archive (`crab conversations`),

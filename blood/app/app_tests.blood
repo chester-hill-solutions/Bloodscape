@@ -1098,15 +1098,15 @@ test "page sessions route person turns through select, pull and answer" {
         let path = std.path.join(support.clone(), "page-sessions.json")
         let now = std.time.wall_ns().to_f64() / 1000000000.0
         let ctx = crab.state.PageTurnContext { url: "https://x.test/trip", title: "Trip", text: "Departure is 9:45 from the north terminal." }
-        let turn = crab.state.PageTurn { id: "pt_1", question: "What time is departure?", context: ctx, created_at: now, updated_at: now }
+        let turn = crab.state.PageTurn { id: "pt_1", recipient_session_id: "pages", question: "What time is departure?", context: ctx, created_at: now, updated_at: now }
         let sess = crab.state.PageSessionRecord { id: "ps_si_page", tab_id: "si_page", profile_id: "pf_personal", title: "Trip", url: "https://x.test/trip", turns: [turn], last_active_at: now }
         let _ = crab.state.save_page_sessions(path.clone(), crab.state.PageSessionsFile { sessions: [sess] })?
         let p = LocalProvider.new(test_workspace())
         p.support_dir = support.clone()
         let poller = p.execute(CallContext { session_id: "poller", grant: person_grant(), call_id: "p0", tool: "get_person_turns", arguments: "{\"limit\":5}" })
         match poller {
-            .Ok(tr) => assert tr.data.contains("What time is departure?") && tr.data.contains("\"state\":\"received\"")
-            .Err(e) => fail e
+            .Ok(_) => assert false
+            .Err(e) => assert e.code == "no_page_session" && e.target is .None
         }
         let sel = p.execute(CallContext { session_id: "pages", grant: person_grant(), call_id: "p1", tool: "select_page_session", arguments: "{\"turn_id\":\"pt_1\"}" })
         match sel {
@@ -1158,12 +1158,13 @@ test "disconnected restored person turns refuse answer and selection" {
         let support = t.path()
         let path = std.path.join(support.clone(), "page-sessions.json")
         let now = std.time.wall_ns().to_f64() / 1000000000.0
-        let turn = crab.state.PageTurn { id: "pt_disc", question: "Archived question", state: "disconnected", created_at: now, updated_at: now }
-        let cancelled = crab.state.PageTurn { id: "pt_cancel", question: "Cancelled question", state: "cancelled", created_at: now, updated_at: now }
+        let turn = crab.state.PageTurn { id: "pt_disc", recipient_session_id: "s", question: "Archived question", state: "disconnected", created_at: now, updated_at: now }
+        let cancelled = crab.state.PageTurn { id: "pt_cancel", recipient_session_id: "s", question: "Cancelled question", state: "cancelled", created_at: now, updated_at: now }
         let sess = crab.state.PageSessionRecord { id: "ps_si_disc", tab_id: "si_disc", profile_id: "pf_personal", turns: [turn, cancelled], last_active_at: now }
         let _ = crab.state.save_page_sessions(path.clone(), crab.state.PageSessionsFile { sessions: [sess] })?
         let p = LocalProvider.new(test_workspace())
         p.support_dir = support.clone()
+        p.page_selections.insert("s", "ps_si_disc")
         let answer = p.execute(CallContext { session_id: "s", grant: person_grant(), call_id: "d1", tool: "answer_turn", arguments: "{\"turn_id\":\"pt_disc\",\"answer\":\"late\"}" })
         match answer {
             .Ok(_) => assert false
@@ -1543,5 +1544,107 @@ test "agent mode keeps concurrent person questions independent and rejects ambig
         assert permission_decision("disallow") == "cancelled"
         assert permission_decision(" Approve ") == "approved"
         assert permission_decision("No") == "declined"
+    }
+}
+
+test "page delivery routes content-free notices to live recipients only" {
+    provide { std.sys.Host, kit.Native } {
+        let temp = std.test.TempDir.with_prefix("crab-delivery")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let support = temp.path()
+        let p = make_provider(support)?
+        let a = mode_session(mut p, "oriole")
+        let b = mode_session(mut p, "egret")
+        let now = now_seconds()
+        let path = std.path.join(support, "page-sessions.json")
+        let ctx = crab.state.PageTurnContext { url: "https://field.test/birds", text: "Private field notes", document_version: 3 }
+        let live = crab.state.PageTurn { id: "pt_1", recipient_session_id: a.session_id.clone(), question: "Identify this bird", context: ctx, created_at: now }
+        let stale = crab.state.PageTurn { id: "pt_old", recipient_session_id: b.session_id.clone(), question: "Expired", created_at: now - 301.0 }
+        let unaddressed = crab.state.PageTurn { id: "pt_legacy", question: "Legacy", created_at: now }
+        let page = crab.state.PageSessionRecord { id: "ps_si_personal", tab_id: "si_personal", profile_id: "pf_personal", turns: [live, stale, unaddressed] }
+        assert crab.state.save_page_sessions(path, crab.state.PageSessionsFile { sessions: [page] })?
+        let control = load_provider_cooperation(p)
+        assert mcp_background(mut p, mut b, control).is_empty()
+        let events = mcp_background(mut p, mut a, control)
+        assert events == ["{\"jsonrpc\":\"2.0\",\"method\":\"notifications/crab/person_turn\",\"params\":{\"turn_id\":\"pt_1\"}}"]
+        assert mcp_background(mut p, mut a, control).is_empty()
+        let select = "{\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"select_page_session\",\"arguments\":{\"turn_id\":\"pt_1\"}}}"
+        assert mcp_handle_line(mut p, select, mut b, support).contains("no_such_turn")
+        assert mcp_handle_line(mut p, select.replace("pt_1", "pt_old"), mut b, support).contains("no_such_turn")
+        assert mcp_handle_line(mut p, select.replace("pt_1", "pt_legacy"), mut b, support).contains("no_such_turn")
+        let ps = select.replace("turn_id", "page_session_id").replace("pt_1", "ps_si_personal")
+        assert mcp_handle_line(mut p, ps, mut b, support).contains("foreign_item")
+        let pull = "{\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"get_person_turns\"}}"
+        let unbound = mcp_handle_line(mut p, pull, mut a, support)
+        assert unbound.contains("no_page_session") && unbound.contains("pt_1") && !unbound.contains("Identify")
+        assert mcp_handle_line(mut p, select, mut a, support).contains("Shared excerpt")
+        let response = mcp_handle_line(mut p, pull, mut a, support)
+        assert response.contains("Private field notes") && response.contains("Identify this bird") && response.contains("context_authorized_by")
+        assert !response.contains("Legacy") && !response.contains("Expired")
+        assert mcp_background(mut p, mut a, control).is_empty()
+        let after = crab.state.load_page_sessions(path, 100)?
+        assert (std.sys.Fs.stat(path)?.mode & 0o777) == 0o600
+        assert after.sessions[0].turns[0].state == "received"
+        assert after.sessions[0].turns[1].state == "expired"
+        assert after.sessions[0].turns[2].state == "disconnected"
+        disconnect_client(mut p, a.session_id)
+        let closed = crab.state.load_page_sessions(path, 100)?
+        assert closed.sessions[0].turns[0].state == "disconnected"
+        let replacement = mode_session(mut p, "new_oriole")
+        assert mcp_handle_line(mut p, select, mut replacement, support).contains("no_such_turn")
+        assert mcp_background(mut p, mut replacement, control).is_empty()
+    }
+}
+
+test "page delivery marks only returned turns and keeps recipients separate on one page" {
+    let turns: Vec<crab.state.PageTurn> = []
+    turns.push(crab.state.PageTurn { id: "pt_private", recipient_session_id: "other", question: "not for us", created_at: 100.0 })
+    for i in 0..8 {
+        turns.push(crab.state.PageTurn { id: "pt_$i", recipient_session_id: "reader", question: "q$i", created_at: 100.0 })
+    }
+    let snap = crab.state.PageSessionsFile { sessions: [crab.state.PageSessionRecord { id: "ps_si", tab_id: "si", profile_id: "pf", turns }] }
+    let call = CallContext { session_id: "reader", grant: person_grant(), call_id: "p1", tool: "get_person_turns", arguments: "{}" }
+    let result = process_requests(mut snap, call, "ps_si", Map.new(), 200.0)
+    match result {
+        .Ok(.Some(r)) => {
+            assert r.data.contains("\"total\":8") && r.data.contains("\"max_batch_size\":6") && r.data.contains("\"count\":6")
+            assert !r.data.contains("pt_private") && !r.data.contains("pt_6")
+        }
+        _ => assert false
+    }
+    assert snap.sessions[0].turns[0].state == "pending"
+    assert snap.sessions[0].turns[6].state == "received"
+    assert snap.sessions[0].turns[7].state == "pending"
+    match process_requests(mut snap, call, "ps_si", Map.new(), 201.0) {
+        .Ok(.Some(r)) => assert r.data.contains("pt_6") && r.data.contains("pt_7") && r.data.contains("\"total\":8")
+        _ => assert false
+    }
+    call.tool = "answer_turn"
+    let wrong = parse_args("{\"turn_id\":\"pt_private\",\"answer\":\"hello\"}")?
+    match process_requests(mut snap, call, "ps_si", wrong, 210.0) { .Err(e) => assert e.code == "no_such_turn", _ => assert false }
+    let late = parse_args("{\"turn_id\":\"pt_0\",\"answer\":\"too late\"}")?
+    match process_requests(mut snap, call, "ps_si", late, 400.0) { .Err(e) => assert e.code == "expired", _ => assert false }
+    assert snap.sessions[0].turns[1].state == "expired" && snap.sessions[0].turns[1].answer.is_empty()
+}
+
+test "page delivery replaces only the chosen UTF-16 passage on the latest answer" {
+    let prior = crab.state.PageTurn { id: "pt_old", question: "Name", state: "answered", answer: "bird 🪶 bird", recipient_session_id: "a" }
+    let revision = crab.state.PageTurn { id: "pt_edit", recipient_session_id: "a", question: "Change", answer_mode: "replace_passage", revision_of: .Some("pt_old"), target_quote: .Some("bird"), start_utf16: 8, length_utf16: 4 }
+    let record = crab.state.PageSessionRecord { id: "ps_t", tab_id: "t", profile_id: "p", turns: [prior, revision.clone()] }
+    match revise_passage(record, revision, "crane") { .Ok(v) => assert v == "bird 🪶 crane", _ => assert false }
+    assert passage_offset("bird 🪶 bird", 6) is .None
+    assert record.turns[0].answer == "bird 🪶 bird"
+    record.turns.push(crab.state.PageTurn { id: "pt_new", recipient_session_id: "a", question: "Why?", state: "answered" })
+    match revise_passage(record, revision, "wrong") { .Err(e) => assert e.code == "stale_revision", _ => assert false }
+}
+
+test "page delivery refuses private snapshots on disk" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("crab-private-turn")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = std.path.join(temp.path(), "page-sessions.json")
+        let snapshot = crab.state.PageSessionsFile { sessions: [crab.state.PageSessionRecord { id: "ps_private", tab_id: "private", profile_id: "pf", is_private: true }] }
+        assert !crab.state.save_page_sessions(path, snapshot)?
+        assert !std.sys.Fs.exists(path)?
     }
 }

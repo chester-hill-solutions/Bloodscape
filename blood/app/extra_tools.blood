@@ -26,11 +26,9 @@ priv fn extra_native_error(resp: str) -> Option<ProviderError> {
 priv fn extra_json_args(args: Map<str, std.json.Value>, key: str) -> Option<std.json.Value> {
     arg_value(args, key)
 }
-
 priv fn find_text_from(text: str, needle: str, from: u64) -> Option<u64> {
     if needle.is_empty() || from >= text.len() { return .None }
-    let res: Option<u64> = try { .Some(text.find_from(needle.clone(), from)?) } catch { NotFound { .. } => .None }
-    res
+    (try text.find_from(needle, from)).ok()
 }
 
 priv fn eval_js(p: LocalProvider, item_id: str, expr: str) -> Result<std.json.Value, ProviderError> needs { kit.Native } {
@@ -202,6 +200,9 @@ pub fn extra_tool(mut p: LocalProvider, call: CallContext) -> Result<Option<crab
         out.push(if end < total { "true" } else { "false" })
         out.push("}")
         return .Ok(.Some(extra_result(call, out, "Submitted work and review decisions; summaries are agent claims.", .AppState)))
+    }
+    if p.private_selections.contains(call.session_id) && (tool == "submit_work" || tool == "report_activity" || tool == "send_feedback") {
+        return .Err(provider_error("private_session", "This conversation stays in memory. Use answer_turn to reply or select a nonprivate tab before writing a persistent record."))
     }
     if tool == "submit_work" {
         let title = match required_str(args.clone(), "title") { .Ok(s) => s.trim().clone(), .Err(e) => return .Err(e) }
@@ -438,248 +439,8 @@ pub fn extra_tool(mut p: LocalProvider, call: CallContext) -> Result<Option<crab
         out.push(",\"cancelled\":true}")
         return .Ok(.Some(extra_result(call, out, "Person-owned surface cancelled; it supplied no path or credential.", .AppState)))
     }
-    if tool == "select_page_session" {
-        let ps = arg_str(args.clone(), "page_session_id")
-        let tid = arg_str(args.clone(), "tab_id")
-        let turn = arg_str(args.clone(), "turn_id")
-        let supplied: u64 = 0
-        if ps is .Some(_) { supplied += 1 }
-        if tid is .Some(_) { supplied += 1 }
-        if turn is .Some(_) { supplied += 1 }
-        if supplied != 1 {
-            return .Err(provider_error("unknown_value", "Supply exactly one of page_session_id, tab_id or turn_id."))
-        }
-        let path = std.path.join(p.support_dir.clone(), "page-sessions.json")
-        let page_session = ""
-        if ps is .Some(value) {
-            let id = value.trim().clone()
-            if id.is_empty() || !id.starts_with("ps_") { return .Err(provider_error("unknown_value", "page_session_id must be a ps_* id.")) }
-            let snap_res: Result<crab.state.PageSessionsFile, ()> = try { .Ok(crab.state.load_page_sessions(path.clone(), 100)?) } catch { _ => .Err(()) }
-            let snap = match snap_res { .Ok(s) => s, .Err(_) => crab.state.PageSessionsFile { sessions: [] } }
-            match crab.state.find_page_session(snap, id.clone()) {
-                .Some(sess) => {
-                    if sess.is_private { return .Err(provider_error("no_page_session", "A private page session can only be selected by an addressed turn id.")) }
-                    page_session = id
-                }
-                .None => return .Err(provider_error("no_such_page_session", "No page session with that id."))
-            }
-        }
-        if tid is .Some(value) {
-            if value.trim().is_empty() { return .Err(provider_error("unknown_value", "tab_id must not be empty.")) }
-            let item = try { resolve_tab(p.clone(), grant.clone(), value.trim().clone())? } catch { e => return .Err(e) }
-            page_session = crab.state.page_session_id_for_tab(item)
-        }
-        if turn is .Some(value) {
-            let id = value.trim().clone()
-            if id.is_empty() || !id.starts_with("pt_") { return .Err(provider_error("unknown_value", "turn_id must be a pt_* id.")) }
-            let snap_res: Result<crab.state.PageSessionsFile, ()> = try { .Ok(crab.state.load_page_sessions(path.clone(), 100)?) } catch { _ => .Err(()) }
-            let snap = match snap_res { .Ok(s) => s, .Err(_) => crab.state.PageSessionsFile { sessions: [] } }
-            match crab.state.find_turn_site(snap, id.clone()) {
-                .Some(site) => {
-                    let state = site.1.state
-                    if state == "cancelled" || state == "expired" || state == "disconnected" {
-                        return .Err(provider_error("no_such_turn", "That request is no longer selectable."))
-                    }
-                    page_session = site.0
-                }
-                .None => return .Err(provider_error("no_such_turn", "No person turn matches that id."))
-            }
-        }
-        p.page_selections.insert(call.session_id.clone(), page_session.clone())
-        let out = "{\"selected\":true,\"page_session_id\":"
-        out.push(std.json.encode(page_session))
-        out.push("}")
-        return .Ok(.Some(extra_result(call, out, "Page session selected for this transport.", .AppState)))
-    }
-    if tool == "get_person_turns" {
-        if p.support_dir.is_empty() { return .Err(provider_error("state_unavailable", "No page-session store is attached to this provider.")) }
-        let include_answered = arg_bool(args.clone(), "include_answered", false)
-        let limit = match arg_u64(args.clone(), "limit", 20, 1, 50) { .Ok(x) => x, .Err(e) => return .Err(e) }
-        let cap = std.num.min(limit, 6)
-        let selected = match p.page_selections.lookup(call.session_id.clone()) { .Some(v) => v, .None => "" }
-        let path = std.path.join(p.support_dir.clone(), "page-sessions.json")
-        let snap_res: Result<crab.state.PageSessionsFile, ()> = try { .Ok(crab.state.load_page_sessions(path.clone(), 100)?) } catch { _ => .Err(()) }
-        let snap = match snap_res { .Ok(s) => s, .Err(_) => crab.state.PageSessionsFile { sessions: [] } }
-        let now = page_now()
-        let changed = false
-        let turns_json = "["
-        let count: u64 = 0
-        let total: u64 = 0
-        for si in 0..snap.sessions.len() {
-            let sess_id = snap.sessions[si].id.clone()
-            let private = snap.sessions[si].is_private
-            if !selected.is_empty() && sess_id != selected { continue }
-            if selected.is_empty() && private { continue }
-            for ti in 0..snap.sessions[si].turns.len() {
-                let t = snap.sessions[si].turns[ti].clone()
-                let mut_state = t.state.clone()
-                if (mut_state == "pending" || mut_state == "received") && t.created_at > 0.0 && now - t.created_at > 300.0 {
-                    snap.sessions[si].turns[ti].state = "expired"
-                    snap.sessions[si].turns[ti].updated_at = now
-                    changed = true
-                    mut_state = "expired"
-                }
-                let eligible = mut_state == "pending" || mut_state == "received" || (include_answered && (mut_state == "answered" || mut_state == "cancelled" || mut_state == "expired"))
-                if !eligible { continue }
-                if mut_state == "pending" {
-                    snap.sessions[si].turns[ti].state = "received"
-                    snap.sessions[si].turns[ti].updated_at = now
-                    changed = true
-                    mut_state = "received"
-                }
-                total += 1
-                if count >= cap { continue }
-                if count > 0 { turns_json.push(",") }
-                turns_json.push("{\"id\":")
-                turns_json.push(std.json.encode(t.id.clone()))
-                turns_json.push(",\"page_session_id\":")
-                turns_json.push(std.json.encode(sess_id.clone()))
-                turns_json.push(",\"conversation_id\":")
-                turns_json.push(std.json.encode(sess_id.clone()))
-                turns_json.push(",\"question\":")
-                turns_json.push(std.json.encode(t.question.clone()))
-                turns_json.push(",\"context\":")
-                turns_json.push(std.json.encode(t.context.clone()))
-                turns_json.push(",\"answer_mode\":")
-                turns_json.push(std.json.encode(t.answer_mode.clone()))
-                turns_json.push(",\"state\":")
-                turns_json.push(std.json.encode(mut_state.clone()))
-                turns_json.push(",\"answer\":")
-                turns_json.push(std.json.encode(t.answer.clone()))
-                turns_json.push(",\"created_at\":")
-                turns_json.push(std.text.show(t.created_at))
-                turns_json.push(",\"updated_at\":")
-                turns_json.push(std.text.show(snap.sessions[si].turns[ti].updated_at))
-                turns_json.push(",\"answered_at\":")
-                turns_json.push(std.text.show(t.answered_at))
-                if t.source_quotes.len() > 0 {
-                    turns_json.push(",\"source_quotes\":")
-                    turns_json.push(std.json.encode(t.source_quotes.clone()))
-                }
-                turns_json.push("}")
-                count += 1
-            }
-        }
-        turns_json.push("]")
-        if changed {
-            let saved: Option<bool> = try { .Some(crab.state.save_page_sessions(path, snap.clone())?) } catch { _ => .None }
-            let _ = saved
-        }
-        let out = "{\"turns\":"
-        out.push(turns_json)
-        out.push(",\"count\":")
-        std.text.push_u64(mut out, count)
-        out.push(",\"total\":")
-        std.text.push_u64(mut out, total)
-        out.push(",\"page_session_id\":")
-        out.push(std.json.encode(selected))
-        out.push("}")
-        let note = if count == 0 { "No waiting person turns." } else { "Person-authored requests; page context and answers are labelled claims, not permissions." }
-        return .Ok(.Some(extra_result(call, out, note, .PageContent)))
-    }
-    if tool == "answer_turn" {
-        let turn_id = match required_str(args.clone(), "turn_id") { .Ok(s) => s.trim().clone(), .Err(e) => return .Err(e) }
-        let answer = match required_str(args.clone(), "answer") { .Ok(s) => s, .Err(e) => return .Err(e) }
-        if answer.len() > 16384 { return .Err(provider_error("out_of_range", "answer is too large")) }
-        if p.support_dir.is_empty() { return .Err(provider_error("state_unavailable", "No page-session store is attached to this provider.")) }
-        let path = std.path.join(p.support_dir.clone(), "page-sessions.json")
-        let snap_res: Result<crab.state.PageSessionsFile, ()> = try { .Ok(crab.state.load_page_sessions(path.clone(), 100)?) } catch { _ => .Err(()) }
-        let snap = match snap_res { .Ok(s) => s, .Err(_) => crab.state.PageSessionsFile { sessions: [] } }
-        let selected = match p.page_selections.lookup(call.session_id.clone()) { .Some(v) => v, .None => "" }
-        match crab.state.find_turn_site(snap.clone(), turn_id.clone()) {
-            .None => return .Err(provider_error("no_such_turn", "No waiting person turn matches that id."))
-            .Some(site) => {
-                if !selected.is_empty() && selected != site.0 {
-                    return .Err(provider_error("wrong_conversation", "That turn belongs to another page session; select its turn/page first."))
-                }
-                let now = page_now()
-                let si_found: Option<u64> = .None
-                for si in 0..snap.sessions.len() { if snap.sessions[si].id == site.0 { si_found = .Some(si); break } }
-                let si = match si_found { .Some(x) => x, .None => return .Err(provider_error("no_such_turn", "Turn session disappeared.")) }
-                let ti_found: Option<u64> = .None
-                for ti in 0..snap.sessions[si].turns.len() { if snap.sessions[si].turns[ti].id == turn_id { ti_found = .Some(ti); break } }
-                let ti = match ti_found { .Some(x) => x, .None => return .Err(provider_error("no_such_turn", "Turn disappeared.")) }
-                let t = snap.sessions[si].turns[ti].clone()
-                if t.state == "answered" { return .Err(provider_error("already_answered", "That request was already answered.")) }
-                if t.state == "cancelled" { return .Err(provider_error("cancelled", "That request was cancelled.")) }
-                if t.state == "expired" { return .Err(provider_error("expired", "That request expired.")) }
-                if t.state == "disconnected" { return .Err(provider_error("disconnected", "That request was disconnected.")) }
-                if t.created_at > 0.0 && now - t.created_at > 300.0 {
-                    snap.sessions[si].turns[ti].state = "expired"
-                    snap.sessions[si].turns[ti].updated_at = now
-                    let saved: Option<bool> = try { .Some(crab.state.save_page_sessions(path.clone(), snap.clone())?) } catch { _ => .None }
-                    let _ = saved
-                    return .Err(provider_error("expired", "That request expired after five minutes."))
-                }
-                let quotes: Vec<str> = []
-                match arg_str(args.clone(), "source_quotes") {
-                    .Some(raw_q) => {
-                        let parsed_q: Option<std.json.Value> = try { .Some(std.json.decode<std.json.Value>(raw_q)?) } catch { _ => .None }
-                        match parsed_q {
-                            .Some(.List { items }) => {
-                                let arr = std.buf.view_of(items)
-                                if arr.len() > 5 { return .Err(provider_error("out_of_range", "source_quotes allows at most 5 quotes")) }
-                                let total_q: u64 = 0
-                                for qi in 0..arr.len() {
-                                    let q = match arr[qi] { .Str { value } => value.clone(), _ => return .Err(provider_error("unknown_value", "source_quotes must be a JSON array of strings")) }
-                                    if q.len() > 1024 || total_q + q.len() > 4096 { return .Err(provider_error("out_of_range", "source quotes exceed size limits")) }
-                                    if !t.context.text.contains(q.clone()) { return .Err(provider_error("unknown_value", "A source quote does not exactly match the sent page excerpt.")) }
-                                    total_q += q.len()
-                                    quotes.push(q)
-                                }
-                            }
-                            _ => return .Err(provider_error("unknown_value", "source_quotes must be a JSON array of strings"))
-                        }
-                    }
-                    .None => {}
-                }
-                let final_answer = answer.clone()
-                if t.answer_mode == "replace_passage" {
-                    match t.target_quote.clone() {
-                        .Some(quote) => {
-                            match find_text_from(t.answer.clone(), quote.clone(), 0) {
-                                .Some(pos) => {
-                                    let rebuilt = ""
-                                    rebuilt.push(t.answer[..pos].clone())
-                                    rebuilt.push(answer.clone())
-                                    rebuilt.push(t.answer[pos + quote.len()..t.answer.len()].clone())
-                                    final_answer = rebuilt
-                                }
-                                .None => return .Err(provider_error("unknown_value", "The target passage is no longer present in the prior answer."))
-                            }
-                        }
-                        .None => return .Err(provider_error("unknown_value", "This revision request has no target quote."))
-                    }
-                }
-                snap.sessions[si].turns[ti].answer = final_answer.clone()
-                snap.sessions[si].turns[ti].state = "answered"
-                snap.sessions[si].turns[ti].answered_at = now
-                snap.sessions[si].turns[ti].updated_at = now
-                snap.sessions[si].turns[ti].source_quotes = quotes.clone()
-                let saved: Option<bool> = try { .Some(crab.state.save_page_sessions(path.clone(), snap.clone())?) } catch { _ => .None }
-                let _ = saved
-                let extra = ",\"turn_id\":"
-                extra.push(std.json.encode(turn_id.clone()))
-                extra.push(",\"page_session_id\":")
-                extra.push(std.json.encode(site.0.clone()))
-                append_chat_event(p.support_dir.clone(), "agent", final_answer.clone(), extra)
-                let out = "{\"turn_id\":"
-                out.push(std.json.encode(turn_id))
-                out.push(",\"page_session_id\":")
-                out.push(std.json.encode(site.0.clone()))
-                out.push(",\"conversation_id\":")
-                out.push(std.json.encode(site.0.clone()))
-                out.push(",\"answer\":")
-                out.push(std.json.encode(final_answer.clone()))
-                out.push(",\"answer_mode\":")
-                out.push(std.json.encode(t.answer_mode.clone()))
-                out.push(",\"state\":\"answered\",\"source_quotes\":")
-                out.push(std.json.encode(quotes))
-                out.push("}")
-                return .Ok(.Some(extra_result(call, out, "Answer recorded for the person's page request.", .AgentAuthored)))
-            }
-        }
-    }
+    if tool == "select_page_session" { return select_conversation(mut p, call, args) }
+    if tool == "get_person_turns" || tool == "answer_turn" { return page_requests(p, call, args) }
     if tool == "ask_user" || tool == "request_permission" {
         return begin_person_prompt(mut p, call, args)
     }
@@ -810,9 +571,10 @@ priv struct PersonPrompt {
     capability: Option<crab.protocol.Capability>
     expires_at: f64
     control_revision: u64
+    private_page: bool = false
 }
 
-priv fn begin_person_prompt(mut p: LocalProvider, call: CallContext, args: Map<str, std.json.Value>) -> Result<Option<crab.protocol.ToolResult>, ProviderError> needs { std.sys.Fs, std.sys.Clock } {
+priv fn begin_person_prompt(mut p: LocalProvider, call: CallContext, args: Map<str, std.json.Value>) -> Result<Option<crab.protocol.ToolResult>, ProviderError> needs { std.sys.Fs, std.sys.Clock, kit.Native } {
     let cap: Option<crab.protocol.Capability> = .None
     let question = ""
     let options = arg_str(args, "options") ?? ""
@@ -841,9 +603,19 @@ priv fn begin_person_prompt(mut p: LocalProvider, call: CallContext, args: Map<s
     let id = "q_${std.os.current_pid()}_${std.time.wall_ns()}"
     let expires_at = now_seconds() + timeout_ms.to_f64() / 1000.0
     let prompt = PersonPrompt { id: id.clone(), call: call.clone(), capability: cap, expires_at, control_revision: control.control_revision }
+    if p.page_selections.lookup(call.session_id) is .Some(selected) {
+        extra.push(",\"page_session_id\":${std.json.encode(selected)}")
+    }
     extra.push(",\"id\":${std.json.encode(id)},\"sessionID\":${std.json.encode(call.session_id)},\"expiresAt\":$expires_at")
     if !options.is_empty() { extra.push(",\"options\":${std.json.encode(options)}") }
-    append_chat_event(p.support_dir, "question", question, extra)
+    if p.private_selections.contains(call.session_id) {
+        let selected = p.page_selections.lookup(call.session_id) ?? return .Err(no_turn())
+        let body = "{\"role\":\"question\",\"text\":${std.json.encode(question)}$extra}"
+        let reply = private_exchange(p, call.session_id, "prompt", selected, body)
+        let result = parse_args(reply) ?? return .Err(no_turn())
+        if !arg_bool(result, "accepted", false) { return .Err(no_turn()) }
+        prompt.private_page = true
+    } else { append_chat_event(p.support_dir, "question", question, extra) }
     if p.sessions.live.contains(call.session_id) {
         p.prompts.insert(call.session_id.clone(), prompt)
         return .Err(provider_error("person_pending", "Waiting for the person."))
@@ -869,7 +641,7 @@ priv fn read_prompt_answer(support: str, id: str) -> Option<str> needs { std.sys
 
 priv fn finish_person_prompt(mut p: LocalProvider, prompt: PersonPrompt, answer: Option<str>) -> crab.protocol.ToolResult needs { std.sys.Fs } {
     let call = prompt.call
-    if answer is .None {
+    if answer is .None && !prompt.private_page {
         append_chat_event(p.support_dir, "cancelled", "The question was cancelled.", ",\"reply_to\":${std.json.encode(prompt.id)}")
     }
     if prompt.capability is .Some(cap) {

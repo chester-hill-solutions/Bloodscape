@@ -24,6 +24,10 @@ pub struct ConversationRequest {
     pub revision_of: Option<str> = .None
     @std.Json(omit_empty)
     pub target_quote: Option<str> = .None
+    @std.Json(rename: "startUTF16")
+    pub start_utf16: u64 = 0
+    @std.Json(rename: "lengthUTF16")
+    pub length_utf16: u64 = 0
     pub source_quotes: Vec<str> = []
     pub created_at: f64 = 0.0
     pub updated_at: f64 = 0.0

@@ -36,3 +36,7 @@ Fork improvements carried here:
   multi-selects.
 - The media deprecation warning is localized with a clang diagnostic push/pop
   around the legacy sample-cursor helper instead of suppressing the whole file.
+
+- `preview_person_turns` uses the authenticated local UI channel to deliver
+  explicitly addressed private conversation snapshots in memory. It grants no
+  live tab access and exposes no WebKit operations.

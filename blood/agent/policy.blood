@@ -92,7 +92,7 @@ pub fn evaluate(req: PolicyRequest, grant: crab.protocol.SessionGrant) -> Policy
         }
         .None => {}
     }
-    if req.capability is .ActPage {
+    if req.capability is .ActPage && req.tool != "select_page_session" {
         let page_url: Option<str> = match req.target_url.clone() {
             .Some(u) => Option.Some(u)
             .None => req.tab_url.clone()

@@ -153,9 +153,7 @@ pub fn save_workspace(path: str, w: Workspace) -> bool needs { std.sys.Fs } fail
         let old = std.sys.Fs.read_text(path.clone()) ?? ""
         merge_wire_extra(old, text)
     } else { text }
-    let bytes = std.bytes.of_str(saved_text)
-    std.sys.Fs.write_atomic(path, bytes)?
-    true
+    write_text_atomic(path, saved_text)?
 }
 
 pub fn read_optional_text(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
@@ -164,8 +162,13 @@ pub fn read_optional_text(path: str) -> Option<str> needs { std.sys.Fs } fails {
 }
 
 pub fn write_text_atomic(path: str, text: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    let bytes = std.bytes.of_str(text)
-    std.sys.Fs.write_atomic(path, bytes)?
+    // Fs.write_atomic creates its temporary file as 0644. Every browser
+    // store can carry personal data, including before the final rename.
+    let staged = std.sys.AtomicFile.create(path, 0o600)?
+    match try std.sys.AtomicFile.write_all(staged, std.bytes.of_str(text)) {
+        .Err(e) => { std.sys.AtomicFile.abort(move staged); fail e }
+        .Ok(_) => std.sys.AtomicFile.commit(move staged)?
+    }
     true
 }
 

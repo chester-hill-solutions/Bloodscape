@@ -129,13 +129,22 @@ priv fn poll_approval(mut p: LocalProvider, mut state: McpState, coop: crab.stat
     .Some(rpc_result(waiting.rpc_id, approval_response(result, waiting.tool, state.revision)))
 }
 
-priv fn poll_person_prompt(mut p: LocalProvider, mut state: McpState, coop: crab.state.CooperationFile) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+priv fn poll_person_prompt(mut p: LocalProvider, mut state: McpState, coop: crab.state.CooperationFile) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, kit.Native } {
     let rpc_id = state.prompt_rpc_id.clone() ?? return .None
-    let pending = p.prompts.get_view(state.session_id) ?? return .None
+    let pending = p.prompts.lookup(state.session_id) ?? return .None
     let stopped = coop.schema_version != 1 || coop.agents_paused || p.agent_epoch != coop.agent_epoch ||
         pending.control_revision != coop.control_revision || !p.sessions.live.contains(state.session_id)
     let expired = now_seconds() >= pending.expires_at
-    let answer = read_prompt_answer(p.support_dir, pending.id)
+    let answer: Option<str> = .None
+    if pending.private_page {
+        if !stopped && !expired && coop.request_revision != state.request_revision {
+            let reply = private_exchange(p, state.session_id, "reply", pending.id, "")
+            if (try parse_args(reply)).ok() is .Some(fields) {
+                answer = arg_str(fields, "answer")
+                if arg_bool(fields, "cancelled", false) { stopped = true }
+            }
+        }
+    } else { answer = read_prompt_answer(p.support_dir, pending.id) }
     if !stopped && !expired && answer is .None { return .None }
     let prompt = p.prompts.remove(state.session_id) ?? return .None
     state.prompt_rpc_id = .None
@@ -153,5 +162,8 @@ priv fn mcp_background(mut p: LocalProvider, mut state: McpState, coop: crab.sta
     if !state.initialized { return messages }
     if poll_person_prompt(mut p, mut state, coop) is .Some(reply) { messages.push(reply) }
     if poll_approval(mut p, mut state, coop) is .Some(reply) { messages.push(reply) }
+    if coop.schema_version == 1 && !coop.agents_paused && coop.agent_epoch == p.agent_epoch && p.sessions.live.contains(state.session_id) {
+        notify_turns(p, mut state, mut messages, coop)
+    }
     messages
 }

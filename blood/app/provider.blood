@@ -114,6 +114,10 @@ priv fn owned_tab_context(provider: LocalProvider, own_pid: str, tab_id: str) ->
 priv fn journal_call(p: LocalProvider, call: CallContext, outcome: str, started_ms: f64, preview: str) needs { std.sys.Fs, std.sys.Clock } {
     if p.support_dir.is_empty() { return () }
     let duration = now_ms() - started_ms
+    if p.private_selections.contains(call.session_id) || call.tool == "select_page_session" || call.tool == "get_person_turns" || call.tool == "answer_turn" || call.tool == "ask_user" {
+        crab.agent.append_entry(p.support_dir, call.session_id, call.tool, call.call_id, "{}", outcome, duration, "")
+        return
+    }
     crab.agent.append_entry(p.support_dir.clone(), call.session_id.clone(), call.tool.clone(), call.call_id.clone(), call.arguments.clone(), outcome.clone(), duration, preview.clone())
 }
 
@@ -165,6 +169,7 @@ pub struct LocalProvider {
     pub settings: crab.state.Settings
     pub work_counter: u64
     pub page_selections: Map<str, str>
+    private_selections: Set<str> = Set.new()
     pub row_handles: Vec<(str, str)>
     pub current_session_id: str
     pub agent_epoch: u64 = 0
@@ -423,12 +428,13 @@ priv fn change_writer(support: str, session_id: str, tab_id: str, change: Writer
 pub fn detach_session_tabs(mut provider: LocalProvider, session_id: str) needs { std.sys.Fs } {
     let _ = change_writer(provider.support_dir, session_id, "", .Detach)
     if provider.prompts.remove(session_id) is .Some(prompt) {
-        let _ = read_prompt_answer(provider.support_dir, prompt.id)
+        if !prompt.private_page { let _ = read_prompt_answer(provider.support_dir, prompt.id) }
         let _ = finish_person_prompt(mut provider, prompt, .None)
     }
     provider.parked = provider.parked.filter { item => item.call.session_id != session_id }
     provider.session_approved = provider.session_approved.filter { pair => pair.0 != session_id }
     let _ = provider.page_selections.remove(session_id)
+    let _ = provider.private_selections.remove(session_id)
     let prefix = "$session_id|"
     for key in provider.shared_fresh.clone().items_view() {
         if key.starts_with(prefix) { let _ = provider.shared_fresh.remove(key) }

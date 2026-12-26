@@ -204,6 +204,9 @@ pub fn redact_shapes(raw: str) -> str {
 }
 
 pub fn redact_arguments(tool: str, args_json: str) -> str {
+    // A batch already has individually redacted steps. Never store its raw
+    // JSON again as a string, or reproduce conversation text in nested steps.
+    if tool == "run" || tool == "answer_turn" || tool == "get_person_turns" || tool == "select_page_session" || tool == "ask_user" { return "{}" }
     let parsed: Option<Map<str, std.json.Value>> = try { .Some(std.json.decode<Map<str, std.json.Value>>(args_json.clone())?) } catch { _ => .None }
     let map = match parsed {
         .Some(m) => m
@@ -307,7 +310,7 @@ pub fn append_entry(support: str, session_id: str, tool: str, call_id: str, args
         arguments: redact_arguments(tool.clone(), args_json.clone()),
         outcome: outcome.clone(),
         duration_ms: duration_ms,
-        result_preview: redact_shapes(truncate_chars(preview_raw.clone(), 2048)),
+        result_preview: if tool == "run" { "" } else { redact_shapes(truncate_chars(preview_raw.clone(), 2048)) },
         steps: redact_steps(tool.clone(), args_json.clone()),
     }
     let line = std.json.encode(entry.clone())

@@ -10,26 +10,29 @@ void Append(NSMutableArray *events, id entry) {
 }
 
 static NSMutableDictionary<NSString *,BNKTab *> *tabs;
-static NSString *ProxySocketPath, *ProxyTokenPath;
+static NSString *ProxySocketPath;
 static NSDictionary *ProxyScope;
 NSView *BNKView(NSString *tab) { return tabs[tab ?: @"default"].web; }
 
-static Object ProxyForward(NSString *name, Object args, NSString *script) {
-    if (!ProxySocketPath.length || ![ProxyScope[@"tabId"] isEqual:args[@"tabId"]]) return Problem(@"unknown_tab", @"Unknown tab");
-    NSString *token = ProxyTokenPath.length ? ([NSString stringWithContentsOfFile:ProxyTokenPath encoding:NSUTF8StringEncoding error:nil] ?: @"") : @"";
+static Object ProxyForward(NSString *name, Object args, NSString *script, Object scope) {
+    NSString *socketPath = scope[@"socket"];
+    NSString *tokenPath = scope[@"tokenFile"];
+    BOOL conversation = [name isEqual:@"preview_person_turns"];
+    if (!socketPath.length || (!conversation && ![scope[@"tabId"] isEqual:args[@"tabId"]])) return Problem(@"unknown_tab", @"Unknown tab");
+    NSString *token = tokenPath.length ? ([NSString stringWithContentsOfFile:tokenPath encoding:NSUTF8StringEncoding error:nil] ?: @"") : @"";
     token = [token stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    NSDictionary *request = @{@"scope": ProxyScope, @"token": token ?: @"", @"name": name ?: @"", @"args": args ?: @{}, @"script": script ?: @""};
+    NSDictionary *request = @{@"scope": conversation ? @{} : scope, @"token": token ?: @"", @"name": name ?: @"", @"args": args ?: @{}, @"script": script ?: @""};
     NSData *body = [NSJSONSerialization dataWithJSONObject:request options:0 error:nil];
     if (!body) return Failure(@"Could not encode proxy request");
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
-    const char *cpath = ProxySocketPath.fileSystemRepresentation;
+    const char *cpath = socketPath.fileSystemRepresentation;
     if (strlen(cpath) >= sizeof(addr.sun_path)) return Failure(@"Shared tab proxy path is too long");
     strlcpy(addr.sun_path, cpath, sizeof(addr.sun_path));
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return Failure(@"Shared tab proxy unavailable");
-    struct timeval timeout = { 20, 0 };
+    struct timeval timeout = { conversation ? 1 : 20, 0 };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
@@ -231,17 +234,16 @@ void WebCall(NSString *name, Object args, NSString *script, Reply done) {
     BNKTab *tab = tabs[key];
     double timeout = [args[@"timeoutMs"] ?: @15000 doubleValue] / 1000;
     if ([name hasPrefix:@"preview_secret_"]) return done(SecretCall(name,args));
+    if ([name isEqual:@"preview_person_turns"]) return done(ProxyForward(name, args, @"", args));
     if ([name isEqual:@"preview_set_proxy"]) {
         NSString *socketPath = [args[@"socket"] isKindOfClass:NSString.class] ? args[@"socket"] : @"";
-        NSString *tokenPath = [args[@"tokenFile"] isKindOfClass:NSString.class] ? args[@"tokenFile"] : @"";
         ProxyScope = socketPath.length ? args : nil;
         ProxySocketPath = socketPath.length ? socketPath : nil;
-        ProxyTokenPath = tokenPath.length ? tokenPath : nil;
         return done(@{@"configured": @(ProxySocketPath.length > 0)});
     }
     if ([name isEqual:@"preview_open"]) return Open(key,args,script,timeout,done);
     if (ProxySocketPath.length && [ProxyScope[@"tabId"] isEqual:key]) {
-        Object forwarded = ProxyForward(name, args, script);
+        Object forwarded = ProxyForward(name, args, script, ProxyScope);
         return done(forwarded);
     }
     if (!tab) return done(Problem(@"unknown_tab",@"Unknown tab"));

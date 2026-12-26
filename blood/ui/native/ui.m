@@ -153,6 +153,13 @@ static NSTextField *gChatInput = nil;
 static NSTextField *gChatStatus = nil;
 static NSString *gChatRaw = nil;
 static NSString *gChatPendingPrompt = nil;
+static NSString *gChatPromptPage;
+static NSMutableDictionary *gPrivateQuestions;
+static BOOL WakePrivateRecipients(void);
+static BOOL WaitingTurn(NSDictionary *turn);
+static NSUInteger gCaptureIntent;
+static NSDictionary *PageSessionRecordForTab(NSString *tabId);
+static NSString *ConversationString(NSDictionary *dict, NSString *key);
 static NSTimeInterval gChatPromptExpiry;
 static BOOL gChatPermission;
 static BOOL WritePrivateData(NSString *path, NSData *data);
@@ -173,6 +180,9 @@ static NSTextField *gPageThreadHeader = nil;
 static NSTextField *gPageThreadStatus = nil;
 static NSTextView *gPageThreadText = nil;
 static NSButton *gPageThreadCancelButton = nil;
+static NSButton *gFollowUpButton, *gReviseButton;
+static NSRange gLatestAnswerRange;
+static NSString *gLatestAnswerId;
 static NSString *gPageThreadTabId = nil;
 static NSMutableSet<NSString *> *gSeenTurnIds = nil;
 static NSString *gConversationsArchiveError = nil;
@@ -277,19 +287,23 @@ static NSString *PromptForNote(NSString *title, NSString *message) {
     return [field.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
 }
 
-static NSString *PromptForName(NSString *title, NSString *message, NSString *initial) {
+static NSString *PromptForText(NSString *title, NSString *message, NSString *initial, NSString *action) {
     NSAlert *alert = [[NSAlert alloc] init];
     alert.messageText = title;
     alert.informativeText = message ?: @"";
     NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 280, 24)];
     field.stringValue = initial ?: @"";
     alert.accessoryView = field;
-    [alert addButtonWithTitle:@"Save"];
+    [alert addButtonWithTitle:action];
     [alert addButtonWithTitle:@"Cancel"];
     [alert.window setInitialFirstResponder:field];
     if ([alert runModal] != NSAlertFirstButtonReturn) return nil;
     NSString *name = [field.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     return name.length ? name : nil;
+}
+
+static NSString *PromptForName(NSString *title, NSString *message, NSString *initial) {
+    return PromptForText(title, message, initial, @"Save");
 }
 
 static void ShowError(NSString *message) {
@@ -444,6 +458,17 @@ static NSString *TruncateText(NSString *text, NSUInteger maxChars) {
     return [text substringWithRange:range];
 }
 
+// NSString indices count UTF-16 units. Keep a whole UTF-8 prefix both for
+// transport budgets and for the exact excerpt the person will review.
+static NSString *Excerpt(NSString *text, NSUInteger bytes) {
+    if (![text isKindOfClass:NSString.class]) return @"";
+    NSMutableData *buffer = [NSMutableData dataWithLength:bytes];
+    NSUInteger used = 0;
+    [text getBytes:buffer.mutableBytes maxLength:bytes usedLength:&used encoding:NSUTF8StringEncoding options:0
+             range:NSMakeRange(0, text.length) remainingRange:NULL];
+    return [[NSString alloc] initWithBytes:buffer.bytes length:used encoding:NSUTF8StringEncoding] ?: @"";
+}
+
 static NSString *ObservationTime(id value) {
     return FormatWhen(value);
 }
@@ -577,6 +602,22 @@ static void AppendChatLine(NSDictionary *event) {
     if (AppendPrivateLine(ChatLogPath(), event)) gChatRaw = nil;
 }
 
+static void ClearPagePresentation(void) {
+    gChatRaw = nil;
+    gChatPendingPrompt = nil;
+    gChatPromptPage = nil;
+    gChatInput.stringValue = @"";
+    gChatText.string = @"";
+    gCaptureIntent++;
+    if (gPageThreadPanel && [gPageThreadTabId isEqual:gActiveTab]) {
+        [gPageThreadPanel orderOut:nil];
+        gPageThreadTabId = nil;
+        gPageThreadText.string = @"";
+        gPageThreadHeader.stringValue = @"";
+        gPageThreadStatus.stringValue = @"";
+    }
+}
+
 static void ScheduleSavedConversationSync(NSString *tabId);
 static void RefreshPageThreadPanel(void);
 
@@ -599,8 +640,10 @@ static void AppendChatBlock(NSMutableAttributedString *out, NSString *label, NSS
 
 static void RefreshChatPane(void) {
     if (!gChatText) return;
+    BOOL private = ActiveProfileIncognito();
+    NSString *currentPage = [@"ps_" stringByAppendingString:gActiveTab ?: @""];
     NSString *path = ChatLogPath();
-    NSString *raw = path.length ? ([NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil] ?: @"") : @"";
+    NSString *raw = !private && path.length ? ([NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil] ?: @"") : @"";
     NSTimeInterval now = NSDate.date.timeIntervalSince1970;
     if (gChatRaw && [gChatRaw isEqualToString:raw] && (!gChatPendingPrompt || gChatPromptExpiry > now)) return;
     gChatRaw = raw;
@@ -611,7 +654,18 @@ static void RefreshChatPane(void) {
         if (!trim.length) continue;
         NSData *data = [trim dataUsingEncoding:NSUTF8StringEncoding];
         id obj = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        NSString *page = ConversationString(obj, @"page_session_id");
+        if (page.length && ![page isEqual:currentPage]) continue;
         if ([obj isKindOfClass:NSDictionary.class]) [events addObject:obj];
+    }
+    if (private) {
+        for (NSDictionary *turn in PageSessionRecordForTab(gActiveTab)[@"turns"]) {
+            [events addObject:@{@"role":@"person", @"text":turn[@"question"] ?: @""}];
+            if ([turn[@"state"] isEqual:@"answered"]) [events addObject:@{@"role":@"agent", @"text":turn[@"answer"] ?: @""}];
+        }
+        for (NSDictionary *event in gPrivateQuestions.allValues) {
+            if ([event[@"page_session_id"] isEqual:currentPage] && !event[@"reply"]) [events addObject:event];
+        }
     }
     NSMutableSet *replied = [NSMutableSet set];
     for (NSDictionary *ev in events) {
@@ -634,6 +688,7 @@ static void RefreshChatPane(void) {
             if (!pending && qid.length && ![replied containsObject:qid] && expires > now) {
                 pending = qid;
                 question = text;
+                gChatPromptPage = ConversationString(ev, @"page_session_id");
                 gChatPermission = [ev[@"kind"] isEqual:@"permission"];
                 gChatPromptExpiry = expires;
             }
@@ -733,111 +788,59 @@ static void RecordPersonAudit(NSString *tool, NSArray<NSString *> *targetIds, NS
 
 static NSString *NewLocalId(NSString *prefix);
 
-static void WritePageTurn(NSString *tabId, NSString *turnId, NSString *question, NSString *url, NSString *title, NSString *pageText) {
-    if (!gSupportPath.length || !tabId.length || ActiveProfileIncognito()) return;
-    NSString *path = [gSupportPath stringByAppendingPathComponent:@"page-sessions.json"];
-    NSMutableDictionary *root = nil;
-    if ([[NSFileManager defaultManager] fileExistsAtPath:path]) {
-        NSData *data = [NSData dataWithContentsOfFile:path];
-        id obj = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
-        if ([obj isKindOfClass:NSDictionary.class]) root = [obj mutableCopy];
-    }
-    if (!root) root = [NSMutableDictionary dictionaryWithDictionary:@{@"sessions": [NSMutableArray array]}];
-    NSMutableArray *sessions = [root[@"sessions"] isKindOfClass:NSArray.class] ? [root[@"sessions"] mutableCopy] : [NSMutableArray array];
-    NSString *psid = [@"ps_" stringByAppendingString:tabId];
-    NSDictionary *found = nil;
-    NSUInteger foundIdx = NSNotFound;
-    for (NSUInteger i = 0; i < sessions.count; i++) {
-        if ([sessions[i] isKindOfClass:NSDictionary.class] && [sessions[i][@"id"] isEqual:psid]) { found = sessions[i]; foundIdx = i; break; }
-    }
-    NSMutableDictionary *session = found ? [found mutableCopy] : [NSMutableDictionary dictionaryWithDictionary:@{
-        @"id": psid, @"tabId": tabId, @"profileId": gSpace[@"profileId"] ?: @"", @"title": @"", @"url": @"",
-        @"isPrivate": @NO, @"turns": [NSMutableArray array], @"sharedContexts": [NSMutableArray array], @"lastActiveAt": @0
-    }];
-    if (title.length) session[@"title"] = title;
-    if (url.length) session[@"url"] = url;
-    NSNumber *now = @([[NSDate date] timeIntervalSince1970]);
-    session[@"lastActiveAt"] = now;
-    NSMutableArray *turns = [session[@"turns"] isKindOfClass:NSArray.class] ? [session[@"turns"] mutableCopy] : [NSMutableArray array];
-    NSDictionary *turn = @{
-        @"id": turnId,
-        @"question": question ?: @"",
-        @"context": @{@"url": url ?: @"", @"title": title ?: @"", @"text": pageText ?: @"", @"selectedText": @"", @"documentVersion": @0},
-        @"answerMode": @"full_answer",
-        @"state": @"pending",
-        @"answer": @"",
-        @"startUTF16": @0,
-        @"lengthUTF16": @0,
-        @"sourceQuotes": @[],
-        @"createdAt": now,
-        @"updatedAt": now,
-        @"answeredAt": @0
-    };
-    [turns addObject:turn];
-    if (turns.count > 100) [turns removeObjectsInRange:NSMakeRange(0, turns.count - 100)];
-    session[@"turns"] = turns;
-    if (foundIdx != NSNotFound) sessions[foundIdx] = session; else [sessions addObject:session];
-    if (sessions.count > 100) [sessions removeObjectsInRange:NSMakeRange(0, sessions.count - 100)];
-    root[@"sessions"] = sessions;
-    NSData *out = [NSJSONSerialization dataWithJSONObject:root options:0 error:nil];
-    if (out) {
-        [out writeToFile:path options:NSDataWritingAtomic error:nil];
-        [[NSFileManager defaultManager] setAttributes:@{NSFilePosixPermissions: @0600} ofItemAtPath:path error:nil];
-    }
+static void ClearSentDraft(NSString *tabId) {
+    if (!tabId.length) return;
+    gChatDrafts[tabId] = @"";
+    [gChatDraftEdited addObject:tabId];
+    if ([gActiveTab isEqual:tabId]) gChatInput.stringValue = @"";
     ScheduleSavedConversationSync(tabId);
 }
+
+static void PreparePageRequest(NSString *question, NSString *recipient, NSDictionary *revision);
 
 static void SendChatMessage(NSString *raw) {
     NSString *text = [raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if (!text.length) return;
-    NSMutableDictionary *ev = [NSMutableDictionary dictionaryWithDictionary:@{@"role": @"person", @"text": text}];
     NSString *pending = gChatPendingPrompt;
-    if (pending.length) {
-        ev[@"reply_to"] = pending;
-        if (!gSupportPath.length || gChatPromptExpiry <= NSDate.date.timeIntervalSince1970 ||
-            ![pending hasPrefix:@"q_"] || [pending rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"q_0123456789"].invertedSet].location != NSNotFound) {
-            ShowError(@"This question has expired. Your draft is still here.");
-            return;
-        }
-        if (gChatPermission && ![@[@"approve", @"decline", @"cancel"] containsObject:text.lowercaseString]) {
-            ShowError(@"Reply with Approve, Decline or Cancel to decide this permission.");
-            return;
-        }
-        NSString *apath = [gSupportPath stringByAppendingPathComponent:[NSString stringWithFormat:@"prompt-%@.answer", pending]];
-        if (!WritePrivateData(apath, [text dataUsingEncoding:NSUTF8StringEncoding])) {
-            ShowError(@"Could not send the reply. Your draft is still here.");
-            return;
-        }
-    } else if (gActiveTab.length) {
-        NSString *turnId = NewLocalId(@"pt");
-        ev[@"turn_id"] = turnId;
-        WKWebView *web = gViews[gActiveTab];
-        NSString *tabId = gActiveTab;
-        NSString *psid = [@"ps_" stringByAppendingString:tabId];
-        RecordPersonAudit(@"person_turn", @[psid, tabId], @[
-            @[@"page_session_id", psid],
-            @[@"question", text],
-            @[@"tab_id", tabId],
-            @[@"turn_id", turnId]
-        ]);
-        NSString *url = web.URL.absoluteString ?: (TabForId(tabId)[@"url"] ?: @"");
-        NSString *title = web.title ?: (TabForId(tabId)[@"title"] ?: @"");
-        if (web) {
-            [web evaluateJavaScript:@"document.body ? (document.body.innerText || '') : ''" completionHandler:^(id result, NSError *error) {
-                (void)error;
-                NSString *pageText = [result isKindOfClass:NSString.class] ? result : @"";
-                if (pageText.length > 16000) pageText = [pageText substringToIndex:16000];
-                WritePageTurn(tabId, turnId, text, url, title, pageText);
-            }];
-        } else {
-            WritePageTurn(tabId, turnId, text, url, title, @"");
-        }
+    if (!pending.length) {
+        PreparePageRequest(text, nil, nil);
+        return;
     }
-    AppendChatLine(ev);
-    if (gActiveTab.length) {
-        gChatDrafts[gActiveTab] = @"";
-        ScheduleSavedConversationSync(gActiveTab);
+    if (!gSupportPath.length || gChatPromptExpiry <= NSDate.date.timeIntervalSince1970 ||
+        ![pending hasPrefix:@"q_"] || [pending rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"q_0123456789"].invertedSet].location != NSNotFound) {
+        ShowError(@"This question has expired. Your draft is still here.");
+        return;
     }
+    if (gChatPermission && ![@[@"approve", @"decline", @"cancel"] containsObject:text.lowercaseString]) {
+        ShowError(@"Reply with Approve, Decline or Cancel to decide this permission.");
+        return;
+    }
+    if (ActiveProfileIncognito()) {
+        NSDictionary *event = gPrivateQuestions[pending];
+        if (!event || event[@"reply"] || ![event[@"page_session_id"] isEqual:[@"ps_" stringByAppendingString:gActiveTab ?: @""]]) {
+            ShowError(@"This question is no longer waiting. Your draft is still here.");
+            return;
+        }
+        NSMutableDictionary *answered = [event mutableCopy];
+        answered[@"reply"] = text;
+        gPrivateQuestions[pending] = answered;
+        if (!WakePrivateRecipients()) {
+            gPrivateQuestions[pending] = event;
+            ShowError(@"The agent could not be reached. Your draft is still here.");
+            return;
+        }
+        ClearSentDraft(gActiveTab);
+        gChatRaw = nil;
+        RefreshChatPane();
+        return;
+    }
+    NSString *apath = [gSupportPath stringByAppendingPathComponent:[NSString stringWithFormat:@"prompt-%@.answer", pending]];
+    if (!WritePrivateData(apath, [text dataUsingEncoding:NSUTF8StringEncoding])) {
+        ShowError(@"Could not send the reply. Your draft is still here.");
+        return;
+    }
+    AppendChatLine(@{@"role":@"person", @"text":text, @"reply_to":pending, @"page_session_id":gChatPromptPage ?: @""});
+    ClearSentDraft(gActiveTab);
     gChatPendingPrompt = nil;
     gChatRaw = nil;
     RefreshChatPane();
@@ -852,7 +855,14 @@ static void UpdateChatVisibility(void) {
 }
 
 static void AppendOp(NSDictionary *op) {
-    if (!op) return;
+    if (!op || [op[@"incognito"] boolValue]) return;
+    NSString *owner = op[@"profile_id"];
+    if (!owner && op[@"tab_id"]) owner = FindTabOwner(op[@"tab_id"])[@"profileId"];
+    for (NSDictionary *profile in gProfiles) {
+        if (![profile[@"isIncognito"] boolValue]) continue;
+        if ([profile[@"id"] isEqual:owner]) return;
+        if (op[@"space_id"] && [[profile[@"spaces"] valueForKey:@"id"] containsObject:op[@"space_id"]]) return;
+    }
     if (!gOps) gOps = [NSMutableArray array];
     [gOps addObject:op];
 }
@@ -871,27 +881,45 @@ static NSString *PageSessionsPath(void) {
     return [gSupportPath stringByAppendingPathComponent:@"page-sessions.json"];
 }
 
+// Page requests can change in other processes. Keep the read version with
+// each edit and compare it under the same sibling lock as the Blood provider.
+static NSDictionary *gPageSnapshot, *gPageStamp;
+static NSDate *gNextPageExpiry;
+static NSMutableDictionary *gPrivatePageSessions;
+static BOOL WithStoreLock(NSString *path, BOOL (^body)(void));
+static BOOL WritePrivateJSON(NSString *path, id root);
+
 static NSMutableDictionary *LoadPageSessionsRoot(void) {
     NSString *path = PageSessionsPath();
-    NSMutableDictionary *root = nil;
-    if (path.length && [[NSFileManager defaultManager] fileExistsAtPath:path]) {
-        NSData *data = [NSData dataWithContentsOfFile:path];
-        id obj = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
-        if ([obj isKindOfClass:NSDictionary.class]) root = [obj mutableCopy];
+    NSDictionary *file = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil];
+    NSDictionary *stamp = file ? @{@"i":file[NSFileSystemFileNumber], @"size":file[NSFileSize], @"time":file[NSFileModificationDate]} : @{};
+    if ([stamp isEqual:gPageStamp] && gPageSnapshot) return [gPageSnapshot mutableCopy];
+    NSData *data = file ? [NSData dataWithContentsOfFile:path] : nil;
+    id obj = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    if (file && (![obj isKindOfClass:NSDictionary.class] || ![obj[@"sessions"] isKindOfClass:NSArray.class])) return nil;
+    NSArray *sessions = obj[@"sessions"] ?: @[];
+    for (id session in sessions) {
+        if (![session isKindOfClass:NSDictionary.class] || [session[@"isPrivate"] boolValue] ||
+            ![session[@"turns"] isKindOfClass:NSArray.class]) return nil;
+        for (id turn in session[@"turns"]) if (![turn isKindOfClass:NSDictionary.class]) return nil;
     }
-    if (!root) root = [NSMutableDictionary dictionaryWithDictionary:@{@"sessions": [NSMutableArray array]}];
-    if (![root[@"sessions"] isKindOfClass:NSArray.class]) root[@"sessions"] = [NSMutableArray array];
-    return root;
+    gPageStamp = stamp;
+    gPageSnapshot = @{@"sessions":sessions, @"base":data ?: NSNull.null};
+    return [gPageSnapshot mutableCopy];
 }
 
-static void SavePageSessionsRoot(NSMutableDictionary *root) {
+static BOOL SavePageSessionsRoot(NSDictionary *root) {
     NSString *path = PageSessionsPath();
-    if (!path.length || !root) return;
-    NSData *out = [NSJSONSerialization dataWithJSONObject:root options:0 error:nil];
-    if (out) {
-        [out writeToFile:path options:NSDataWritingAtomic error:nil];
-        [[NSFileManager defaultManager] setAttributes:@{NSFilePosixPermissions: @0600} ofItemAtPath:path error:nil];
-    }
+    if (!path.length || !root[@"base"]) return NO;
+    BOOL saved = WithStoreLock(path, ^BOOL{
+        NSData *now = [NSData dataWithContentsOfFile:path];
+        if (![(now ?: NSNull.null) isEqual:root[@"base"]]) return NO;
+        if ([root[@"sessions"] count] > 100) return NO;
+        NSData *encoded = [NSJSONSerialization dataWithJSONObject:@{@"sessions":root[@"sessions"]} options:0 error:nil];
+        return encoded.length && encoded.length <= 16 * 1024 * 1024 && WritePrivateData(path, encoded);
+    });
+    gPageStamp = nil;
+    return saved;
 }
 
 static NSArray *SharedContextsForSession(NSString *psid, BOOL isPrivate) {
@@ -920,6 +948,7 @@ static BOOL SaveSharedContextsForSession(NSString *psid, NSArray *contexts, BOOL
         return YES;
     }
     NSMutableDictionary *root = LoadPageSessionsRoot();
+    if (!root) return NO;
     NSMutableArray *sessions = [NSMutableArray arrayWithArray:root[@"sessions"]];
     NSMutableDictionary *session = nil;
     NSUInteger foundIdx = NSNotFound;
@@ -949,10 +978,12 @@ static BOOL SaveSharedContextsForSession(NSString *psid, NSArray *contexts, BOOL
     session[@"lastActiveAt"] = now;
     session[@"sharedContexts"] = bounded;
     if (foundIdx != NSNotFound) sessions[foundIdx] = session; else [sessions addObject:session];
-    if (sessions.count > 100) [sessions removeObjectsInRange:NSMakeRange(0, sessions.count - 100)];
+    if (sessions.count > 100) {
+        for (NSDictionary *t in sessions.firstObject[@"turns"]) if (WaitingTurn(t)) return NO;
+        [sessions removeObjectAtIndex:0];
+    }
     root[@"sessions"] = sessions;
-    SavePageSessionsRoot(root);
-    return YES;
+    return SavePageSessionsRoot(root);
 }
 
 static void RefreshChatContextStrip(void);
@@ -968,7 +999,7 @@ static void MarkSharedContextsStaleForTab(NSString *tabId, NSString *reason) {
     NSMutableArray *audits = [NSMutableArray array];
     if (gSupportPath.length) {
         NSMutableDictionary *root = LoadPageSessionsRoot();
-        NSMutableArray *sessions = [NSMutableArray arrayWithArray:root[@"sessions"]];
+        NSMutableArray *sessions = [NSMutableArray arrayWithArray:root[@"sessions"] ?: @[]];
         BOOL changed = NO;
         for (NSUInteger si = 0; si < sessions.count; si++) {
             NSDictionary *s = sessions[si];
@@ -1001,7 +1032,16 @@ static void MarkSharedContextsStaleForTab(NSString *tabId, NSString *reason) {
         }
         if (changed) {
             root[@"sessions"] = sessions;
-            SavePageSessionsRoot(root);
+            if (!SavePageSessionsRoot(root)) {
+                // A concurrent answer must not resurrect a superseded snapshot.
+                // The delivery path also compares generation and URL directly.
+                [audits removeAllObjects];
+                if (![reason isEqual:@"retry"]) {
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                        MarkSharedContextsStaleForTab(tabId, @"retry");
+                    });
+                }
+            }
         }
     }
     if (gPrivateSharedContexts.count) {
@@ -1029,10 +1069,14 @@ static void MarkSharedContextsStaleForTab(NSString *tabId, NSString *reason) {
         }
     }
     for (NSDictionary *a in audits) {
+        if (gPrivateSharedContexts[a[@"pageSessionId"]]) continue;
         RecordPersonAudit(@"invalidate_page_context", @[a[@"pageSessionId"] ?: @"", a[@"tabId"] ?: @""],
             @[@[@"context_id", a[@"contextId"] ?: @""], @[@"page_session_id", a[@"pageSessionId"] ?: @""], @[@"tab_id", a[@"tabId"] ?: @""]]);
     }
-    if (audits.count) RefreshChatContextStrip();
+    if (audits.count) {
+        RefreshChatContextStrip();
+        if (gPageThreadPanel.visible) RefreshPageThreadPanel();
+    }
 }
 
 static void RefreshChatContextStrip(void) {
@@ -1080,7 +1124,7 @@ static void RefreshChatContextStrip(void) {
         BOOL stale = [ctx[@"stale"] boolValue];
         NSString *title = [ctx[@"title"] isKindOfClass:NSString.class] && ((NSString *)ctx[@"title"]).length ? ctx[@"title"] :
             ([ctx[@"url"] isKindOfClass:NSString.class] && ((NSString *)ctx[@"url"]).length ? ctx[@"url"] : @"Shared page");
-        NSString *text = stale ? [NSString stringWithFormat:@"Shared · %@ — From the previous page", title] : [NSString stringWithFormat:@"Shared · %@", title];
+        NSString *text = stale ? [NSString stringWithFormat:@"From the previous page · %@", title] : [NSString stringWithFormat:@"Attached · %@", title];
         NSView *row = [[NSView alloc] initWithFrame:NSZeroRect];
         row.translatesAutoresizingMaskIntoConstraints = NO;
         NSTextField *label = [NSTextField labelWithString:text];
@@ -1090,7 +1134,7 @@ static void RefreshChatContextStrip(void) {
         label.maximumNumberOfLines = 1;
         label.translatesAutoresizingMaskIntoConstraints = NO;
         [label setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
-        if ([ctx[@"url"] isKindOfClass:NSString.class]) label.toolTip = stale ? [NSString stringWithFormat:@"%@ (captured from the previous page)", ctx[@"url"]] : ctx[@"url"];
+        if ([ctx[@"url"] isKindOfClass:NSString.class]) label.toolTip = stale ? [NSString stringWithFormat:@"%@ — Excluded from new requests. Remove this excerpt and share the page again to update it.", ctx[@"url"]] : ctx[@"url"];
         [row addSubview:label];
         NSButton *remove = [NSButton buttonWithTitle:@"×" target:gDelegate action:NSSelectorFromString(@"removeSharedContext:")];
         remove.bezelStyle = NSBezelStyleInline;
@@ -1147,7 +1191,7 @@ static void ShareTabWithPageChat(NSString *sourceTabId, NSString *targetTabId) {
     NSNumber *docVersion = gTabDocumentVersions[sourceTabId] ?: @0;
     NSString *psid = [@"ps_" stringByAppendingString:targetTabId];
     NSString *script = @"(function(){var t=document.body?(document.body.innerText||''):'';var cap=t.slice(0,8000);return JSON.stringify({url:location.href||'',title:document.title||'',text:cap,ready:document.readyState||''});})()";
-    [web evaluateJavaScript:script completionHandler:^(id result, NSError *error) {
+    [web evaluateJavaScript:script inFrame:nil inContentWorld:WKContentWorld.defaultClientWorld completionHandler:^(id result, NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (error || ![result isKindOfClass:NSString.class]) {
                 ShowError(@"The page could not be read for sharing.");
@@ -1170,14 +1214,14 @@ static void ShareTabWithPageChat(NSString *sourceTabId, NSString *targetTabId) {
             NSString *url = [parsed[@"url"] isKindOfClass:NSString.class] ? parsed[@"url"] : @"";
             NSString *title = [parsed[@"title"] isKindOfClass:NSString.class] ? parsed[@"title"] : @"";
             NSString *text = [parsed[@"text"] isKindOfClass:NSString.class] ? parsed[@"text"] : @"";
-            if (nowWeb.loading || [parsed[@"ready"] isEqual:@"loading"] || (expectedURL.length && url.length && ![expectedURL isEqualToString:url])) {
+            if (nowWeb.loading || ![docVersion isEqual:gTabDocumentVersions[sourceTabId] ?: @0] || [parsed[@"ready"] isEqual:@"loading"] || (expectedURL.length && url.length && ![expectedURL isEqualToString:url])) {
                 ShowError(@"The page was still loading or changed before it could be shared.");
                 return;
             }
             NSDictionary *nowTarget = FindTabOwner(targetTabId);
             if (!nowTarget || ![nowTarget[@"profileId"] ?: @"" isEqual:profileId]) return;
             if ([nowTarget[@"isIncognito"] boolValue] != isPrivate) return;
-            if (text.length > 8000) text = TruncateText(text, 8000);
+            text = Excerpt(text, 8000);
             NSString *cid = NewLocalId(@"sc");
             NSNumber *now = @([[NSDate date] timeIntervalSince1970]);
             NSMutableDictionary *ctx = [@{
@@ -1201,7 +1245,7 @@ static void ShareTabWithPageChat(NSString *sourceTabId, NSString *targetTabId) {
                 ShowError(@"Could not save the shared page context.");
                 return;
             }
-            RecordPersonAudit(@"share_page_context", @[psid, sourceTabId], @[
+            if (!isPrivate) RecordPersonAudit(@"share_page_context", @[psid, sourceTabId], @[
                 @[@"context_id", cid],
                 @[@"page_session_id", psid],
                 @[@"tab_id", sourceTabId]
@@ -1377,6 +1421,8 @@ static NSMutableDictionary *SavedRequestFromTurn(NSDictionary *turn, NSString *f
         @"answerMode": answerMode,
         @"state": state,
         @"answer": ConversationString(turn, @"answer"),
+        @"startUTF16": ConversationNumber(turn, @"startUTF16"),
+        @"lengthUTF16": ConversationNumber(turn, @"lengthUTF16"),
         @"sourceQuotes": quotes,
         @"createdAt": ConversationNumber(turn, @"createdAt"),
         @"updatedAt": ConversationNumber(turn, @"updatedAt"),
@@ -1391,6 +1437,7 @@ static NSMutableDictionary *SavedRequestFromTurn(NSDictionary *turn, NSString *f
 
 static NSDictionary *PageSessionForTab(NSString *psid) {
     if (!psid.length || !gSupportPath.length) return nil;
+    if (gPrivatePageSessions[psid]) return gPrivatePageSessions[psid];
     NSMutableDictionary *root = LoadPageSessionsRoot();
     for (id item in root[@"sessions"] ?: @[]) {
         if ([item isKindOfClass:NSDictionary.class] && [ConversationString(item, @"id") isEqualToString:psid]) return item;
@@ -1601,8 +1648,8 @@ static NSDictionary *ConversationTurnFromSavedRequest(NSDictionary *req) {
         @"answerMode": answerMode,
         @"state": state,
         @"answer": ConversationString(req, @"answer"),
-        @"startUTF16": @0,
-        @"lengthUTF16": @0,
+        @"startUTF16": ConversationNumber(req, @"startUTF16"),
+        @"lengthUTF16": ConversationNumber(req, @"lengthUTF16"),
         @"sourceQuotes": [req[@"sourceQuotes"] isKindOfClass:NSArray.class] ? req[@"sourceQuotes"] : @[],
         @"createdAt": ConversationNumber(req, @"createdAt"),
         @"updatedAt": ConversationNumber(req, @"updatedAt"),
@@ -1757,7 +1804,7 @@ static void RestoreSavedConversationThread(NSDictionary *thread) {
     if (found != NSNotFound) sessions[found] = session; else [sessions addObject:session];
     if (sessions.count > 100) [sessions removeObjectsInRange:NSMakeRange(0, sessions.count - 100)];
     root[@"sessions"] = sessions;
-    SavePageSessionsRoot(root);
+    if (!SavePageSessionsRoot(root)) { ShowError(@"The thread changed while opening the saved conversation. Try again."); return; }
     AppendRestoredChatEvents(added, psid);
     UpdateChatSaveButton();
     RefreshChatContextStrip();
@@ -2009,7 +2056,8 @@ static NSString *PageTurnStateLabel(NSString *state) {
 
 static NSString *CancelPersonTurn(NSString *turnId) {
     if (!turnId.length) return @"No request was selected.";
-    NSMutableDictionary *root = LoadPageSessionsRoot();
+    BOOL private = [turnId hasPrefix:@"pt_private_"];
+    NSMutableDictionary *root = private ? [@{@"sessions":gPrivatePageSessions.allValues ?: @[]} mutableCopy] : LoadPageSessionsRoot();
     NSMutableArray *sessions = [root[@"sessions"] isKindOfClass:NSArray.class] ? [root[@"sessions"] mutableCopy] : [NSMutableArray array];
     NSString *foundSessionId = @"";
     NSString *foundTabId = @"";
@@ -2043,8 +2091,13 @@ static NSString *CancelPersonTurn(NSString *turnId) {
         }
     }
     if (!cancelled) return @"No waiting request matching that id was found.";
+    if (private) {
+        for (NSDictionary *session in sessions) if ([session[@"id"] isEqual:foundSessionId]) gPrivatePageSessions[foundSessionId] = session;
+        gChatRaw = nil;
+        return nil;
+    }
     root[@"sessions"] = sessions;
-    SavePageSessionsRoot(root);
+    if (!SavePageSessionsRoot(root)) return @"The thread changed before it could be cancelled. Review it again.";
     NSString *snippet = TruncateText(foundQuestion, 80);
     NSString *chatText = snippet.length ? [NSString stringWithFormat:@"Request cancelled: %@", snippet] : @"Request cancelled";
     AppendChatLine(@{@"role": @"activity", @"text": chatText, @"turn_id": turnId, @"page_session_id": foundSessionId ?: @""});
@@ -2056,6 +2109,15 @@ static NSString *CancelPersonTurn(NSString *turnId) {
     ]);
     if (foundTabId.length) ScheduleSavedConversationSync(foundTabId);
     return nil;
+}
+
+static NSDictionary *LatestAnswer(NSArray *turns) {
+    NSDictionary *latest = nil;
+    for (NSDictionary *t in turns) {
+        if ([t[@"state"] isEqual:@"answered"] &&
+            ConversationNumber(t, @"answeredAt").doubleValue >= ConversationNumber(latest, @"answeredAt").doubleValue) latest = t;
+    }
+    return latest;
 }
 
 static void RefreshPageThreadPanel(void) {
@@ -2073,16 +2135,21 @@ static void RefreshPageThreadPanel(void) {
     if (sessionUrl.length) url = sessionUrl;
     gPageThreadHeader.stringValue = [NSString stringWithFormat:@"%@\n%@", title, url.length ? url : @"(no address)"];
     NSArray *turns = [session[@"turns"] isKindOfClass:NSArray.class] ? session[@"turns"] : @[];
-    NSArray *contexts = [session[@"sharedContexts"] isKindOfClass:NSArray.class] ? session[@"sharedContexts"] : @[];
+    NSArray *contexts = SharedContextsForSession(psid, [FindTabOwner(tabId)[@"isIncognito"] boolValue]);
     NSUInteger waiting = 0;
     for (NSDictionary *turn in turns) {
         if (![turn isKindOfClass:NSDictionary.class]) continue;
         NSString *state = ConversationString(turn, @"state");
         if ([state isEqualToString:@"pending"] || [state isEqualToString:@"received"]) waiting += 1;
     }
-    gPageThreadStatus.stringValue = [NSString stringWithFormat:@"Page session %@ · %lu request(s) · %lu waiting · %lu shared context(s)",
-        psid, (unsigned long)turns.count, (unsigned long)waiting, (unsigned long)contexts.count];
+    BOOL private = [FindTabOwner(tabId)[@"isIncognito"] boolValue];
+    gPageThreadStatus.stringValue = [NSString stringWithFormat:@"%@%lu request%@ · %lu waiting · %lu attached",
+        private ? @"Private · In memory only · " : @"", (unsigned long)turns.count, turns.count == 1 ? @"" : @"s", (unsigned long)waiting, (unsigned long)contexts.count];
     gPageThreadCancelButton.enabled = (waiting > 0);
+    NSDictionary *latest = LatestAnswer(turns);
+    gLatestAnswerId = latest[@"id"];
+    gLatestAnswerRange = NSMakeRange(NSNotFound, 0);
+    gFollowUpButton.enabled = gReviseButton.enabled = [tabId isEqual:gActiveTab] && ConversationString(latest, @"recipientSessionID").length;
     NSMutableString *out = [NSMutableString string];
     if (contexts.count) {
         [out appendString:@"Context\n"];
@@ -2107,7 +2174,8 @@ static void RefreshPageThreadPanel(void) {
         NSString *question = ConversationString(turn, @"question");
         NSString *answer = ConversationString(turn, @"answer");
         NSDictionary *context = [turn[@"context"] isKindOfClass:NSDictionary.class] ? turn[@"context"] : @{};
-        [out appendFormat:@"Request %lu · %@\n", (unsigned long)idx, PageTurnStateLabel(state)];
+        NSString *recipient = ConversationString(turn, @"recipientName");
+        [out appendFormat:@"Request %lu · %@%@%@\n", (unsigned long)idx, PageTurnStateLabel(state), recipient.length ? @" · " : @"", recipient];
         if (question.length) [out appendFormat:@"Question: %@\n", question];
         [out appendFormat:@"Asked: %@\n", FormatWhen(turn[@"createdAt"])];
         NSString *ctxTitle = ConversationString(context, @"title");
@@ -2121,7 +2189,9 @@ static void RefreshPageThreadPanel(void) {
             [out appendFormat:@"Revision: %@%@\n", revisionOf.length ? [NSString stringWithFormat:@"of %@", revisionOf] : @"targeted", targetQuote.length ? [NSString stringWithFormat:@" — replace “%@”", TruncateText(targetQuote, 120)] : @""];
         }
         if (answer.length) {
-            [out appendFormat:@"Reply:\n%@\nAnswered: %@\n", answer, FormatWhen(turn[@"answeredAt"])];
+            [out appendString:@"Reply:\n"];
+            if ([turn[@"id"] isEqual:gLatestAnswerId]) gLatestAnswerRange = NSMakeRange(out.length, answer.length);
+            [out appendFormat:@"%@\nAnswered: %@\n", answer, FormatWhen(turn[@"answeredAt"])];
             NSArray *quotes = [turn[@"sourceQuotes"] isKindOfClass:NSArray.class] ? turn[@"sourceQuotes"] : @[];
             for (NSString *quote in quotes) {
                 if (![quote isKindOfClass:NSString.class]) continue;
@@ -2130,7 +2200,7 @@ static void RefreshPageThreadPanel(void) {
         }
         [out appendString:@"\n"];
     }
-    gPageThreadText.string = out;
+    if (![gPageThreadText.string isEqual:out]) gPageThreadText.string = out;
     BOOL changed = MarkAnsweredTurnsSeenForTab(tabId);
     if (changed && gTable) [gTable reloadData];
 }
@@ -2144,7 +2214,7 @@ static void OpenPageThreadPanel(void) {
             backing:NSBackingStoreBuffered defer:NO];
         gPageThreadPanel.title = @"Page Thread";
         gPageThreadPanel.releasedWhenClosed = NO;
-        gPageThreadPanel.minSize = NSMakeSize(440, 340);
+        gPageThreadPanel.minSize = NSMakeSize(500, 340);
         NSView *root = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 560, 500)];
         gPageThreadPanel.contentView = root;
         gPageThreadHeader = [NSTextField labelWithString:@""];
@@ -2186,6 +2256,18 @@ static void OpenPageThreadPanel(void) {
         gPageThreadCancelButton.bezelStyle = NSBezelStyleTexturedRounded;
         gPageThreadCancelButton.translatesAutoresizingMaskIntoConstraints = NO;
         [root addSubview:gPageThreadCancelButton];
+        gFollowUpButton = [NSButton buttonWithTitle:@"Follow Up…" target:gDelegate action:@selector(followUp:)];
+        gReviseButton = [NSButton buttonWithTitle:@"Revise Selection…" target:gDelegate action:@selector(followUp:)];
+        gFollowUpButton.toolTip = @"Ask the same agent about the latest answer using the original excerpt";
+        gReviseButton.toolTip = @"Select a passage in the latest answer, then request a replacement";
+        for (NSButton *button in @[gFollowUpButton, gReviseButton]) {
+            button.bezelStyle = NSBezelStyleTexturedRounded;
+            button.translatesAutoresizingMaskIntoConstraints = NO;
+            [root addSubview:button];
+            [button.centerYAnchor constraintEqualToAnchor:gPageThreadCancelButton.centerYAnchor].active = YES;
+        }
+        [gFollowUpButton.leadingAnchor constraintEqualToAnchor:gPageThreadCancelButton.trailingAnchor constant:8].active = YES;
+        [gReviseButton.leadingAnchor constraintEqualToAnchor:gFollowUpButton.trailingAnchor constant:8].active = YES;
         NSButton *closeButton = [NSButton buttonWithTitle:@"Close" target:gDelegate action:@selector(closePageThread:)];
         closeButton.bezelStyle = NSBezelStyleTexturedRounded;
         closeButton.translatesAutoresizingMaskIntoConstraints = NO;
@@ -2619,6 +2701,7 @@ static void SavePatch(void) {
     SaveActiveSpaceState();
     NSMutableDictionary *spacesPatch = [NSMutableDictionary dictionary];
     for (NSDictionary *profile in gProfiles) {
+        if ([profile[@"isIncognito"] boolValue]) continue;
         for (NSDictionary *space in profile[@"spaces"]) {
             NSArray *tabs = space[@"tabs"] ?: @[];
             NSDictionary *panes = space[@"panes"] ?: @{};
@@ -2652,13 +2735,13 @@ static void SavePatch(void) {
         }
     }
     NSDictionary *patch = @{
-        @"active_profile": gSpace[@"profileId"] ?: @"",
-        @"active_space": gSpace[@"id"] ?: @"",
+        @"active_profile": ActiveProfileIncognito() ? @"" : gSpace[@"profileId"] ?: @"",
+        @"active_space": ActiveProfileIncognito() ? @"" : gSpace[@"id"] ?: @"",
         @"spaces": spacesPatch,
         @"ops": gOps ? [gOps copy] : @[],
     };
     NSData *data = [NSJSONSerialization dataWithJSONObject:patch options:0 error:nil];
-    if (data) [data writeToFile:gPatchPath atomically:YES];
+    if (data && !WritePrivateData(gPatchPath, data)) NSLog(@"Could not save browser changes.");
 }
 
 @interface CrabDropOverlay : NSView
@@ -2897,6 +2980,9 @@ static void TrackWebView(NSString *tid, WKWebView *web) {
     if (!tid.length || !web) return;
     if (!gWebObservers) gWebObservers = [NSMutableDictionary dictionary];
     if (gWebObservers[tid]) return;
+    if (!gTabDocumentVersions) gTabDocumentVersions = [NSMutableDictionary dictionary];
+    gTabDocumentVersions[tid] = @((uint64_t)(NSDate.date.timeIntervalSince1970 * 1000000));
+    MarkSharedContextsStaleForTab(tid, @"new_document");
     CrabWebWatcher *watcher = [CrabWebWatcher new];
     watcher.web = web;
     watcher.tabId = tid;
@@ -3191,9 +3277,11 @@ static NSDictionary *InsertSplit(NSDictionary *node, NSString *targetPane, NSStr
 - (void)librarySearchChanged:(id)sender;
 - (void)showFind:(id)sender;
 - (void)chatSend:(id)sender;
+- (void)changeRecipient:(id)sender;
 - (void)toggleSaveConversation:(id)sender;
 - (void)showPageThread:(id)sender;
 - (void)closePageThread:(id)sender;
+- (void)followUp:(id)sender;
 - (void)shareTabWithAgent:(id)sender;
 - (void)takeOverTab:(id)sender;
 - (void)stopSharingTab:(id)sender;
@@ -3351,6 +3439,249 @@ static NSString *AgentName(NSDictionary *session) {
     return name.length ? SingleLineLabel(name, 80) : @"MCP";
 }
 
+static NSAlert *gPageConsent;
+static NSPopUpButton *gRecipientMenu;
+static NSButton *gConsentSend;
+
+static NSArray *PersonRecipients(void) {
+    if ([gCooperation[@"agentsPaused"] boolValue]) return @[];
+    NSMutableArray *rows = [NSMutableArray array];
+    for (NSDictionary *s in ConnectedAgentSessions()) {
+        if ([s[@"grants"] containsObject:@"ask:user"] && [s[@"grants"] containsObject:@"act:page"]) [rows addObject:s];
+    }
+    return rows;
+}
+
+static NSDictionary *PersonRecipient(NSString *sid) {
+    for (NSDictionary *s in PersonRecipients()) if ([s[@"id"] isEqual:sid]) return s;
+    return nil;
+}
+
+static BOOL WaitingTurn(NSDictionary *turn) {
+    NSString *state = ConversationString(turn, @"state");
+    return [state isEqual:@"pending"] || [state isEqual:@"received"];
+}
+
+static void PageRequestsChanged(void) {
+    gChatRaw = nil;
+    RefreshChatPane();
+    RefreshChatContextStrip();
+    if (gPageThreadPanel.visible) {
+        MarkAnsweredTurnsSeenForTab(gPageThreadTabId);
+        RefreshPageThreadPanel();
+    }
+    [gTable reloadData];
+}
+
+// The same recipient, editor, tab and document have to survive both the
+// asynchronous WebKit read and the person's review of the exact snapshot.
+static BOOL CaptureCurrent(NSDictionary *context, WKWebView *web, NSUInteger intent) {
+    NSString *tid = context[@"tabId"];
+    return gCaptureIntent == intent && [tid isEqual:gActiveTab] && web == gViews[tid] && !web.loading &&
+        [context[@"documentVersion"] isEqual:gTabDocumentVersions[tid] ?: @0] &&
+        [context[@"url"] isEqual:web.URL.absoluteString ?: @""];
+}
+
+static NSArray *SendableContexts(NSString *psid, BOOL private) {
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSDictionary *item in SharedContextsForSession(psid, private)) {
+        if ([item[@"stale"] boolValue]) continue;
+        NSString *tid = ConversationString(item, @"tabId");
+        WKWebView *web = gViews[tid];
+        if (!web || web.loading || ![ConversationString(item, @"url") isEqual:web.URL.absoluteString] ||
+            ![ConversationNumber(item, @"documentVersion") isEqual:gTabDocumentVersions[tid] ?: @0]) continue;
+        [out addObject:item];
+    }
+    return out;
+}
+
+static BOOL WakePrivateRecipients(void) {
+    // Only a change counter crosses the file store.
+    return UpdateCooperation(^BOOL(NSMutableDictionary *control, NSMutableArray *shares) {
+        (void)shares;
+        control[@"requestRevision"] = @(ConversationNumber(control, @"requestRevision").unsignedLongLongValue + 1);
+        return YES;
+    });
+}
+
+static void ExpirePrivatePrompts(NSSet *live) {
+    for (NSString *qid in gPrivateQuestions.allKeys) {
+        NSDictionary *event = gPrivateQuestions[qid];
+        if (![live containsObject:event[@"sessionID"]] || [gCooperation[@"agentsPaused"] boolValue] ||
+            [event[@"expiresAt"] doubleValue] <= NSDate.date.timeIntervalSince1970) {
+            [gPrivateQuestions removeObjectForKey:qid];
+            gChatRaw = nil;
+        }
+    }
+}
+
+static BOOL EnqueueTurn(NSDictionary *turn, BOOL private) {
+    NSDictionary *ctx = turn[@"context"];
+    NSString *tab = ctx[@"tabId"];
+    NSString *page = [@"ps_" stringByAppendingString:tab];
+    NSMutableDictionary *root = private ? nil : LoadPageSessionsRoot();
+    if (!private && !root) return NO;
+    NSMutableArray *sessions = [root[@"sessions"] mutableCopy];
+    NSUInteger index = NSNotFound;
+    for (NSUInteger i = 0; i < sessions.count; i++) if ([sessions[i][@"id"] isEqual:page]) { index = i; break; }
+    NSDictionary *existing = private ? gPrivatePageSessions[page] : index == NSNotFound ? nil : sessions[index];
+    NSMutableDictionary *session = [existing mutableCopy] ?: [@{@"id":page, @"tabId":tab,
+        @"profileId":gSpace[@"profileId"] ?: @"", @"isPrivate":private ? @YES : @NO,
+        @"sharedContexts":SharedContextsForSession(page, private)} mutableCopy];
+    if (![session[@"profileId"] isEqual:gSpace[@"profileId"]]) return NO;
+    NSMutableArray *turns = [session[@"turns"] mutableCopy] ?: [NSMutableArray array];
+    if (turn[@"revisionOf"]) {
+        NSDictionary *latest = LatestAnswer(turns);
+        if (![latest[@"id"] isEqual:turn[@"revisionOf"]] || ![latest[@"recipientSessionID"] isEqual:turn[@"recipientSessionID"]]) return NO;
+    }
+    [turns addObject:turn];
+    if (turns.count > 100) {
+        if (WaitingTurn(turns.firstObject)) return NO;
+        [turns removeObjectAtIndex:0];
+    }
+    session[@"title"] = ctx[@"title"];
+    session[@"url"] = ctx[@"url"];
+    session[@"lastActiveAt"] = turn[@"createdAt"];
+    session[@"turns"] = turns;
+    if (private) {
+        if (!gPrivatePageSessions) gPrivatePageSessions = [NSMutableDictionary dictionary];
+        gPrivatePageSessions[page] = session;
+    } else {
+        if (index != NSNotFound) [sessions removeObjectAtIndex:index];
+        [sessions addObject:session];
+        if (sessions.count > 100) {
+            for (NSDictionary *old in sessions.firstObject[@"turns"]) if (WaitingTurn(old)) return NO;
+            [sessions removeObjectAtIndex:0];
+        }
+        root[@"sessions"] = sessions;
+        if (!SavePageSessionsRoot(root)) return NO;
+        AppendChatLine(@{@"role":@"person", @"text":turn[@"question"], @"turn_id":turn[@"id"], @"page_session_id":page});
+        RecordPersonAudit(@"person_turn", @[page, tab, turn[@"id"]], @[
+            @[@"page_session_id", page], @[@"question", turn[@"question"]], @[@"tab_id", tab], @[@"turn_id", turn[@"id"]]
+        ]);
+    }
+    if (private && !WakePrivateRecipients()) {
+        if (existing) gPrivatePageSessions[page] = existing; else [gPrivatePageSessions removeObjectForKey:page];
+        return NO;
+    }
+    gNextPageExpiry = nil;
+    return YES;
+}
+
+static void ReviewPageRequest(NSString *question, NSString *recipient, NSDictionary *revision, NSDictionary *ctx, WKWebView *web, NSUInteger intent) {
+    if (!CaptureCurrent(ctx, web, intent) || gWindow.attachedSheet || gPageConsent) return;
+    BOOL private = ActiveProfileIncognito();
+    NSString *tab = ctx[@"tabId"];
+    NSString *page = [@"ps_" stringByAppendingString:tab];
+    NSArray *attachments = SendableContexts(page, private);
+    NSArray *recipients = PersonRecipients();
+    if (!recipients.count || (recipient.length && !PersonRecipient(recipient))) {
+        ShowError(@"Connect an agent with --person to receive this question. Your draft is still here.");
+        return;
+    }
+    NSAlert *sheet = [NSAlert new];
+    sheet.messageText = private ? @"Send a private excerpt?" : @"Send this page excerpt?";
+    sheet.informativeText = private ?
+        @"Only the chosen agent receives this question and excerpt. This browser keeps the thread in memory, but the agent may save it." :
+        @"Review the question and the page content below. The chosen agent can reply for five minutes. It won’t gain control of this tab.";
+    gConsentSend = [sheet addButtonWithTitle:@"Send Request"];
+    gConsentSend.enabled = NO;
+    [sheet addButtonWithTitle:@"Cancel"].keyEquivalent = @"\e";
+    NSView *accessory = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 440, 247)];
+    gRecipientMenu = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 217, 440, 28) pullsDown:NO];
+    gRecipientMenu.accessibilityLabel = @"Recipient for this page request";
+    [gRecipientMenu addItemWithTitle:@"Choose a connected agent…"];
+    for (NSDictionary *row in recipients) {
+        NSString *sid = row[@"id"];
+        NSString *line = [NSString stringWithFormat:@"%@ · %@", AgentName(row), sid];
+        [gRecipientMenu addItemWithTitle:line];
+        gRecipientMenu.lastItem.representedObject = sid;
+        gRecipientMenu.lastItem.toolTip = line;
+        if ([sid isEqual:recipient]) {
+            [gRecipientMenu selectItem:gRecipientMenu.lastItem];
+            gConsentSend.enabled = YES;
+        }
+    }
+    gRecipientMenu.enabled = !recipient.length;
+    gRecipientMenu.target = gDelegate;
+    gRecipientMenu.action = @selector(changeRecipient:);
+    [accessory addSubview:gRecipientMenu];
+    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, 440, 207)];
+    scroll.borderType = NSBezelBorder;
+    scroll.hasVerticalScroller = YES;
+    NSTextView *text = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 422, 205)];
+    text.editable = NO;
+    text.verticallyResizable = YES;
+    text.textContainer.widthTracksTextView = YES;
+    text.autoresizingMask = NSViewWidthSizable;
+    text.textContainerInset = NSMakeSize(7, 8);
+    text.accessibilityLabel = @"Question and exact excerpts to send";
+    NSMutableAttributedString *content = [NSMutableAttributedString new];
+    AppendChatBlock(content, @"Your question", question, NSColor.controlAccentColor);
+    if (revision[@"targetQuote"]) AppendChatBlock(content, @"Replace this passage", revision[@"targetQuote"], NSColor.secondaryLabelColor);
+    NSString *label = revision ? @"Original excerpt" : ConversationString(ctx, @"selectedText").length ? @"Your selection" : @"This page";
+    AppendChatBlock(content, label, [NSString stringWithFormat:@"%@\n%@\n\n%@", ctx[@"title"], ctx[@"url"], ctx[@"text"]], NSColor.secondaryLabelColor);
+    for (NSDictionary *source in attachments) {
+        AppendChatBlock(content, @"Attached page", [NSString stringWithFormat:@"%@\n%@\n\n%@", source[@"title"], source[@"url"], source[@"text"]], NSColor.secondaryLabelColor);
+    }
+    [text.textStorage setAttributedString:content];
+    text.selectedRange = NSMakeRange(0, 0);
+    scroll.documentView = text;
+    [scroll.contentView scrollToPoint:NSZeroPoint];
+    [accessory addSubview:scroll];
+    sheet.accessoryView = accessory;
+    gPageConsent = sheet;
+    sheet.window.initialFirstResponder = recipient.length ? gConsentSend : gRecipientMenu;
+    [sheet beginSheetModalForWindow:gWindow completionHandler:^(NSModalResponse response) {
+        NSString *sid = gRecipientMenu.selectedItem.representedObject;
+        gPageConsent = nil;
+        gConsentSend = nil;
+        gRecipientMenu = nil;
+        if (response != NSAlertFirstButtonReturn) return;
+        if (!CaptureCurrent(ctx, web, intent) || !PersonRecipient(sid) || ![SendableContexts(page, private) isEqual:attachments]) {
+            ShowError(@"The page, recipient or attachments changed. Review the request again. Nothing was sent.");
+            return;
+        }
+        NSNumber *now = @(NSDate.date.timeIntervalSince1970);
+        NSString *tid = [(private ? @"pt_private_" : @"pt_") stringByAppendingString:NSUUID.UUID.UUIDString];
+        NSMutableDictionary *turn = [@{@"id":tid, @"context":ctx, @"question":question, @"recipientSessionID":sid,
+            @"recipientName":AgentName(PersonRecipient(sid)), @"sharedContexts":attachments, @"state":@"pending",
+            @"answerMode":@"full_answer", @"createdAt":now, @"updatedAt":now, @"answer":@"", @"sourceQuotes":@[]} mutableCopy];
+        if (revision) [turn addEntriesFromDictionary:revision];
+        if (!EnqueueTurn(turn, private)) {
+            ShowError(@"The request couldn’t be saved. Review the thread before trying again. Your draft is still here.");
+            return;
+        }
+        if (!revision) ClearSentDraft(tab);
+        PageRequestsChanged();
+    }];
+}
+
+static void PreparePageRequest(NSString *question, NSString *recipient, NSDictionary *revision) {
+    if (gPageConsent || gWindow.attachedSheet) return;
+    if ([question lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 8000) { ShowError(@"Shorten the question to 8,000 bytes or less."); return; }
+    if (!PersonRecipients().count) {
+        ShowError(@"Connect an agent with --person to receive this question. Your draft is still here.");
+        return;
+    }
+    NSString *tab = gActiveTab;
+    WKWebView *web = gViews[tab];
+    if (!web || web.loading) { ShowError(@"Wait for the page to finish loading, then send the question again."); return; }
+    NSUInteger intent = ++gCaptureIntent;
+    NSDictionary *context = @{@"tabId":tab, @"documentVersion":gTabDocumentVersions[tab] ?: @0,
+        @"url":web.URL.absoluteString ?: @"", @"title":web.title ?: @"", @"selectedText":@""};
+    NSString *capture = @"(() => { const selected = document.activeElement?.matches('input,textarea') ? '' : (window.getSelection()?.toString() || '');"
+        "return {selected: !!selected, text: (selected || document.body?.innerText || '').slice(0,16001)}; })()";
+    [web evaluateJavaScript:capture inFrame:nil inContentWorld:WKContentWorld.defaultClientWorld completionHandler:^(id value, NSError *error) {
+        if (!CaptureCurrent(context, web, intent)) return;
+        if (error || ![value isKindOfClass:NSDictionary.class] || ![value[@"text"] isKindOfClass:NSString.class]) { ShowError(@"Couldn’t read this page. Your question was not sent."); return; }
+        NSMutableDictionary *ctx = [context mutableCopy];
+        ctx[@"text"] = Excerpt(value[@"text"], 16000);
+        if ([value[@"selected"] boolValue]) ctx[@"selectedText"] = ctx[@"text"];
+        ReviewPageRequest(question, recipient, revision, ctx, web, intent);
+    }];
+}
+
 static NSString *GrantLine(NSDictionary *session) {
     if (![session[@"grants"] isKindOfClass:NSArray.class]) return @"";
     NSMutableArray *safe = [NSMutableArray array];
@@ -3421,12 +3752,64 @@ static void RefreshAgentFeed(BOOL paused) {
     [gAgentFeed scrollRangeToVisible:NSMakeRange(0, 0)];
 }
 
+static void RefreshPageRequests(BOOL sessionsChanged) {
+    static NSDictionary *lastSnapshot;
+    NSMutableDictionary *root = LoadPageSessionsRoot();
+    BOOL changed = lastSnapshot != gPageSnapshot;
+    if (!changed && !sessionsChanged && gNextPageExpiry && gNextPageExpiry.timeIntervalSinceNow > 0) return;
+    lastSnapshot = gPageSnapshot;
+    NSSet *live = [NSSet setWithArray:[gAgentRows valueForKey:@"id"]];
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970, next = now + 300;
+    NSMutableArray *sessions = [root[@"sessions"] mutableCopy] ?: [NSMutableArray array];
+    NSUInteger diskCount = sessions.count;
+    [sessions addObjectsFromArray:gPrivatePageSessions.allValues ?: @[]];
+    BOOL persist = NO;
+    for (NSUInteger i = 0; i < sessions.count; i++) {
+        NSDictionary *s = sessions[i];
+        NSMutableArray *turns = [s[@"turns"] mutableCopy];
+        BOOL dirty = NO;
+        for (NSUInteger j = 0; j < turns.count; j++) {
+            if (!WaitingTurn(turns[j])) continue;
+            NSTimeInterval deadline = ConversationNumber(turns[j], @"createdAt").doubleValue + 300;
+            BOOL connected = [live containsObject:ConversationString(turns[j], @"recipientSessionID")];
+            if (connected && deadline > now) { next = MIN(next, deadline); continue; }
+            NSMutableDictionary *t = [turns[j] mutableCopy];
+            t[@"state"] = connected ? @"expired" : @"disconnected";
+            t[@"updatedAt"] = @(now);
+            turns[j] = t;
+            dirty = YES;
+        }
+        if (dirty) {
+            NSMutableDictionary *page = [s mutableCopy];
+            page[@"turns"] = turns;
+            if (i < diskCount) { sessions[i] = page; persist = YES; }
+            else gPrivatePageSessions[page[@"id"]] = page;
+            changed = YES;
+        }
+    }
+    gNextPageExpiry = [NSDate dateWithTimeIntervalSince1970:next];
+    if (persist) {
+        root[@"sessions"] = [sessions subarrayWithRange:NSMakeRange(0, diskCount)];
+        if (!SavePageSessionsRoot(root)) { gNextPageExpiry = nil; return; }
+    }
+    if (changed) {
+        for (NSUInteger i = 0; i < diskCount; i++) {
+            NSString *tab = ConversationString(sessions[i], @"tabId");
+            if (tab.length) ScheduleSavedConversationSync(tab);
+        }
+        PageRequestsChanged();
+    }
+}
+
 static void RefreshAgentMode(void) {
     if (!gAgentButton) return;
     NSArray *sessions = LiveAgentSessions(YES);
     BOOL paused = [gCooperation[@"agentsPaused"] boolValue];
     BOOL changed = ![gAgentRows isEqual:sessions];
     gAgentRows = sessions;
+    if (gPrivateQuestions.count) ExpirePrivatePrompts([NSSet setWithArray:[sessions valueForKey:@"id"]]);
+    RefreshPageRequests(changed);
+    if (gPageConsent && gRecipientMenu.selectedItem.representedObject) gConsentSend.enabled = PersonRecipient(gRecipientMenu.selectedItem.representedObject) != nil;
     gApprovalRows = paused ? @[] : LiveApprovalRows(sessions);
     NSUInteger n = sessions.count, pending = gApprovalRows.count;
     NSString *count = [NSString stringWithFormat:@"%lu connected", (unsigned long)n];
@@ -3616,6 +3999,9 @@ static void OpenAgentPanel(void) {
 }
 
 @implementation CrabUiDelegate
+- (void)changeRecipient:(id)sender {
+    gConsentSend.enabled = PersonRecipient(gRecipientMenu.selectedItem.representedObject) != nil;
+}
 - (void)showAgents:(id)sender {
     if (sender == gAgentButton && gApprovalRows.count) { ShowNextApproval(); return; }
     OpenAgentPanel();
@@ -3975,6 +4361,20 @@ static void OpenAgentPanel(void) {
     if (tab && [tab[@"existing"] boolValue]) [gClosedIds addObject:tid];
     MarkObservationsForTabChanged(tid, @"Tab was closed after the check.");
     MarkSharedContextsStaleForTab(tid, @"tab_closed");
+    NSString *pageID = [@"ps_" stringByAppendingString:tid];
+    ClearPagePresentation();
+    if (gPrivatePageSessions[pageID]) {
+        for (NSString *qid in gPrivateQuestions.allKeys) {
+            if ([gPrivateQuestions[qid][@"page_session_id"] isEqual:pageID]) [gPrivateQuestions removeObjectForKey:qid];
+        }
+        for (NSDictionary *t in gPrivatePageSessions[pageID][@"turns"]) [gSeenTurnIds removeObject:t[@"id"]];
+        WakePrivateRecipients();
+    }
+    [gPrivatePageSessions removeObjectForKey:pageID];
+    [gPrivateSharedContexts removeObjectForKey:pageID];
+    [gChatDrafts removeObjectForKey:tid];
+    [gChatDraftEdited removeObject:tid];
+    [gTabDocumentVersions removeObjectForKey:tid];
     if (ShareInRoot(LoadCooperationRoot(), tid)) StopSharingTab(tid);
     WebCall(@"preview_close", @{@"tabId": tid}, @"", ^(Object result) { (void)result; });
     for (NSMutableDictionary *t in gTabs) {
@@ -4000,7 +4400,7 @@ static void OpenAgentPanel(void) {
     }
     gActiveTab = nil;
     if (gTabs.count) SelectTab(gTabs[0][@"id"]);
-    else { AttachPaneItems(); UpdateAddress(); UpdateNavigationBanner(); UpdateControlAvailability(); [gTable reloadData]; }
+    else { AttachPaneItems(); UpdateAddress(); UpdateWindowTitle(); UpdateNavigationBanner(); UpdateControlAvailability(); RefreshChatPane(); RefreshChatContextStrip(); UpdateChatSaveButton(); [gTable reloadData]; }
 }
 - (void)renameTab:(id)sender {
     if (!gActiveTab.length) return;
@@ -4239,20 +4639,10 @@ static void OpenAgentPanel(void) {
         });
     }];
 }
-- (void)chatSend:(id)sender {
-    if (!gChatInput) return;
-    NSString *text = gChatInput.stringValue ?: @"";
-    gChatInput.stringValue = @"";
-    if (gActiveTab.length) {
-        if (!gChatDrafts) gChatDrafts = [NSMutableDictionary dictionary];
-        if (!gChatDraftEdited) gChatDraftEdited = [NSMutableSet set];
-        gChatDrafts[gActiveTab] = @"";
-        [gChatDraftEdited addObject:gActiveTab];
-    }
-    SendChatMessage(text);
-}
+- (void)chatSend:(id)sender { SendChatMessage(gChatInput.stringValue); }
 - (void)controlTextDidChange:(NSNotification *)notification {
     if (notification.object != gChatInput || !gActiveTab.length || !gChatInput) return;
+    gCaptureIntent++;
     if (!gChatDrafts) gChatDrafts = [NSMutableDictionary dictionary];
     if (!gChatDraftEdited) gChatDraftEdited = [NSMutableSet set];
     gChatDrafts[gActiveTab] = gChatInput.stringValue ?: @"";
@@ -4347,7 +4737,7 @@ static void OpenAgentPanel(void) {
         return;
     }
     NSString *sourceTabId = [ctx[@"tabId"] isKindOfClass:NSString.class] ? ctx[@"tabId"] : @"";
-    RecordPersonAudit(@"remove_page_context", @[psid, sourceTabId], @[
+    if (!isPrivate) RecordPersonAudit(@"remove_page_context", @[psid, sourceTabId], @[
         @[@"context_id", cid],
         @[@"page_session_id", psid],
         @[@"tab_id", sourceTabId]
@@ -5014,6 +5404,43 @@ static void OpenAgentPanel(void) {
 - (void)closePageThread:(id)sender {
     if (gPageThreadPanel) [gPageThreadPanel orderOut:nil];
 }
+- (void)followUp:(id)sender {
+    if (![gPageThreadTabId isEqual:gActiveTab] || !gLatestAnswerId.length) return;
+    NSDictionary *turn = LatestAnswer(PageSessionRecordForTab(gActiveTab)[@"turns"]);
+    NSDictionary *ctx = turn[@"context"];
+    NSString *recipient = ConversationString(turn, @"recipientSessionID");
+    WKWebView *web = gViews[gActiveTab];
+    NSUInteger intent = ++gCaptureIntent;
+    if (![turn[@"id"] isEqual:gLatestAnswerId] || !PersonRecipient(recipient) || !web ||
+        !CaptureCurrent(ctx, web, intent)) {
+        ShowError(@"The page, reply or agent changed. Send a new question from the current page.");
+        return;
+    }
+    BOOL revise = sender == gReviseButton;
+    NSDictionary *revision = @{};
+    if (revise) {
+        NSRange range = gPageThreadText.selectedRange;
+        if (!range.length || gLatestAnswerRange.location == NSNotFound ||
+            !NSEqualRanges(NSIntersectionRange(range, gLatestAnswerRange), range) ||
+            !NSEqualRanges([gPageThreadText.string rangeOfComposedCharacterSequencesForRange:range], range)) {
+            ShowError(@"Select the passage you want to replace within the latest reply.");
+            return;
+        }
+        revision = @{@"answerMode":@"replace_passage", @"revisionOf":turn[@"id"],
+            @"targetQuote":[gPageThreadText.string substringWithRange:range],
+            @"startUTF16":@(range.location - gLatestAnswerRange.location), @"lengthUTF16":@(range.length)};
+    }
+    NSString *question = PromptForText(revise ? @"Revise a passage" : @"Follow up on this reply",
+        revise ? @"What should change in this passage?" : @"What else would you like to ask about this excerpt?", @"", @"Review…");
+    if (!question.length) return;
+    if ([question lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 8000) { ShowError(@"Shorten your question to 8,000 bytes."); return; }
+    if (!CaptureCurrent(ctx, web, intent) || ![turn[@"id"] isEqual:LatestAnswer(PageSessionRecordForTab(gActiveTab)[@"turns"])[@"id"]]) {
+        ShowError(@"The page or answer changed. Review the latest reply before asking again.");
+        return;
+    }
+    [gPageThreadPanel orderOut:nil];
+    ReviewPageRequest(question, recipient, revision, ctx, web, intent);
+}
 - (void)showCancelTurnMenu:(id)sender {
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Cancel Request"];
     NSDictionary *session = PageSessionRecordForTab(gPageThreadTabId ?: @"");
@@ -5109,7 +5536,9 @@ static void SelectTab(NSString *tabId) {
         NSString *draft = gChatDrafts ? gChatDrafts[tabId] : nil;
         gChatInput.stringValue = [draft isKindOfClass:NSString.class] ? draft : @"";
     }
+    if (![gActiveTab isEqual:tabId]) { gChatRaw = nil; gCaptureIntent++; }
     gActiveTab = tabId;
+    RefreshChatPane();
     NSDictionary *tab = TabForId(tabId);
     if (gActivePane.length && tab) gPaneItems[gActivePane] = tabId;
     gUpdating = YES;
@@ -5239,6 +5668,11 @@ static void BuildAndSelectForSpace(void) {
 static void SwitchToSpace(NSMutableDictionary *space) {
     if (!space || space == gSpace) return;
     SaveActiveSpaceState();
+    if (gActiveTab.length && gChatInput) {
+        if (!gChatDrafts) gChatDrafts = [NSMutableDictionary dictionary];
+        gChatDrafts[gActiveTab] = gChatInput.stringValue ?: @"";
+    }
+    ClearPagePresentation();
     gSpace = space;
     gTabs = gSpace[@"tabs"];
     gPaneItems = gSpace[@"panes"];
@@ -5292,6 +5726,94 @@ static void ShutdownAgentProxy(void) {
         gAgentProxyTokenPath = nil;
     }
     gAgentProxyToken = nil;
+}
+
+// This route has no tab-control verbs. It crosses the authenticated local
+// socket only and never serializes a private conversation into a store.
+static NSDictionary *PrivateRequestCommand(NSDictionary *args) {
+    NSString *sid = ConversationString(args, @"sessionID");
+    NSString *op = ConversationString(args, @"operation");
+    NSString *key = ConversationString(args, @"key");
+    if (!sid.length || !PersonRecipient(sid) || [LoadCooperationRoot()[@"agentsPaused"] boolValue]) return nil;
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    if ([op isEqual:@"reply"]) {
+        NSDictionary *event = gPrivateQuestions[key];
+        if (![event[@"sessionID"] isEqual:sid] || [event[@"expiresAt"] doubleValue] <= now) return @{@"cancelled":@YES};
+        if (!event[@"reply"]) return @{};
+        [gPrivateQuestions removeObjectForKey:key];
+        return @{@"answer":event[@"reply"]};
+    }
+    if ([op isEqual:@"prompt"]) {
+        NSDictionary *page = gPrivatePageSessions[key];
+        BOOL authorized = NO;
+        for (NSDictionary *turn in page[@"turns"]) {
+            if ([turn[@"recipientSessionID"] isEqual:sid] && (WaitingTurn(turn) || [turn[@"state"] isEqual:@"answered"])) authorized = YES;
+        }
+        if (!authorized || ![page[@"isPrivate"] boolValue]) return nil;
+        NSData *data = [ConversationString(args, @"changes") dataUsingEncoding:NSUTF8StringEncoding];
+        id event = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if (![event isKindOfClass:NSDictionary.class] || ![event[@"sessionID"] isEqual:sid] ||
+            ![event[@"page_session_id"] isEqual:key] || ![event[@"role"] isEqual:@"question"] ||
+            ![ConversationString(event, @"id") hasPrefix:@"q_"] || !ConversationString(event, @"text").length ||
+            ConversationNumber(event, @"expiresAt").doubleValue <= now || gPrivateQuestions[event[@"id"]]) return nil;
+        if (!gPrivateQuestions) gPrivateQuestions = [NSMutableDictionary dictionary];
+        gPrivateQuestions[event[@"id"]] = event;
+        PageRequestsChanged();
+        return @{@"accepted":@YES};
+    }
+    NSMutableArray *pending = [NSMutableArray array];
+    for (NSString *pageID in gPrivatePageSessions.allKeys) {
+        NSDictionary *page = gPrivatePageSessions[pageID];
+        if (![page[@"isPrivate"] boolValue]) continue;
+        if (([op isEqual:@"read"] || [op isEqual:@"commit"]) && ![pageID isEqual:key]) continue;
+        NSMutableArray *turns = [page[@"turns"] mutableCopy];
+        NSMutableArray *own = [NSMutableArray array];
+        for (NSDictionary *t in turns) {
+            if (![ConversationString(t, @"recipientSessionID") isEqual:sid]) continue;
+            if (WaitingTurn(t) && now < [t[@"createdAt"] doubleValue] + 300) [pending addObject:t[@"id"]];
+            if ([op isEqual:@"select"] && ![t[@"id"] isEqual:key]) continue;
+            [own addObject:t];
+        }
+        if (!own.count) continue;
+        if ([op isEqual:@"select"] || [op isEqual:@"read"]) {
+            return @{@"sessions":@[@{@"id":pageID, @"tabId":page[@"tabId"], @"profileId":page[@"profileId"],
+                @"isPrivate":@YES, @"turns":own}]};
+        }
+        if (![op isEqual:@"commit"]) continue;
+        NSData *data = [ConversationString(args, @"changes") dataUsingEncoding:NSUTF8StringEncoding];
+        NSArray *updates = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if (![updates isKindOfClass:NSArray.class] || !updates.count || updates.count > 6) return nil;
+        for (NSDictionary *delta in updates) {
+            NSString *tid = ConversationString(delta, @"id");
+            NSString *state = ConversationString(delta, @"state");
+            if (![pending containsObject:tid] || !([state isEqual:@"received"] || [state isEqual:@"answered"])) return nil;
+            NSUInteger idx = [turns indexOfObjectPassingTest:^BOOL(NSDictionary *t, NSUInteger i, BOOL *stop) {
+                (void)i; (void)stop;
+                return [t[@"id"] isEqual:tid] && [t[@"recipientSessionID"] isEqual:sid];
+            }];
+            if (idx == NSNotFound || !WaitingTurn(turns[idx])) return nil;
+            NSMutableDictionary *turn = [turns[idx] mutableCopy];
+            turn[@"state"] = state;
+            turn[@"updatedAt"] = @(now);
+            if ([state isEqual:@"answered"]) {
+                if (turn[@"revisionOf"] && ![turn[@"revisionOf"] isEqual:LatestAnswer(turns)[@"id"]]) return nil;
+                NSString *answer = ConversationString(delta, @"answer");
+                if (!answer.length || [answer lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 16384 ||
+                    ![delta[@"sourceQuotes"] isKindOfClass:NSArray.class]) return nil;
+                turn[@"answer"] = answer;
+                turn[@"answeredAt"] = @(now);
+                turn[@"sourceQuotes"] = delta[@"sourceQuotes"];
+            }
+            turns[idx] = turn;
+        }
+        NSMutableDictionary *updated = [page mutableCopy];
+        updated[@"turns"] = turns;
+        updated[@"lastActiveAt"] = @(now);
+        gPrivatePageSessions[pageID] = updated;
+        PageRequestsChanged();
+        return @{@"accepted":@YES};
+    }
+    return [op isEqual:@"notify"] ? @{@"ids":pending} : nil;
 }
 
 static BOOL AgentProxyAllowedCall(NSString *name) {
@@ -5438,6 +5960,11 @@ static void ProcessAgentProxy(void) {
         NSString *name = [req[@"name"] isKindOfClass:NSString.class] ? req[@"name"] : @"";
         NSDictionary *args = [req[@"args"] isKindOfClass:NSDictionary.class] ? req[@"args"] : @{};
         NSString *script = [req[@"script"] isKindOfClass:NSString.class] ? req[@"script"] : @"";
+        if ([name isEqual:@"preview_person_turns"]) {
+            NSDictionary *reply = PrivateRequestCommand(args);
+            AgentProxySendAndClose(cfd, reply ? @{@"ok":@YES, @"result":reply} : @{@"ok":@NO, @"code":@"no_such_turn", @"error":@"No accessible request."});
+            continue;
+        }
         if (!AgentProxyAllowedCall(name)) {
             AgentProxySendAndClose(cfd, @{@"ok": @NO, @"error": @"Proxy operation is not allowed"});
             continue;

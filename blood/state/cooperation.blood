@@ -30,6 +30,7 @@ pub struct CooperationFile {
     pub agents_paused: bool = false
     pub agent_epoch: u64 = 0
     pub control_revision: u64 = 0
+    pub request_revision: u64 = 0
     pub activity_since: f64 = 0.0
     @std.Json(rename: "uiPID")
     pub ui_pid: u64 = 0

@@ -184,12 +184,25 @@ at least 1180 pt wide. It watches `<support>/chat.jsonl` and the composer writes
 person events there. Person-capable CLI calls (`crab tool ... --person`) can use
 `ask_user`, which appends a question event, waits for the person's reply in the
 pane, reads `<support>/prompt-<id>.answer`, and returns the answer verbatim.
-Non-prompt chat messages from the active page are also written as page turns in
-`<support>/page-sessions.json` with URL/title/rendered text context; an agent can
-pull them with `get_person_turns`, select the thread with `select_page_session`
-(`page_session_id`, `tab_id` or `turn_id`), and answer with `answer_turn`;
-answers return to the chat pane and honour five-minute expiry, source-quote
-validation and `replace_passage` revisions. A **Thread** button (and tab
+To ask about a page, type a question and choose **Send**. The browser shows
+the exact selection or rendered excerpt, any current attachments and the
+recipient picker. **Send Request** authorizes just that snapshot for one live
+connection. The sheet rejects a changed document, recipient or attachment.
+The recipient gets a local `notifications/crab/person_turn` carrying only
+`{turn_id}`. Call `select_page_session(turn_id: …)` before `get_person_turns`,
+then `answer_turn`. A page or tab selector requires separate tab access.
+Unselected calls report `no_page_session`; other agents cannot discover the
+request from its id or from a chat on the same tab. Pulls prioritize new
+requests, return at most six, and do not extend the five-minute deadline.
+
+The UI and provider coordinate updates to `page-sessions.json` with a sibling
+lock and private atomic writes. Private chats, their questions, attachments and
+replies use the authenticated local socket in memory. Closing the private tab
+discards the thread. The recipient can retain any content you choose to send.
+Chat **Thread** → **Follow Up…** reuses the original excerpt with fresh consent.
+Select text in the latest reply and choose **Revise Selection…** to request an
+exact replacement; the browser preserves the rest and retains the prior reply.
+A **Thread** button (and tab
 menu **Page Thread…**) opens the active page's `ps_…` thread with each turn's
 state, question, captured context, reply, source quotes and revision metadata.
 Answered turns not yet seen add a `• N` badge to the sidebar tab; opening the

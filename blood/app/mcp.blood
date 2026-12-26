@@ -9,6 +9,11 @@ pub struct McpState {
     pub session_id: str
     waiting: Option<WaitingReply> = .None
     prompt_rpc_id: Option<str> = .None
+    page_stamp: i64 = 0
+    page_inode: u64 = 0
+    notified_turns: Set<str> = Set.new()
+    notified_private: Set<str> = Set.new()
+    request_revision: u64 = 0
 }
 
 pub fn McpState.new() -> McpState {
@@ -162,6 +167,7 @@ pub fn sync_agent_sessions(p: LocalProvider, support: str) needs { std.sys.Proce
 priv fn disconnect_client(mut p: LocalProvider, session_id: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     if !p.sessions.disconnect(session_id) { return }
     let _ = update_approval_queue(p.support_dir, session_id, .None)
+    disconnect_requests(p.support_dir, session_id)
     detach_session_tabs(mut p, session_id)
     sync_agent_sessions(p, p.support_dir)
 }
@@ -253,6 +259,7 @@ pub fn mcp_handle_line(mut p: LocalProvider, line: str, mut state: McpState, sup
         if p.sessions.connect(state.session_id.clone(), client_label(params), grant, now_seconds()) is .None { return rpc_error(id_json, -32003, "Session identity is unavailable or revoked") }
         sync_agent_sessions(p.clone(), support.clone())
         state.initialized = true
+        state.request_revision = control.request_revision
         let requested: Option<str> = match params.lookup("protocolVersion") {
             .Some(v) => v.as_str()
             .None => Option.None
