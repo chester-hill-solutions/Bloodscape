@@ -26,6 +26,7 @@ priv struct FixturePage {
     post: str = ""
     cookie: str = ""
     redirect: str = ""
+    delay_ms: i64 = 0
     set_cookie: str = ""
 }
 
@@ -139,6 +140,7 @@ priv fn serve_fixture(raw: i32, pages: Vec<FixturePage>) -> str needs { std.sys.
                 .Whole { req } => req
             }
             let bytes = fixture_response(c.rx.view_of(), req, pages[page]) ?? return "unexpected method, path, form or cookie on request $page"
+            if pages[page].delay_ms > 0 { std.time.sleep(std.time.millis(pages[page].delay_ms)) }
             if (std.sys.Net.send_from(conn, bytes, 0) ?? 0) != bytes.len() { return "writing response $page" }
             page += 1
             if page == pages.len() { break }

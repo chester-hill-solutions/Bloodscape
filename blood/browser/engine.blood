@@ -983,8 +983,11 @@ pub struct ObservationQuery {
 /// One bounded sample. A missing document observation during a provisional
 /// navigation or a renderer timeout is distinct from a negative match.
 pub fn Engine.observe(mut e: Engine, tab_id: str, query: ObservationQuery) -> (TabState, Option<DocumentObservation>) needs { kit.Native } fails { EngineError } {
+    // During provisional navigation the DOM probe, like status, can return
+    // synchronously. Give WebKit a turn to follow redirects and commit the
+    // new document even when no JavaScript callback is needed.
+    if query.budget_ms >= 4 { kit.Native.pump() }
     if query.condition == "settled" || query.condition == "loading" {
-        if query.budget_ms >= 4 { kit.Native.pump() }
         return (e.status(tab_id)?, .None)
     }
     let args = "{\"tabId\":${quoted(tab_id)},\"condition\":${quoted(query.condition)},\"value\":${quoted(query.selector)}"

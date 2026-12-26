@@ -145,7 +145,10 @@ test "website sign-in posts the form, follows a 303, isolates the session and si
             """
         let pages: Vec<FixturePage> = [
             FixturePage { path: "/login", html: form },
-            FixturePage { path: "/session", post: "user=reader&pw=test%2Bvalue", redirect: "/account", set_cookie: "$session; HttpOnly; SameSite=Lax; Path=/" },
+            // Cross the click helper's two-second idle budget. The selector
+            // wait has to drive WebKit while navigation is provisional.
+            FixturePage { path: "/session", post: "user=reader&pw=test%2Bvalue", delay_ms: 2400,
+                redirect: "/account", set_cookie: "$session; HttpOnly; SameSite=Lax; Path=/" },
             FixturePage { path: "/account", cookie: session.clone(), html: "<!doctype html><title>Account</title><h1 id='signed-in'>Signed in</h1>" },
             FixturePage { path: "/account", html: "<!doctype html><title>Signed out</title>" },
             FixturePage { path: "/logout", cookie: session, redirect: "/account", set_cookie: "session=; HttpOnly; Path=/; Max-Age=0" },
