@@ -100,7 +100,7 @@ static void RequestLink(CrabWebView *web, NSURL *url, NSString *via, NSString *m
     if (!navigation || self.activeLoad != navigation || gViews[self.tabID] != self) return;
     self.activeLoad = nil;
     if (!success) self.failedAddress = url.absoluteString ?: @"page";
-    else if (self.restoredLoad != navigation) RecordHistoryVisit(self.tabID,url.absoluteString,self.title);
+    else if (self.restoredLoad != navigation) RecordHistoryVisit(self.tabID,url.absoluteString,WebTitle(self, nil));
     self.restoredLoad = nil;
     CrabWindowController *ui = ControllerForTab(self.tabID);
     if (ui && [self.tabID isEqual:ui->_activeTab]) UpdateNavigationBanner(ui);
@@ -149,9 +149,9 @@ static void CompleteLink(CrabWindowController *ui, NSString *where) {
     CrabWebView *web = (CrabWebView *)gViews[source[@"tabId"]];
     if (!LinkSourceActive(ui,web) || ![source[@"documentVersion"] isEqual:gTabDocumentVersions[web.tabID]] ||
         ![source[@"url"] isEqual:web.URL.absoluteString]) return;
-    if ([where isEqual:@"review"]) BlockLink(web,source);
-    else if ([@[@"tab",@"background",@"window"] containsObject:where]) OpenManagedLink(ui,source[@"destination"],where);
-    else BlockLink(web,nil);
+    BOOL allowed = where && [@[@"tab",@"background",@"window"] containsObject:where];
+    if (allowed && NSApp.active && ui->_window.keyWindow) OpenManagedLink(ui,source[@"destination"],where);
+    else BlockLink(web,allowed || [where isEqual:@"review"] ? source : nil);
 }
 
 @implementation CrabWindowController (Popups)
@@ -164,7 +164,7 @@ static void CompleteLink(CrabWindowController *ui, NSString *where) {
     CrabWebView *web = self->_activeTab ? (CrabWebView *)gViews[self->_activeTab] : nil;
     NSDictionary *source = web.blockedLink;
     NSString *address = source[@"destination"];
-    if (!LinkSourceActive(self,web) || !address.length) return;
+    if (!NSApp.active || !self->_window.keyWindow || !LinkSourceActive(self,web) || !address.length) return;
     [self dismissPopup:nil];
     NSUInteger intent = ++self->_captureIntent;
     NSAlert *sheet = [NSAlert new];
@@ -178,6 +178,7 @@ static void CompleteLink(CrabWindowController *ui, NSString *where) {
         // The sheet is still attached in this callback. Let AppKit detach
         // it, then verify the exact page before creating a new tab.
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (!NSApp.active || !self->_window.keyWindow) return;
             if (!LinkSourceActive(self,web) || !CaptureCurrent(self,source,web,intent)) { NSBeep(); return; }
             OpenManagedLink(self,address,@"tab");
         });

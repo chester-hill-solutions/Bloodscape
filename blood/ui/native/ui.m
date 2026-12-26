@@ -82,6 +82,9 @@ static BOOL gLocked;
 static NSWindow *gLockWindow;
 static void PresentBrowserLock(void);
 static void ShowWithoutActivation(NSWindow *window);
+static NSURL *SiteHome(CrabWindowController *ui);
+static void CloseSecurityFor(CrabWindowController *ui);
+static void CheckProfileLinkBeforeDeletion(CrabWindowController *ui);
 static BOOL gDraggingTab = NO;
 static NSMutableArray<NSMutableDictionary *> *gProfiles = nil;
 static NSString *gAgentProfileName;
@@ -144,6 +147,8 @@ static NSString *gAgentProxySocketPath = nil;
 static NSString *gAgentProxyTokenPath = nil;
 static NSString *gAgentProxyToken = nil;
 static NSMutableDictionary<NSNumber *, NSMutableData *> *gAgentProxyClients = nil;
+static NSMutableSet<NSNumber *> *gAgentProxyWaiting;
+static NSMutableSet<NSNumber *> *gAgentProxyWriting;
 static NSMutableDictionary<NSString *, id> *gWebObservers = nil;
 static char CrabWebKVO;
 
@@ -894,9 +899,54 @@ static void AppendOp(NSDictionary *op) {
     [gOps addObject:op];
 }
 
-static BOOL IsWebURL(NSString *url) {
+typedef uint64_t (*MetadataPolicy)(const void *, size_t, uint64_t);
+static MetadataPolicy gRememberMetadata;
+
+static BOOL TransientMetadata(NSString *text, BOOL title) {
+    if (![text isKindOfClass:NSString.class] || !text.length) return NO;
+    NSData *bytes = [text dataUsingEncoding:NSUTF8StringEncoding];
+    return !bytes || !gRememberMetadata || !gRememberMetadata(bytes.bytes,bytes.length,title);
+}
+
+static BOOL TransientAddress(NSString *url) {
+    return TransientMetadata(url, NO);
+}
+
+static NSString *PageTitle(NSString *title) {
+    if (![title isKindOfClass:NSString.class]) return @"";
+    return TransientMetadata(title, YES) ? @"Sign in" : title;
+}
+
+// A site can change its URL and title independently. Filter the live title
+// before it becomes a tab label, a review prompt or a saved visit.
+static NSString *WebTitle(WKWebView *web, NSString *fallback) {
+    if (TransientAddress(web.URL.absoluteString)) return @"Sign in";
+    NSString *title = web.title;
+    return PageTitle(title.length ? title : fallback);
+}
+
+static BOOL CanSaveWebURL(NSString *url) {
     if (!url.length) return NO;
-    return [url hasPrefix:@"http://"] || [url hasPrefix:@"https://"];
+    return ([url hasPrefix:@"http://"] || [url hasPrefix:@"https://"]) && !TransientAddress(url);
+}
+
+// The native editor also reads conversations written by earlier versions.
+// Scrub page-supplied metadata on decoded copies, preserving text and drafts.
+static void OmitSignInMetadata(NSMutableDictionary *row) {
+    if (![row isKindOfClass:NSMutableDictionary.class]) return;
+    if (TransientAddress(row[@"url"])) {
+        row[@"url"] = @"about:blank";
+        row[@"title"] = @"Sign in";
+    } else if (TransientMetadata(row[@"title"], YES)) row[@"title"] = @"Sign in";
+}
+
+static void OmitConversationSignIns(NSDictionary *record) {
+    if (![record isKindOfClass:NSDictionary.class]) return;
+    OmitSignInMetadata((id)record);
+    OmitSignInMetadata(record[@"context"]);
+    NSArray *contexts = record[@"sharedContexts"];
+    if ([contexts isKindOfClass:NSArray.class])
+        for (NSMutableDictionary *context in contexts) OmitSignInMetadata(context);
 }
 
 
@@ -919,13 +969,17 @@ static NSMutableDictionary *LoadPageSessionsRoot(void) {
     if (file && [stamp isEqual:gPageStamp] && gPageSnapshot) return [gPageSnapshot mutableCopy];
     NSData *data;
     if (!BNKReadStore(path, 16 * 1024 * 1024, &data)) return nil;
-    id obj = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    id obj = data ? [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:nil] : nil;
     if (data && (![obj isKindOfClass:NSDictionary.class] || ![obj[@"sessions"] isKindOfClass:NSArray.class])) return nil;
     NSArray *sessions = obj[@"sessions"] ?: @[];
     for (id session in sessions) {
         if (![session isKindOfClass:NSDictionary.class] || (session[@"isPrivate"] && ![session[@"isPrivate"] isEqual:@NO]) ||
             ![session[@"turns"] isKindOfClass:NSArray.class]) return nil;
-        for (id turn in session[@"turns"]) if (![turn isKindOfClass:NSDictionary.class]) return nil;
+        OmitConversationSignIns(session);
+        for (id turn in session[@"turns"]) {
+            if (![turn isKindOfClass:NSDictionary.class]) return nil;
+            OmitConversationSignIns(turn);
+        }
     }
     gPageStamp = stamp;
     gPageSnapshot = @{@"sessions":sessions, @"base":data ?: NSNull.null};
@@ -999,6 +1053,7 @@ static BOOL SaveSharedContextsForSession(NSString *psid, NSArray *contexts, BOOL
     }
     if (title.length) session[@"title"] = title;
     if (url.length) session[@"url"] = url;
+    OmitSignInMetadata(session);
     NSNumber *now = @([[NSDate date] timeIntervalSince1970]);
     session[@"lastActiveAt"] = now;
     session[@"sharedContexts"] = bounded;
@@ -1113,7 +1168,7 @@ static void RefreshChatContextStrip(CrabWindowController *ui) {
     WKWebView *web = tabId.length ? gViews[tabId] : nil;
     NSDictionary *tab = tabId.length ? TabForId(ui, tabId) : nil;
     NSString *ownUrl = web.URL.absoluteString ?: (tab[@"url"] ?: @"");
-    NSString *ownTitle = web.title.length ? web.title : (tab[@"title"] ?: ownUrl);
+    NSString *ownTitle = WebTitle(web, tab[@"title"] ?: ownUrl);
     NSData *ctxData = [NSJSONSerialization dataWithJSONObject:contexts options:0 error:nil];
     NSString *ctxJson = ctxData ? [[NSString alloc] initWithData:ctxData encoding:NSUTF8StringEncoding] : @"";
     NSString *signature = [NSString stringWithFormat:@"%@|%@|%@|%d|%@", tabId, ownTitle, ownUrl, isPrivate ? 1 : 0, ctxJson];
@@ -1213,6 +1268,7 @@ static void ShareTabWithPageChat(CrabWindowController *ui, NSString *sourceTabId
         return;
     }
     NSString *expectedURL = web.URL.absoluteString ?: @"";
+    if (TransientAddress(expectedURL)) { ShowError(@"Finish signing in before sharing this page."); return; }
     NSString *sourceProfile = sourceOwner[@"profileId"] ?: @"";
     NSString *sourceSpace = sourceOwner[@"spaceId"] ?: @"";
     NSNumber *docVersion = gTabDocumentVersions[sourceTabId] ?: @0;
@@ -1220,6 +1276,7 @@ static void ShareTabWithPageChat(CrabWindowController *ui, NSString *sourceTabId
     NSString *script = @"(function(){var t=document.body?(document.body.innerText||''):'';var cap=t.slice(0,8000);return JSON.stringify({url:location.href||'',title:document.title||'',text:cap,ready:document.readyState||''});})()";
     [web evaluateJavaScript:script inFrame:nil inContentWorld:WKContentWorld.defaultClientWorld completionHandler:^(id result, NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (gLocked || gClosed || ui->_retired || !NSApp.active || !ui->_window.keyWindow) return;
             if (error || ![result isKindOfClass:NSString.class]) {
                 ShowError(@"The page could not be read for sharing.");
                 return;
@@ -1239,7 +1296,8 @@ static void ShareTabWithPageChat(CrabWindowController *ui, NSString *sourceTabId
                 return;
             }
             NSString *url = [parsed[@"url"] isKindOfClass:NSString.class] ? parsed[@"url"] : @"";
-            NSString *title = [parsed[@"title"] isKindOfClass:NSString.class] ? parsed[@"title"] : @"";
+            if (TransientAddress(url)) { ShowError(@"Finish signing in before sharing this page."); return; }
+            NSString *title = PageTitle(parsed[@"title"]);
             NSString *text = [parsed[@"text"] isKindOfClass:NSString.class] ? parsed[@"text"] : @"";
             if (nowWeb.loading || ![docVersion isEqual:gTabDocumentVersions[sourceTabId] ?: @0] || [parsed[@"ready"] isEqual:@"loading"] || (expectedURL.length && url.length && ![expectedURL isEqualToString:url])) {
                 ShowError(@"The page was still loading or changed before it could be shared.");
@@ -1266,7 +1324,7 @@ static void ShareTabWithPageChat(CrabWindowController *ui, NSString *sourceTabId
             [updated addObject:ctx];
             NSDictionary *targetTab = TabForId(ui, targetTabId);
             WKWebView *targetWeb = gViews[targetTabId];
-            NSString *targetTitle = targetWeb.title.length ? targetWeb.title : (targetTab[@"title"] ?: @"");
+            NSString *targetTitle = WebTitle(targetWeb, targetTab[@"title"] ?: @"");
             NSString *targetURL = targetWeb.URL.absoluteString ?: (targetTab[@"url"] ?: @"");
             if (!SaveSharedContextsForSession(psid, updated, isPrivate, targetTab, profileId, targetTitle, targetURL)) {
                 ShowError(@"Could not save the shared page context.");
@@ -1347,7 +1405,7 @@ static NSString *ReadConversationsRoot(NSMutableDictionary **outRoot) {
         *outRoot = [@{@"schemaVersion":@1, @"threads":@[]} mutableCopy];
         return nil;
     }
-    id obj = data.length <= kSavedMaxBytes ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    id obj = data.length <= kSavedMaxBytes ? [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:nil] : nil;
     NSNumber *version = [obj isKindOfClass:NSDictionary.class] ? ConversationNumber(obj, @"schemaVersion") : nil;
     NSString *reason = nil;
     if (data.length > kSavedMaxBytes) reason = @"The saved conversation archive exceeds 16 MiB.";
@@ -1358,6 +1416,10 @@ static NSString *ReadConversationsRoot(NSMutableDictionary **outRoot) {
     if (reason.length) {
         if (!BNKPreserveStore(path, data)) return @"Couldn’t back up conversations.json. The original is untouched. Check permissions and free space.";
         return [reason stringByAppendingString:@" A recovery copy is in the support folder. Saving is paused."];
+    }
+    for (NSDictionary *thread in obj[@"threads"]) {
+        OmitConversationSignIns(thread);
+        for (NSDictionary *request in thread[@"requests"]) OmitConversationSignIns(request);
     }
     *outRoot = [obj mutableCopy];
     return nil;
@@ -1459,7 +1521,7 @@ static NSMutableDictionary *BuildSavedConversationForTab(CrabWindowController *u
     }
     WKWebView *web = gViews[tabId];
     NSDictionary *tab = TabForId(ui, tabId);
-    NSString *liveTitle = web.title.length ? web.title : (tab[@"title"] ?: @"");
+    NSString *liveTitle = WebTitle(web, tab[@"title"] ?: @"");
     NSString *liveUrl = web.URL.absoluteString ?: (tab[@"url"] ?: @"");
     NSString *title = liveTitle.length ? liveTitle : ConversationString(existing, @"title");
     if (!title.length) title = liveUrl;
@@ -1487,6 +1549,8 @@ static NSMutableDictionary *BuildSavedConversationForTab(CrabWindowController *u
         @"revision": @(revision),
         @"isPrivate": @NO
     } mutableCopy];
+    OmitSignInMetadata(thread);
+    OmitSignInMetadata(context);
     return thread;
 }
 
@@ -1936,6 +2000,7 @@ static NSString *ShareActiveTabWithSession(CrabWindowController *ui, NSString *s
     NSString *tid = ui->_activeTab;
     NSDictionary *owner = FindTabOwner(tid);
     if (!owner || [owner[@"isIncognito"] boolValue]) return @"Only a nonprivate web tab can be shared.";
+    if (TransientAddress(gViews[tid].URL.absoluteString)) return @"Finish signing in before sharing this tab.";
     NSString *origin = WebOrigin(gViews[tid].URL);
     if (!origin.length) return @"Open an HTTP or HTTPS page before sharing.";
     if (![[ConnectedAgentSessions() valueForKey:@"id"] containsObject:sessionId]) return @"That agent is no longer connected.";
@@ -2112,7 +2177,7 @@ static void RefreshPageThreadPanel(CrabWindowController *ui) {
     NSDictionary *session = PageSessionRecordForTab(tabId);
     NSString *psid = [@"ps_" stringByAppendingString:tabId];
     WKWebView *web = gViews[tabId];
-    NSString *title = web.title.length ? web.title : (ConversationString(tab, @"title").length ? ConversationString(tab, @"title") : @"New Tab");
+    NSString *title = WebTitle(web, ConversationString(tab, @"title").length ? ConversationString(tab, @"title") : @"New Tab");
     NSString *url = web.URL.absoluteString ?: ConversationString(tab, @"url");
     NSString *sessionTitle = ConversationString(session, @"title");
     NSString *sessionUrl = ConversationString(session, @"url");
@@ -2288,7 +2353,7 @@ static void OpenPageThreadPanel(CrabWindowController *ui) {
 }
 
 static void RecordHistoryVisit(NSString *tid, NSString *url, NSString *title) {
-    if (!IsWebURL(url) || !gHistory) return;
+    if (!gHistory || !CanSaveWebURL(url)) return;
     NSDictionary *owner = FindTabOwner(tid);
     if (!owner || [owner[@"isIncognito"] boolValue]) return;
     NSString *pid = owner[@"profileId"];
@@ -2321,7 +2386,7 @@ static void UpdateBookmarkState(CrabWindowController *ui) {
         marked ? NSColor.systemYellowColor : NSColor.controlTextColor);
     ui->_bookmarkButton.toolTip = marked ? @"Remove Bookmark" : @"Bookmark";
     [ui->_bookmarkButton setAccessibilityLabel:ui->_bookmarkButton.toolTip];
-    ui->_bookmarkButton.enabled = (ui->_activeTab.length > 0 && IsWebURL(url));
+    ui->_bookmarkButton.enabled = (ui->_activeTab.length > 0 && CanSaveWebURL(url));
 }
 
 static NSArray *ScopedWork(CrabWindowController *ui);
@@ -2723,7 +2788,7 @@ static void HandleDownloadEvent(CrabWindowController *ui, NSString *tid, NSStrin
             @"kind": @"download_record",
             @"id": row[@"id"] ?: @"",
             @"file_name": row[@"fileName"] ?: @"Download",
-            @"source_url": row[@"sourceURL"] ?: @"",
+            @"source_url": TransientAddress(row[@"sourceURL"]) ? @"" : (row[@"sourceURL"] ?: @""),
             @"destination": row[@"destination"] ?: @"",
             @"received_bytes": row[@"receivedBytes"] ?: @0,
             @"total_bytes": row[@"totalBytes"] ?: @0,
@@ -2843,13 +2908,39 @@ static void SaveActiveSpaceState(CrabWindowController *ui) {
         NSString *tid = tab[@"id"];
         WKWebView *web = gViews[tid];
         if (web.URL.absoluteString.length) tab[@"url"] = web.URL.absoluteString;
-        if (web.title.length && ![tab[@"renamed"] boolValue]) tab[@"title"] = web.title;
+        if (![tab[@"renamed"] boolValue]) tab[@"title"] = WebTitle(web, tab[@"title"]);
     }
 }
 
 static NSDictionary *WindowPlacement(CrabWindowController *ui) {
     return @{@"id":ui->_windowId, @"frame":ui->_window.stringWithSavedFrame,
              @"sidebarCollapsed":@(ui->_sidebarCollapsed)};
+}
+
+// Project copies only. A failed quit must leave the live WebKit document
+// and the person's undo stack exactly as they were.
+static NSDictionary *SavedProfile(NSDictionary *profile) {
+    NSMutableDictionary *copy = [profile mutableCopy];
+    NSMutableArray *spaces = [NSMutableArray array];
+    for (NSDictionary *space in profile[@"spaces"]) {
+        NSMutableDictionary *snapshot = [space mutableCopy];
+        for (NSString *key in @[@"tabs",@"recentlyClosed"]) {
+            NSMutableArray *tabs = [space[key] mutableCopy];
+            if (!tabs) continue;
+            for (NSUInteger i=0; i<tabs.count; ++i) {
+                BOOL transient = TransientAddress(tabs[i][@"url"]);
+                if (!transient && !TransientMetadata(tabs[i][@"title"], YES)) continue;
+                NSMutableDictionary *tab = [tabs[i] mutableCopy];
+                if (transient) tab[@"url"] = @"about:blank";
+                tab[@"title"] = transient && ![tab[@"renamed"] boolValue] ? @"New Tab" : PageTitle(tab[@"title"]);
+                tabs[i] = tab;
+            }
+            snapshot[key] = tabs;
+        }
+        [spaces addObject:snapshot];
+    }
+    copy[@"spaces"] = spaces;
+    return copy;
 }
 
 // A single atomic handoff to Blood. Include the final owner for every
@@ -2869,7 +2960,7 @@ static BOOL SavePatch(void) {
     NSMutableArray *profiles = [NSMutableArray array];
     for (NSDictionary *profile in gProfiles) {
         if ([profile[@"isIncognito"] boolValue]) continue;
-        [profiles addObject:profile];
+        [profiles addObject:SavedProfile(profile)];
     }
     NSMutableArray *discarded = [NSMutableArray array];
     for (NSArray *ids in gDiscardedTabs.allValues) [discarded addObjectsFromArray:ids];
@@ -3138,7 +3229,7 @@ static void UpdateWindowTitle(CrabWindowController *ui) {
     if (!ui->_activeTab.length) { ui->_window.title = @"CrabScape"; return; }
     NSDictionary *tab = TabForId(ui, ui->_activeTab);
     WKWebView *web = ui->_activeTab ? gViews[ui->_activeTab] : nil;
-    NSString *title = web.title.length ? web.title : (tab[@"title"] ?: @"CrabScape");
+    NSString *title = WebTitle(web, tab[@"title"] ?: @"CrabScape");
     if (!title.length || [title isEqualToString:@"CrabScape"]) { ui->_window.title = @"CrabScape"; return; }
     ui->_window.title = [NSString stringWithFormat:@"CrabScape — %@", title];
 }
@@ -3192,7 +3283,8 @@ static void SyncWebViewState(CrabWindowController *ui, NSString *tabId);
             MarkObservationsForTabChanged(tab, @"Page address changed after the check.");
             MarkSharedContextsStaleForTab(ui, tab, @"address_changed");
             NSDictionary *share = ShareInRoot(LoadCooperationRoot(), tab);
-            if (share && ![WebOrigin(gViews[tab].URL) isEqual:share[@"origin"]]) StopSharingTab(tab);
+            if (share && (TransientAddress(gViews[tab].URL.absoluteString) || ![WebOrigin(gViews[tab].URL) isEqual:share[@"origin"]]))
+                StopSharingTab(tab);
         }
         SyncWebViewState(ui, tab);
     });
@@ -3224,8 +3316,9 @@ static void SyncWebViewState(CrabWindowController *ui, NSString *tabId) {
     NSString *address = web.URL.absoluteString;
     if (address.length && TabForId(ui,tabId)) UpdateStartView(ui,web,address);
     if (address.length && ![address isEqual:previous]) row[@"url"] = address;
-    if (![row[@"renamed"] boolValue] && web.title.length && ![web.title isEqual:row[@"title"]]) {
-        row[@"title"] = web.title;
+    NSString *title = WebTitle(web, row[@"title"]);
+    if (![row[@"renamed"] boolValue] && title.length && ![title isEqual:row[@"title"]]) {
+        row[@"title"] = title;
         if (TabForId(ui, tabId)) [ui->_table reloadData];
     }
     if ([ui->_activeTab isEqual:tabId]) {
@@ -3303,7 +3396,7 @@ static void UpdateControlAvailability(CrabWindowController *ui) {
     WKWebView *web = ui->_activeTab ? gViews[ui->_activeTab] : nil;
     BOOL hasTab = (ui->_activeTab.length > 0 && web != nil);
     if (ui->_closeButton) ui->_closeButton.enabled = hasTab;
-    if (ui->_snipButton) ui->_snipButton.enabled = hasTab && !web.loading && WebOrigin(web.URL).length > 0;
+    if (ui->_snipButton) ui->_snipButton.enabled = hasTab && !web.loading && WebOrigin(web.URL).length > 0 && !TransientAddress(web.URL.absoluteString);
     if (ui->_backButton) ui->_backButton.enabled = hasTab && web.canGoBack;
     if (ui->_forwardButton) ui->_forwardButton.enabled = hasTab && web.canGoForward;
     if (ui->_reloadButton) ui->_reloadButton.enabled = hasTab;
@@ -3705,7 +3798,7 @@ static void PageRequestsChanged(void) {
 // asynchronous WebKit read and the person's review of the exact snapshot.
 static BOOL CaptureCurrent(CrabWindowController *ui, NSDictionary *context, WKWebView *web, NSUInteger intent) {
     NSString *tid = context[@"tabId"];
-    if (!ui || ui->_retired || !web || !tid.length || ![tid isEqual:ui->_activeTab] || web != gViews[tid]) return NO;
+    if (gLocked || gClosed || !ui || ui->_retired || !web || !tid.length || ![tid isEqual:ui->_activeTab] || web != gViews[tid]) return NO;
     NSString *address = [context[@"scope"] length] ? WebOrigin(web.URL) : web.URL.absoluteString;
     return ui->_captureIntent == intent && !web.loading &&
         [context[@"documentVersion"] isEqual:gTabDocumentVersions[tid] ?: @0] &&
@@ -3748,6 +3841,7 @@ static void ExpirePrivatePrompts(CrabWindowController *ui, NSSet *live) {
 static BOOL EnqueueTurn(CrabWindowController *ui, NSDictionary *turn, BOOL private) {
     NSDictionary *ctx = turn[@"context"];
     NSString *tab = ctx[@"tabId"];
+    if (gLocked || TransientAddress(ctx[@"url"]) || TransientAddress(gViews[tab].URL.absoluteString)) return NO;
     NSString *page = [@"ps_" stringByAppendingString:tab];
     NSMutableDictionary *root = private ? nil : LoadPageSessionsRoot();
     if (!private && !root) return NO;
@@ -3812,6 +3906,7 @@ static void PreparePageRequest(CrabWindowController *ui, NSString *question, NSS
     NSString *tab = ui->_activeTab;
     WKWebView *web = gViews[tab];
     if (!web || web.loading) { ShowError(@"Wait for the page to finish loading, then send the question again."); return; }
+    if (TransientAddress(web.URL.absoluteString)) { ShowError(@"Finish signing in before sharing this page."); return; }
     NSUInteger intent = ++ui->_captureIntent;
     BOOL setup = recipient.length && !revision;
     if (setup) { ui->_setupPanel.reading = intent; [ui->_setupPanel refresh]; }
@@ -3822,11 +3917,12 @@ static void PreparePageRequest(CrabWindowController *ui, NSString *question, NSS
         if (setup) {
             if (ui->_setupPanel.reading != intent || !ui->_setupPanel.visible) return;
             ui->_setupPanel.reading = 0;
-            if (!CaptureCurrent(ui, context, web, intent) || ExistingConversation(ui) || !PersonRecipient(recipient)) return;
+            if (!NSApp.active || !ui->_setupPanel.keyWindow || !CaptureCurrent(ui, context, web, intent) ||
+                ExistingConversation(ui) || !PersonRecipient(recipient)) { [ui->_setupPanel refresh]; return; }
             [ui->_setupPanel orderOut:nil];
             ShowWithoutActivation(ui->_window);
         }
-        if (!CaptureCurrent(ui, context, web, intent)) return;
+        if (!NSApp.active || !ui->_window.keyWindow || !CaptureCurrent(ui, context, web, intent)) return;
         if (error || ![value isKindOfClass:NSDictionary.class] || ![value[@"text"] isKindOfClass:NSString.class]) { ShowError(@"Couldn’t read this page. Your question was not sent."); return; }
         NSMutableDictionary *ctx = [context mutableCopy];
         ctx[@"text"] = Excerpt(value[@"text"], 16000);
@@ -4062,17 +4158,19 @@ static void ShowNextApproval(CrabWindowController *ui) {
     NSString *name = @"Agent";
     for (NSDictionary *s in gAgentRows) if ([s[@"id"] isEqual:sid]) name = AgentName(s);
     BOOL sensitive = [ConversationString(req, @"capability") isEqual:@"act:page"];
-    BOOL remember = origin.length && !sensitive;
+    BOOL credential = [ConversationString(req, @"capability") isEqual:@"use:secret"];
+    BOOL remember = origin.length && !sensitive && !credential;
     NSString *key = RequestKey(row);
     NSDictionary *verbs = @{@"click":@"Click on the page", @"click_at":@"Click on the page", @"fill":@"Fill a field", @"set_field":@"Change a field", @"type_text":@"Type into the page", @"navigate":@"Open a page", @"open_tab":@"Open a new tab", @"open_split":@"Open a split view"};
     NSAlert *alert = [NSAlert new];
     alert.alertStyle = NSAlertStyleWarning;
-    alert.messageText = [NSString stringWithFormat:@"Allow %@ to %@?", TruncateText(name, 40), [(verbs[tool] ?: [tool stringByReplacingOccurrencesOfString:@"_" withString:@" "]) lowercaseString]];
+    NSString *verb = credential ? @"fill a saved credential" : [(verbs[tool] ?: [tool stringByReplacingOccurrencesOfString:@"_" withString:@" "]) lowercaseString];
+    alert.messageText = [NSString stringWithFormat:@"Allow %@ to %@?", TruncateText(name, 40), verb];
     NSString *why = sensitive ? @"This site is sensitive. Every action here needs your approval." : [origin isEqual:@"file://"] ? @"The agent wants to open a local file. A session approval covers local files until this agent disconnects." : reason;
     NSString *place = origin.length ? origin : @"No verified origin";
     alert.informativeText = [NSString stringWithFormat:@"%@\n%@\n\n%@\n\nTool: %@\nSession: %@", place, title.length ? title : @"Untitled page", why, tool, sid];
     NSButton *once = [alert addButtonWithTitle:@"Allow Once"];
-    once.keyEquivalent = @"\r";
+    once.keyEquivalent = credential ? @"" : @"\r";
     if (remember) [alert addButtonWithTitle:@"Allow for This Session"];
     NSButton *deny = [alert addButtonWithTitle:@"Deny"];
     deny.keyEquivalent = @"\e";
@@ -4497,7 +4595,7 @@ static void NewBrowserTab(CrabWindowController *ui, NSString *address, BOOL back
     if (row >= 0 && (NSUInteger)row < self->_tabs.count) {
         NSDictionary *tab = self->_tabs[row];
         NSString *title = tab[@"title"] ?: @"New Tab";
-        NSString *liveTitle = gViews[tab[@"id"]].title;
+        NSString *liveTitle = WebTitle(gViews[tab[@"id"]], nil);
         if (liveTitle.length && ![tab[@"renamed"] boolValue]) title = liveTitle;
         if (!title.length) title = tab[@"url"] ?: @"New Tab";
         if ([tab[@"pinned"] boolValue]) title = [@"★  " stringByAppendingString:title];
@@ -4546,7 +4644,8 @@ static void NewBrowserTab(CrabWindowController *ui, NSString *address, BOOL back
         NSDictionary *share = ShareInRoot(gCooperation, self->_activeTab);
         BOOL paused = [gCooperation[@"paused"] boolValue];
         BOOL taken = [share[@"takenOver"] boolValue];
-        BOOL canShare = ![FindTabOwner(self->_activeTab)[@"isIncognito"] boolValue] && WebOrigin(gViews[self->_activeTab].URL).length;
+        BOOL canShare = ![FindTabOwner(self->_activeTab)[@"isIncognito"] boolValue] && WebOrigin(gViews[self->_activeTab].URL).length &&
+            !TransientAddress(gViews[self->_activeTab].URL.absoluteString);
         for (NSMenuItem *item in menu.itemArray) {
             if (item.action == @selector(toggleMute:)) {
                 CrabWebView *web = (CrabWebView *)gViews[self->_activeTab];
@@ -4689,8 +4788,9 @@ static void NewBrowserTab(CrabWindowController *ui, NSString *address, BOOL back
     if (action == @selector(showCommands:) || action == @selector(showTabs:))
         return !self->_window.attachedSheet && !self->_markup && !self->_pageConsent;
     if (action == @selector(keepAgentTab:)) return !ActiveProfileIncognito(self);
+    if (action == @selector(openSiteExternally:)) return SiteHome(self) != nil;
     if (action == @selector(printPage:) || action == @selector(exportPDF:))
-        return web && !web.loading && WebOrigin(web.URL).length && !self->_window.attachedSheet && !self->_markup;
+        return web && !web.loading && WebOrigin(web.URL).length && !TransientAddress(web.URL.absoluteString) && !self->_window.attachedSheet && !self->_markup;
     if (action == @selector(back:)) return web.canGoBack;
     if (action == @selector(forward:)) return web.canGoForward;
     if (action == @selector(stop:)) return web.loading || (_activeTab && BNKPageRequests(_activeTab).count);
@@ -4847,6 +4947,7 @@ static void NewBrowserTab(CrabWindowController *ui, NSString *address, BOOL back
     if ([alert runModal] != NSAlertFirstButtonReturn) return;
     NSString *name = [field.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if (!name.length) return;
+    if (TransientMetadata(name, YES)) { ShowError(@"Choose a tab name without a sign-in link."); return; }
     tab[@"title"] = name;
     tab[@"renamed"] = @YES;
     AppendOp(@{@"kind": @"tab_title", @"tab_id": self->_activeTab, @"title": name});
@@ -4869,9 +4970,9 @@ static void NewBrowserTab(CrabWindowController *ui, NSString *address, BOOL back
     WKWebView *web = gViews[self->_activeTab];
     NSString *url = web.URL.absoluteString;
     if (!url.length) url = self->_address.stringValue;
-    if (!IsWebURL(url)) return;
+    if (!CanSaveWebURL(url)) return;
     NSDictionary *tab = TabForId(self, self->_activeTab);
-    NSString *title = web.title.length ? web.title : (tab[@"title"] ?: url);
+    NSString *title = WebTitle(web, tab[@"title"] ?: url);
     NSString *pid = self->_space[@"profileId"] ?: @"";
     NSDictionary *existing = nil;
     for (NSDictionary *row in gBookmarks) {
@@ -5236,7 +5337,7 @@ static void NewBrowserTab(CrabWindowController *ui, NSString *address, BOOL back
     if (updated.count == existing.count) return;
     NSDictionary *targetTab = TabForId(self, tabId);
     WKWebView *web = gViews[tabId];
-    NSString *title = web.title.length ? web.title : (targetTab[@"title"] ?: @"");
+    NSString *title = WebTitle(web, targetTab[@"title"] ?: @"");
     NSString *url = web.URL.absoluteString ?: (targetTab[@"url"] ?: @"");
     if (!SaveSharedContextsForSession(psid, updated, isPrivate, targetTab, self->_space[@"profileId"] ?: @"", title, url)) {
         ShowError(@"Could not remove the shared page context.");
@@ -5331,7 +5432,7 @@ static void NewBrowserTab(CrabWindowController *ui, NSString *address, BOOL back
         NSString *name = PromptForName(@"New Profile", @"Name the new profile.", @"Work");
         if (!name.length || !CheckProfileName(name, nil)) return;
         NSString *pid = UniqueUIId(@"pf");
-        NSString *storage = UniqueUIId(@"profile");
+        NSString *storage = UniqueUIId(@"web");
         NSString *uuid = NativeProfileUUID(storage);
         NSMutableDictionary *profile = [NSMutableDictionary dictionaryWithDictionary:@{
             @"id": pid, @"name": name, @"storageID": storage, @"isIncognito": @NO, @"isAgent": @NO, @"uuid": uuid, @"spaces": [NSMutableArray array]
@@ -5402,45 +5503,54 @@ static void NewBrowserTab(CrabWindowController *ui, NSString *address, BOOL back
         AppendOp(@{@"kind": @"rename_profile", @"profile_id": pid, @"name": name});
         RefreshProfileMenus();
     } else if (tag == 1006) {
-        NSString *pid = self->_space[@"profileId"] ?: @"";
-        NSMutableDictionary *profile = ProfileForId(pid);
-        if (!profile) return;
-        BOOL isPrivate = [profile[@"isIncognito"] boolValue];
-        for (NSDictionary *window in gReopenWindows) {
-            if ([gClosedWindows containsObject:window[@"id"]]) continue;
-            if ([[window[@"spaces"] valueForKey:@"profileId"] containsObject:pid]) {
-                ShowError(@"A saved window uses this profile. Reopen that window and close it before deleting the profile.");
-                return;
-            }
-        }
-        for (NSDictionary *s in profile[@"spaces"]) {
-            if (![s[@"windowId"] isEqual:self->_windowId]) {
-                ShowError(@"Close other windows using this profile before deleting it.");
-                return;
-            }
-        }
-        NSMutableDictionary *fallback = nil;
-        for (NSMutableDictionary *other in self->_spaceChoices) {
-            NSDictionary *owner = ProfileForId(other[@"profileId"]);
-            if (owner != profile && ![owner[@"isIncognito"] boolValue]) { fallback = other; break; }
-        }
-        if (!fallback) { ShowError(@"Keep at least one regular profile in this window."); return; }
-        NSAlert *alert = [[NSAlert alloc] init];
+        if (gLocked || !NSApp.active || !_window.keyWindow || _window.attachedSheet) return;
+        NSDictionary *profile = ProfileForId(_space[@"profileId"]);
+        if (!profile || [profile[@"isAgent"] boolValue]) return;
+        NSAlert *alert = [NSAlert new];
         alert.messageText = [NSString stringWithFormat:@"Delete %@?", profile[@"name"] ?: @"Profile"];
-        alert.informativeText = @"Its spaces and tabs will be removed from this workspace.";
-        [alert addButtonWithTitle:@"Delete"];
-        [alert addButtonWithTitle:@"Cancel"];
-        if ([alert runModal] != NSAlertFirstButtonReturn) return;
-        SwitchToSpace(self, fallback);
-        for (NSDictionary *space in profile[@"spaces"]) {
-            for (NSDictionary *tab in space[@"tabs"]) ReleaseBrowserTab(self, tab[@"id"]);
-        }
-        if (isPrivate) BNKEndPrivateSession();
-        else AppendOp(@{@"kind":@"delete_profile", @"profile_id":pid});
-        [gProfiles removeObject:profile];
-        if (self->_permissionPanel.visible) [self closePermissions:nil];
-        RefreshProfileMenus();
+        alert.informativeText = ActiveProfileIncognito(self)
+            ? @"Its private spaces and tabs will be closed."
+            : @"Its spaces and tabs will be removed from this workspace. CrabScape will check Keychain for a Google link first. Unlink a connected account in Account & Security before deleting the profile.";
+        [alert addButtonWithTitle:@"Delete"].hasDestructiveAction = YES;
+        [alert addButtonWithTitle:@"Cancel"].keyEquivalent = @"\e";
+        if ([alert runModal] != NSAlertFirstButtonReturn || gLocked || _retired || profile != ProfileForId(_space[@"profileId"])) return;
+        if (ActiveProfileIncognito(self)) [self deleteConfirmedProfile];
+        else CheckProfileLinkBeforeDeletion(self);
     }
+}
+- (void)deleteConfirmedProfile {
+    NSString *pid = self->_space[@"profileId"] ?: @"";
+    NSMutableDictionary *profile = ProfileForId(pid);
+    if (!profile) return;
+    BOOL isPrivate = [profile[@"isIncognito"] boolValue];
+    for (NSDictionary *window in gReopenWindows) {
+        if ([gClosedWindows containsObject:window[@"id"]]) continue;
+        if ([[window[@"spaces"] valueForKey:@"profileId"] containsObject:pid]) {
+            ShowError(@"A saved window uses this profile. Reopen that window and close it before deleting the profile.");
+            return;
+        }
+    }
+    for (NSDictionary *s in profile[@"spaces"]) {
+        if (![s[@"windowId"] isEqual:self->_windowId]) {
+            ShowError(@"Close other windows using this profile before deleting it.");
+            return;
+        }
+    }
+    NSMutableDictionary *fallback = nil;
+    for (NSMutableDictionary *other in self->_spaceChoices) {
+        NSDictionary *owner = ProfileForId(other[@"profileId"]);
+        if (owner != profile && ![owner[@"isIncognito"] boolValue]) { fallback = other; break; }
+    }
+    if (!fallback) { ShowError(@"Keep at least one regular profile in this window."); return; }
+    SwitchToSpace(self, fallback);
+    for (NSDictionary *space in profile[@"spaces"]) {
+        for (NSDictionary *tab in space[@"tabs"]) ReleaseBrowserTab(self, tab[@"id"]);
+    }
+    if (isPrivate) BNKEndPrivateSession();
+    else AppendOp(@{@"kind":@"delete_profile", @"profile_id":pid});
+    [gProfiles removeObject:profile];
+    if (self->_permissionPanel.visible) [self closePermissions:nil];
+    RefreshProfileMenus();
 }
 - (void)settingsCancel:(id)sender {
     if (self->_settingsPanel) [self->_settingsPanel orderOut:nil];
@@ -6074,7 +6184,7 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
                         page = @{@"tabId": tid, @"status": @"unavailable", @"reason": @"The page returned no readable text.", @"capturedAt": doneAt};
                     } else {
                         NSString *url = [parsed[@"url"] isKindOfClass:NSString.class] ? parsed[@"url"] : @"";
-                        NSString *title = [parsed[@"title"] isKindOfClass:NSString.class] ? parsed[@"title"] : @"";
+                        NSString *title = PageTitle(parsed[@"title"]);
                         NSString *text = [parsed[@"text"] isKindOfClass:NSString.class] ? parsed[@"text"] : @"";
                         NSString *nowURL = nowWeb.URL.absoluteString ?: @"";
                         BOOL readyLoading = [parsed[@"ready"] isEqual:@"loading"];
@@ -6374,6 +6484,7 @@ static void SplitActive(CrabWindowController *ui, BOOL rowSplit) {
     }
     WKWebView *current = ui->_activeTab ? gViews[ui->_activeTab] : nil;
     NSString *url = current.URL.absoluteString ?: TabForId(ui, ui->_activeTab)[@"url"] ?: @"about:blank";
+    if (TransientAddress(url)) url = @"about:blank";
     NSMutableDictionary *tab = BlankTab(url);
     NSString *newPane = UniqueUIId(@"pn");
     [ui->_tabs addObject:tab];
@@ -6399,6 +6510,7 @@ static void BuildAndSelectForSpace(CrabWindowController *ui) {
 
 static void SwitchToSpace(CrabWindowController *ui, NSMutableDictionary *space) {
     if (!space || space == ui->_space || ![space[@"windowId"] isEqual:ui->_windowId]) return;
+    CloseSecurityFor(ui);
     SaveActiveSpaceState(ui);
     if (ui->_activeTab.length && ui->_chatInput) {
         if (!gChatDrafts) gChatDrafts = [NSMutableDictionary dictionary];
@@ -6441,7 +6553,18 @@ static NSButton *ToolbarIconButton(NSString *symbol, NSString *label, id target,
     return button;
 }
 
+static void CancelProxyReplies(void) {
+    // AppKit owns pending WebKit calls. The worker owns the final close
+    // once a reply is being sent, including while a slow reader is blocked.
+    for (NSNumber *key in gAgentProxyWaiting) close(key.intValue);
+    [gAgentProxyWaiting removeAllObjects];
+    @synchronized (gAgentProxyWriting) {
+        for (NSNumber *key in gAgentProxyWriting) shutdown(key.intValue, SHUT_RDWR);
+    }
+}
+
 static void ShutdownAgentProxy(void) {
+    CancelProxyReplies();
     if (gAgentProxyClients) {
         for (NSNumber *key in gAgentProxyClients.allKeys) close(key.intValue);
         [gAgentProxyClients removeAllObjects];
@@ -6613,8 +6736,12 @@ static void AgentProxySendAndClose(int fd, NSDictionary *response) {
     // of slow readers and wait for space off the AppKit thread.
     static dispatch_semaphore_t slots;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ slots = dispatch_semaphore_create(8); });
+    dispatch_once(&once, ^{
+        slots = dispatch_semaphore_create(8);
+        gAgentProxyWriting = [NSMutableSet set];
+    });
     if (line.length > 8 * 1024 * 1024 || dispatch_semaphore_wait(slots, DISPATCH_TIME_NOW)) { close(fd); return; }
+    @synchronized (gAgentProxyWriting) { [gAgentProxyWriting addObject:@(fd)]; }
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
         const uint8_t *bytes = line.bytes;
         NSUInteger remaining = line.length;
@@ -6633,7 +6760,10 @@ static void AgentProxySendAndClose(int fd, NSDictionary *response) {
             bytes += sent;
             remaining -= (NSUInteger)sent;
         }
-        close(fd);
+        @synchronized (gAgentProxyWriting) {
+            [gAgentProxyWriting removeObject:@(fd)];
+            close(fd);
+        }
         dispatch_semaphore_signal(slots);
     });
 }
@@ -6689,10 +6819,12 @@ static void StartAgentProxyServer(NSString *support) {
     gAgentProxyTokenPath = tokenPath;
     gAgentProxyToken = token;
     gAgentProxyClients = [NSMutableDictionary dictionary];
+    gAgentProxyWaiting = [NSMutableSet set];
 }
 
 static BOOL ProxyMayAccess(NSDictionary *scope, NSString *tid, NSURL *destination) {
     if (gLocked || gClosed || !tid.length || ![scope isKindOfClass:NSDictionary.class] || ![tid isEqual:scope[@"tabId"]]) return NO;
+    if (TransientAddress(gViews[tid].URL.absoluteString) || TransientAddress(destination.absoluteString)) return NO;
     NSDictionary *root = LoadCooperationRoot();
     NSDictionary *share = ShareInRoot(root, tid);
     NSDictionary *owner = FindTabOwner(tid);
@@ -6728,7 +6860,7 @@ static void ProcessAgentProxy(void) {
     int ready = poll(pfds, (nfds_t)count, 0);
     if (ready <= 0) return;
     if (pfds[0].revents & POLLIN) {
-        while (gAgentProxyClients.count < 64) {
+        while (gAgentProxyClients.count + gAgentProxyWaiting.count < 64) {
             int client = accept(gAgentProxyListenFd, NULL, NULL);
             if (client < 0) break;
             gAgentProxyClients[@(client)] = [NSMutableData data];
@@ -6795,9 +6927,14 @@ static void ProcessAgentProxy(void) {
         // The provider cannot broaden a personal share to a third-party iframe.
         NSMutableDictionary *scopedArgs = [args mutableCopy];
         scopedArgs[@"sharedOrigin"] = WebOrigin(gViews[tid].URL) ?: @"";
+        [gAgentProxyWaiting addObject:key];
         WebCall(name, scopedArgs, script, ^(Object result) {
             void (^finish)(void) = ^{
-                AgentProxySendAndClose(cfd, [token isEqual:gAgentProxyToken] && ProxyMayAccess(scope, tid, nil) ?
+                // Lock already closed this descriptor. A new launch can
+                // reuse the number, never the original proxy token.
+                if (![token isEqual:gAgentProxyToken] || ![gAgentProxyWaiting containsObject:key]) return;
+                [gAgentProxyWaiting removeObject:key];
+                AgentProxySendAndClose(cfd, ProxyMayAccess(scope, tid, nil) ?
                     @{@"ok": @YES, @"result": result ?: @{}} : stale);
             };
             if ([NSThread isMainThread]) finish(); else dispatch_async(dispatch_get_main_queue(), finish);
@@ -6907,9 +7044,10 @@ static NSString *ShellSnapshotJSON(CrabWindowController *ui, NSString *op, BOOL 
     WKWebView *web = ui->_activeTab.length ? gViews[ui->_activeTab] : nil;
     NSDictionary *tab = ui->_activeTab.length ? TabForId(ui, ui->_activeTab) : nil;
     NSString *url = web.URL.absoluteString ?: (tab[@"url"] ?: @"");
-    out[@"url"] = url ?: @"";
-    out[@"address"] = ui->_address.stringValue ?: @"";
-    out[@"title"] = web.title.length ? web.title : (tab[@"title"] ?: @"");
+    BOOL transient = TransientAddress(url);
+    out[@"url"] = transient ? @"" : (url ?: @"");
+    out[@"address"] = transient || ui->_address.currentEditor || TransientAddress(ui->_address.stringValue) ? @"" : (ui->_address.stringValue ?: @"");
+    out[@"title"] = transient ? @"Sign in" : WebTitle(web, tab[@"title"]);
     out[@"space_id"] = ui->_space[@"id"] ?: @"";
     out[@"space_title"] = ui->_space[@"title"] ?: @"";
     out[@"profile_id"] = ui->_space[@"profileId"] ?: @"";
@@ -6917,10 +7055,11 @@ static NSString *ShellSnapshotJSON(CrabWindowController *ui, NSString *op, BOOL 
     out[@"layout"] = ui->_layout ?: @{};
     NSMutableArray *tabs = [NSMutableArray array];
     for (NSDictionary *row in ui->_tabs) {
+        BOOL hidden = TransientAddress(row[@"url"]);
         [tabs addObject:@{
             @"id": row[@"id"] ?: @"",
-            @"title": row[@"title"] ?: @"",
-            @"url": row[@"url"] ?: @"",
+            @"title": hidden ? @"Sign in" : PageTitle(row[@"title"]),
+            @"url": hidden ? @"" : (row[@"url"] ?: @""),
             @"pinned": @([row[@"pinned"] boolValue]),
             @"sharing": CooperationBadgeForTab(row[@"id"])
         }];
@@ -6939,6 +7078,22 @@ static NSString *ShellSnapshotJSON(CrabWindowController *ui, NSString *op, BOOL 
     return data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"{\"ok\":false,\"notice\":\"snapshot encoding failed\"}";
 }
 
+static BOOL ShellMayEdit(void) {
+    // WebKit owns the page's editing state. Don't try to infer from its
+    // DOM whether it is safe to take the foreground tab away from a person.
+    if (NSApp.active || gLocked || gClosed) return NO;
+    for (CrabWindowController *ui in gWindows) {
+        if (ui->_window.attachedSheet || ui->_settingsPanel.attachedSheet ||
+            ui->_chooser || ui->_markup || ui->_pageConsent) return NO;
+        NSResponder *responder = ui->_window.firstResponder;
+        if ([responder isKindOfClass:NSTextView.class]) {
+            NSTextView *editor = (NSTextView *)responder;
+            if (editor.hasMarkedText || (editor.editable && editor.string.length)) return NO;
+        }
+    }
+    return YES;
+}
+
 static NSString *HandleShellControlRequest(CrabWindowController *ui, NSString *line) {
     NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
     id obj = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
@@ -6954,9 +7109,11 @@ static NSString *HandleShellControlRequest(CrabWindowController *ui, NSString *l
         ui = target;
     }
     if (!op.length) return ShellSnapshotJSON(ui, @"", NO, @"Missing op");
-    if (![op isEqual:@"state"] && NSApp.active && (NSApp.keyWindow.attachedSheet || NSApp.keyWindow.sheetParent ||
-        [NSApp.keyWindow.firstResponder isKindOfClass:NSTextView.class] || ui->_chooser || ui->_markup || ui->_pageConsent))
-        return ShellSnapshotJSON(ui, op, NO, @"Finish editing or reviewing in CrabScape first");
+    if ([op isEqual:@"state"]) return ShellSnapshotJSON(ui, op, YES, @"");
+    if ([op isEqual:@"review_request"])
+        return ShellSnapshotJSON(ui, op, NO, @"Choose Agent → Review Request in CrabScape");
+    if (!ShellMayEdit() || (ui->_window.miniaturized && ![op isEqual:@"quit"]))
+        return ShellSnapshotJSON(ui, op, NO, @"Browser in use. Leave the window in the background without an active editor or sheet.");
     if ([op isEqual:@"new_window"] || [op isEqual:@"tear_out"]) {
         NSString *tid = ShellArgString(req, @[@"item", @"tab_id"]);
         BOOL tear = [op isEqual:@"tear_out"];
@@ -6968,12 +7125,12 @@ static NSString *HandleShellControlRequest(CrabWindowController *ui, NSString *l
     if ([op isEqual:@"move_tab_to_window"]) {
         NSString *tid = ShellArgString(req, @[@"item", @"tab_id"]);
         CrabWindowController *dest = WindowWithID(ShellArgString(req, @[@"target_window", @"target"]));
-        BOOL ok = MoveBrowserTab(ui, tid.length ? tid : ui->_activeTab, dest, ShellArgString(req, @[@"pane_id"]), -1);
+        BOOL ok = dest && !dest->_window.miniaturized &&
+            MoveBrowserTab(ui, tid.length ? tid : ui->_activeTab, dest, ShellArgString(req, @[@"pane_id"]), -1);
         return ShellSnapshotJSON(ok ? dest : ui, op, ok, ok ? @"" : @"Choose an available window in the same profile");
     }
     if ([op isEqual:@"focus_window"]) {
-        if (!NSApp.active) BindWindowCommands(ui);
-        ShowWithoutActivation(ui->_window);
+        BindWindowCommands(ui);
         return ShellSnapshotJSON(ui, op, YES, @"");
     }
     if ([op isEqual:@"close_window"]) {
@@ -6984,9 +7141,6 @@ static NSString *HandleShellControlRequest(CrabWindowController *ui, NSString *l
     if ([op isEqual:@"reopen_window"]) {
         CrabWindowController *next = ReopenBrowserWindow();
         return ShellSnapshotJSON(next ?: ui, op, next != nil, next ? @"" : @"No recently closed window");
-    }
-    if ([op isEqualToString:@"state"]) {
-        return ShellSnapshotJSON(ui, op, YES, @"");
     }
     if ([op isEqualToString:@"navigate"]) {
         NSString *url = ShellArgString(req, @[@"url"]);
@@ -7119,12 +7273,6 @@ static NSString *HandleShellControlRequest(CrabWindowController *ui, NSString *l
         [ui showSetup:nil];
         return ShellSnapshotJSON(ui, op, YES, @"");
     }
-    if ([op isEqual:@"review_request"]) {
-        if (!NSApp.active || (!ui->_window.keyWindow && !ui->_agentPanel.keyWindow))
-            return ShellSnapshotJSON(ui, op, NO, @"Review in the active CrabScape window");
-        ShowNextApproval(ui);
-        return ShellSnapshotJSON(ui, op, ui->_approvalSheet != nil, ui->_approvalSheet ? @"" : @"No pending request");
-    }
     if ([op isEqualToString:@"open_settings"]) {
         [ui showSettings:nil];
         return ShellSnapshotJSON(ui, op, YES, @"Settings opened");
@@ -7205,7 +7353,7 @@ static void ProcessShellControl(CrabWindowController *ui) {
     int ready = poll(pfds, (nfds_t)count, 0);
     if (ready <= 0) return;
     if (pfds[0].revents & POLLIN) {
-        while (YES) {
+        while (gShellClients.count < 64) {
             int client = accept(gShellListenFd, NULL, NULL);
             if (client < 0) break;
             gShellClients[@(client)] = [NSMutableData data];
@@ -7225,7 +7373,7 @@ static void ProcessShellControl(CrabWindowController *ui) {
             continue;
         }
         [buffer appendBytes:tmp length:(NSUInteger)n];
-        BOOL closed = NO;
+        BOOL closed = buffer.length > 1024 * 1024;
         while (!closed) {
             const uint8_t *bytes = buffer.bytes;
             NSUInteger length = buffer.length;
@@ -7238,6 +7386,7 @@ static void ProcessShellControl(CrabWindowController *ui) {
             [buffer replaceBytesInRange:NSMakeRange(0, nl + 1) withBytes:NULL length:0];
             NSString *line = [[NSString alloc] initWithData:lineData encoding:NSUTF8StringEncoding] ?: @"";
             NSString *response = HandleShellControlRequest(ui, line);
+            if (gLocked || gShellClients[key] != buffer) return;
             NSData *out = [[response stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding];
             const uint8_t *outBytes = out.bytes;
             NSUInteger remaining = out.length;
@@ -7247,6 +7396,7 @@ static void ProcessShellControl(CrabWindowController *ui) {
                 outBytes += sent;
                 remaining -= (NSUInteger)sent;
             }
+            if (gClosed) return;
         }
         if (closed) {
             close(cfd);
@@ -7255,6 +7405,7 @@ static void ProcessShellControl(CrabWindowController *ui) {
     }
 }
 
+#import "account.h"
 #import "security.h"
 
 static void InstallBrowserMenus(CrabWindowController *ui) {
@@ -7341,6 +7492,7 @@ static void InstallBrowserMenus(CrabWindowController *ui) {
     [viewMenu addItemWithTitle:@"Mute Tab and Pause Media" action:@selector(toggleMute:) keyEquivalent:@""].target = ui;
     [viewMenu addItemWithTitle:@"Bookmark This Page" action:@selector(toggleBookmark:) keyEquivalent:@"d"].target = ui;
     [viewMenu addItemWithTitle:@"Site Permissions…" action:@selector(showPermissions:) keyEquivalent:@""].target = ui;
+    [viewMenu addItemWithTitle:@"Open Site in Default Browser…" action:@selector(openSiteExternally:) keyEquivalent:@""].target = ui;
     NSMenuItem *requests = [viewMenu addItemWithTitle:@"Review Page Requests…" action:@selector(showPageRequests:) keyEquivalent:@"r"];
     requests.keyEquivalentModifierMask = NSEventModifierFlagOption | NSEventModifierFlagCommand;
     requests.target = ui;
@@ -7971,9 +8123,10 @@ static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace) {
     }
 }
 
-uint64_t crab_ui_open_workspace(const void *stateBytes, size_t stateLen) {
+uint64_t crab_ui_open_workspace(const void *stateBytes, size_t stateLen, MetadataPolicy remember) {
     @autoreleasepool {
-        if (!NSThread.isMainThread) return 0;
+        if (!NSThread.isMainThread || !remember) return 0;
+        gRememberMetadata = remember;
         NSData *data = [NSData dataWithBytes:stateBytes length:stateLen];
         NSDictionary *state = [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:nil];
         if (![state isKindOfClass:NSDictionary.class]) return 0;
@@ -7983,6 +8136,7 @@ uint64_t crab_ui_open_workspace(const void *stateBytes, size_t stateLen) {
         gDiscardedTabs = [NSMutableDictionary dictionary];
         gWindowPlacements = [NSMutableDictionary dictionary];
         gPageHook = state[@"pageHook"] ?: @"";
+        gGoogleConfigured = [state[@"googleConfigured"] boolValue];
         gFrameHook = state[@"frameHook"] ?: @"";
         gSharePoint = state[@"sharePoint"];
         gFindCount = state[@"findCount"];
@@ -8076,7 +8230,10 @@ void crab_ui_complete(const void *bytes, size_t length) {
         id result = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:bytes length:length] options:0 error:nil];
         CrabWindowController *ui = gRequestWindow ?: FrontWindow();
         gRequestWindow = nil;
-        if (gLinkSource) {
+        if (gHandlingAccount) {
+            gHandlingAccount = NO;
+            [gAccount receive:[result isKindOfClass:NSDictionary.class] ? result : nil];
+        } else if (gLinkSource) {
             CompleteLink(ui, [result isKindOfClass:NSDictionary.class] ? result[@"link"] : nil);
         } else if ([result isKindOfClass:NSDictionary.class] && [result[@"order"] isKindOfClass:NSArray.class]) {
             if (ui && !ui->_retired) [ui->_chooser showOrder:result[@"order"]];
@@ -8093,6 +8250,14 @@ uint64_t crab_ui_run(void) {
         [NSApplication sharedApplication];
         static NSTimeInterval lastDownloadPoll;
         while (!gClosed) {
+            // A cancellation from Lock invalidates Blood's verifier before
+            // the unlock panel waits. Never displace another UI transaction.
+            if (!gUiRequest && gAccountEvent) {
+                gHandlingAccount = YES;
+                gUiRequest = gAccountEvent;
+                gAccountEvent = nil;
+                return gUiRequest.length;
+            }
             if (gLocked) { @autoreleasepool { PresentBrowserLock(); } continue; }
             if (!gUiRequest && FrontWindow()) RankChoices(FrontWindow());
             if (gUiRequest) return gUiRequest.length;
@@ -8104,6 +8269,7 @@ uint64_t crab_ui_run(void) {
                 if (gClosed) break;
                 if (gLocked) continue;
                 if (gShellListenFd >= 0) ProcessShellControl(FrontWindow());
+                if (gClosed || gLocked) continue;
                 if (gAgentProxyListenFd >= 0) ProcessAgentProxy();
                 NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
                 if (now - lastDownloadPoll >= 0.35) {
@@ -8134,6 +8300,8 @@ uint64_t crab_ui_run(void) {
 
 void crab_ui_stop(void) {
     @autoreleasepool {
+        [gSecurity done:nil];
+        gAccountEvent = nil;
         ShutdownShellControl();
         ShutdownAgentProxy();
         gClosed = YES;
@@ -8170,10 +8338,8 @@ uint64_t crab_ui_confirm(const void *title, size_t titleLen, const void *message
         alert.informativeText = Text(message, messageLen) ?: @"";
         [alert addButtonWithTitle:@"Deny"];
         [alert addButtonWithTitle:@"Allow Once"];
-        [alert addButtonWithTitle:@"Allow Session"];
         NSModalResponse response = QuietChoice(alert);
         if (response == NSAlertSecondButtonReturn) return 1;
-        if (response == NSAlertThirdButtonReturn) return 2;
         return 0;
     }
 }

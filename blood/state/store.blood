@@ -249,7 +249,8 @@ priv fn read_snapshot<T: std.Json>(path: str, move empty: T, valid: (T) -> bool)
 pub fn inspect_history(path: str, limit: u64) -> StoreRead<History> needs { std.sys.Fs } fails { std.sys.IoError } {
     let snap = read_snapshot(path, HistorySnapshot { entries: [] }, { _ => true })?
     let h = History.new(limit)
-    h.entries = snap.value.entries
+    h.entries = snap.value.entries.filter { row => !is_sign_in_address(row.url) }
+    for row in mut h.entries { if is_sign_in_title(row.title) { row.title = "Sign in" } }
     h.last_batch = snap.value.last_batch
     if h.entries.len() > limit { h.entries = h.entries.slice(0, limit) }
     StoreRead { value: h, recovery: snap.recovery }
@@ -272,10 +273,16 @@ pub fn update_history(path: str, batch: str, edits: Vec<HistoryEdit>) -> bool ne
     }) ?? false
 }
 
+priv fn saved_bookmarks(rows: Vec<Bookmark>) -> Vec<Bookmark> {
+    let saved = rows.filter { row => !is_sign_in_address(row.url) }
+    for row in mut saved { if is_sign_in_title(row.title) { row.title = "Sign in" } }
+    saved
+}
+
 pub fn inspect_bookmarks(path: str, limit: u64) -> StoreRead<Bookmarks> needs { std.sys.Fs } fails { std.sys.IoError } {
     let snap = read_snapshot(path, BookmarksSnapshot { bookmarks: [] }, { _ => true })?
     let b = Bookmarks.new(limit)
-    b.rows = snap.value.bookmarks
+    b.rows = saved_bookmarks(snap.value.bookmarks)
     if b.rows.len() > limit { b.rows = b.rows.slice(0, limit) }
     StoreRead { value: b, recovery: snap.recovery }
 }
@@ -285,7 +292,7 @@ pub fn load_bookmarks(path: str, limit: u64) -> Bookmarks needs { std.sys.Fs } f
 }
 
 pub fn save_bookmarks(path: str, b: Bookmarks) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    let snap = BookmarksSnapshot { bookmarks: b.rows.clone() }
+    let snap = BookmarksSnapshot { bookmarks: saved_bookmarks(b.rows) }
     write_text_atomic(path, std.json.encode(snap))?
 }
 
@@ -293,6 +300,7 @@ pub fn inspect_downloads(path: str, limit: u64) -> StoreRead<Downloads> needs { 
     let snap = read_snapshot(path, DownloadsSnapshot { downloads: [] }, { _ => true })?
     let d = Downloads.new(limit)
     d.rows = snap.value.downloads
+    for row in mut d.rows { omit_sign_in_source(mut row) }
     if d.rows.len() > limit { d.rows = d.rows.slice(0, limit) }
     StoreRead { value: d, recovery: snap.recovery }
 }
@@ -303,6 +311,7 @@ pub fn load_downloads(path: str, limit: u64) -> Downloads needs { std.sys.Fs } f
 
 pub fn save_downloads(path: str, d: Downloads) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let snap = DownloadsSnapshot { downloads: d.rows.clone() }
+    for row in mut snap.downloads { omit_sign_in_source(mut row) }
     let _ = write_text_atomic(path, std.json.encode(snap))?
     true
 }

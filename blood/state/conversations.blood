@@ -79,11 +79,18 @@ pub fn conversation_max_requests() -> u64 { 100 }
 pub fn conversation_max_bytes() -> u64 { 16777216 }
 pub fn conversation_max_question_bytes() -> u64 { 4096 }
 
+priv fn omit_thread_sign_in(mut thread: SavedConversation) {
+    if omit_sign_in_url(mut thread.url) || is_sign_in_title(thread.title) { thread.title = "Sign in" }
+    if omit_sign_in_url(mut thread.context.url) || is_sign_in_title(thread.context.title) { thread.context.title = "Sign in" }
+    for r in mut thread.requests { if omit_sign_in_url(mut r.context.url) || is_sign_in_title(r.context.title) { r.context.title = "Sign in" } }
+}
+
 pub fn normalize_conversations(snap: ConversationsFile) -> ConversationsFile {
     let threads: Vec<SavedConversation> = []
     for t in snap.threads.clone() {
         if t.is_private { continue }
         let rec = t.clone()
+        omit_thread_sign_in(mut rec)
         if rec.revision == 0 { rec.revision = 1 }
         let requests: Vec<ConversationRequest> = []
         for r in rec.requests.clone() {
@@ -138,7 +145,9 @@ pub fn save_conversations(path: str, snap: ConversationsFile, max_bytes: u64) ->
     if !conversations_within_bounds(snap, max_bytes) { return false }
     let status = load_conversations(path, max_bytes).status
     if status != .Loaded && status != .Missing { return false }
-    write_text_atomic(path, std.json.encode(snap))?
+    let safe = snap.clone()
+    for t in mut safe.threads { omit_thread_sign_in(mut t) }
+    write_text_atomic(path, std.json.encode(safe))?
 }
 
 pub fn find_conversation(c: ConversationsFile, id: str) -> Option<SavedConversation> {

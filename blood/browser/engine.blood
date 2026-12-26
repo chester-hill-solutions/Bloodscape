@@ -682,22 +682,33 @@ pub fn Engine.click(mut e: Engine, tab_id: str, handle: str) -> ClickResult need
 }
 
 pub fn Engine.fill(mut e: Engine, tab_id: str, handle: str, text: str) -> TabState needs { kit.Native } fails { EngineError } {
-    let meta = match tab_by_id(e.clone(), tab_id.clone()) {
-        .Some(t) => t
-        .None => fail .NoSuchTab { id: tab_id.clone() }
-    }
+    type_field(e, tab_id, handle, .Some(text.clone()), .None)?
+}
+
+// Probe without a password before touching Keychain. Delivery repeats the
+// same check in the isolated world, in the same turn as the actual write.
+pub fn Engine.password_field(e: Engine, tab_id: str, handle: str, url: str, value: Option<str>) needs { kit.Native } fails { EngineError } {
+    let _ = type_field(e, tab_id, handle, value, .Some(url.clone()))?
+}
+
+priv fn type_field(e: Engine, tab_id: str, handle: str, text: Option<str>, password_url: Option<str>) -> TabState needs { kit.Native } fails { EngineError } {
+    let meta = tab_by_id(e, tab_id) ?? fail .NoSuchTab { id: tab_id.clone() }
     let args = "{\"action\":\"type\",\"tabId\":"
     args.push(quoted(meta.item_id.clone()))
     args.push(frame_args(handle_frame(handle)))
     args.push(",\"locator\":")
     args.push(quoted(handle.clone()))
-    args.push(",\"text\":")
-    args.push(quoted(text.clone()))
+    if password_url is .Some(url) { args.push(",\"passwordURL\":${quoted(url)}") }
+    if text is .Some(value) { args.push(",\"text\":${quoted(value)}") }
     args.push(",\"clear\":true}")
     let resp = kit.call("preview_act", args)
     match map_error(resp.clone(), "type", handle.clone()) {
         .Some(err) => fail err
         .None => {}
+    }
+    if password_url.is_some() {
+        let ok = try { std.json.Cursor.new(resp).field("value")?.as_bool()? } catch { _ => false }
+        if !ok { fail .Unavailable { reason: "The browser could not verify the password field." } }
     }
     meta
 }

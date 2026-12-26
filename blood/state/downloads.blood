@@ -56,16 +56,21 @@ pub fn Download.display_name(d: Download) -> str {
     "Download"
 }
 
+priv fn omit_sign_in_source(mut row: Download) {
+    if row.source_url is .Some(url) && is_sign_in_address(url) { row.source_url = .None }
+}
+
 pub fn Downloads.record(mut ds: Downloads, d: Download) -> bool {
+    let row = d.clone()
+    omit_sign_in_source(mut row)
     for i in 0..ds.rows.len() {
         if ds.rows[i].id == d.id {
-            let row = d.clone()
             row.started_at = ds.rows[i].started_at
             ds.rows[i] = row
             return true
         }
     }
-    let next: Vec<Download> = [d.clone()]
+    let next: Vec<Download> = [row]
     for r in ds.rows.clone() { next.push(r.clone()) }
     ds.rows = next
     if ds.rows.len() > ds.limit { ds.rows = ds.rows.slice(0, ds.limit) }

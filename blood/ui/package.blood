@@ -1,7 +1,7 @@
 Package {
     name: "crab-ui"
     version: "0.1.0"
-    deps: [Dep { name: "kit", allow_ffi: true }]
+    deps: [Dep { name: "kit", allow_ffi: true }, Dep { name: "crab-state" }]
     ffi: Ffi {
         symbols: ["crab_ui_*"]
         macos: Link {

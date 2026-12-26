@@ -114,37 +114,18 @@ priv fn redact_jwt(input: str) -> str {
     out.to_str() ?? ""
 }
 
-priv fn redact_url_userinfo(input: str) -> str {
+// Arguments and previews may contain a URL inside JSON or prose. Drop the
+// whole address when it carries credentials, including state and fragments.
+priv fn redact_sign_in_urls(input: str) -> str {
     if !input.contains("://") { return input.clone() }
     let out = std.bytes.Bytes.new()
-    let i = 0
-    while i < input.len() {
-        if i + 3 <= input.len() && input.byte(i) == ':' && input.byte(i + 1) == '/' && input.byte(i + 2) == '/' {
-            out.push_str("://")
-            let j = i + 3
-            let at: Option<u64> = .None
-            let k = j
-            while k < input.len() {
-                let b = input.byte(k)
-                if b == '/' || b == '?' || b == '#' || b <= ' ' || b == '"' || b == '\'' { break }
-                if b == '@' { at = .Some(k); break }
-                k += 1
-            }
-            match at {
-                .Some(pos) => {
-                    out.push_str("[redacted]@")
-                    i = pos + 1
-                    continue
-                }
-                .None => {
-                    i += 3
-                    continue
-                }
-            }
-        }
-        out.push_byte(input.byte(i))
-        i += 1
+    let i: u64 = 0
+    while crab.state.next_sign_in_url(input, i) is .Some((start, end)) {
+        out.push_str(input[i..start])
+        out.push_str("[redacted]")
+        i = end
     }
+    out.push_str(input[i..])
     out.to_str() ?? ""
 }
 
@@ -189,7 +170,7 @@ priv fn redact_pem(input: str) -> str {
 pub fn redact_shapes(raw: str) -> str {
     let text = truncate_chars(raw, 8192)
     let text = redact_pem(text)
-    let text = redact_url_userinfo(text)
+    let text = redact_sign_in_urls(text)
     let text = redact_jwt(text)
     let text = redact_prefixed(text.clone(), "bearer ", true)
     let text = redact_prefixed(text.clone(), "sk-", false)
@@ -206,7 +187,7 @@ pub fn redact_shapes(raw: str) -> str {
 pub fn redact_arguments(tool: str, args_json: str) -> str {
     // A batch already has individually redacted steps. Never store its raw
     // JSON again as a string, or reproduce conversation text in nested steps.
-    if tool == "run" || tool == "answer_turn" || tool == "get_person_turns" || tool == "select_page_session" || tool == "ask_user" { return "{}" }
+    if tool == "run" || tool == "answer_turn" || tool == "get_person_turns" || tool == "select_page_session" || tool == "ask_user" || tool == "fill_secret" { return "{}" }
     let parsed: Option<Map<str, std.json.Value>> = try { .Some(std.json.decode<Map<str, std.json.Value>>(args_json.clone())?) } catch { _ => .None }
     let map = match parsed {
         .Some(m) => m
@@ -261,8 +242,8 @@ pub fn redact_steps(tool: str, args_json: str) -> Vec<JournalStep> {
             let view = std.buf.view_of(items)
             for i in 0..view.len() {
                 let item = std.json.decode<std.json.Value>(std.json.encode(view[i])) ?? std.json.Value.Null
-                let tool_name = match obj_get_journal(item.clone(), "tool") { .Some(v) => v.as_str() ?? "", .None => "" }
-                let raw_args = match obj_get_journal(item.clone(), "arguments") {
+                let tool_name = match obj_get_journal(item, "tool") { .Some(v) => (v.as_str() ?? "").trim(), .None => "" }
+                let raw_args = match obj_get_journal(item, "arguments") {
                     .Some(v) => if v.is_str() { v.as_str() ?? "{}" } else { std.json.encode(v) }
                     .None => "{}"
                 }

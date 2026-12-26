@@ -21,6 +21,7 @@ static void RefreshProfileMenus(void) {
 
 static void RetireWindow(CrabWindowController *ui) {
     if (ui->_retired || gWindows.count < 2) return;
+    CloseSecurityFor(ui);
     ui->_retired = YES;
     StopMarkup(ui);
     ++ui->_captureIntent;

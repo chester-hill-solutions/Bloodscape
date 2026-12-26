@@ -31,5 +31,7 @@ __pycache__/
 
 /.cache/
 
-# Blood store and package cache
+# Blood store, local executable and optional app bundle
 /.blood/
+/crab
+/CrabScape.app/

@@ -1,0 +1,95 @@
+namespace crab.app
+
+priv fn google_event(op: str, payload: str = "") -> GoogleEvent {
+    GoogleEvent { op: op.clone(), attempt: "local-one", profile: "pf_personal", payload: payload.clone() }
+}
+
+test "Google linking uses a public client, strong random state and the RFC 7636 S256 example" {
+    provide { std.sys.Host, crab.ui.Ui } {
+        let client = "123456-abc.apps.googleusercontent.com"
+        assert google_scheme(client) == "com.googleusercontent.apps.123456-abc"
+        for invalid in ["", "abc", ".apps.googleusercontent.com", "test://host.apps.googleusercontent.com",
+                "bad.apps.googleusercontent.com", "1234.apps.googleusercontent.com/path", "a b.apps.googleusercontent.com", "α.apps.googleusercontent.com"] {
+            assert google_scheme(invalid).is_empty()
+        }
+        assert pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        let link = GoogleLink { client: client }
+        let cmd = advance_google(mut link, google_event("begin"), 100)
+        assert cmd.account == "authorize" && cmd.payload.starts_with("https://accounts.google.com/o/oauth2/v2/auth?")
+        assert link.state.len() == 43 && link.verifier.len() == 43 && link.state != link.verifier
+        assert !cmd.payload.contains(link.verifier) && !cmd.payload.contains("secret")
+        let query = cmd.payload.split("?")[1]
+        assert std.url.query_param(query,"redirect_uri")? == "com.googleusercontent.apps.123456-abc:/oauth2redirect"
+        assert std.url.query_param(query,"code_challenge")? == pkce_challenge(link.verifier)
+        assert std.url.query_param(query,"state")? == link.state
+        assert std.url.query_param(query,"scope")? == "openid email"
+        let first = link.state.clone()
+        assert advance_google(mut link, google_event("begin"), 101).account == "authorize"
+        assert link.state != first
+        assert advance_google(mut link, google_event("cancel"), 102).account == "cancelled"
+        assert link.attempt.is_empty() && link.verifier.is_empty()
+    }
+}
+
+test "Google callback requires the exact scheme, path, matching state and one code" {
+    let link = GoogleLink { client: "123-a.apps.googleusercontent.com", state: "safe" }
+    let path = "com.googleusercontent.apps.123-a:/oauth2redirect"
+    assert google_code(link, "$path?code=one%2Btwo&state=safe") == .Some("one+two")
+    for suffix in ["?code=one", "?state=safe", "?code=&state=safe", "?state=safe&code=1&code=2",
+        "?state=bad&code=x&state=safe", "?state=safe&%73tate=safe&code=x", "?error=denied&code=one&state=safe",
+        "?code=one&state=safe#token", "?state=safe&code=one%0A", "?code=%&state=safe", "?state=safe&code=x&iss=untrusted",
+        "?state=safe&code=x&access_token=x", "?code=x&&state=safe", "?code=x&state=safe&", "/?code=one&state=safe"] {
+        assert google_code(link, "$path$suffix").is_none()
+    }
+    assert google_code(link, "com.googleusercontent.apps.123-a://oauth2redirect?code=x&state=safe").is_none()
+    assert google_code(link, "https://accounts.google.com/?state=safe&code=x").is_none()
+}
+
+test "A verified subject and email may be reviewed once for the originating profile" {
+    provide { std.sys.Host, crab.ui.Ui } {
+        let pending = GoogleLink { client: "123-a.apps.googleusercontent.com", attempt: "local-one", profile: "pf_personal",
+            state: "safe", verifier: "keep-private", started: 10, stage: .Authorizing }
+        let callback = google_event("callback","com.googleusercontent.apps.123-a:/oauth2redirect?code=one%26two&state=safe")
+        let link = pending.clone()
+        let exchange = advance_google(mut link,callback,15)
+        assert exchange.account == "exchange"
+        assert std.url.query_param(exchange.payload,"code")? == "one&two"
+        assert std.url.query_param(exchange.payload,"code_verifier")? == "keep-private"
+        assert link.state.is_empty() && link.verifier.is_empty()
+        let token = google_event("token",r#"{"access_token":"transient","token_type":"Bearer","id_token":"ignored","refresh_token":"never stored"}"#)
+        let auth = advance_google(mut link,token,16)
+        assert auth.account == "identify" && auth.payload == "transient"
+        let identity = google_event("identity",r#"{"email":"sample@example.test","sub":"123","email_verified":true,"picture":"ignored"}"#)
+        let result = advance_google(mut link,identity,17)
+        assert result.account == "review" && result.email == "sample@example.test" && result.subject == "123"
+        assert result.payload.is_empty() && link.attempt.is_empty()
+        assert advance_google(mut link,identity,18).account == "ignored"
+        for event in [token, identity, google_event("callback","invalid"), google_event("token",r#"{"access_token":"bad\r\n","token_type":"Bearer"}"#)] {
+            let l = pending.clone()
+            assert advance_google(mut l,event,17).account == "failed"
+            assert advance_google(mut l,callback,18).account == "ignored"
+        }
+        let wrong = callback.clone()
+        wrong.attempt = "stale-attempt"
+        let fresh = pending.clone()
+        assert advance_google(mut fresh, wrong, 14).account == "ignored"
+        assert fresh.state == "safe"
+        assert advance_google(mut fresh, callback, 15).account == "exchange"
+        assert advance_google(mut fresh, google_event("token", r#"{"token_type":"Bearer","access_token":"bad\r\n"}"#), 16).account == "failed"
+        assert fresh.attempt.is_empty()
+        let foreign = callback.clone()
+        foreign.profile = "pf_other"
+        let l = pending.clone()
+        assert advance_google(mut l,foreign,14).account == "failed" && l.attempt.is_empty()
+        l = pending.clone()
+        assert advance_google(mut l,callback,300000000011).account == "failed"
+        l = pending.clone()
+        assert advance_google(mut l,callback,12).account == "exchange"
+        assert advance_google(mut l,callback,13).account == "failed"
+        for input in [r#"{"email":"a@example.test","sub":"a","email_verified":false}"#,
+            r#"{"email":"a@example.test","email_verified":true}"#,r#"{"email":"a\n@b","sub":"a","email_verified":true}"#,
+            r#"{"email":"a@example.test","sub":"a","email_verified":"true"}"#] {
+            assert verified_google(input).is_none()
+        }
+    }
+}

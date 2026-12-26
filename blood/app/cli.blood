@@ -32,7 +32,7 @@ pub fn ensure_support(support: str) needs { std.sys.Fs } fails { std.sys.IoError
     if !std.sys.Fs.exists(support.clone())? { std.sys.Fs.make_dir_all(support)? }
 }
 
-pub fn load_or_init_workspace(support: str) -> crab.state.Workspace needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, crab.state.StateError } {
+pub fn load_or_init_workspace(support: str) -> crab.state.Workspace needs { std.sys.Random, std.sys.Fs } fails { std.sys.IoError, std.Malformed, crab.state.StateError } {
     ensure_support(support.clone())?
     let path = workspace_path(support)
     if crab.state.load_workspace(path)? is .Some(w) { return w }
@@ -43,14 +43,21 @@ pub fn load_or_init_workspace(support: str) -> crab.state.Workspace needs { std.
     result ?? fail std.sys.IoError { kind: .Invalid, path: path.clone() }
 }
 
-priv fn read_or_create_workspace(path: str) -> crab.state.Workspace needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, crab.state.StateError } {
+priv fn read_or_create_workspace(path: str) -> crab.state.Workspace needs { std.sys.Random, std.sys.Fs } fails { std.sys.IoError, std.Malformed, crab.state.StateError } {
     if crab.state.load_workspace(path)? is .Some(w) { return w }
     let w = default_workspace()
+    // Symbolic IDs are part of the public CLI. WebKit stores, however, are
+    // shared by every process with the same app identity. Mint independent
+    // storage IDs once, under the creation lock, before any tab can open.
+    for profile in mut w.profiles {
+        let id = std.Uuid.v4() ?? fail std.sys.io_of(std.os.EIO, path)
+        profile.storage_id = "web_${id.text()}"
+    }
     let _ = crab.state.save_workspace(path, w)?
     w
 }
 
-pub fn load_workspace_or_report(support: str) -> Option<crab.state.Workspace> needs { std.sys.Fs, std.sys.Stdio } {
+pub fn load_workspace_or_report(support: str) -> Option<crab.state.Workspace> needs { std.sys.Random, std.sys.Fs, std.sys.Stdio } {
     let res: Result<crab.state.Workspace, crab.state.StateError> = try {
         .Ok(load_or_init_workspace(support.clone())?)
     } catch {
@@ -200,7 +207,7 @@ priv fn agent_permission_scope(w: crab.state.Workspace) -> str {
     crab.browser.native_profile_uuid("agent")
 }
 
-pub fn make_provider(support: str) -> LocalProvider needs { std.sys.Fs, std.sys.Env, std.sys.Clock, kit.Native } fails { std.sys.IoError, std.Malformed, crab.state.StateError } {
+pub fn make_provider(support: str) -> LocalProvider needs { std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Clock, kit.Native } fails { std.sys.IoError, std.Malformed, crab.state.StateError } {
     let ws = load_or_init_workspace(support.clone())?
     if !enter_runtime(support) { fail crab.state.StateError.InvalidDocument { message: "could not open the live Agent tabs" } }
     let p = LocalProvider.new(ws)
@@ -277,11 +284,14 @@ pub fn cmd_tool(support: str, rest: Vec<str>) -> u8 needs { std.sys.Random, std.
                 if id > 0 {
                     let title_bytes = std.bytes.of_str("CrabScape approval")
                     let detail = name.clone()
+                    for req in p.pending_approvals() {
+                        if req.id == id && req.origin is .Some(origin) { detail.push(" on $origin") }
+                    }
                     detail.push(": ")
                     detail.push(e.message.clone())
                     let detail_bytes = std.bytes.of_str(detail.clone())
                     let answer = crab.ui.Ui.confirm(title_bytes, detail_bytes)
-                    let decision: ApprovalDecision = if answer == 1 { .AllowOnce } else if answer == 2 { .AllowSession } else { .Deny }
+                    let decision: ApprovalDecision = if answer == 1 { .AllowOnce } else { .Deny }
                     match complete_approval(mut p, id, decision) {
                         .Ok(opt) => {
                             match opt {
@@ -338,7 +348,7 @@ pub fn cmd_tool(support: str, rest: Vec<str>) -> u8 needs { std.sys.Random, std.
     }
 }
 
-pub fn cmd_state(support: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, kit.Native } {
+pub fn cmd_state(support: str) -> u8 needs { std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Env, kit.Native } {
     match load_workspace_or_report(support) {
         .Some(w) => {
             let s = snapshot_json(w)
@@ -394,13 +404,17 @@ priv fn edit_tab(mut w: crab.state.Workspace, loc: (u64, u64), cmd: str, arg: st
     fail .UnknownItem
 }
 
-priv fn cmd_tab(support: str, cmd: str, rest: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+priv fn cmd_tab(support: str, cmd: str, rest: Vec<str>) -> u8 needs { std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let navigates = cmd == "navigate" || cmd == "open" || cmd == "new-tab"
     if rest.len() < 2 && (cmd == "select-tab" || cmd == "focus-page" || (navigates && cmd != "new-tab")) {
         std.sys.Stdio.eprintln(if navigates { "crab: navigate needs a URL" } else { "crab: select-tab needs an id" })
         return 2
     }
     let arg = if rest.len() > 1 { rest[1].clone() } else if cmd == "new-tab" { "about:blank" } else { "" }
+    if navigates && crab.state.is_sign_in_address(arg) {
+        std.sys.Stdio.eprintln("crab: sign-in links cannot be saved as tabs. Open the site in a browser window.")
+        return 2
+    }
     ensure_support(support) ?? { std.sys.Stdio.eprintln("crab: cannot open the support directory"); return 1 }
     let path = workspace_path(support)
     std.sys.Fs.with_lock("$path.lock", .Exclusive, || -> u8 {
@@ -452,11 +466,6 @@ pub fn cmd_fetch(support: str, url: str) -> u8 needs { std.sys.Fs, std.sys.Stdio
             }
         }
     }
-}
-
-priv fn text_error(resp: str) -> Option<str> {
-    let c = std.json.Cursor.new(std.bytes.of_str(resp))
-    try { c.opt_str("error")? } catch { std.json.Bad { .. } => Option.None }
 }
 
 priv fn own_json_value(v: std.json.Value) -> std.json.Value {
@@ -737,6 +746,7 @@ priv fn apply_ui_ops(mut w: crab.state.Workspace, root: std.json.Value, support:
            kind == "history_remove" || kind == "history_clear" || kind == "download_record" || kind == "downloads_remove" {
             let e = std.json.decode<LibraryEdit>(std.json.encode(entry)) ?? return false
             if ui_profile_incognito(w, e.profile_id) { continue }
+            if (kind == "history_add" || kind == "bookmark_add") && crab.state.is_sign_in_address(e.url) { continue }
             if kind.starts_with("bookmark_") { changes.bookmarks.push(e) }
             else if kind.starts_with("history_") {
                 let profile = edit_profile(e)
@@ -755,7 +765,7 @@ priv fn apply_ui_ops(mut w: crab.state.Workspace, root: std.json.Value, support:
     commit_ui_stores(changes, scene ?? UiScene {}, support)
 }
 
-pub fn cmd_ui(support: str, url_override: str, shell_control: bool) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, kit.Native, crab.ui.Ui } fails { std.sys.IoError } {
+pub fn cmd_ui(support: str, url_override: str, shell_control: bool) -> u8 needs { std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, kit.Native, crab.ui.Ui } fails { std.sys.IoError } {
     ensure_support(support) ?? return ui_store_blocked(support, "the support folder")
     let lock = std.path.join(support, "ui.lock")
     std.sys.Fs.with_lock(lock, .ExclusiveNonBlocking, || -> u8 {
@@ -778,9 +788,13 @@ pub fn cmd_ui(support: str, url_override: str, shell_control: bool) -> u8 needs 
 
 // UI commands round-trip to Blood on the main event loop. Search returns
 // only indices into the window's own transient list, never executable actions.
-priv fn ui_response(mut inbox: WorkInbox, support: str, input: str) -> str needs { std.sys.Fs, std.sys.Clock, kit.Native } {
+priv fn ui_response(mut inbox: WorkInbox, mut google: GoogleLink, support: str, input: str) -> str needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native, crab.ui.Ui } {
     let c = std.json.Cursor.new(std.bytes.of_str(input))
     let kind = c.opt_str("kind") ?? .None
+    if kind == .Some("google") {
+        let ev = std.json.decode<GoogleEvent>(input) ?? return "{\"account\":\"failed\"}"
+        return std.json.encode(advance_google(mut google, ev, std.sys.Clock.now()))
+    }
     if kind == .Some("agent_tabs") || kind == .Some("keep_agent_tab") {
         return agent_tab_request(support, input, kind == .Some("keep_agent_tab"))
     }
@@ -845,7 +859,7 @@ priv fn pending_notice(support: str) -> u8 needs { std.sys.Stdio, crab.ui.Ui } {
     1
 }
 
-priv fn run_workspace_ui(support: str, url_override: str, shell_control: bool) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, kit.Native, crab.ui.Ui } fails { std.sys.IoError } {
+priv fn run_workspace_ui(support: str, url_override: str, shell_control: bool) -> u8 needs { std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, kit.Native, crab.ui.Ui } fails { std.sys.IoError } {
     if !finish_ui_patch(support, false) { return pending_notice(support) }
     if !stall_abandoned_work(support, "") { return ui_store_blocked(support, "workspace.json") }
     let w = load_workspace_or_report(support) ?? return ui_store_blocked(support, "workspace.json")
@@ -906,11 +920,14 @@ priv fn run_workspace_ui(support: str, url_override: str, shell_control: bool) -
     state_json.push(std.json.encode(implemented_tools()))
     state_json.push(",\"setup\":")
     state_json.push(std.json.encode(setup_guide(support)))
+    let google = google_link()
+    state_json.push(",\"googleConfigured\":")
+    state_json.push(if google.client.is_empty() { "false" } else { "true" })
     state_json.push(",\"shellControl\":")
     state_json.push(if shell_control { "true" } else { "false" })
     state_json.push("}")
     let state_bytes = std.bytes.of_str(state_json)
-    let opened = crab.ui.Ui.open_workspace(state_bytes)
+    let opened = crab.ui.Ui.open_workspace(state_bytes, crab.ui.Ui.metadata_policy())
     if opened == 0 {
         crab.ui.Ui.stop()
         std.sys.Stdio.eprintln("crab: could not open workspace window")
@@ -919,14 +936,14 @@ priv fn run_workspace_ui(support: str, url_override: str, shell_control: bool) -
     defer { crab.ui.Ui.stop() }
     let inbox = WorkInbox { items: w.work_items.clone() }
     while crab.ui.next_request() is .Some(request) {
-        let reply = ui_response(mut inbox, support, request)
+        let reply = ui_response(mut inbox, mut google, support, request)
         crab.ui.Ui.complete(std.bytes.of_str(reply))
     }
     if !finish_ui_patch(support, true) { return pending_notice(support) }
     0
 }
 
-pub fn cmd_work(support: str, rest: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+pub fn cmd_work(support: str, rest: Vec<str>) -> u8 needs { std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let w = match load_workspace_or_report(support.clone()) { .Some(x) => x, .None => return 1 }
     if rest.is_empty() || rest[0] == "list" {
         let line = std.json.encode(w.work_items)
@@ -1062,14 +1079,14 @@ priv fn locked_settings(path: str, rest: Vec<str>) -> u8 needs { std.sys.Fs, std
     2
 }
 
-pub fn cmd_cooperate(support: str, rest: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+pub fn cmd_cooperate(support: str, rest: Vec<str>) -> u8 needs { std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let path = std.path.join(support, "cooperation.json")
     std.sys.Fs.with_lock("$path.lock", .Exclusive, || -> u8 {
         cooperate_locked(support, rest, path)
     }) ?? 1
 }
 
-priv fn cooperate_locked(support: str, rest: Vec<str>, path: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+priv fn cooperate_locked(support: str, rest: Vec<str>, path: str) -> u8 needs { std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let coop = crab.state.load_cooperation(path.clone())
     if rest.is_empty() || rest[0] == "list" {
         let line = std.json.encode(coop)
@@ -1146,168 +1163,156 @@ priv fn cooperate_locked(support: str, rest: Vec<str>, path: str) -> u8 needs { 
     2
 }
 
-priv fn credential_profile_id(support: str, requested: str) -> str needs { std.sys.Fs, std.sys.Stdio } {
-    if !requested.is_empty() { return requested.clone() }
-    match load_workspace_or_report(support.clone()) {
-        .Some(w) => {
-            for p in w.profiles.clone() {
-                if !p.is_agent_profile && !p.is_incognito { return p.id.raw_value.clone() }
-            }
-        }
-        .None => {}
+// The CLI and fill_secret must resolve the same saved profile. Keep existing
+// Keychain names for profiles created before storage IDs became unique.
+priv fn credential_scope(w: crab.state.Workspace, requested: str) -> Option<(str, str)> {
+    for profile in w.profiles {
+        if profile.is_incognito { continue }
+        if requested.is_empty() {
+            if profile.is_agent_profile { continue }
+        } else if requested != profile.id.raw_value { continue }
+        let scope = if profile.storage_id.starts_with("web_") { "v2.${profile.storage_id}" } else { "v1.${profile.id.raw_value}" }
+        return .Some((profile.id.raw_value.clone(), "com.crabscape.agent-secrets.$scope"))
     }
-    "pf_personal"
+    .None
+}
+
+@derive(std.Json)
+priv struct KeychainAccounts {
+    accounts: Vec<str>
+}
+
+priv struct LoginAccount {
+    key: str
+    origin: str
+    username: str
+}
+
+// Retain the original account key for existing entries. Decode metadata the
+// same way for the CLI and the person-approved, single-match fill operation.
+priv fn login_accounts(reply: str) -> Vec<LoginAccount> fails { ProviderError } {
+    if extra_native_error(reply) is .Some(e) { fail e }
+    let unreadable = provider_error("state_unavailable", "Could not read the Keychain index.")
+    let list = std.json.decode<KeychainAccounts>(reply) ?? fail unreadable
+    let accounts: Vec<LoginAccount> = []
+    for key in list.accounts {
+        let pair = std.json.decode<Vec<str>>(key) ?? fail unreadable
+        if pair.len() != 2 { fail unreadable }
+        accounts.push(LoginAccount { key: key.clone(), origin: pair[0].clone(), username: pair[1].clone() })
+    }
+    accounts
+}
+
+priv fn matching_login(accounts: Vec<LoginAccount>, origin: str, username: str) -> LoginAccount fails { ProviderError } {
+    let chosen: Option<LoginAccount> = .None
+    for entry in accounts {
+        if entry.username.trim().is_empty() || login_site(entry.origin) != .Some(origin.clone()) { continue }
+        if !username.is_empty() && username != entry.username { continue }
+        if chosen.is_some() { fail provider_error("ambiguous", "More than one saved credential matches. Choose a single username.") }
+        chosen = .Some(entry.clone())
+    }
+    chosen ?? fail provider_error("not_found", "No saved credential matches this origin and username.")
+}
+
+priv fn login_site(raw: str) -> Option<str> {
+    let parts = std.url.parse_view(raw) ?? return .None
+    if parts.path != "/" || parts.query.is_some() || parts.fragment.is_some() || raw.contains("@") { return .None }
+    crab.agent.credential_origin(raw)
 }
 
 priv fn read_credential_value() -> Option<str> needs { std.sys.Stdio } {
-    let buf = std.bytes.Bytes.new()
-    loop {
-        let n = try { std.sys.Stdio.read_in(mut buf)? } catch { _ => break }
-        if n == 0 { break }
-    }
-    let text = buf.to_str() ?? ""
+    let bytes = std.sys.Stdio.read_all_bytes(65538) ?? return .None
+    let text = bytes.to_str() ?? return .None
     let end = text.len()
-    while end > 0 {
-        let b = text.byte(end - 1)
-        if b != 10 && b != 13 { break }
-        end -= 1
-    }
-    if end == 0 { return .None }
+    if text.ends_with("\n") { end -= 1 }
+    if end > 0 && text.byte(end - 1) == '\r' { end -= 1 }
+    if end == 0 || end > 65536 || text.contains("\x00") || text[..end].contains("\n") || text[..end].contains("\r") { return .None }
     .Some(text[..end].clone())
 }
 
-pub fn cmd_credentials(support: str, rest: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, kit.Native } {
-    let mut_profile = ""
-    let mut_presence = false
+pub fn cmd_credentials(support: str, rest: Vec<str>) -> u8 needs { std.sys.Random, std.sys.Fs, std.sys.Stdio, kit.Native } {
+    let profile_id = ""
+    let presence = false
+    let stdin = false
     let positional: Vec<str> = []
     let i = 0
     while i < rest.len() {
-        let arg = rest[i].clone()
-        if arg == "--profile" && i + 1 < rest.len() {
-            mut_profile = rest[i + 1].clone()
-            i += 2
-            continue
-        }
-        if arg == "--user-presence" {
-            mut_presence = true
+        let arg = rest[i]
+        if arg == "--profile" && i + 1 < rest.len() && profile_id.is_empty() {
             i += 1
-            continue
-        }
-        positional.push(arg)
+            profile_id = rest[i].clone()
+            if profile_id.is_empty() { return 2 }
+        } else if arg == "--user-presence" && !presence { presence = true }
+        else if arg == "--password-stdin" && !stdin { stdin = true }
+        else if arg.starts_with("--") {
+            std.sys.Stdio.eprintln("crab: unknown, repeated or incomplete credentials option")
+            return 2
+        } else { positional.push(arg.clone()) }
         i += 1
     }
-    if positional.is_empty() {
+    let op = positional.get(0) ?? ""
+    let valid = match op {
+        "list" => positional.len() == 1 && !presence && !stdin
+        "set" => positional.len() == 3 && stdin
+        "delete" => positional.len() == 3 && !presence && !stdin
+        _ => false
+    }
+    if !valid {
         std.sys.Stdio.eprintln("usage: crab [--support DIR] credentials [list | set ORIGIN USERNAME --password-stdin [--user-presence] | delete ORIGIN USERNAME] [--profile PF_ID]")
         return 2
     }
-    let profile = credential_profile_id(support.clone(), mut_profile.clone())
-    let service = "com.crabscape.agent-secrets.v1."
-    service.push(profile.clone())
-    let op = positional[0].clone()
+    let workspace = load_workspace_or_report(support) ?? return 1
+    let .Some((profile, service)) = credential_scope(workspace, profile_id) else {
+        std.sys.Stdio.eprintln("crab: choose a saved profile in this workspace")
+        return 1
+    }
+    let args = "{\"service\":${std.json.encode(service)}"
     if op == "list" {
-        let args = "{\"service\":"
-        args.push(std.json.encode(service.clone()))
-        args.push("}")
-        let resp = kit.call("preview_secret_list", args)
-        match text_error(resp.clone()) {
-            .Some(e) => { std.sys.Stdio.eprintln("crab: $e"); return 1 }
-            .None => {}
-        }
-        let parsed: Option<std.json.Value> = try { .Some(std.json.decode<std.json.Value>(resp.clone())?) } catch { _ => .None }
-        let root = match parsed { .Some(v) => v, .None => { std.sys.Stdio.eprintln("crab: unreadable keychain index"); return 1 } }
-        match obj_get(root, "accounts") {
-            .Some(.List { items }) => {
-                let arr = std.buf.view_of(items)
-                for j in 0..arr.len() {
-                    let account = match arr[j] { .Str { value } => value.clone(), _ => "" }
-                    let parsed_acct: Option<std.json.Value> = try { .Some(std.json.decode<std.json.Value>(account.clone())?) } catch { _ => .None }
-                    match parsed_acct {
-                        .Some(.List { items: parts }) => {
-                            let pv = std.buf.view_of(parts)
-                            if pv.len() >= 2 {
-                                let origin = match pv[0] { .Str { value } => value.clone(), _ => "" }
-                                let username = match pv[1] { .Str { value } => value.clone(), _ => "" }
-                                let line = "{\"origin\":"
-                                line.push(std.json.encode(origin))
-                                line.push(",\"username\":")
-                                line.push(std.json.encode(username))
-                                line.push("}")
-                                let _ = try { std.sys.Stdio.write_out(line)? } catch { _ => () }
-                                let _ = try { std.sys.Stdio.write_out("\n")? } catch { _ => () }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            _ => {}
+        let reply = kit.call("preview_secret_list", "$args}")
+        let accounts = try { login_accounts(reply)? } catch { e => { std.sys.Stdio.eprintln("crab: ${e.message}"); return 1 } }
+        for entry in accounts {
+            let row = "{\"origin\":${std.json.encode(entry.origin)},\"username\":${std.json.encode(entry.username)}}\n"
+            std.sys.Stdio.write_out(row) ?? return 1
         }
         return 0
     }
-    if op == "set" && positional.len() >= 3 {
-        let origin = positional[1].clone()
-        let username = positional[2].clone()
-        let value = match read_credential_value() { .Some(v) => v, .None => { std.sys.Stdio.eprintln("crab: no password on stdin (pipe the value to credentials set)"); return 2 } }
-        let account = "["
-        account.push(std.json.encode(origin.clone()))
-        account.push(",")
-        account.push(std.json.encode(username.clone()))
-        account.push("]")
-        let args = "{\"service\":"
-        args.push(std.json.encode(service.clone()))
-        args.push(",\"account\":")
-        args.push(std.json.encode(account.clone()))
-        args.push(",\"value\":")
-        args.push(std.json.encode(value.clone()))
-        if mut_presence { args.push(",\"userPresence\":true") }
-        args.push("}")
-        let resp = kit.call("preview_secret_set", args)
-        match text_error(resp.clone()) {
-            .Some(e) => { std.sys.Stdio.eprintln("crab: $e"); return 1 }
-            .None => {}
+    let origin = positional[1].clone()
+    let username = positional[2].clone()
+    if op == "set" {
+        let site = login_site(origin)
+        if username.trim().is_empty() || site.is_none() {
+            std.sys.Stdio.eprintln("crab: enter a secure web origin without a path and a nonempty username")
+            return 2
         }
-        let out = "{\"stored\":true,\"profile\":"
-        out.push(std.json.encode(profile.clone()))
-        out.push(",\"origin\":")
-        out.push(std.json.encode(origin))
-        out.push(",\"username\":")
-        out.push(std.json.encode(username))
-        out.push("}")
-        let _ = try { std.sys.Stdio.write_out(out)? } catch { _ => () }
-        let _ = try { std.sys.Stdio.write_out("\n")? } catch { _ => () }
-        return 0
-    }
-    if op == "delete" && positional.len() >= 3 {
-        let origin = positional[1].clone()
-        let username = positional[2].clone()
-        let account = "["
-        account.push(std.json.encode(origin.clone()))
-        account.push(",")
-        account.push(std.json.encode(username.clone()))
-        account.push("]")
-        let args = "{\"service\":"
-        args.push(std.json.encode(service.clone()))
-        args.push(",\"account\":")
-        args.push(std.json.encode(account.clone()))
-        args.push("}")
-        let resp = kit.call("preview_secret_delete", args)
-        match text_error(resp.clone()) {
-            .Some(e) => { std.sys.Stdio.eprintln("crab: $e"); return 1 }
-            .None => {}
+        origin = site ?? return 2
+    } else if service.starts_with("com.crabscape.agent-secrets.v2.") {
+        // V2 always stores a canonical origin. For an old workspace, allow
+        // removal of an exact legacy key even if it isn't valid for a fill.
+        origin = login_site(origin) ?? {
+            std.sys.Stdio.eprintln("crab: enter the saved web origin without a path")
+            return 2
         }
-        let out = "{\"deleted\":true,\"profile\":"
-        out.push(std.json.encode(profile.clone()))
-        out.push(",\"origin\":")
-        out.push(std.json.encode(origin))
-        out.push(",\"username\":")
-        out.push(std.json.encode(username))
-        out.push("}")
-        let _ = try { std.sys.Stdio.write_out(out)? } catch { _ => () }
-        let _ = try { std.sys.Stdio.write_out("\n")? } catch { _ => () }
-        return 0
     }
-    std.sys.Stdio.eprintln("usage: crab [--support DIR] credentials [list | set ORIGIN USERNAME --password-stdin [--user-presence] | delete ORIGIN USERNAME] [--profile PF_ID]")
-    2
+    let parts: Vec<str> = [origin.clone(), username.clone()]
+    let account = std.json.encode(parts)
+    args.push(",\"account\":${std.json.encode(account)}")
+    if op == "set" {
+        let .Some(value) = read_credential_value() else {
+            std.sys.Stdio.eprintln("crab: supply one nonempty UTF-8 password on stdin (up to 65536 bytes)")
+            return 2
+        }
+        args.push(",\"value\":${std.json.encode(value)}")
+        if presence { args.push(",\"userPresence\":true") }
+    }
+    if !browser_available(support) { std.sys.Stdio.eprintln("crab: workspace locked"); return 1 }
+    let reply = kit.call("preview_secret_$op", "$args}")
+    if extra_native_error(reply) is .Some(e) { std.sys.Stdio.eprintln("crab: ${e.message}"); return 1 }
+    let field = if op == "set" { "stored" } else { "deleted" }
+    let ok = try { std.json.Cursor.new(reply).field(field)?.as_bool()? } catch { _ => false }
+    if !ok { std.sys.Stdio.eprintln("crab: no matching Keychain item was changed"); return 1 }
+    let result = "{\"$field\":true,\"profile\":${std.json.encode(profile)},\"origin\":${std.json.encode(origin)},\"username\":${std.json.encode(username)}}\n"
+    std.sys.Stdio.write_out(result) ?? return 1
+    0
 }
 
 pub fn cmd_conversations(support: str, rest: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
@@ -1366,6 +1371,7 @@ pub fn run_cli() -> u8 needs { std.sys.Random, std.sys.Process, std.sys.Fs, std.
     let pair = support_from_args(raw)
     let support = pair.0
     let rest = pair.1
+    if rest.is_empty() && crab.ui.Ui.bundled() != 0 { return cmd_ui(support, "", false)? }
     if rest.is_empty() || rest[0] == "help" || rest[0] == "--help" || rest[0] == "-h" {
         let help = "crab - CrabScape in Blood\n\nUsage: crab [--support DIR] COMMAND\n\nCommands:\n  init                         Create the workspace\n  state                        Print workspace snapshot JSON\n  new-tab [url]                Open a new tab in the active space\n  navigate URL                 Navigate the active tab\n  select-tab ID                Select a tab\n  close-tab [ID]               Close and archive a tab\n  split [row|column]           Split the active pane\n  rotate-panes                 Toggle the active pane orientation\n  equalize-panes               Equalize pane splits\n  move-tab earlier|later       Move the active tab\n  tabs                         List active-space tabs JSON\n  tool NAME [JSON]             Call an agent tool through the policy provider\n  capabilities                 Print the implemented capability envelope\n  fetch URL                    Fetch a page and print title/text JSON\n  settings [get|reset|set KEY VALUE]  Read or update settings.json\n  setup [--client codex|claude|cursor|generic] [--questions]  Print MCP client configuration\n  work [list|show ID|review ID DECISION [--revision N] [--note TEXT]]  Review agent work\n  conversations [list|show ID|stop ID]  Inspect or stop saving conversations\n  credentials [list|set|delete]  Manage Keychain-saved credentials (write-only)\n  cooperate [list|share|takeover|stop|handback|pause|resume]  Share one tab with one session\n  ui [--agent-ui] [url]        Open a native CrabScape WebKit window\n  doctor [--json] | --reclaim [--yes] [--all | --pid PID]  Inspect or disconnect local sessions\n  serve [--socket PATH | --tcp ADDR | --http [ADDR]] [--token-file FILE] [--person]\n  mcp [--questions|--person|--read-only]   Serve MCP JSON-RPC on stdin/stdout\n  audit                        Print recent audit entries\n"
         std.sys.Stdio.write_out(help)?

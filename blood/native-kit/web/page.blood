@@ -61,6 +61,15 @@ pub fn script(name: str) -> str {
               // Weak references do not retain removed subtrees. A later read
               // may reuse the same node, never the node now at its old index.
               const refs = new Map(), keys = new WeakMap();
+              // A site's Show Password control can change the input type
+              // after a fill. Keep the original node out of field read-backs.
+              const protectedFields = new WeakSet();
+              const sensitive = el => {
+                if (el instanceof HTMLInputElement && (el.type==='password' ||
+                    el.matches('[autocomplete~="current-password" i],[autocomplete~="new-password" i],[autocomplete~="one-time-code" i],[autocomplete~="cc-csc" i]')))
+                  protectedFields.add(el);
+                return protectedFields.has(el) || ['file','hidden'].includes(el.type);
+              };
               const remember = (el, row=false, role='') => {
                 if (!id || document !== initialDocument || el.ownerDocument !== document) throw Error('BNK_FRAME_GONE');
                 let key = keys.get(el);
@@ -166,7 +175,7 @@ pub fn script(name: str) -> str {
                 const y = box.y + owner.clientTop + parseFloat(style.paddingTop) + point.y;
                 return document.elementFromPoint(x,y) === owner ? {x,y} : null;
               };
-              Object.defineProperty(globalThis,'__bnkFrame',{value:Object.freeze({current, describe, translate, remember, lookup, matches, roleOf, observe})});
+              Object.defineProperty(globalThis,'__bnkFrame',{value:Object.freeze({current, describe, translate, remember, lookup, matches, roleOf, observe, sensitive})});
               start();
             })();
         "#,
@@ -222,7 +231,7 @@ pub fn script(name: str) -> str {
                 fallback?.set(ref,{el});
                 const editable = !el.disabled && !el.readOnly &&
                   (el.isContentEditable || tag==='textarea' || (tag==='input' && !['button','submit','reset','checkbox','radio','file','range','color','hidden'].includes(el.type)));
-                const sensitive = tag==='input' && ['password','file','hidden'].includes(el.type);
+                const sensitive = frame ? frame.sensitive(el) : tag==='input' && ['password','file','hidden'].includes(el.type);
                 const node = {ref,box,role:String(role||'generic').slice(0,128),name,disabled:!!el.disabled,tag,
                   id:el.id.slice(0,256),htmlName:(el.getAttribute('name')||'').slice(0,256),
                   href:tag==='a'&&typeof el.href==='string'?el.href.slice(0,2048):'',
@@ -331,15 +340,34 @@ pub fn script(name: str) -> str {
               return {x:r.x+r.width/2,y:r.y+r.height/2,role,coordinates:self===top?'tab_viewport':'frame_viewport'};
             }
             if (action==='type') {
-              el.focus();
-              if (el.isContentEditable) el.textContent = (clear?'':el.textContent)+text;
+              const password = options.passwordURL !== undefined;
+              if (password) {
+                if (!bound || !options.frameId || self!==top || !isSecureContext || globalThis.origin==='null' ||
+                    location.href!==options.passwordURL) throw Error('BNK_ORIGIN_CHANGED');
+                const box = el.getBoundingClientRect();
+                if (!(el instanceof HTMLInputElement) || el.type!=='password' || el.readOnly || el.matches(':disabled') ||
+                    el.matches('[autocomplete~="new-password" i],[autocomplete~="one-time-code" i],[autocomplete~="cc-csc" i]') ||
+                    !box.width || !box.height || !el.checkVisibility({opacityProperty:true,visibilityProperty:true}))
+                  throw Error('Expected editable password target');
+                // Check every shadow boundary, including an inert or
+                // covered host outside the input's own shadow root.
+                for (let target=el; target; target=target.getRootNode().host) {
+                  if (target.closest('[inert],[aria-hidden=true i]') ||
+                      target.getRootNode().elementFromPoint(box.left+box.width/2,box.top+box.height/2)!==target)
+                    throw Error('Expected editable password target');
+                }
+                if (text===undefined) return true;
+                // No focus change or page callback between validation and write.
+                globalThis.__bnkFrame.sensitive(el);
+              } else el.focus();
+              if (!password && el.isContentEditable) el.textContent = (clear?'':el.textContent)+text;
               else {
                 if (el.readOnly || !['INPUT','TEXTAREA'].includes(el.tagName) || el.type==='file')
                   throw Error('Expected editable target');
                 const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el),'value').set;
                 setter.call(el,(clear?'':el.value)+text);
               }
-              el.dispatchEvent(new InputEvent('input',{bubbles:true,data:text,inputType:'insertText'}));
+              el.dispatchEvent(new InputEvent('input',{bubbles:true,data:password?null:text,inputType:'insertText'}));
               el.dispatchEvent(new Event('change',{bubbles:true}));
             }
             return true;
@@ -386,6 +414,12 @@ pub fn validate(a: std.json.Cursor) -> str fails { std.json.Bad } {
         if !(level >= 0.25 && level <= 4.0) { return "Use zoom level in 0.25..4.0" }
     }
     let action = a.str_or("action", "none")?
+    if a.get_field("passwordURL")?.is_some() {
+        if action != "type" || !locator || a.get_field("frameId")?.is_none() || a.str_or("passwordURL", "")?.is_empty() {
+            return "A saved password requires a bound document and field"
+        }
+        return ""
+    }
     match action {
         "none" => if a.get_field("action")?.is_some() { "Invalid action" } else { "" },
         "press_key" => if a.get_field("key")?.is_none() { "Missing key" } else { "" },

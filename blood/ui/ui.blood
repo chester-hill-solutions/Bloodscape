@@ -1,9 +1,23 @@
 namespace crab.ui
 
+// The host writes the recovery file before handing control back to Blood.
+// Use the same address policy at that boundary as in the durable stores.
+@c_fn("crab_ui_remember_metadata")
+pub fn remember_metadata(bytes: [u8], title: u64) -> u64 {
+    let raw = std.text.from_utf8_slice(bytes) ?? return 0
+    let sensitive = if title == 1 { crab.state.is_sign_in_title(raw) } else { crab.state.is_sign_in_address(raw) }
+    if sensitive { 0 } else { 1 }
+}
+
 pub extern service Ui {
+    fn bundled() -> u64 = "crab_ui_bundled";
+    fn google_client(mut bytes: [u8]) -> u64 = "crab_ui_google_client";
+    fn sha256(bytes: [u8], mut digest: [u8]) -> u64 = "crab_ui_sha256";
     fn begin_access(path: [u8], required: u64) -> u64 = "crab_ui_begin_access";
     fn end_access() -> () = "crab_ui_end_access";
-    fn open_workspace(state: [u8]) -> u64 = "crab_ui_open_workspace";
+    @c_symbol("crab_ui_remember_metadata")
+    fn metadata_policy() -> std.ffi.CFn<fn([u8], u64) -> u64>
+    fn open_workspace(state: [u8], remember: std.ffi.CFn<fn([u8], u64) -> u64>) -> u64 = "crab_ui_open_workspace";
     fn run() -> u64 = "crab_ui_run";
     fn read_request(mut bytes: [u8]) -> u64 = "crab_ui_read_request";
     fn complete(response: [u8]) -> () = "crab_ui_complete";

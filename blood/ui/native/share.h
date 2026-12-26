@@ -161,7 +161,7 @@ static NSView *ClipDraftRow(CrabWindowController *ui) {
 
 static NSDictionary *PageSource(CrabWindowController *ui, WKWebView *web) {
     return @{@"tabId":ui->_activeTab, @"documentVersion":gTabDocumentVersions[ui->_activeTab] ?: @0,
-             @"url":web.URL.absoluteString ?: @"", @"title":web.title ?: @"", @"selectedText":@""};
+             @"url":web.URL.absoluteString ?: @"", @"title":WebTitle(web, nil), @"selectedText":@""};
 }
 
 static CrabClipDraft *DraftForPage(NSDictionary *source) {
@@ -558,7 +558,7 @@ static NSScrollView *SharePreview(NSString *text, NSString *label, NSRect frame)
 }
 - (void)present {
     CrabWindowController *ui = _owner;
-    if (!ui || ui->_window.attachedSheet || ui->_pageConsent || ![self current]) return;
+    if (!ui || !NSApp.active || !ui->_window.keyWindow || ui->_window.attachedSheet || ui->_pageConsent || ![self current]) return;
     NSPopover *pop = [NSPopover new];
     _popover = pop;
     pop.behavior = NSPopoverBehaviorTransient;
@@ -683,6 +683,7 @@ static CrabPointRead *ReadPoint(CrabWindowController *ui, WKWebView *web, NSDict
     __weak CrabPointRead *weakRead = read;
     void (^open)(NSDictionary *) = ^(NSDictionary *result) {
         (void)result;
+        if (!NSApp.active || !ui->_window.keyWindow) return;
         CrabPointRead *click = weakRead;
         if (!click.destination || !CaptureCurrent(ui,click.source,self,intent) || ui->_window.attachedSheet) {
             NSBeep(); return;
@@ -748,13 +749,14 @@ static CrabPointRead *ReadPoint(CrabWindowController *ui, WKWebView *web, NSDict
 
 static void ShareSelection(CrabWindowController *ui, id sender) {
     WKWebView *web = ui->_activeTab.length ? gViews[ui->_activeTab] : nil;
+    if (TransientAddress(web.URL.absoluteString)) { ShowError(@"Finish signing in before sharing this page."); return; }
     if (!web || web.loading || !gSharePoint.length || ui->_window.attachedSheet || ui->_pageConsent) { NSBeep(); return; }
     CrabPointRead *read = [sender isKindOfClass:NSMenuItem.class] ? [sender representedObject] : nil;
     if (!read) read = ReadPoint(ui, web, @{});
     NSDictionary *source = read.source;
     NSUInteger intent = ++ui->_captureIntent;
     void (^review)(NSDictionary *) = ^(NSDictionary *value) {
-        if (!CaptureCurrent(ui, source, web, intent)) return;
+        if (!NSApp.active || !ui->_window.keyWindow || !CaptureCurrent(ui, source, web, intent)) return;
         if (gClipDrafts[ui->_activeTab].stale) {
             ShowError(@"The attached snip is from a previous page. Remove it or retake it before sharing.");
             return;

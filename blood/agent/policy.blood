@@ -92,6 +92,13 @@ pub fn evaluate(req: PolicyRequest, grant: crab.protocol.SessionGrant) -> Policy
         }
         .None => {}
     }
+    if req.capability is .UseSecret {
+        let url = req.tab_url.clone() ?? ""
+        if credential_origin(url).is_none() {
+            return .Deny { missing: .UseSecret, reason: "Open a secure sign-in page before requesting a saved credential." }
+        }
+        return .RequireConfirmation { reason: "Fill one password field using a saved credential for this site. Keychain may ask you to authenticate." }
+    }
     if req.capability is .ActPage && req.tool != "select_page_session" {
         let page_url: Option<str> = match req.target_url.clone() {
             .Some(u) => Option.Some(u)
@@ -118,52 +125,21 @@ pub fn evaluate(req: PolicyRequest, grant: crab.protocol.SessionGrant) -> Policy
 }
 
 pub fn origin_of(raw: str) -> Option<str> {
-    let sc = match crab.state.scheme_of(raw) {
-        .Some(s) => s
-        .None => return .None
-    }
-    let l = crab.state.lower_ascii(sc)
-    if l == "file" { return .Some("file://") }
-    let host = match crab.state.host_of(raw) {
-        .Some(h) => crab.state.lower_ascii(h)
-        .None => return .None
-    }
-    let port_part: Option<str> = .None
-    let scheme_end = l.len() + 3
-    let k = scheme_end
-    let pstart: Option<u64> = .None
-    while k < raw.len() {
-        let ch = raw.byte(k)
-        if ch == '/' || ch == '?' || ch == '#' { break }
-        if ch == ':' { pstart = .Some(k + 1) }
-        k += 1
-    }
-    match pstart {
-        .Some(ps) => {
-            let pe = ps
-            while pe < raw.len() {
-                let ch = raw.byte(pe)
-                if ch < '0' || ch > '9' { break }
-                pe += 1
-            }
-            if pe > ps { port_part = .Some(raw[ps..pe].clone()) }
-        }
-        .None => {}
-    }
-    let out = l.clone()
-    out.push("://")
-    out.push(host)
-    match port_part {
-        .Some(p) => {
-            let default_http = (l == "http" && p == "80") || (l == "https" && p == "443")
-            if !default_http {
-                out.push(":")
-                out.push(p)
-            }
-        }
-        .None => {}
-    }
-    .Some(out)
+    let parsed = std.url.parse(raw) ?? return .None
+    if parsed.scheme == "file" { return .Some("file://") }
+    if parsed.scheme != "https" && parsed.scheme != "http" { return .None }
+    if !parsed.username().is_empty() || !parsed.password().is_empty() { return .None }
+    let origin = parsed.origin()
+    if origin == "null" { .None } else { .Some(origin) }
+}
+
+// Match the browser's secure-context requirement. Permit local development
+// on loopback, never arbitrary HTTP or credentials in the address itself.
+pub fn credential_origin(raw: str) -> Option<str> {
+    if !crab.state.safe_result_url(raw) { return .None }
+    let url = std.url.parse(raw) ?? return .None
+    if url.scheme != "https" && url.host != "localhost" && url.host != "127.0.0.1" && url.host != "[::1]" { return .None }
+    .Some(url.origin())
 }
 
 priv fn host_matches(host: str, entry: str) -> bool {

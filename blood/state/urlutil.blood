@@ -41,3 +41,82 @@ pub fn is_http_url(raw: str) -> bool {
 pub fn parse_href(raw: str) -> Option<str> {
     try { .Some(std.url.parse(raw)?.href()) } catch { std.Malformed { .. } => .None }
 }
+
+// Callback parameters are for the current document only. Compare decoded
+// field names, never substrings of a search or an ordinary state filter.
+priv fn sign_in_fields(fields: str) -> bool {
+    if !fields.contains("=") { return false }
+    let at: u64 = 0
+    let state = false
+    let error = false
+    while at < fields.len() {
+        let field = try { std.url.next_param(fields, mut at)? } catch {
+            std.NotFound {} => return false
+            std.Malformed { .. } => return true
+        }
+        match lower_ascii(field.key) {
+            "code" | "access_token" | "refresh_token" | "id_token" | "code_verifier" |
+            "code_challenge" | "response_type" | "client_secret" | "samlresponse" |
+            "samlrequest" | "relaystate" | "password" | "oauth_token" | "oauth_token_secret" |
+            "oauth_verifier" | "token" | "session_state" => return true
+            "state" => { state = true }
+            "error" => { error = true }
+            _ => {}
+        }
+        if state && error { return true }
+    }
+    false
+}
+
+// A site can remove its callback from the address bar while leaving the
+// original address in document.title. Use the same address policy for URL
+// candidates in page titles and journal text.
+pub fn next_sign_in_url(text: str, from: u64) -> Option<(u64, u64)> {
+    let i = from
+    while i < text.len() {
+        let colon = text.find_from("://", i) ?? break
+        let start = colon
+        while start > i {
+            let c = text.byte(start - 1)
+            if !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') && !(c >= '0' && c <= '9') && c != '+' && c != '-' && c != '.' { break }
+            start -= 1
+        }
+        let end = colon + 3
+        while end < text.len() {
+            let b = text.byte(end)
+            if b <= ' ' || b == '"' || b == '<' || b == '>' { break }
+            end += 1
+        }
+        if is_sign_in_address(text[start..end]) { return .Some((start, end)) }
+        i = end
+    }
+    .None
+}
+
+pub fn is_sign_in_title(title: str) -> bool {
+    (title.contains("@") || title.contains("=")) && next_sign_in_url(title, 0).is_some()
+}
+
+priv fn saved_page_title(title: str) -> str {
+    if is_sign_in_title(title) { "Sign in" } else { title.clone() }
+}
+
+priv fn omit_sign_in_url(mut url: str) -> bool {
+    if !is_sign_in_address(url) { return false }
+    url = "about:blank"
+    true
+}
+
+pub fn is_sign_in_address(raw: str) -> bool {
+    if !raw.contains("@") && !raw.contains("=") { return false }
+    let url = std.url.parse_view(raw) ?? return is_http_url(raw)
+    if !url.userinfo.is_empty() { return true }
+    if url.query is .Some(q) && sign_in_fields(q) { return true }
+    if url.fragment is .Some(f) {
+        if sign_in_fields(f) { return true }
+        // A single-page app may put its callback after a hash route.
+        let i = f.find("?") ?? return false
+        return sign_in_fields(f[i+1..])
+    }
+    false
+}

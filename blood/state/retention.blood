@@ -9,7 +9,7 @@ pub fn is_agent_space(w: Workspace, space: Space) -> bool {
     false
 }
 
-pub fn safe_result_url(raw: str) -> bool {
+pub fn safe_navigation_url(raw: str) -> bool {
     if raw.len() > 8192 || !is_http_url(raw) || raw.contains("\\") { return false }
     let parsed = std.url.parse(raw) ?? return false
     if !parsed.username().is_empty() || !parsed.password().is_empty() || parsed.origin() == "null" { return false }
@@ -17,6 +17,10 @@ pub fn safe_result_url(raw: str) -> bool {
         if ch <= 32 || ch == 127 || (ch >= 8234 && ch <= 8238) || (ch >= 8294 && ch <= 8297) { return false }
     }
     true
+}
+
+pub fn safe_result_url(raw: str) -> bool {
+    safe_navigation_url(raw) && !is_sign_in_address(raw)
 }
 
 // Keep the exact reviewed web address, never an agent's cookies, document,
@@ -39,6 +43,18 @@ pub fn retain_agent_tab(mut w: Workspace, id: str, expected_url: str, dest: str)
     true
 }
 
+priv fn omit_sign_in(mut item: SidebarItem) {
+    if item.url() is .Some(url) && is_sign_in_address(url) {
+        item.content.value = tab_content_json(.Some("about:blank"))
+        if item.custom_title == .Some(url.clone()) { item.custom_title = .Some("Sign in") }
+    }
+    // Write an explicit replacement: the workspace merge preserves fields
+    // omitted from the new envelope, including an older customTitle.
+    if item.custom_title is .Some(title) && is_sign_in_title(title) {
+        item.custom_title = .Some("Sign in")
+    }
+}
+
 // Redact on both read and write: old files may contain an entire Agent or
 // private space, including its undo stack. Preserve the public topology.
 priv fn public_workspace(w: Workspace) -> Workspace {
@@ -59,12 +75,18 @@ priv fn public_workspace(w: Workspace) -> Workspace {
         for sp in mut win.spaces {
             if agents.contains(sp.profile_id.raw_value) {
                 sp = Space { id: sp.id.clone(), title: sp.title.clone(), profile_id: sp.profile_id.clone(), theme: sp.theme.clone() }
-            } else if personal.is_none() || win.active_space_id == .Some(sp.id.clone()) { personal = .Some(sp.id.clone()) }
+            } else {
+                if personal.is_none() || win.active_space_id == .Some(sp.id.clone()) { personal = .Some(sp.id.clone()) }
+                for item in mut sp.top_apps { omit_sign_in(mut item) }
+                for item in mut sp.pinned { omit_sign_in(mut item) }
+                for item in mut sp.unpinned { omit_sign_in(mut item) }
+            }
         }
         if win.active_space_id.is_some() { win.active_space_id = personal }
         out.windows[wi] = win
     }
     out.archive = w.archive.filter { entry => regular.contains(entry.profile_id.raw_value) }
+    for entry in mut out.archive { omit_sign_in(mut entry.item) }
     out.retained_agent_tab_ids = []
     for id in w.retained_agent_tab_ids {
         if out.retained_agent_tab_ids.contains(id) { continue }

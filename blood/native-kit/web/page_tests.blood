@@ -1,5 +1,17 @@
 namespace web.tests
 
+test "Keychain creation and presence flags are booleans, never strings" {
+    for tool in web.tools() {
+        if tool.name != "preview_secret_set" { continue }
+        let args = r#"{"service":"s","account":"a","value":"fixture","userPresence":true,"createOnly":false}"#
+        assert tool.validate(std.json.Cursor.new(args))?.is_empty()
+        assert !tool.validate(std.json.Cursor.new(args.replace("true", "\"true\"")))?.is_empty()
+        assert !tool.validate(std.json.Cursor.new(args.replace("false", "1")))?.is_empty()
+        return
+    }
+    assert false
+}
+
 test "unambiguous locators and required action parameters" {
     for bad in [r#"{"x":2}"#, r#"{"action":"click"}"#, r#"{"action":"type"}"#, r#"{"action":"scroll"}"#, r#"{"width":0}"#, r#"{"x":2,"y":3,"locator":"a"}"#] {
         assert !web.validate(std.json.Cursor.new(bad))?.is_empty()

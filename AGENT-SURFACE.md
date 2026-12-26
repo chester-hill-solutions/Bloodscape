@@ -726,18 +726,18 @@ without a second `get_distilled_dom` read (`FIELD-NOTES-12`). It is page-authore
 `textarea` — the VAN session's 15 KB `DragAndDropJson` is the measured case — and neither a handle nor
 a click can reach it. Two verbs cover exactly that shape:
 
-- `get_field` (`read:page`) takes a CSS selector and returns **exactly one** field's value, tag, type,
-  UTF-8 length, truncation, `checked` and `selected`. Zero matches is `noSuchField`; several is
-  `ambiguousField` with the page's count. `input[type=password]` and `input[type=file]` are refused by
-  the page script, not by a caller remembering to ask. `max_bytes` defaults to 64 KiB and caps at
-  256 KiB; `value_length` is always the whole field, so a capped value is a *prefix* the caller is
-  told about.
+- `get_field` (`read:page`) takes a CSS selector and returns **exactly one** field's value and
+  state. Blood returns `no_such_handle` for zero matches and `invalid_selector` for several.
+  `max_bytes` defaults to 64 KiB and caps at 256 KiB. `value_bytes` is the full UTF-8 length;
+  `truncated` marks a prefix. The isolated page script refuses password, file and hidden inputs,
+  including fields marked for passwords, one-time codes and card security codes. A password
+  field remains protected after the site changes its type to show the password.
 - `set_field` (`act:page`) sets the platform value, dispatches `input` and `change` once each
   (bubbling and composed), then reads the field back. `verified: true` means the DOM kept the value;
   `verification_scope: "element_value"` makes that scope explicit. It does not verify a server save
   or the site's framework state; use a fresh page read to check website persistence.
-  `verified: false` means the read-back did not match and the caller must not claim otherwise. Password, file,
-  button-like and `contenteditable` fields are refused. The value is capped at 256 KiB and refused
+  `verified: false` means the read-back did not match and the caller must not claim otherwise.
+  Protected, disabled, read-only and `contenteditable` fields are refused. The value is capped at 256 KiB and refused
   before the page is touched if larger. On a `<select>`, a value **no option holds** is refused before
   the control is touched: writing it would leave the select with no selection and the page would post
   back an empty field (`FIELD-NOTES-9.md` §2). Use `select_option` with the visible label for a choice
@@ -753,18 +753,22 @@ a click can reach it. Two verbs cover exactly that shape:
   value or a substring of it. The script is fixed; only a minted nonce and JSON-encoded caller values
   are interpolated, so this is not a JavaScript execution verb by another name.
 
-**Saved credentials.** `fill_secret(tab_id, handle, username?)` types a credential the person saved
-for the tab's **live origin** into an editable field. The value never crosses the boundary: it is
-read from the Keychain in-process and delivered through the same native input path as `type_text`;
-the result names `origin/username` and the character count, never the value. The origin is taken from
-the tab, not from the caller, so an agent cannot spend a credential on a page it is not on.
-`use:secret` is deliberately not in the acting grant — driving a page is not permission to spend a
-password on it — so the person grants it per session with `request_permission`. When an origin has
-more than one saved username and the call names none, it is refused rather than guessed; a retry
-with `username` is the repair.
-
 A framework can ignore the events while leaving the DOM value unchanged. The field read-back alone
 cannot detect that; it is not evidence that the website saved the change.
+
+**Saved credentials.** `fill_secret(tab_id, handle, username?)` needs `use:secret`
+and a separate person approval for each call. Call it outside `run`. The acting grant
+omits `use:secret`. A session with the person channel can ask for it with
+`request_permission`. Even `--person` requires a fresh decision for each fill.
+Use a current handle from an owned Agent tab's top document. Shared personal tabs
+and child frames cannot receive saved credentials. The browser derives the secure
+origin from the live page. If several accounts match, supply an exact username.
+
+CrabScape checks the password field before reading the secret and repeats the
+check when delivering it, without changing focus. Navigation, a replaced field,
+pause or loss of authority can invalidate the request. The result contains
+`tab_id`, `url`, `origin`, `username`, `handle` and `delivered`. The password stays
+out of the reply. See [Keychain setup and limits](blood/SIGN-IN.md#save-a-login-for-an-agent).
 
 **Uploads.** `upload_file(tab_id, selector, name, frame_id?)` puts a file the **person** placed in
 `<support>/agent-uploads` into an `<input type=file>`. The agent names a file, never a path: only a
@@ -2252,22 +2256,23 @@ person-prepared request with fresh consent. Ordinary follow-ups retain `answer_m
 
 ## Shell control without focus
 
-Page content is reachable through the agent endpoint, which drives CEF whether or
-not the window is in front. The shell's own surfaces now have the same property:
-`crabscape --agent-ui` (or `CRAB_RUST_AGENT_UI=1`) opens
-`<support>/shell-control.sock`, a `0600` Unix socket inside the app's `0700`
-support directory.
+In Blood, `crab ui --agent-ui` (or `CRAB_AGENT_UI=1`) opens
+`<support>/shell-control.sock`, a `0600` Unix socket. Locking closes it.
 
-- One JSON object per line in, one per line back. Every request is applied on the
-  UI thread through `AppHandle::update`, in call order, so it is safe to script
-  while the window is hidden, minimized or behind another app.
+- One JSON object per line in, one per line back on the UI loop. Check `ok` and
+  `notice`. Foreground use of CrabScape, an active edit, chooser, markup session or sheet can
+  block mutations across all windows. A minimized window refuses edits and
+  incoming tab transfers. `state` suppresses address drafts and sign-in addresses.
+  `review_request` cannot present or approve a request. Use **Agent → Review Request…**.
 - Ops: `state`, `navigate`, `new_tab`, `select_tab`, `close_tab`, `split`,
   `rotate_panes`, `resize_split`, `equalize_panes`, `move_tab_beside`,
-  `focus_page`, `move_tab`, `toggle_sidebar`, `open_settings`, `quit`.
+  `focus_page`, `move_tab`, `toggle_sidebar`, `open_settings`, `reopen_tab`,
+  `new_window`, `focus_window`, `close_window`, `reopen_window`, `tear_out`,
+  `move_tab_to_window`, `quit`.
   Each reply is the shell snapshot (`active_tab`, `panes`, `tabs`, `url`,
   `address`, `notice`, `sidebar_collapsed`, …) plus `ok` and `op`.
-- Closing a tab is asynchronous: the reply shows the state at request time, and a
-  later `state` call reflects the closed pane.
+- `window_id` targets an existing window. `focus_window` changes the shell target
+  while the app stays behind the person’s foreground window.
 - Client: `scripts/shell-control.py --support <dir> <op> [args]`.
 
 This is a **person-level** channel, not an agent grant: it has no approval or

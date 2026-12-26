@@ -70,6 +70,66 @@ priv struct CooperationSummary {
     tabs: Vec<CooperationTab>
 }
 
+// Both listing accounts and retrieving a value can block. Preserve the
+// original approval through every wait, including a pause followed by resume.
+priv fn check_login(mut p: LocalProvider, approval: ParkedCall, tab: str, url: str, handle: str, password: Option<str>) needs { std.sys.Fs, std.sys.Clock, kit.Native } fails { ProviderError } {
+    if blocking_surface(tab, true) is .Some(error) { fail error }
+    if password.is_none() {
+        try { p.engine.password_field(tab, handle, url, .None)? } catch { e => fail map_engine_error(e) }
+    }
+    let stale = tab_refusal(tab, "stale_approval", "The sign-in page or browser access changed. No credential was entered.")
+    let live = p.engine.status(tab) ?? fail stale
+    let control = load_provider_cooperation(p)
+    let call = approval.call
+    if live.loading || live.url != url || now_seconds() >= approval.request.expires_at ||
+        control.agent_epoch != p.agent_epoch || control.control_revision != approval.control_revision ||
+        control.authority(tab, call.grant.profile_id.raw_value, call.session_id, p.shared_fresh, call.grant).state != "owned" {
+        fail stale
+    }
+    // The isolated world checks the same document and node in the turn that
+    // writes the value. No page focus change is needed.
+    if password.is_some() {
+        try { p.engine.password_field(tab, handle, url, password)? } catch { e => fail map_engine_error(e) }
+    }
+}
+
+@derive(std.Json)
+priv struct LoginDelivery {
+    tab_id: str
+    url: str
+    origin: str
+    handle: str
+    username: str
+    delivered: bool
+}
+
+priv fn fill_saved_login(mut p: LocalProvider, approval: ParkedCall, args: Map<str, std.json.Value>) -> crab.protocol.ToolResult needs { std.sys.Fs, std.sys.Clock, kit.Native } fails { ProviderError } {
+    let call = approval.call
+    let profile = call.grant.profile_id.raw_value
+    let tab = resolve_tab(p, call.grant, arg_str(args, "tab_id") ?? "")?
+    let handle = arg_str(args, "handle") ?? fail provider_error("missing", "Supply a password field handle.")
+    let url = approval.tab_url ?? fail provider_error("stale_approval", "The sign-in page is no longer available.")
+    let origin = crab.agent.credential_origin(url) ?? fail provider_error("denied", "Choose a secure sign-in page.")
+    if approval.request.origin != .Some(origin.clone()) || !item_owned_by_profile(p.workspace, profile, tab) {
+        fail tab_refusal(tab, "stale_approval", "The approved website or profile changed.")
+    }
+    let .Some((_, service)) = credential_scope(p.workspace, profile) else {
+        fail provider_error("unknown_value", "The tab has no saved profile.")
+    }
+    check_login(mut p, approval, tab, url, handle, .None)?
+    let service_arg = "\"service\":${std.json.encode(service)}"
+    let list = kit.call("preview_secret_list", "{$service_arg}")
+    let chosen = matching_login(login_accounts(list)?, origin, arg_str(args, "username") ?? "")?
+    check_login(mut p, approval, tab, url, handle, .None)?
+    let reply = kit.call("preview_secret_get", "{$service_arg,\"account\":${std.json.encode(chosen.key)}}")
+    if extra_native_error(reply) is .Some(e) { fail e }
+    let value = (std.json.Cursor.new(reply).opt_str("value") ?? .None) ?? ""
+    if value.is_empty() { fail provider_error("state_unavailable", "The saved credential is unreadable.") }
+    check_login(mut p, approval, tab, url, handle, .Some(value))?
+    let out = LoginDelivery { tab_id: tab, url: url.clone(), origin, handle, username: chosen.username.clone(), delivered: true }
+    extra_result(call, std.json.encode(out), "Saved credential entered into the field; value not returned.", .PageContent)
+}
+
 pub fn extra_tool(mut p: LocalProvider, call: CallContext, frame_id: str) -> Result<Option<crab.protocol.ToolResult>, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
     let args_res: Result<Map<str, std.json.Value>, ProviderError> = try { .Ok(parse_args(call.arguments.clone())?) } catch { e => .Err(e) }
     let args = match args_res { .Ok(a) => a, .Err(e) => return .Err(e) }
@@ -294,93 +354,6 @@ pub fn extra_tool(mut p: LocalProvider, call: CallContext, frame_id: str) -> Res
     if tool == "ask_user" || tool == "request_permission" {
         return begin_person_prompt(mut p, call, args)
     }
-    if tool == "fill_secret" {
-        let tab_raw = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
-        let handle = match required_str(args.clone(), "handle") { .Ok(s) => s, .Err(e) => return .Err(e) }
-        let want_user = arg_str(args.clone(), "username") ?? ""
-        let item_id = try { resolve_tab(p.clone(), grant.clone(), tab_raw.clone())? } catch { e => return .Err(e) }
-        ensure_engine_tab(mut p, item_id.clone())
-        let tmp_page: Result<crab.browser.TabState, ProviderError> = try { .Ok(p.engine.status(item_id.clone())?) } catch { e => .Err(map_engine_error(e)) }
-        let page = match tmp_page { .Ok(pg) => pg, .Err(e) => return .Err(e) }
-        let origin = crab.agent.origin_of(page.url.clone()) ?? ""
-        if origin.is_empty() { return .Err(provider_error("unknown_value", "The tab has no live origin for a saved credential.")) }
-        let profile_raw = match crab.state.item_location(p.workspace.clone(), item_id.clone()) {
-            .Some(loc) => p.workspace.windows[loc.0].spaces[loc.1].profile_id.raw_value.clone(),
-            .None => grant.profile_id.raw_value.clone()
-        }
-        let service = "com.crabscape.agent-secrets.v1."
-        service.push(profile_raw.clone())
-        let list_args = "{\"service\":"
-        list_args.push(std.json.encode(service.clone()))
-        list_args.push("}")
-        let list_resp = kit.call("preview_secret_list", list_args)
-        match extra_native_error(list_resp.clone()) {
-            .Some(e) => return .Err(e)
-            .None => {}
-        }
-        let list_parsed: Option<std.json.Value> = try { .Some(std.json.decode<std.json.Value>(list_resp.clone())?) } catch { _ => .None }
-        let list_root = match list_parsed { .Some(v) => v, .None => return .Err(provider_error("state_unavailable", "The keychain index is unreadable.")) }
-        let chosen_account = ""
-        let chosen_user = ""
-        let matches: u64 = 0
-        match obj_get_extra(list_root, "accounts") {
-            .Some(.List { items }) => {
-                let arr = std.buf.view_of(items)
-                for i in 0..arr.len() {
-                    let acct = match arr[i] { .Str { value } => value.clone(), _ => "" }
-                    if acct.is_empty() { continue }
-                    let parsed_acct: Option<std.json.Value> = try { .Some(std.json.decode<std.json.Value>(acct.clone())?) } catch { _ => .None }
-                    match parsed_acct {
-                        .Some(.List { items: parts }) => {
-                            let pv = std.buf.view_of(parts)
-                            if pv.len() < 2 { continue }
-                            let eo = match pv[0] { .Str { value } => value.clone(), _ => "" }
-                            let eu = match pv[1] { .Str { value } => value.clone(), _ => "" }
-                            let normalized = crab.agent.origin_of(eo.clone()) ?? eo
-                            if normalized != origin { continue }
-                            if !want_user.is_empty() && eu != want_user { continue }
-                            matches += 1
-                            chosen_account = acct
-                            chosen_user = eu
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            _ => {}
-        }
-        if matches == 0 { return .Err(provider_error("not_found", "No saved credential matches this origin and username.")) }
-        if matches > 1 { return .Err(provider_error("ambiguous", "More than one saved credential matches; supply username.")) }
-        let get_args = "{\"service\":"
-        get_args.push(std.json.encode(service.clone()))
-        get_args.push(",\"account\":")
-        get_args.push(std.json.encode(chosen_account.clone()))
-        get_args.push("}")
-        let get_resp = kit.call("preview_secret_get", get_args)
-        match extra_native_error(get_resp.clone()) {
-            .Some(e) => return .Err(e)
-            .None => {}
-        }
-        let get_parsed: Option<std.json.Value> = try { .Some(std.json.decode<std.json.Value>(get_resp.clone())?) } catch { _ => .None }
-        let get_root = match get_parsed { .Some(v) => v, .None => return .Err(provider_error("state_unavailable", "The saved credential is unreadable.")) }
-        let candidate_pass = match obj_get_extra(get_root, "value") {
-            .Some(.Str { value }) => value.clone(),
-            _ => ""
-        }
-        if candidate_pass.is_empty() { return .Err(provider_error("not_found", "No saved credential matches this origin and username.")) }
-        let tmp_fill: Result<crab.browser.TabState, ProviderError> = try { .Ok(crab.browser.Engine.fill(mut p.engine, item_id.clone(), handle.clone(), candidate_pass.clone())?) } catch { e => .Err(map_engine_error(e)) }
-        let filled = match tmp_fill { .Ok(pg) => pg, .Err(e) => return .Err(e) }
-        let out = "{\"tab_id\":"
-        out.push(std.json.encode(item_id))
-        out.push(",\"url\":")
-        out.push(std.json.encode(filled.url))
-        out.push(",\"handle\":")
-        out.push(std.json.encode(handle))
-        out.push(",\"username\":")
-        out.push(std.json.encode(chosen_user))
-        out.push(",\"delivered\":true}")
-        return .Ok(.Some(extra_result(call, out, "Saved credential entered into the field; value not returned.", .PageContent)))
-    }
     match catalog_tool(mut p, call.clone(), args.clone(), grant.clone(), frame_id) {
         .Ok(.Some(tr)) => return .Ok(.Some(tr))
         .Ok(.None) => {}
@@ -598,7 +571,7 @@ priv fn run_steps(mut p: LocalProvider, call: CallContext, args: Map<str, std.js
         }
         if tool.is_empty() { return .Err(provider_error("unknown_value", "each step needs a tool name")) }
         if tool == "run" { return .Err(provider_error("unknown_value", "run cannot call itself")) }
-        if tool == "ask_user" || tool == "request_permission" {
+        if tool == "ask_user" || tool == "request_permission" || tool == "fill_secret" {
             return .Err(provider_error("unknown_value", "Ask the person in a separate call so they can reply or cancel."))
         }
         if crab.protocol.capability_for_tool(tool.clone()) is .None {

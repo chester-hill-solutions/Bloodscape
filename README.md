@@ -52,6 +52,9 @@ through our [Blood Native Kit fork](https://github.com/wra-sol/native-kit) — *
   your Mac password at launch and after sleep. **⌥⌘L** hides the workspace
   and ends agent sessions. Website prompts wait for **Review Page Requests**
   (⌥⌘R). An arriving request leaves your window, selection and draft alone.
+- **[Sign-in](blood/SIGN-IN.md)** — keep website sessions by profile, link a
+  verified Google identity with a configured OAuth client, or approve one
+  saved password fill for an agent. Account & Security shows passkey availability.
 - **Native browser engine** — background `WKWebView` tabs, enriched DOM/ARIA
   snapshots (id/name/href/class/value/editable/in-viewport), real clicks/typing/
   keys/select/scroll, back/forward/reload/stop, zoom, evaluate, capture and
@@ -113,7 +116,7 @@ through our [Blood Native Kit fork](https://github.com/wra-sol/native-kit) — *
 
 ## Build, test, run
 
-Requires Blood 0.0.22 on macOS 14+ Apple Silicon with Xcode Command Line Tools and
+Requires Blood 0.0.22 on macOS 15+ Apple Silicon with Xcode Command Line Tools and
 a logged-in GUI session for WebKit (see [blood/README.md](blood/README.md)):
 
 ```sh

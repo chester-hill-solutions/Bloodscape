@@ -35,7 +35,7 @@ priv struct LinkRequest {
 }
 
 priv fn link_disposition(r: LinkRequest) -> str {
-    if r.method != "GET" || !crab.state.safe_result_url(r.url) { return "blocked" }
+    if r.method != "GET" || !crab.state.safe_navigation_url(r.url) { return "blocked" }
     match r.via {
         "menu_tab" => return "tab"
         "menu_window" => return if r.incognito { "blocked" } else { "window" }

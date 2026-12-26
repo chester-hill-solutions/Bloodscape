@@ -589,6 +589,7 @@ static void BeginSnip(CrabWindowController *ui) {
     if (!ui || ui->_retired || ui->_window.attachedSheet || ui->_pageConsent) return;
     if (ui->_markup) { StopMarkup(ui); return; }
     WKWebView *web = ui->_activeTab.length ? gViews[ui->_activeTab] : nil;
+    if (TransientAddress(web.URL.absoluteString)) { ShowError(@"Finish signing in before sharing this page."); return; }
     if (!web.window || web.loading || !WebOrigin(web.URL).length) {
         ShowError(@"Open a web page and let it finish loading before using Snip.");
         return;

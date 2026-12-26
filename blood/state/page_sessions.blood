@@ -167,13 +167,26 @@ pub fn PageSessionsFile.ensure_session(mut s: PageSessionsFile, id: str, tab_id:
     rec
 }
 
+priv fn omit_session_sign_in(mut snap: PageSessionsFile) {
+    for s in mut snap.sessions {
+        if omit_sign_in_url(mut s.url) || is_sign_in_title(s.title) { s.title = "Sign in" }
+        for ctx in mut s.shared_contexts { if omit_sign_in_url(mut ctx.url) || is_sign_in_title(ctx.title) { ctx.title = "Sign in" } }
+        for t in mut s.turns {
+            if omit_sign_in_url(mut t.context.url) || is_sign_in_title(t.context.title) { t.context.title = "Sign in" }
+            for ctx in mut t.shared_contexts { if omit_sign_in_url(mut ctx.url) || is_sign_in_title(ctx.title) { ctx.title = "Sign in" } }
+        }
+    }
+}
+
 pub fn load_page_sessions(path: str, limit: u64) -> PageSessionsFile needs { std.sys.Fs } fails { std.sys.IoError } {
     let loaded = read_snapshot(path, PageSessionsFile { sessions: [] }, { _ => true })?
     // Never let a pull or disconnect write over a damaged conversation.
     if !loaded.recovery.is_empty() { fail std.sys.IoError { kind: .Invalid, path: path.clone() } }
     let snap = loaded.value
     let keep = if limit > 0 && snap.sessions.len() > limit { snap.sessions.slice(snap.sessions.len() - limit, snap.sessions.len()) } else { snap.sessions }
-    PageSessionsFile { sessions: keep.filter { s => !s.is_private } }
+    let public = PageSessionsFile { sessions: keep.filter { s => !s.is_private } }
+    omit_session_sign_in(mut public)
+    public
 }
 
 pub fn save_page_sessions(path: str, snap: PageSessionsFile) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -182,7 +195,9 @@ pub fn save_page_sessions(path: str, snap: PageSessionsFile) -> bool needs { std
     // A pull or disconnect must never remove another page's waiting rows.
     if snap.sessions.len() > 100 { return false }
     for s in snap.sessions { if s.turns.len() > 100 { return false } }
-    let encoded = std.json.encode(snap)
+    let safe = snap.clone()
+    omit_session_sign_in(mut safe)
+    let encoded = std.json.encode(safe)
     if encoded.len() > 16777216 { return false }
     write_text_atomic(path, encoded)?
 }

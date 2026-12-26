@@ -43,7 +43,7 @@ priv fn serve_frame_pages(raw: i32, port: u16) -> bool needs { std.sys.Net, std.
         let rx = std.bytes.Bytes.new()
         if (std.sys.Net.recv_upto(conn, mut rx, 8192) ?? 0) == 0 { return false }
         let body = if page == 0 {
-            "<!doctype html><title>Frames</title><input id='value' value='main'><iframe name='remote' width='520' height='180' src='http://localhost:$port/child'></iframe><iframe name='local' srcdoc='<p>Same origin</p>'></iframe><iframe sandbox='allow-scripts' srcdoc='<p>Sandbox</p>'></iframe>"
+            "<!doctype html><title>Frames</title><input id='value' value='main'><label for='pw'>Password</label><input type='password' autocomplete='current-password' id='pw' required><iframe name='remote' width='520' height='180' src='http://localhost:$port/child'></iframe><iframe name='local' srcdoc='<p>Same origin</p>'></iframe><iframe sandbox='allow-scripts' srcdoc='<p>Sandbox</p>'></iframe>"
         } else {
             "<!doctype html><title>Remote</title><h1>Child content</h1><input id='value' value='child'><button onclick='this.textContent=event.isTrusted'>Press</button><input type='password' value='never-return'><table><tbody><tr><td>Songbird</td></tr></tbody></table>"
         }
@@ -94,6 +94,55 @@ test "WebKit frame tree reads and trusted actions bind the exact tab document an
         let handles = frame_call(mut p, "get_element_handles", "$args}")?
         let button = role_handle(handles, "button")
         assert !handles.contains("never-return") && crab.browser.handle_frame(button) == id
+        let addr = "http://127.0.0.1:$port/"
+        let normal = role_handle(frame_call(mut p, "get_element_handles", top)?, "textbox")
+        let secret = role_handle(frame_call(mut p, "get_element_handles", "{\"tab_id\":\"$tab\",\"selector\":\"#pw\"}")?, "textbox")
+        let child = role_handle(frame_call(mut p, "get_element_handles", "$args,\"selector\":\"input[type=password]\"}")?, "textbox")
+        assert !secret.is_empty() && secret != normal && crab.browser.handle_frame(child) == id
+        assert (try p.engine.password_field(tab, normal, addr, .Some("never-return"))).is_err()
+        assert (try p.engine.password_field(tab, secret, "${addr}other", .Some("never-return"))).is_err()
+        assert (try p.engine.password_field(tab, child, "http://localhost:$port/child", .Some("never-return"))).is_err()
+        for state in ["readOnly=true", "disabled=true", "hidden=true", "style.opacity='0'", "style.transform='scale(0)'",
+                      "style.position='absolute'; el.style.left='-9999px'", "autocomplete='SECTION-login NEW-password'",
+                      "autocomplete='one-time-code'", "autocomplete='cc-csc'", "inert=true"] {
+            let _ = p.engine.evaluate_value(tab, "(() => {const el = document.getElementById('pw'); el.$state; return true})()")?
+            assert (try p.engine.password_field(tab, secret, addr, .Some("never-return"))).is_err()
+            let _ = p.engine.evaluate_value(tab, "(() => {const el = document.getElementById('pw'); for (const k of ['style','disabled','readonly','hidden','inert','autocomplete']) el.removeAttribute(k); return true})()")?
+        }
+        let _ = p.engine.evaluate_value(tab, "document.getElementById('pw').autocomplete='current-password',true")?
+        // Exercise the actual checks around Keychain waits with a disposable
+        // value. No test reads or changes the person's Keychain.
+        let login = CallContext { session_id: "login", grant: person_agent_grant(), call_id: "secret", tool: "fill_secret",
+            arguments: "{\"tab_id\":\"$tab\",\"handle\":\"$secret\"}" }
+        let .Err(pending) = p.execute(login) else { assert false; return }
+        assert pending.code == "confirmation_required" && p.parked.len() == 1
+        let approved = p.parked.pop()?
+        check_login(mut p, approved, tab, addr, secret, .None)?
+        let expired = approved.clone()
+        expired.request.expires_at = 1.0
+        let changed = approved.clone()
+        changed.control_revision += 1
+        for stale in [expired, changed] {
+            let .Err(issue) = try check_login(mut p, stale, tab, addr, secret, .Some("never-return")) else { assert false; return }
+            assert issue.code == "stale_approval"
+        }
+        assert p.engine.evaluate_value(tab, "document.getElementById('pw').value === ''")?.as_bool() == .Some(true)
+        let _ = p.engine.evaluate_value(tab, "document.getElementById('value').focus(),document.getElementById('pw').onfocus=function(){this.type='text'},true")?
+        check_login(mut p, approved, tab, addr, secret, .Some("never-return"))?
+        assert p.engine.evaluate_value(tab, "document.getElementById('pw').value === 'never-return' && document.activeElement.id==='value'")?.as_bool() == .Some(true)
+        let _ = p.engine.evaluate_value(tab, "document.getElementById('pw').type='text',true")?
+        assert (try p.engine.password_field(tab, secret, addr, .Some("never-return"))).is_err()
+        assert !frame_call(mut p, "get_element_handles", top)?.contains("never-return")
+        let .Err(refused) = call(mut p, "get_field", "{\"tab_id\":\"$tab\",\"selector\":\"#pw\"}", "read") else { assert false; return }
+        assert refused.code == "forbidden_field"
+        let _ = p.engine.evaluate_value(tab, "document.getElementById('pw').outerHTML='<input type=password id=pw>',true")?
+        assert (try check_login(mut p, approved, tab, addr, secret, .None)).is_err()
+        assert (try check_login(mut p, approved, tab, addr, secret, .Some("never-return"))).is_err()
+        assert p.engine.evaluate_value(tab, "document.getElementById('pw').value === ''")?.as_bool() == .Some(true)
+        let _ = p.engine.evaluate_value(tab, "document.getElementById('pw').outerHTML='<input type=text id=pw autocomplete=one-time-code value=never-return>',true")?
+        assert !frame_call(mut p, "get_element_handles", top)?.contains("never-return")
+        let .Err(otp) = call(mut p, "get_field", "{\"tab_id\":\"$tab\",\"selector\":\"#pw\"}", "otp") else { assert false; return }
+        assert otp.code == "forbidden_field"
         let field = "$args,\"selector\":\"#value\""
         assert frame_call(mut p, "set_field", "$field,\"value\":\"changed\"}")?.contains("changed")
         assert frame_call(mut p, "get_field", "$field}")?.contains("changed")

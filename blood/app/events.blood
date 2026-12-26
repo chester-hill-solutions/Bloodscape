@@ -133,11 +133,16 @@ priv fn event_value(fields: Map<str, std.json.Value>, key: str, max: u64) -> Opt
 priv fn native_notice(mut p: LocalProvider, tab: str, ev: NativeEvent) {
     if !item_owned_by_profile(p.workspace, "pf_agent", tab) { return }
     let data = EventData { profile_id: "pf_agent", tab_id: .Some(tab.clone()) }
-    data.url = event_value(ev.data, "url", 4096)
+    // Inspect the complete address before truncating it for notification.
+    let field = if ev.kind == "download.started" { "sourceURL" } else { "url" }
+    let transient = crab.state.is_sign_in_address(arg_str(ev.data, field) ?? "")
+    if !transient { data.url = event_value(ev.data, field, 4096) }
     match ev.kind {
         "navigation.started" => queue_notice(mut p, "navigation_started", data)
         "navigation.finished" | "title.changed" => {
-            data.title = event_value(ev.data, "title", 1024)
+            if !transient && !crab.state.is_sign_in_title(arg_str(ev.data, "title") ?? "") {
+                data.title = event_value(ev.data, "title", 1024)
+            }
             queue_notice(mut p, if ev.kind == "title.changed" { "title_changed" } else { "navigation_finished" }, data)
         }
         "navigation.failed" | "process.terminated" => {
@@ -145,7 +150,6 @@ priv fn native_notice(mut p: LocalProvider, tab: str, ev: NativeEvent) {
             queue_notice(mut p, "load_failed", data)
         }
         "download.started" => {
-            data.url = event_value(ev.data, "sourceURL", 4096)
             data.file_name = event_value(ev.data, "fileName", 512)
             data.download_id = event_value(ev.data, "id", 128)
             queue_notice(mut p, "download_started", data)

@@ -56,6 +56,14 @@ test "transport notice projection limits fields, rechecks ownership, and retires
         assert !notes[0].contains("/secret") && !notes[0].contains("omitted") && !notes[0].contains("si_personal")
         let args = parse_args(notes[0])?
         assert !args.contains("id")
+        let login = std.json.decode<NativeEvent>(r#"{"type":"navigation.finished","data":{"url":"https://example.test/finish?code=one-use","title":"one-use"}}"#)?
+        native_notice(mut p, "si_agent", login)
+        let changed = std.json.decode<NativeEvent>(r#"{"type":"title.changed","data":{"url":"https://example.test/done","title":"Account — https://example.test/finish?code=one-use"}}"#)?
+        native_notice(mut p, "si_agent", changed)
+        let redacted: Vec<str> = []
+        drain_notices(mut p, writer.session_id, control, mut redacted)
+        assert redacted.len() == 2 && !redacted[0].contains("one-use")
+        assert redacted[1].contains("example.test/done") && !redacted[1].contains("one-use")
         control.person_tabs = ["si_agent"]
         drain_notices(mut p, observer.session_id, control, mut notes)
         assert notes.len() == 1

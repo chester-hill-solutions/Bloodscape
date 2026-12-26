@@ -1,5 +1,59 @@
 namespace crab.app
 
+test "credential index matches a single secure origin and exact username, with no guesses on malformed items" {
+    assert login_site("https://EXAMPLE.com:443/") == .Some("https://example.com")
+    assert login_site("https://[::1]:8443") == .Some("https://[::1]:8443")
+    for address in ["https://u@a.example/", "https://a.example/path", "https://a.example/#data", "https://a.example/?q=x", "http://a.example"] {
+        assert login_site(address).is_none()
+    }
+    let accounts = login_accounts(r#"{"accounts":["[\"https://example.com\",\"jane\"]","[\"https://EXAMPLE.com:443\",\"Jane\"]","[\"https://other.example\",\"kim\"]"]}"#)?
+    assert (try matching_login(accounts, "https://example.com", "")).is_err()
+    assert (try matching_login(accounts, "https://example.com", "kim")).is_err()
+    assert (try matching_login(accounts, "https://example.com:444", "jane")).is_err()
+    assert matching_login(accounts, "https://example.com", "Jane")?.key == accounts[1].key
+    assert matching_login(accounts, "https://other.example", "")?.username == "kim"
+    // Old entries can be listed and removed using the exact saved key.
+    // Don't broaden a malformed or path-specific entry to a whole origin.
+    let legacy = login_accounts(r#"{"accounts":["[\"https://example.com/old\",\"test\"]","[\"https://example.com\",\"\"]"]}"#)?
+    assert (try matching_login(legacy, "https://example.com", "")).is_err()
+    for bad in [r#"{}"#, r#"{"accounts":["[]"]}"#, r#"{"accounts":["{}"]}"#, r#"{"accounts":[0]}"#, r#"{"error":"locked"}"#] {
+        assert (try login_accounts(bad)).is_err()
+    }
+}
+
+test "fresh workspaces never reuse WebKit stores or saved credential services, and existing logins survive reopening" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("crab-signin")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let first = std.path.join(tmp.path(), "first")
+        let second = std.path.join(tmp.path(), "second")
+        let a = load_or_init_workspace(first)?
+        let b = load_or_init_workspace(second)?
+        let reopened = load_or_init_workspace(first)?
+        assert project_scene(a, "").profiles[0].uuid != project_scene(b, "").profiles[0].uuid
+        assert project_scene(a, "").profiles[0].uuid == project_scene(reopened, "").profiles[0].uuid
+        assert agent_permission_scope(a) != agent_permission_scope(b)
+        assert agent_permission_scope(a) != project_scene(a, "").profiles[0].uuid
+        let .Some(person) = credential_scope(a, "") else { assert false; return }
+        assert person.0 == "pf_personal" && person.1.starts_with("com.crabscape.agent-secrets.v2.web_")
+        assert credential_scope(reopened, person.0) == .Some(person.clone())
+        assert credential_scope(b, person.0) != .Some(person.clone())
+        let .Some(agent) = credential_scope(a, "pf_agent") else { assert false; return }
+        assert agent.1 != person.1 && credential_scope(b, "pf_agent") != .Some(agent)
+        assert credential_scope(a, "not-a-profile").is_none()
+        let hidden = a.clone()
+        hidden.profiles[0].is_incognito = true
+        assert credential_scope(hidden, person.0).is_none() && credential_scope(hidden, "").is_none()
+        let legacy = default_workspace()
+        let old = std.path.join(tmp.path(), "previous")
+        ensure_support(old)?
+        let _ = crab.state.save_workspace(workspace_path(old), legacy)?
+        let loaded = load_or_init_workspace(old)?
+        assert loaded.profiles == legacy.profiles
+        assert credential_scope(loaded, "") == .Some(("pf_personal", "com.crabscape.agent-secrets.v1.pf_personal"))
+    }
+}
+
 test "a protected workspace needs the live authenticated UI and never trusts an unsafe marker" {
     provide { std.sys.Host } {
         let tmp = std.test.TempDir.with_prefix("crab-lock")?

@@ -180,14 +180,26 @@ static void LockWorkspace(void);
 @interface CrabSecurityPanel : NSPanel
 @property(nonatomic, weak) CrabWindowController *owner;
 @property(nonatomic, strong) NSButton *protect, *lockNow;
-@property(nonatomic, strong) NSTextField *note;
+@property(nonatomic, strong) NSTextField *note, *passkeys;
+@property(nonatomic, strong) NSButton *allowPasskeys;
+@property(nonatomic, strong) CrabAccount *account;
 - (void)done:(id)sender;
 @end
 static CrabSecurityPanel *gSecurity;
 
+static void CloseSecurityFor(CrabWindowController *ui) {
+    if (gSecurity.owner == ui) [gSecurity done:nil];
+}
+
+static NSBox *SecurityDivider(void) {
+    NSBox *line = [NSBox new];
+    line.boxType = NSBoxSeparator;
+    return line;
+}
+
 @implementation CrabSecurityPanel
 - (instancetype)initForWindow:(CrabWindowController *)owner {
-    self = [super initWithContentRect:NSMakeRect(0,0,500,216) styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+    self = [super initWithContentRect:NSMakeRect(0,0,528,458) styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
     if (!self) return nil;
     _owner = owner;
     self.title = @"Account & Security";
@@ -196,13 +208,36 @@ static CrabSecurityPanel *gSecurity;
     _protect = [NSButton checkboxWithTitle:@"Require Mac authentication" target:self action:@selector(changeLock:)];
     _lockNow = [NSButton buttonWithTitle:@"Lock Now" target:self action:@selector(lock:)];
     _note = SetupLabel(@"",NO);
-    [_note.heightAnchor constraintEqualToConstant:54].active = YES;
+    [_note.heightAnchor constraintEqualToConstant:38].active = YES;
+    _account = [CrabAccount new];
+    _passkeys = SetupLabel(@"",NO);
+    [_passkeys.heightAnchor constraintGreaterThanOrEqualToConstant:50].active = YES;
+    _allowPasskeys = [NSButton buttonWithTitle:@"Allow Passkeys…" target:self action:@selector(allowPasskeys:)];
+    DescribePasskeys(_passkeys,_allowPasskeys);
     NSButton *done = [NSButton buttonWithTitle:@"Done" target:self action:@selector(done:)];
     done.keyEquivalent = @"\r";
-    SecurityStack(self.contentView,@[SetupLabel(@"Browser lock",YES),SetupRow(@[_protect,[NSView new],_lockNow]),_note,
-        SetupRow(@[[NSView new],done])],22);
+    NSMutableArray *views = [NSMutableArray arrayWithObjects:SetupLabel(@"Browser lock",YES),
+        SetupRow(@[_protect,[NSView new],_lockNow]),_note,SecurityDivider(),nil];
+    [views addObjectsFromArray:[_account viewsFor:owner]];
+    [views addObjectsFromArray:@[SecurityDivider(),SetupRow(@[SetupLabel(@"Website passkeys",YES),[NSView new],_allowPasskeys]),
+        _passkeys,[NSView new],SetupRow(@[[NSView new],done])]];
+    NSStackView *stack = SecurityStack(self.contentView,views,22);
+    [stack.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-22].active = YES;
     [self refresh];
     return self;
+}
+- (void)allowPasskeys:(id)sender {
+    if (self != gSecurity || gLocked || !NSApp.active || !self.keyWindow || !BrowserPasskeyEntitlement()) return;
+    _allowPasskeys.enabled = NO;
+    ASAuthorizationWebBrowserPublicKeyCredentialManager *manager = [ASAuthorizationWebBrowserPublicKeyCredentialManager new];
+    [manager requestAuthorizationForPublicKeyCredentials:^(ASAuthorizationWebBrowserPublicKeyCredentialManagerAuthorizationState state) {
+        (void)state;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self != gSecurity || gLocked) return;
+            self.allowPasskeys.enabled = YES;
+            DescribePasskeys(self.passkeys,self.allowPasskeys);
+        });
+    }];
 }
 - (void)refresh {
     _protect.enabled = YES;
@@ -235,6 +270,7 @@ static CrabSecurityPanel *gSecurity;
 }
 - (void)cancelOperation:(id)sender { [self done:nil]; }
 - (void)done:(id)sender {
+    [_account close];
     CancelOwnerCheck();
     [self.sheetParent endSheet:self];
     if (self == gSecurity) gSecurity = nil;
@@ -246,6 +282,7 @@ static CrabSecurityPanel *gSecurity;
 // poll, even if the cooperation store is unavailable.
 static void LockWorkspace(void) {
     CancelOwnerCheck();
+    if (gSecurity.account.attempt) [gSecurity.account cancel:nil];
     if (gSecurity && gAccessFD < 0) [gSecurity refresh];
     if (gLocked && gLockWindow) {
         CrabLockPanel *panel = (id)gLockWindow;

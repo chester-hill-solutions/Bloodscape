@@ -123,15 +123,19 @@ NSString *BNKPermissionLabel(NSString *kind) {
     return @"Site permission";
 }
 
-static NSString *PermissionOriginString(WKSecurityOrigin *origin) {
-    NSString *scheme = origin.protocol.lowercaseString;
-    NSString *host = origin.host.lowercaseString;
-    if (![@[@"https", @"http"] containsObject:scheme] || !host.length || origin.port < 0 || origin.port > 65535) return @"";
+static NSString *WebsiteOriginString(NSString *scheme, NSString *host, NSInteger port) {
+    scheme = scheme.lowercaseString;
+    host = host.lowercaseString;
+    if (![@[@"https", @"http"] containsObject:scheme] || !host.length || port < 0 || port > 65535) return @"";
     if ([host containsString:@":"] && ![host hasPrefix:@"["]) host = [NSString stringWithFormat:@"[%@]",host];
     NSString *out = [NSString stringWithFormat:@"%@://%@",scheme,host];
-    if (origin.port && origin.port != ([scheme isEqual:@"https"] ? 443 : 80))
-        out = [out stringByAppendingFormat:@":%ld",(long)origin.port];
+    if (port && port != ([scheme isEqual:@"https"] ? 443 : 80))
+        out = [out stringByAppendingFormat:@":%ld",(long)port];
     return out;
+}
+
+static NSString *PermissionOriginString(WKSecurityOrigin *origin) {
+    return WebsiteOriginString(origin.protocol, origin.host, origin.port);
 }
 
 static NSMutableDictionary *PermissionStore(NSString *path, BOOL recovering) {
@@ -245,11 +249,7 @@ static BOOL PermissionRemember(BNKTab *tab, NSString *origin, NSString *kind, BO
 }
 
 static NSString *ProtectionOrigin(NSURLProtectionSpace *space) {
-    NSURLComponents *origin = [NSURLComponents new];
-    origin.scheme = space.protocol.lowercaseString;
-    origin.host = space.host;
-    if (space.port > 0) origin.port = @(space.port);
-    return origin.string ?: @"";
+    return space.isProxy ? @"" : WebsiteOriginString(space.protocol, space.host, space.port);
 }
 
 @implementation BNKTab (Files)
@@ -705,7 +705,7 @@ static NSString *ProtectionOrigin(NSURLProtectionSpace *space) {
 }
 - (void)webView:(WKWebView *)view runOpenPanelWithParameters:(WKOpenPanelParameters *)parameters
         initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(NSArray<NSURL *> *))complete {
-    if (self.pageLocked) return complete(nil);
+    if (self.pageLocked || view != self.web) return complete(nil);
     NSURL *file = self.upload;
     Reply reply = self.uploadReply;
     if (reply || file) {
@@ -742,11 +742,17 @@ static NSString *ProtectionOrigin(NSURLProtectionSpace *space) {
 
 - (void)webView:(WKWebView *)webView didReceiveAuthenticationChallenge:(NSURLAuthenticationChallenge *)challenge
         completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential *))completionHandler {
-    (void)webView;
-    if ([challenge.protectionSpace.authenticationMethod isEqual:NSURLAuthenticationMethodServerTrust]) {
+    NSURLProtectionSpace *space = challenge.protectionSpace;
+    NSString *method = space.authenticationMethod;
+    if ([method isEqual:NSURLAuthenticationMethodServerTrust]) {
         return completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, nil);
     }
-    if (self.pageLocked || self.authSurfaceId.length) return completionHandler(NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil);
+    // Never label a proxy, client certificate or OS authentication request
+    // as a website password prompt. Only the host can review this challenge.
+    BOOL password = [method isEqual:NSURLAuthenticationMethodHTTPBasic] || [method isEqual:NSURLAuthenticationMethodHTTPDigest] ||
+        [method isEqual:NSURLAuthenticationMethodDefault];
+    if (!password || self.pageLocked || webView != self.web || self.authSurfaceId.length || !ProtectionOrigin(space).length)
+        return completionHandler(NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil);
     self.authChallenge = challenge;
     self.authCompletion = completionHandler;
     self.authSurfaceId = [NSString stringWithFormat:@"ns_%@", NSUUID.UUID.UUIDString];
@@ -757,8 +763,9 @@ static NSString *ProtectionOrigin(NSURLProtectionSpace *space) {
     NSURLProtectionSpace *space = self.authChallenge.protectionSpace;
     NSAlert *alert = [NSAlert new];
     alert.messageText = @"Sign in to this website";
-    NSString *warning = space.receivesCredentialSecurely ? @"" : @"\nThis connection may send your password without encryption.";
-    alert.informativeText = [ProtectionOrigin(space) stringByAppendingString:warning];
+    NSString *retry = self.authChallenge.previousFailureCount ? @"\nThe website rejected the previous sign-in. Try again or cancel." : @"";
+    NSString *warning = [space.protocol.lowercaseString isEqual:@"https"] ? @"" : @"\nThis connection may send your password without encryption.";
+    alert.informativeText = [NSString stringWithFormat:@"%@%@%@",ProtectionOrigin(space),retry,warning];
     NSTextField *user = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 28, 280, 24)];
     user.placeholderString = @"Username";
     NSSecureTextField *pass = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(0, 0, 280, 24)];

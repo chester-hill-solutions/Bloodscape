@@ -232,6 +232,7 @@
 - (void)splitDown:(id)sender;
 - (void)profileChanged:(id)sender;
 - (void)handleProfileMenuTag:(NSInteger)tag;
+- (void)deleteConfirmedProfile;
 - (void)closeWindow:(id)sender;
 - (void)newWindow:(id)sender;
 - (void)reopenWindow:(id)sender;

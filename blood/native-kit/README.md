@@ -55,6 +55,15 @@ Fork improvements carried here:
 - `preview_stop`: stop the current page load.
 - Richer `preview_snapshot` interactive elements: `id`, `htmlName`, `href`,
   `className`, `value`, `editable` and `inViewport`.
+- `preview_act` can verify a bound password field without a value, then
+  recheck the exact document, URL, field and visibility during delivery.
+  The isolated world remembers protected nodes across Show Password changes.
+  Snapshots and field reads suppress their values.
+- `preview_secret_list` optionally limits metadata to one account.
+  `preview_secret_set` supports create-only writes and checks Data Protection
+  Keychain availability before requiring user presence. The adapter refuses
+  ambiguous matches and never retries a denied read against another store.
+  [Sign-in](../SIGN-IN.md) describes the host's consent and profile rules.
 - `preview_capture` accepts `maxSize` to downscale the longest edge.
 - Download capture: `preview_open`/`preview_set_downloads` choose a destination
   directory, sanitized unique filenames are preserved, and
@@ -62,7 +71,8 @@ Fork improvements carried here:
   cancellation; `download.started/finished/failed/canceled` events carry stable ids.
 - Native surfaces: `preview_dialog` / `preview_dialog_resolve` / `preview_surfaces` /
   `preview_cancel_surface` expose tab-bound JS dialogs (alert/confirm/prompt/
-  before-unload), a person-owned file chooser and HTTP Basic auth. Requests
+  before-unload), a person-owned file chooser and HTTP password challenges.
+  Proxy authentication and client certificates cannot open a password sheet. Requests
   stay pending until deliberate review. `BNKPageRequests` exposes only an ID,
   type and origin to browser chrome. `BNKReviewPageRequest` requires a visible
   key window in the active app. Replacement, cancellation and page lock clear

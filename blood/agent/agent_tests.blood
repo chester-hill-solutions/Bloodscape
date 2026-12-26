@@ -54,6 +54,16 @@ pub fn PolicyDecision.is_allow_false(d: PolicyDecision) -> bool {
 test "origins and sensitive hosts" {
     assert origin_of("https://Example.COM:443/path") == .Some("https://example.com")
     assert origin_of("http://localhost:8080/x") == .Some("http://localhost:8080")
+    assert origin_of("https://[::1]/login") == .Some("https://[::1]")
+    assert origin_of("https://[::1]:8443/a?x=1") == .Some("https://[::1]:8443")
+    assert origin_of("https://user:pass@example.org/").is_none()
+    assert origin_of("https://foo.test:70000/").is_none()
+    assert origin_of("file:///local/a.txt") == .Some("file://")
+    assert credential_origin("https://Example.COM:443/path") == .Some("https://example.com")
+    assert credential_origin("http://127.0.0.1:8075/login") == .Some("http://127.0.0.1:8075")
+    for url in ["http://plain.test", "file:///local", "http://localhost.example", "https://site.test/?code=x", "https://user@example.org"] {
+        assert credential_origin(url).is_none()
+    }
     assert origin_of("nonsense") is .None
     assert sensitive_category("https://mail.google.com/inbox") == .Some("webmail")
     assert sensitive_category("https://www.chase.com/") == .Some("banking")
@@ -215,6 +225,22 @@ test "injection detector signals page-authored phrases" {
         .None => assert false
     }
     assert detect_injection("ordinary page text") is .None
+}
+
+test "sign-in addresses are omitted from journal arguments and result previews" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("crab-journal-signin")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let args = r#"{"url":"https://example.test/start?client_id=x&response_type=code&state=one-use"}"#
+        let preview = r#"{"url":"https://example.test/return?%63ode=one-use&state=s","text":"see https://example.test/#id_token=one-use or https://example.test/?state=NY#chapter-1"}"#
+        append_entry(tmp.path(), "s", "navigate", "c", args, "allowed", 1.0, preview)
+        let file = std.sys.Fs.read_text(journal_path(tmp.path(), "s"))?
+        assert !file.contains("one-use") && file.contains("state=NY#chapter-1")
+        assert redact_arguments("fill_secret", r#"{"tab_id":"si_agent","username":"test-user"}"#) == "{}"
+        let steps = redact_steps("run", r#"{"steps":[{"tool":"fill_secret","arguments":{"username":"test-user"}}]}"#)
+        assert steps.len() == 1 && steps[0].arguments == "{}"
+        assert !redact_shapes("From https://example.test/#access_token=first,one-use").contains("one-use")
+    }
 }
 
 test "journal redacts secrets and reads own bounded order" {

@@ -84,6 +84,81 @@ test "profiles, space creation and deletion" {
     assert err
 }
 
+test "sign-in redirects reach the live tab but stay out of history, bookmarks, restored tabs and undo" {
+    let h = History.new(10)
+    let b = Bookmarks.new(10)
+    let doc = sample_doc()?
+    for url in [
+        "https://example.com/finish?code=one-use&state=s",
+        "https://example.com/finish?%63ode=one-use",
+        "https://example.com/finish#access_token=one-use&expires_in=30",
+        "https://example.com/finish?state=one-use&error=access_denied",
+        "https://example.com/finish?error=access_denied&state=one-use",
+        "https://example.com/finish?oauth_token_secret=one-use",
+        "https://example.com/finish?token=one-use",
+        "https://example.com/#/callback?id_token=one-use",
+        "https://example.com/authorize?state=one-use&response_type=code&client_id=abc",
+        "https://example.com/acs?SAMLResponse=one-use",
+        "https://user:one-use@example.com/"
+    ] {
+        assert !is_recordable(url) && !h.record(url, "Sign in", .None, 1.0)
+        assert !is_bookmarkable(url) && !b.add(url, "Sign in", .None, 1.0)
+        assert !safe_result_url(url)
+        assert update_tab_url(mut doc, sid("si_1"), .Some(url.clone()))?
+        let saved = doc.to_envelope_json()
+        assert !saved.contains("one-use")
+        assert current_url(doc, sid("ws_1")) == .Some(url.clone())
+        let reopened = parse_workspace(saved)?
+        assert current_url(reopened, sid("ws_1")) == .Some("about:blank")
+    }
+    let ordinary = "https://example.com/articles?state=NY&promo_code=tea#chapter-1"
+    assert safe_navigation_url("https://example.com/authorize?response_type=code&state=one-use")
+    assert is_recordable(ordinary) && is_bookmarkable(ordinary)
+    assert open_tab(mut doc, sid("ws_1"), sid("sp_1"), sid("pn_2"), sid("si_2"), .None, .Some(ordinary.clone()), true)?
+    assert close_tab(mut doc, sid("ws_1"), sid("sp_1"), sid("si_1"), true, 12.0)?
+    let saved = doc.to_envelope_json()
+    assert saved.contains(ordinary) && !saved.contains("one-use")
+}
+
+test "a callback echoed in a title stays private after the site cleans its address" {
+    let url = "https://example.test/done"
+    let h = History.new(4)
+    let b = Bookmarks.new(4)
+    for title in ["https://example.test/return?code=one-use", "Account — https://example.test/#access_token=one-use",
+            "Read https://example.org first, then https://example.test/#/return?%63ode=one-use"] {
+        assert h.record(url, title, .None, 1.0) && h.entries[0].url == url && h.entries[0].title == "Sign in"
+        assert b.add(url, title, .None, 1.0) && b.rows[0].url == url && b.rows[0].title == "Sign in"
+    }
+    let title = "Weather — https://example.test/list?state=NY"
+    assert h.record(url, title, .None, 2.0) && h.entries[0].title == title
+    assert b.add(url, title, .None, 2.0) && b.rows[0].title == title
+}
+
+test "sign-in metadata stays out of downloads, page sessions and saved conversations" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("crab-signin-stores")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let callback = "https://example.com/returned?code=one-use&state=s"
+        let downloads = std.path.join(tmp.path(), "downloads.json")
+        let file = Download { id: "d", file_name: "receipt.pdf", source_url: .Some(callback.clone()), state: .Completed }
+        let .Some(ds) = update_download(downloads, "d", .Some(file)) else { assert false; return }
+        assert ds.rows[0].source_url.is_none() && ds.rows[0].file_name == "receipt.pdf"
+        let pages = std.path.join(tmp.path(), "page-sessions.json")
+        let clip = SharedPageContext { id: "c", tab_id: "other", url: "https://example.com/done", title: "Return — $callback" }
+        let turn = PageTurn { id: "t", question: "A question", context: PageTurnContext { url: callback.clone() }, shared_contexts: [clip.clone()] }
+        let page = PageSessionRecord { id: "page", tab_id: "tab", profile_id: "p", url: callback.clone(), turns: [turn], shared_contexts: [clip] }
+        assert save_page_sessions(pages, PageSessionsFile { sessions: [page] })?
+        let saved = std.path.join(tmp.path(), "conversations.json")
+        let source = ConversationSource { url: "https://example.com/done", title: "Return — $callback" }
+        let request = ConversationRequest { id: "t", context: source.clone(), question: "A question" }
+        let thread = SavedConversation { id: "page", tab_id: "tab", profile_id: "p", url: callback.clone(), context: source, requests: [request], draft: "unfinished" }
+        assert save_conversations(saved, ConversationsFile { schema_version: 1, threads: [thread] }, conversation_max_bytes())?
+        assert std.sys.Fs.read_text(saved)?.contains("unfinished")
+        assert std.sys.Fs.read_text(pages)?.contains("A question")
+        for path in [downloads, pages, saved] { assert !std.sys.Fs.read_text(path)?.contains("one-use") }
+    }
+}
+
 test "history search and record" {
     let h = History.new(10)
     let _ = h.record("https://example.com/a", "Alpha", .None, 1.0)
@@ -147,6 +222,29 @@ test "store roundtrip" {
         let bad = "{\"schemaVersion\":99,\"document\":{}}"
         let res = try { let _ = parse_workspace(bad)?; "ok" } catch { e => err_message(e) }
         assert res.starts_with("unsupported workspace schema version")
+    }
+}
+
+test "saving an old workspace never merges a removed sign-in title back from disk" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("crab-old-signin")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "workspace.json")
+        let callback = "https://example.test/finish?code=one-use"
+        let doc = sample_doc()?
+        for pair in [(callback.clone(), callback.clone()), ("https://example.test/home", "Account — $callback"), (callback.clone(), "Research")] {
+            doc.windows[0].spaces[0].unpinned[0] = make_tab_item(sid("si_1"), .Some(pair.1.clone()), .Some(pair.0.clone()))
+            let old = std.json.encode(WorkspaceEnvelope { schema_version: WORKSPACE_SCHEMA_VERSION, document: doc.clone() })
+            assert old.contains("one-use")
+            std.sys.write_text(path, old)?
+            let .Some(restored) = load_workspace(path)? else { assert false; return }
+            assert !restored.to_envelope_json().contains("one-use")
+            assert save_workspace(path, restored)?
+            let saved = std.sys.Fs.read_text(path)?
+            assert !saved.contains("one-use")
+            if pair.1 == "Research" { assert saved.contains("Research") }
+            if pair.0 != callback { assert saved.contains(pair.0) }
+        }
     }
 }
 

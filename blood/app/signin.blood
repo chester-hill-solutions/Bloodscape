@@ -1,0 +1,194 @@
+namespace crab.app
+
+// Browser identity is local to a regular profile. No workspace/session
+// serialization for these types: state and PKCE live only for one attempt.
+priv enum GoogleStage {
+    Idle
+    Authorizing
+    Exchanging
+    Identifying
+}
+
+priv struct GoogleLink {
+    client: str = ""
+    attempt: str = ""
+    profile: str = ""
+    state: str = ""
+    verifier: str = ""
+    started: u64 = 0
+    stage: GoogleStage = .Idle
+}
+
+@derive(std.Json)
+priv struct GoogleEvent {
+    op: str
+    attempt: str
+    profile: str
+    payload: str = ""
+}
+
+@derive(std.Json)
+priv struct GoogleCommand {
+    account: str
+    attempt: str = ""
+    payload: str = ""
+    scheme: str = ""
+    email: str = ""
+    subject: str = ""
+}
+
+priv fn google_scheme(client: str) -> str {
+    let suffix = ".apps.googleusercontent.com"
+    if client.len() <= suffix.len() || client.len() > 200 || !client.ends_with(suffix) { return "" }
+    let prefix = client[..client.len()-suffix.len()]
+    if prefix.byte(0) < 48 || prefix.byte(0) > 57 || prefix.ends_with("-") { return "" }
+    for c in prefix.chars() {
+        if !(c >= 48 && c <= 57) && !(c >= 97 && c <= 122) && c != 45 { return "" }
+    }
+    "com.googleusercontent.apps.$prefix"
+}
+
+priv fn bundled_google_client() -> str needs { crab.ui.Ui } {
+    let bytes = std.bytes.Bytes.zeroed(200)
+    let n = crab.ui.Ui.google_client(mut bytes.slice_mut(0, 200))
+    if n == 0 || n > 200 { return "" }
+    std.text.from_utf8_slice(bytes.slice_mut(0, n)) ?? ""
+}
+
+priv fn google_link() -> GoogleLink needs { std.sys.Env, crab.ui.Ui } {
+    let id = std.sys.Env.var("CRAB_GOOGLE_CLIENT_ID") ?? bundled_google_client()
+    if google_scheme(id).is_empty() { return GoogleLink {} }
+    GoogleLink { client: id }
+}
+
+priv fn pkce_challenge(verifier: str) -> str needs { crab.ui.Ui } {
+    let digest = std.bytes.Bytes.zeroed(32)
+    if crab.ui.Ui.sha256(std.bytes.of_str(verifier), mut digest.slice_mut(0, 32)) != 32 { return "" }
+    std.enc.base64_str(digest.view_of(), .UrlNoPad)
+}
+
+priv fn google_parameter(mut query: str, key: str, value: str) {
+    query.push("&")
+    std.url.push_query(mut query, key, value)
+}
+
+priv fn begin_google(mut g: GoogleLink, ev: GoogleEvent, now: u64) -> GoogleCommand needs { std.sys.Random, crab.ui.Ui } {
+    let refused = GoogleCommand { account: "failed", attempt: ev.attempt.clone() }
+    let scheme = google_scheme(g.client)
+    if scheme.is_empty() || ev.attempt.is_empty() || ev.profile.is_empty() { return refused }
+    let verifier = std.enc.base64_str(std.sys.Random.bytes(32) ?? return refused, .UrlNoPad)
+    let state = std.enc.base64_str(std.sys.Random.bytes(32) ?? return refused, .UrlNoPad)
+    let challenge = pkce_challenge(verifier)
+    if challenge.is_empty() { return refused }
+    let request = "https://accounts.google.com/o/oauth2/v2/auth?response_type=code"
+    google_parameter(mut request, "client_id", g.client)
+    google_parameter(mut request, "redirect_uri", "$scheme:/oauth2redirect")
+    google_parameter(mut request, "scope", "openid email")
+    google_parameter(mut request, "prompt", "select_account")
+    google_parameter(mut request, "state", state)
+    google_parameter(mut request, "code_challenge_method", "S256")
+    google_parameter(mut request, "code_challenge", challenge)
+    g.attempt = ev.attempt.clone()
+    g.profile = ev.profile.clone()
+    g.verifier = verifier
+    g.state = state
+    g.started = now
+    g.stage = .Authorizing
+    GoogleCommand { account: "authorize", attempt: ev.attempt.clone(), payload: request, scheme }
+}
+
+priv fn google_ascii(s: str, limit: u64) -> bool {
+    if s.is_empty() || s.len() > limit { return false }
+    for ch in s.chars() { if ch < 33 || ch > 126 { return false } }
+    true
+}
+
+priv fn google_code(g: GoogleLink, callback: str) -> Option<str> {
+    let prefix = "${google_scheme(g.client)}:/oauth2redirect?"
+    if g.state.is_empty() || !google_ascii(callback, 8192) || !callback.starts_with(prefix) || callback.contains("#") { return .None }
+    let query = callback[prefix.len()..]
+    if query.starts_with("&") || query.ends_with("&") || query.contains("&&") { return .None }
+    let at: u64 = 0
+    let code = ""
+    let matched = false
+    let seen: Set<str> = Set.new()
+    while at < query.len() {
+        let field = std.url.next_param(query, mut at) ?? return .None
+        if seen.len() >= 32 || !google_ascii(field.key, 64) || !seen.insert(field.key.clone()) { return .None }
+        match field.key {
+            "state" => { matched = field.value == g.state }
+            "code" => { code = field.value.clone() }
+            "error" | "access_token" | "id_token" | "refresh_token" => return .None
+            "iss" if field.value != "https://accounts.google.com" => return .None
+            _ => {}
+        }
+    }
+    if !matched || !google_ascii(code, 4096) { return .None }
+    .Some(code)
+}
+
+@derive(std.Json)
+priv struct GoogleToken {
+    access_token: str
+    token_type: str
+}
+
+@derive(std.Json)
+priv struct GoogleIdentity {
+    sub: str
+    email: str
+    email_verified: bool
+}
+
+priv fn verified_google(s: str) -> Option<GoogleIdentity> {
+    let identity = std.json.decode<GoogleIdentity>(s) ?? return .None
+    if !identity.email_verified || !google_ascii(identity.sub, 255) || !google_ascii(identity.email, 254) { return .None }
+    let parts = identity.email.split("@")
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() { return .None }
+    .Some(identity)
+}
+
+priv fn advance_google(mut g: GoogleLink, ev: GoogleEvent, now: u64) -> GoogleCommand needs { std.sys.Random, crab.ui.Ui } {
+    if ev.op == "begin" {
+        g = GoogleLink { client: g.client.clone() }
+        return begin_google(mut g, ev, now)
+    }
+    if g.attempt.is_empty() || ev.attempt != g.attempt { return GoogleCommand { account: "ignored" } }
+    // Consume the prior state before examining any callback. Every malformed,
+    // expired, cancelled or out-of-order response ends this attempt.
+    let client = g.client.clone()
+    let pending = std.mem.replace(mut g, GoogleLink { client })
+    let failed = GoogleCommand { account: "failed", attempt: ev.attempt.clone() }
+    let five_minutes_ns: u64 = 300000000000
+    if pending.profile != ev.profile || now < pending.started || now - pending.started >= five_minutes_ns || ev.payload.len() > 65536 {
+        return failed
+    }
+    if ev.op == "cancel" { return GoogleCommand { account: "cancelled", attempt: ev.attempt.clone() } }
+    match pending.stage {
+        .Authorizing if ev.op == "callback" => {
+            let code = google_code(pending, ev.payload) ?? return failed
+            let form = "grant_type=authorization_code"
+            google_parameter(mut form, "client_id", pending.client)
+            google_parameter(mut form, "redirect_uri", "${google_scheme(pending.client)}:/oauth2redirect")
+            google_parameter(mut form, "code", code)
+            google_parameter(mut form, "code_verifier", pending.verifier)
+            pending.verifier = ""
+            pending.state = ""
+            pending.stage = .Exchanging
+            g = pending
+            GoogleCommand { account: "exchange", attempt: ev.attempt.clone(), payload: form }
+        }
+        .Exchanging if ev.op == "token" => {
+            let token = std.json.decode<GoogleToken>(ev.payload) ?? return failed
+            if token.token_type != "Bearer" || !google_ascii(token.access_token, 8192) { return failed }
+            pending.stage = .Identifying
+            g = pending
+            GoogleCommand { account: "identify", attempt: ev.attempt.clone(), payload: token.access_token }
+        }
+        .Identifying if ev.op == "identity" => {
+            let user = verified_google(ev.payload) ?? return failed
+            GoogleCommand { account: "review", attempt: ev.attempt.clone(), subject: user.sub, email: user.email }
+        }
+        _ => failed
+    }
+}

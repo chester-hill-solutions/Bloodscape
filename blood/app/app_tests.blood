@@ -487,6 +487,9 @@ test "run steps stop at failure and enforce policy" {
     provide { std.sys.Host, kit.Native } {
         let p = LocalProvider.new(test_workspace())
         let steps = "[{\"tool\":\"list_windows\"},{\"tool\":\"get_tab\",\"arguments\":{\"tab_id\":\"si_nope\"}},{\"tool\":\"list_profiles\"}]"
+        let secret_steps = r#"{"steps":"[{\"tool\":\"list_tabs\"},{\"tool\":\"fill_secret\",\"arguments\":{\"username\":\"test\"}}]"}"#
+        let .Err(rejected) = call(mut p, "run", secret_steps, "batch") else { assert false; return }
+        assert rejected.code == "unknown_value" && p.pending_approvals().is_empty()
         let args = "{\"steps\":"
         args.push(std.json.encode(steps))
         args.push("}")
@@ -869,6 +872,54 @@ test "mcp person opt in allows person tools" {
         assert !ok.contains("\"isError\":true")
         let chat = std.sys.Fs.read_text(std.path.join(support.clone(), "chat.jsonl")) ?? ""
         assert chat.contains("Working")
+    }
+}
+
+test "a password read requires a complete live surface report" {
+    for reply in ["{}", "bad", r#"{"error":"unavailable"}"#, r#"{"surfaces":[{}]}"#,
+            r#"{"surfaces":[{"blocking":true,"id":"","kind":"dialog"}]}"#,
+            r#"{"surfaces":[{"kind":"http_auth","id":"auth"}]}"#] {
+        let .Some(issue) = surface_refusal(reply, true) else { assert false; return }
+        assert issue.code == "state_unavailable"
+    }
+    assert surface_refusal(r#"{"surfaces":[]}"#, true).is_none()
+    assert surface_refusal(r#"{"surfaces":[{"kind":"permission_notice","blocking":false,"id":"n"}]}"#, true).is_none()
+    let .Some(blocked) = surface_refusal(r#"{"surfaces":[{"kind":"http_auth","blocking":true,"id":"auth"}]}"#, true) else { assert false; return }
+    assert blocked.code == "surface_pending" && blocked.target == .Some("auth")
+}
+
+test "a saved login needs individual consent even with use:secret and an existing origin grant" {
+    provide { std.sys.Host, kit.Native } {
+        let ws = test_workspace()
+        let _ = crab.state.update_tab_url(mut ws, pid("si_agent"), .Some("https://example.test/signin"))?
+        let p = LocalProvider.new(ws)
+        let _ = p.session_allowed.insert("reader|https://example.test")
+        let call = CallContext { session_id: "reader", grant: person_agent_grant(), call_id: "se1", tool: "fill_secret",
+            arguments: r#"{"tab_id":"si_agent","handle":"aria-ref=fr_0123456789abcdef0123456789abcdef:e1"}"# }
+        let plain = CallContext { grant: local_agent_grant(), ..call.clone() }
+        let .Err(denied) = p.execute(plain) else { assert false; return }
+        assert denied.code == "denied" && p.pending_approvals().is_empty()
+        for bad in [r#"{"tab_id":"si_agent"}"#, r#"{"tab_id":"si_agent","handle":".password"}"#,
+                    r#"{"tab_id":"si_agent","handle":"aria-ref=fr_0123456789abcdef0123456789abcdef:e1","username":false}"#] {
+            let invalid = CallContext { arguments: bad.clone(), ..call.clone() }
+            assert p.execute(invalid).is_err() && p.pending_approvals().is_empty()
+        }
+        for id in 1..=2 {
+            let .Err(queued) = p.execute(call) else { assert false; return }
+            assert queued.code == "confirmation_required"
+            let pending = p.pending_approvals()
+            assert pending.len() == 1 && pending[0].id == id && pending[0].origin == .Some("https://example.test")
+            assert pending[0].capability == "use:secret" && pending[0].reason.contains("Keychain")
+            if id == 1 {
+                let .Err(declined) = p.resolve_approval(id, .Deny) else { assert false; return }
+                assert declined.code == "denied"
+            } else {
+                let _ = crab.state.update_tab_url(mut p.workspace, pid("si_agent"), .Some("https://other.test/signin"))?
+                let .Err(changed) = p.resolve_approval(id, .AllowOnce) else { assert false; return }
+                assert changed.code == "stale_approval"
+            }
+        }
+        assert p.pending_approvals().is_empty()
     }
 }
 

@@ -381,7 +381,7 @@ pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.
         let max_bytes = match arg_u64(args.clone(), "max_bytes", 65536, 1, 262144) { .Ok(x) => x, .Err(e) => return .Err(e) }
         let js = "(() => { const all = document.querySelectorAll("
         js.push(std.json.encode(selector.clone()))
-        js.push("); if (all.length === 0) return {error: 'no_such_handle'}; if (all.length > 1) return {error: 'selector_not_unique'}; const el = all[0]; const tag = el.tagName; if (!(tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable)) return {error: 'not_a_field'}; if (tag === 'INPUT' && (el.type === 'password' || el.type === 'file')) return {error: 'forbidden_field'}; const boolField = tag === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio'); let raw = ''; if (boolField) raw = String(!!el.checked); else if (el.isContentEditable) raw = el.innerText || ''; else if (tag === 'SELECT' && el.multiple) raw = JSON.stringify([...el.selectedOptions].map(o => o.value)); else raw = String(el.value ?? ''); const bytes = new TextEncoder().encode(raw); const limit = ")
+        js.push("); if (all.length === 0) return {error: 'no_such_handle'}; if (all.length > 1) return {error: 'selector_not_unique'}; const el = all[0]; const tag = el.tagName; if (!(tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable)) return {error: 'not_a_field'}; if (tag === 'INPUT' && (globalThis.__bnkFrame?.sensitive(el) ?? ['password','file','hidden'].includes(el.type))) return {error: 'forbidden_field'}; const boolField = tag === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio'); let raw = ''; if (boolField) raw = String(!!el.checked); else if (el.isContentEditable) raw = el.innerText || ''; else if (tag === 'SELECT' && el.multiple) raw = JSON.stringify([...el.selectedOptions].map(o => o.value)); else raw = String(el.value ?? ''); const bytes = new TextEncoder().encode(raw); const limit = ")
         std.text.push_u64(mut js, max_bytes)
         js.push("; let value = raw, truncated = false; if (bytes.length > limit) { value = new TextDecoder().decode(bytes.slice(0, limit)); truncated = true; } return {tag: tag.toLowerCase(), type: el.type || '', id: el.id || '', name: el.getAttribute('name') || '', value, value_bytes: bytes.length, truncated, checked: boolField ? !!el.checked : null, multiple: tag === 'SELECT' && el.multiple, readonly: !!el.readOnly, disabled: !!el.disabled}; })()")
         let res = match ct_eval_obj(p, item, js, frame_id) { .Ok(v) => v, .Err(e) => return .Err(ct_map_js_error(e)) }
@@ -391,7 +391,7 @@ pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.
                 if msg == "no_such_handle" { return .Err(provider_error("no_such_handle", "No field matches that selector.")) }
                 if msg == "selector_not_unique" { return .Err(provider_error("invalid_selector", "Selector matched more than one element.")) }
                 if msg == "not_a_field" { return .Err(provider_error("unknown_value", "Matched element is not a form field.")) }
-                if msg == "forbidden_field" { return .Err(provider_error("forbidden_field", "Password and file inputs are not readable.")) }
+                if msg == "forbidden_field" { return .Err(provider_error("forbidden_field", "Protected fields cannot be read.")) }
                 return .Err(provider_error("unavailable", msg))
             }
             .None => {}
@@ -449,7 +449,7 @@ pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.
         out.push(",\"delivered\":true,\"character_count\":")
         std.text.push_u64(mut out, text.len())
         if diff_mode != "none" {
-            let after_js = "(() => { const el = document.activeElement; if (!el || ['password','file','hidden'].includes(el.type)) return ''; return el.isContentEditable ? (el.innerText || '') : String(el.value ?? ''); })()"
+            let after_js = "(() => { const el = document.activeElement; if (!el || (globalThis.__bnkFrame?.sensitive(el) ?? ['password','file','hidden'].includes(el.type))) return ''; return el.isContentEditable ? (el.innerText || '') : String(el.value ?? ''); })()"
             let after_s = match ct_eval_obj(p, item, after_js, frame_id) { .Ok(v) => ct_val_str(v) ?? "", .Err(_) => "" }
             let preview = if after_s.len() > 120 { after_s[..after_s.floor_char_boundary(120)].clone() } else { after_s.clone() }
             out.push(",\"diff\":{\"changed\":true,\"added_chars\":")
@@ -611,11 +611,11 @@ pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.
         ensure_engine_tab(mut p, item.clone())
         let js = "(() => { const all = document.querySelectorAll("
         js.push(std.json.encode(selector.clone()))
-        js.push("); if (all.length === 0) return {error: 'no_such_handle'}; if (all.length > 1) return {error: 'selector_not_unique'}; const el = all[0]; const tag = el.tagName; if (!(tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT')) return {error: 'not_a_field'}; if (el.disabled || el.readOnly) return {error: 'not_editable'}; if (tag === 'INPUT' && (el.type === 'password' || el.type === 'file')) return {error: 'forbidden_field'}; const raw = ")
+        js.push("); if (all.length === 0) return {error: 'no_such_handle'}; if (all.length > 1) return {error: 'selector_not_unique'}; const el = all[0]; const tag = el.tagName; if (!(tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT')) return {error: 'not_a_field'}; if (el.disabled || el.readOnly) return {error: 'not_editable'}; if (tag === 'INPUT' && (globalThis.__bnkFrame?.sensitive(el) ?? ['password','file','hidden'].includes(el.type))) return {error: 'forbidden_field'}; const raw = ")
         js.push(std.json.encode(value.clone()))
         js.push("; try { if (tag === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio')) { el.checked = raw === 'true'; } else if (tag === 'SELECT' && el.multiple) { const want = JSON.parse(raw); if (!Array.isArray(want)) return {error: 'bad_value'}; for (const o of el.options) o.selected = want.includes(o.value); if (want.some(v => ![...el.options].some(o => o.value === v))) return {error: 'missing_option'}; } else if (tag === 'SELECT') { if (![...el.options].some(o => o.value === raw)) return {error: 'missing_option'}; el.value = raw; } else { el.value = raw; } el.dispatchEvent(new Event('input', {bubbles: true})); el.dispatchEvent(new Event('change', {bubbles: true})); ")
         if commit { js.push("el.blur(); ") }
-        js.push("const out = tag === 'SELECT' && el.multiple ? JSON.stringify([...el.selectedOptions].map(o => o.value)) : (tag === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio')) ? String(!!el.checked) : String(el.value ?? ''); return {ok: true, tag: tag.toLowerCase(), type: el.type || '', value: out, value_bytes: new TextEncoder().encode(out).length}; } catch (e) { return {error: String(e)}; } })()")
+        js.push("if (globalThis.__bnkFrame?.sensitive(el)) return {error: 'forbidden_field'}; const out = tag === 'SELECT' && el.multiple ? JSON.stringify([...el.selectedOptions].map(o => o.value)) : (tag === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio')) ? String(!!el.checked) : String(el.value ?? ''); return {ok: true, tag: tag.toLowerCase(), type: el.type || '', value: out, value_bytes: new TextEncoder().encode(out).length}; } catch (e) { return {error: String(e)}; } })()")
         let res = match ct_eval_obj(p, item, js, frame_id) { .Ok(v) => v, .Err(e) => return .Err(ct_map_js_error(e)) }
         match ct_json_error_field(res.clone(), "error") {
             .Some(code) => {
@@ -623,7 +623,7 @@ pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.
                 if code == "selector_not_unique" { return .Err(provider_error("invalid_selector", "Selector matched more than one element.")) }
                 if code == "not_a_field" { return .Err(provider_error("unknown_value", "Matched element is not a writable form field.")) }
                 if code == "not_editable" { return .Err(provider_error("not_editable", "Form field is disabled or read-only.")) }
-                if code == "forbidden_field" { return .Err(provider_error("forbidden_field", "Password and file inputs cannot be set with set_field.")) }
+                if code == "forbidden_field" { return .Err(provider_error("forbidden_field", "Protected fields cannot be changed with set_field.")) }
                 if code == "missing_option" { return .Err(provider_error("unknown_value", "Select has no option with that value.")) }
                 if code == "bad_value" { return .Err(provider_error("unknown_value", "A multiple select value must be a JSON array of option values.")) }
                 return .Err(provider_error("unavailable", code.clone()))

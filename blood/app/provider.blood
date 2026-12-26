@@ -116,7 +116,7 @@ priv fn owned_tab_context(provider: LocalProvider, own_pid: str, tab_id: str) ->
 priv fn journal_call(p: LocalProvider, call: CallContext, outcome: str, started_ms: f64, preview: str) needs { std.sys.Fs, std.sys.Clock } {
     if p.support_dir.is_empty() { return () }
     let duration = now_ms() - started_ms
-    if p.private_selections.contains(call.session_id) || call.tool == "select_page_session" || call.tool == "get_person_turns" || call.tool == "answer_turn" || call.tool == "ask_user" {
+    if p.private_selections.contains(call.session_id) || call.tool == "select_page_session" || call.tool == "get_person_turns" || call.tool == "answer_turn" || call.tool == "ask_user" || call.tool == "fill_secret" {
         crab.agent.append_entry(p.support_dir, call.session_id, call.tool, call.call_id, "{}", outcome, duration, "")
         return
     }
@@ -612,45 +612,50 @@ priv fn capabilities_result(call: CallContext, grant: crab.protocol.SessionGrant
     crab.protocol.ToolResult { tool: call.tool.clone(), provenance: .AppState, data: out, note: .Some(note), call_id: .None }
 }
 
-priv fn blocking_surface(p: LocalProvider, tool: str, args: Map<str, std.json.Value>) -> Option<(str, str)> needs { kit.Native } {
-    if tool == "get_dialog" || tool == "get_surfaces" || tool == "handle_dialog" || tool == "cancel_surface" { return .None }
-    let page_work = match crab.protocol.capability_for_tool(tool.clone()) {
-        .Some(.ReadPage) => true
-        .Some(.ActPage) => true
-        .Some(.UploadFile) => true
-        _ => false
-    }
-    if !page_work { return .None }
-    let raw_tab = match arg_str(args, "tab_id") { .Some(t) => t, .None => return .None }
-    let tab = match crab.browser.tab_by_id(p.engine.clone(), raw_tab.clone()) {
-        .Some(t) => t.item_id.clone()
-        .None => raw_tab.clone()
-    }
-    let nat = "{\"tabId\":"
-    nat.push(std.json.encode(tab))
-    nat.push("}")
-    let resp = kit.call("preview_surfaces", nat)
-    if extra_native_error(resp).is_some() { return .None }
-    let parsed: Option<Map<str, std.json.Value>> = try { .Some(std.json.decode<Map<str, std.json.Value>>(resp.clone())?) } catch { _ => .None }
-    let map = match parsed { .Some(m) => m, .None => return .None }
-    match map.lookup("surfaces") {
-        .Some(.List { items }) => {
-            let arr = std.buf.view_of(items)
-            for i in 0..arr.len() {
-                let v: std.json.Value = std.json.decode<std.json.Value>(std.json.encode(arr[i])) ?? std.json.Value.Null
-                let is_blocking = match obj_get_extra(v.clone(), "blocking") { .Some(x) => x.as_bool() ?? false, .None => false }
-                if !is_blocking { continue }
-                let kind: str = match obj_get_extra(v.clone(), "kind") { .Some(x) => x.as_str() ?? "surface", .None => "surface" }
-                let id: str = match obj_get_extra(v, "id") { .Some(x) => x.as_str() ?? "", .None => "" }
-                if !id.is_empty() { return .Some((kind, id)) }
-            }
-            .None
-        }
-        _ => .None
-    }
+@derive(std.Json)
+priv struct PageSurface {
+    id: str
+    kind: str
+    blocking: bool
 }
 
-priv fn dispatch(mut p: LocalProvider, call: CallContext, frame_id: str, frame_url: str, share_key: Option<str>, deferred: bool) -> Result<crab.protocol.ToolResult, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
+@derive(std.Json)
+priv struct PageSurfaces {
+    surfaces: Vec<PageSurface>
+}
+
+priv fn surface_refusal(reply: str, require_live: bool) -> Option<ProviderError> {
+    // Ordinary reads may create a lazy tab. Credential access always needs
+    // a live document and an affirmative report that nothing is blocking it.
+    let unavailable: Option<ProviderError> = if require_live {
+        .Some(provider_error("state_unavailable", "Could not check for pending requests on the sign-in page."))
+    } else { .None }
+    if extra_native_error(reply).is_some() { return unavailable }
+    let report = std.json.decode<PageSurfaces>(reply) ?? return unavailable
+    for row in report.surfaces {
+        if !row.blocking { continue }
+        if row.id.is_empty() || row.kind.is_empty() { return unavailable }
+        let msg = "The tab is waiting on a ${row.kind} surface (${row.id}); resolve or cancel it before page work."
+        return .Some(ProviderError { code: "surface_pending", message: msg, target: .Some(row.id.clone()) })
+    }
+    .None
+}
+
+priv fn blocking_surface(tab: str, require_live: bool) -> Option<ProviderError> needs { kit.Native } {
+    surface_refusal(kit.call("preview_surfaces", "{\"tabId\":${std.json.encode(tab)}}"), require_live)
+}
+
+priv fn check_page_work(p: LocalProvider, tool: str, args: Map<str, std.json.Value>) -> Option<ProviderError> needs { kit.Native } {
+    if tool == "get_dialog" || tool == "get_surfaces" || tool == "handle_dialog" || tool == "cancel_surface" { return .None }
+    match crab.protocol.capability_for_tool(tool) {
+        .Some(.ReadPage) | .Some(.ActPage) | .Some(.UploadFile) => {}
+        _ => return .None
+    }
+    let raw = arg_str(args, "tab_id") ?? return .None
+    blocking_surface(canonical_tab_id(p, raw), false)
+}
+
+priv fn dispatch(mut p: LocalProvider, call: CallContext, confirmed: Option<ParkedCall>, frame_id: str, frame_url: str, share_key: Option<str>, deferred: bool) -> Result<crab.protocol.ToolResult, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
     let args_res: Result<Map<str, std.json.Value>, ProviderError> = try { .Ok(parse_args(call.arguments.clone())?) } catch { e => .Err(e) }
     let args = match args_res {
         .Ok(a) => a
@@ -658,13 +663,7 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext, frame_id: str, frame_u
     }
     let grant = call.grant.clone()
     let own_pid = grant.profile_id.raw_value.clone()
-    match blocking_surface(p.clone(), call.tool.clone(), args.clone()) {
-        .Some((kind, surface_id)) => {
-            let msg = "The tab is waiting on a $kind surface ($surface_id); resolve or cancel it before page work."
-            return .Err(ProviderError { code: "surface_pending", message: msg, retryable: false, target: .Some(surface_id) })
-        }
-        .None => {}
-    }
+    if check_page_work(p, call.tool, args) is .Some(e) { return .Err(e) }
     if call.tool == "capabilities" {
         return .Ok(capabilities_result(call.clone(), grant))
     }
@@ -691,6 +690,12 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext, frame_id: str, frame_u
         }
     }
     let _ = try { ensure_agent_profile(p.workspace.clone(), own_pid.clone())? } catch { e => return .Err(e) }
+    if call.tool == "fill_secret" {
+        let .Some(approval) = confirmed else {
+            return .Err(provider_error("confirmation_required", "A saved login requires approval for this fill."))
+        }
+        return try fill_saved_login(mut p, approval, args)
+    }
     if call.tool == "open_tab" {
         let url = canonical_file_url(arg_str(args.clone(), "url") ?? "about:blank")
         let loc = match find_own_space(p.workspace.clone(), own_pid.clone()) {
@@ -1293,6 +1298,15 @@ priv fn execute_checked(mut p: LocalProvider, call: CallContext, confirmed: Opti
     let capability = crab.agent.required_capability(prelim) ?? capability
     let req = crab.agent.PolicyRequest { tool: ecall.tool.clone(), capability, target_profile_id: target_profile, target_url: target_url.clone(), tab_url: tab_url.clone(), opens_multiple_tabs: false }
     let decision = crab.agent.evaluate(req, grant.clone())
+    if tool == "fill_secret" && decision is .RequireConfirmation { .. } {
+        // Avoid interrupting the person for malformed requests. This check
+        // is purely syntactic; WebKit lookup still waits for approval.
+        if !args_map.contains("handle") { return .Err(provider_error("missing", "Supply a password field handle.")) }
+        let _ = try { requested_frame(tool, args_map)? } catch { e => return .Err(e) }
+        if args_map.contains("username") && (arg_str(args_map, "username") ?? "").trim().is_empty() {
+            return .Err(provider_error("unknown_value", "Supply a nonempty username or omit it."))
+        }
+    }
     // Check the grant and the top origin before looking up any document.
     let frame_id = if decision is .Allow || confirmed.is_some() {
         try { requested_frame(tool, args_map)? } catch { e => return .Err(e) }
@@ -1305,6 +1319,9 @@ priv fn execute_checked(mut p: LocalProvider, call: CallContext, confirmed: Opti
         frame_url = frame.url.clone()
         if tool == "fill_secret" && !frame.is_main {
             return .Err(provider_error("denied", "Saved credentials can only fill the top document."))
+        }
+        if tool == "fill_secret" && (tab_url != .Some(frame.url.clone()) || crab.agent.origin_of(frame.url) != .Some(frame.origin.clone())) {
+            return .Err(tab_refusal(tab_id, "stale_approval", "The sign-in page changed. Read the page and request approval again."))
         }
         if frame_approval(frame.origin, capability) is .Some(reason) {
             approval_url = .Some(frame.origin.clone())
@@ -1343,7 +1360,7 @@ priv fn execute_checked(mut p: LocalProvider, call: CallContext, confirmed: Opti
                 }
                 .None => {}
             }
-            if capability is .ActPage || !frame_id.is_empty() { allowed = false }
+            if capability is .ActPage || capability is .UseSecret || !frame_id.is_empty() { allowed = false }
             if !allowed && confirmed is .None {
                 let now = now_seconds()
                 p.parked = p.parked.filter { prior => prior.request.expires_at > now || prior.call.session_id != call.session_id }
@@ -1357,7 +1374,7 @@ priv fn execute_checked(mut p: LocalProvider, call: CallContext, confirmed: Opti
                     tool: ecall.tool.clone(),
                     capability: cap_name,
                     origin,
-                    title: tab_title,
+                    title: if crab.state.is_sign_in_address(tab_url.clone() ?? "") || crab.state.is_sign_in_title(tab_title.clone() ?? "") { .None } else { tab_title },
                     reason: reason.clone(),
                     call_id: ecall.call_id.clone(),
                     expires_at: now_seconds() + 120.0,
@@ -1388,7 +1405,7 @@ priv fn execute_checked(mut p: LocalProvider, call: CallContext, confirmed: Opti
             p.engine.download_directory = dir
         }
     }
-    let result = dispatch(mut p, ecall, frame_id, frame_url, share_key, deferred)
+    let result = dispatch(mut p, ecall, confirmed, frame_id, frame_url, share_key, deferred)
     if share is .Some(_) {
         let _ = kit.call("preview_set_proxy", "{\"socket\":\"\"}")
     }
@@ -1518,7 +1535,7 @@ pub fn LocalProvider.resolve_approval(mut p: LocalProvider, id: u64, decision: A
         .AllowOnce => resolve_dispatch(mut p, parked),
         .AllowSession => {
             let result = resolve_dispatch(mut p, parked)
-            if result is .Err(_) || parked.request.capability == "act:page" { return result }
+            if result is .Err(_) || parked.request.capability == "act:page" || parked.request.capability == "use:secret" { return result }
             match parked.request.origin.clone() {
                 .Some(o) => {
                     let key = parked.call.session_id.clone()

@@ -14,14 +14,15 @@
 - (void)userContentController:(WKUserContentController *)controller didReceiveScriptMessage:(WKScriptMessage *)message {}
 @end
 BOOL Permitted(NSURL *url, NSURL *origin, BOOL local) {
-    (void)url; (void)origin; (void)local;
-    return NO;
+    return !local && !origin && [url.absoluteString isEqual:@"https://birds.example/upload"];
 }
 
 @interface TestOrigin : NSObject
 @property(copy) NSString *host, *protocol;
 @property NSInteger port;
 @property(strong) TestOrigin *securityOrigin;
+@property BOOL isMainFrame;
+@property(strong) NSURLRequest *request;
 @end
 @implementation TestOrigin
 @end
@@ -90,6 +91,33 @@ int main(int argc, char **argv) {
         assert(![tab.pageRequests.description containsString:@"Untrusted realm"]);
         [tab resetPageRequests];
         assert(replies == 3 && !tab.authChallenge && !tab.pageRequests.count);
+        for (NSURLProtectionSpace *unsupported in @[
+            [[NSURLProtectionSpace alloc] initWithProxyHost:@"proxy.example" port:8080 type:NSURLProtectionSpaceHTTPProxy
+                realm:nil authenticationMethod:NSURLAuthenticationMethodHTTPBasic],
+            [[NSURLProtectionSpace alloc] initWithHost:@"birds.example" port:443 protocol:@"https"
+                realm:nil authenticationMethod:NSURLAuthenticationMethodClientCertificate]]) {
+            NSURLAuthenticationChallenge *other = [[NSURLAuthenticationChallenge alloc] initWithProtectionSpace:unsupported
+                proposedCredential:nil previousFailureCount:0 failureResponse:nil error:nil sender:(id)tab];
+            __block BOOL cancelled = NO;
+            [tab webView:tab.web didReceiveAuthenticationChallenge:other completionHandler:^(NSURLSessionAuthChallengeDisposition disposition, NSURLCredential *cred) {
+                assert(disposition == NSURLSessionAuthChallengeCancelAuthenticationChallenge && !cred && !cancelled);
+                cancelled = YES;
+            }];
+            assert(cancelled && !tab.authChallenge && !tab.pageRequests.count);
+        }
+        origin.isMainFrame = YES;
+        origin.request = [NSURLRequest requestWithURL:[NSURL URLWithString:@"https://birds.example/upload"]];
+        __block NSInteger files = 0;
+        [tab webView:tab.web runOpenPanelWithParameters:(id)origin initiatedByFrame:(id)origin
+            completionHandler:^(NSArray<NSURL *> *urls) { assert(!urls); files++; }];
+        NSString *picker = tab.fileSurfaceId;
+        assert(picker.length && !files && !tab.openPanel && [tab.pageRequests.firstObject[@"kind"] isEqual:@"file_chooser"]);
+        assert([tab.pageRequests.firstObject[@"origin"] isEqual:@"https://birds.example"]);
+        request(tab,origin,YES);
+        assert(tab.pageRequests.count == 2 && !answers && ![tab cancelSurface:@"wrong"]);
+        assert([tab cancelSurface:picker] && files == 1 && ![tab cancelSurface:picker] && !answers);
+        [tab resetPageRequests];
+        assert(files == 1 && answers == 1 && !tab.pageRequests.count);
         tab.pageLocked = YES;
         [tab webView:tab.web didReceiveAuthenticationChallenge:challenge completionHandler:^(NSURLSessionAuthChallengeDisposition outcome, NSURLCredential *cred) {
             assert(outcome == NSURLSessionAuthChallengeCancelAuthenticationChallenge && !cred); replies++;

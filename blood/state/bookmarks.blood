@@ -28,7 +28,7 @@ pub fn Bookmarks.new(limit: u64) -> Bookmarks {
 }
 
 pub fn is_bookmarkable(url: str) -> bool {
-    is_http_url(url)
+    is_http_url(url) && !is_sign_in_address(url)
 }
 
 pub fn Bookmark.display_title(b: Bookmark) -> str {
@@ -41,14 +41,14 @@ pub fn Bookmark.display_title(b: Bookmark) -> str {
 }
 
 pub fn Bookmarks.add(mut b: Bookmarks, url: str, title: str, profile: Option<crab.protocol.StableId>, at: f64) -> bool {
-    if !is_http_url(url) { return false }
+    if !is_bookmarkable(url) { return false }
     for i in 0..b.rows.len() {
         if b.rows[i].url == url && b.rows[i].profile_id == profile {
-            if !title.is_empty() { b.rows[i].title = title.clone() }
+            if !title.is_empty() { b.rows[i].title = saved_page_title(title) }
             return true
         }
     }
-    let row = Bookmark { id: fresh_id("b", at), url: url.clone(), title: title.clone(), created_at: at, profile_id: profile.clone() }
+    let row = Bookmark { id: fresh_id("b", at), url: url.clone(), title: saved_page_title(title), created_at: at, profile_id: profile.clone() }
     let next: Vec<Bookmark> = [row]
     for r in b.rows.clone() { next.push(r.clone()) }
     b.rows = next

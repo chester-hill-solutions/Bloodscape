@@ -20,7 +20,7 @@ its README).
 
 ## Build and run
 
-Blood 0.0.22 on macOS 14+ Apple Silicon, Xcode Command Line Tools 16+, a logged-in
+Blood 0.0.22 on macOS 15+ Apple Silicon, Xcode Command Line Tools 16+, a logged-in
 GUI session for WebKit, and no Rust/Python/Chromium needed. From the repository root:
 
 ```sh
@@ -82,6 +82,9 @@ a protected workspace requires the live, unlocked UI. A damaged marker blocks
 access; resetting preferences does not disable protection. This is a privacy
 control for CrabScape. It does not encrypt the support directory or isolate
 files from other programs running as your macOS user.
+
+For website sessions, Google OAuth client setup, passkey availability and
+agent credentials, see [Signing in with CrabScape](SIGN-IN.md).
 
 ### Page requests and focus
 
@@ -208,7 +211,7 @@ session, tool, origin, title when available, reason and time remaining.
   The separate `crab cooperate pause` only pauses shared-tab access.
 
 A client with `--person` can ask a question while other clients keep working.
-Call `ask_user` and `request_permission` individually, outside `run`.
+Call `ask_user`, `request_permission` and `fill_secret` individually, outside `run`.
 
 ## What was ported
 
@@ -287,7 +290,11 @@ Call `ask_user` and `request_permission` individually, outside `run`.
   `new_tab`, `select_tab`, `close_tab`, `split`, `rotate_panes`,
   `equalize_panes`, `resize_split`, `focus_page`, `move_tab`,
   `move_tab_beside`, `toggle_sidebar`, `open_settings`, `quit`.
-  Compatible with `scripts/shell-control.py` argument aliases.
+  Compatible with `scripts/shell-control.py` argument aliases. Check `ok`
+  before proceeding. Edits are refused while CrabScape is active, during
+  protected editing or review, and on minimized target windows. `state`
+  omits in-progress address edits and sign-in URLs. `review_request` always
+  directs the person to the Agent menu. Locking closes the socket.
 - **Explicit tab cooperation (decision B)**: connect a writer, then use the
   tab menu’s **Share with Agent Session…** on a nonprivate HTTP(S) page. The
   sidebar shows the generation and **Shared**, **Your turn**, **Handback**
@@ -385,16 +392,13 @@ stay in memory; cross-profile sharing is refused. Person audit rows record
 `report_activity` and `send_feedback` appear in the nonprivate chat log. Work claims are shown in the inbox.
 `request_permission` asks the person through the same channel and returns an
 approve/decline/cancel decision; an approval extends that session's grant in
-memory. `fill_secret` reads the credential from the macOS Keychain in-process
-and fills a matching editable field without returning the secret. Following CHS
-`vault-local`, there is no plaintext-file fallback: items live under service
-`com.crabscape.agent-secrets.v1.<profileId>` with a JSON tuple account
-`["origin","username"]`, `WhenUnlockedThisDeviceOnly`, optional user presence,
-and no read command. The person manages them write-only with
-`crab credentials list|set|delete` (`set` reads the secret from stdin, never
-argv); list returns origin/username metadata only. The default CLI/MCP grant still omits `ask:user` and
-`use:secret`; `--person` is an explicit opt-in for `crab tool`, `crab mcp` and
-`crab serve`.
+memory. `fill_secret` also requires approval for each individual fill. It
+uses a fresh handle to an editable password field in an Agent tab's top
+document. `crab credentials set` requires `--password-stdin`; `list` prints
+only origin and username. [Keychain setup and limits](SIGN-IN.md#save-a-login-for-an-agent)
+cover profile scope and builds that can enforce `--user-presence`. The default
+CLI/MCP grant omits `ask:user` and `use:secret`; `--person` opts in for
+`crab tool`, `crab mcp` and `crab serve`.
 
 Authorisations now include the sensitive-site gate (banking/government/webmail
 origins force per-action approval even with `act:page`), 120 s approval expiry and
@@ -660,4 +664,6 @@ listing, live revision-bound verdicts, scoped work cursors, attention coalescing
 person-channel
 chat/ask_user timeout, and UI patch operations for tab rename/pin,
 profile/space creation, terminal download records and stripping session-only
-private profiles).
+private profiles). Sign-in coverage includes S256 PKCE, callback validation,
+profile isolation, transient URL handling, credential consent and actual
+WebKit field checks. See [Sign-in](SIGN-IN.md) for local build requirements.

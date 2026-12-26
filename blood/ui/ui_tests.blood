@@ -1,9 +1,35 @@
 namespace crab.ui
 
 priv extern service UiCheck {
+    fn site_home(input: [u8], mut bytes: [u8]) -> u64 = "crab_ui_check_site_home";
     fn link(mut bytes: [u8]) -> u64 = "crab_ui_check_link";
     fn pixels(scale: u64) -> u64 = "crab_ui_check_snip";
     fn proxy() -> u64 = "crab_ui_check_proxy";
+}
+
+test "native metadata policy checks callback URLs and page titles independently" {
+    let callback = "https://example.test/return?code=secret"
+    let clean = "https://example.test/done"
+    assert remember_metadata(std.bytes.of_str(callback), 0) == 0
+    assert remember_metadata(std.bytes.of_str(clean), 0) == 1
+    assert remember_metadata(std.bytes.of_str("Account — $callback"), 1) == 0
+    assert remember_metadata(std.bytes.of_str("Article — $clean?state=NY"), 1) == 1
+}
+
+test "opening a site externally shares only the HTTPS origin and never sends callback parameters or credentials" {
+    provide { UiCheck } {
+        let out = std.bytes.Bytes.zeroed(512)
+        for item in [
+            ("https://example.org/login?code=private&state=one#access_token=private", "https://example.org/"),
+            ("https://[::1]:8443/path/%3Fprivate?x=1#end", "https://[::1]:8443/"),
+            ("http://example.org/signin", ""), ("https://user:secret@example.org/", ""),
+            ("https://user@example.org/", ""), ("javascript:alert(1)", ""), ("file:///tmp/a", ""),
+            ("com.googleusercontent.apps.123:/oauth2redirect?code=private", ""), ("about:blank", "")
+        ] {
+            let n = UiCheck.site_home(std.bytes.of_str(item.0), mut out.slice_mut(0, 512))
+            assert std.text.from_utf8_slice(out.slice_mut(0, n))? == item.1
+        }
+    }
 }
 
 test "agent proxy sends a full image beyond the local socket buffer" {
