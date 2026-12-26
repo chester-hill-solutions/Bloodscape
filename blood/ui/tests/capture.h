@@ -76,7 +76,7 @@ static void DeliverRead(TestCapturePage *page, NSWindow *host) {
     });
 }
 
-static void TestSnip(CrabWindowController *ui, TestCapturePage *page) {
+static CrabSnip *TestSnip(CrabWindowController *ui, TestCapturePage *page) {
     NSWindow *window = ui->_window, *other = WindowWithID(@"one")->_window;
     Choose(other, ^{ [ui snip:nil]; });
     CHECK(!ui->_markup && !page.deliver);
@@ -162,6 +162,7 @@ static void TestSnip(CrabWindowController *ui, TestCapturePage *page) {
     CHECK([window makeFirstResponder:page]);
     ui->_chatPane.hidden = hidden;
     puts("Snip: real capture, sheet ownership, background preview, draft focus and passive failure passed.");
+    return editor.review;
 }
 
 // Replace the system destination picker, never its web page or PDF data.
@@ -591,6 +592,108 @@ static void TestFollowUp(CrabWindowController *ui, TestWorkPanel *review, NSDict
     puts("Follow-up: same panel, exact answer, recipient replacement, UTF-16 selection and preserved draft passed.");
 }
 
+static id ReviewControl(NSView *view, SEL action) {
+    for (NSView *child in view.subviews) {
+        if ([child isKindOfClass:NSControl.class] && [(NSControl *)child action] == action) return child;
+        id found = ReviewControl(child,action);
+        if (found) return found;
+    }
+    return nil;
+}
+
+static void TestAttachmentNote(CrabWindowController *ui, TestWorkPanel *panel, CrabSnip *snip, void (^dismiss)(void)) {
+    NSString *tab = ui->_activeTab;
+    CrabShareEditor *editor = (id)ui->_pageConsent.contentViewController;
+    CrabClipDraft *draft = editor.draft;
+    NSTextField *note = editor.note;
+    NSString *message = @"Check 🔍 this passage";
+    NSTextView *field = (id)note.currentEditor;
+    CHECK(field && field == panel.firstResponder && draft == gClipDrafts[tab]);
+    [field insertText:message replacementRange:field.selectedRange];
+    NSRange selected = [message rangeOfString:@"🔍"];
+    field.selectedRange = selected;
+    CHECK([draft.note isEqual:message]);
+    NSSegmentedControl *format = ReviewControl(editor.view,@selector(changeFormat:));
+    CHECK([format isEnabledForSegment:1]);
+    format.selectedSegment = 1;
+    Choose(WindowWithID(@"one")->_window, ^{ [editor changeFormat:format]; });
+    CHECK(!draft.asElements && format.selectedSegment == 0);
+    [field setMarkedText:@"かな" selectedRange:NSMakeRange(1,0) replacementRange:selected];
+    NSRange composition = field.markedRange;
+    NSButton *remove = ReviewControl(editor.view,@selector(remove:));
+    Choose(panel, ^{
+        format.selectedSegment = 1;
+        [editor changeFormat:format];
+        [editor remove:remove];
+        [editor cancelOperation:nil];
+    });
+    CHECK(field.hasMarkedText && NSEqualRanges(field.markedRange,composition) && !draft.asElements && draft.items.count);
+    [field insertText:@"🔍" replacementRange:field.markedRange];
+    field.selectedRange = selected;
+    format.selectedSegment = 1;
+    Choose(panel, ^{ [editor changeFormat:format]; });
+    CHECK(draft.asElements && editor.note == note && field == note.currentEditor && field == panel.firstResponder);
+    CHECK(NSEqualRanges(field.selectedRange,selected) && [field.string isEqual:message]);
+    [editor.recipientMenu selectItemAtIndex:1];
+    Choose(WindowWithID(@"one")->_window, ^{ [editor choose:editor.recipientMenu]; });
+    CHECK(!draft.recipient && !editor.send.enabled && !editor.recipientMenu.selectedItem.representedObject);
+    Choose(panel, ^{
+        [editor remove:remove]; // Detached control from the Text preview.
+        [editor.recipientMenu selectItemAtIndex:1];
+        [editor choose:editor.recipientMenu];
+        CHECK(draft.items.count && editor.send.enabled && draft.recipient);
+        [editor cancelOperation:nil];
+    });
+    CHECK(gClipDrafts[tab] == draft && [draft.note isEqual:message]);
+    dismiss();
+    Choose(ui->_window, ^{ [ui reviewClips:nil]; });
+    CrabShareEditor *reopened = (id)ui->_pageConsent.contentViewController;
+    CHECK([reopened.note.stringValue isEqual:message] && reopened.send.enabled);
+    DocumentChanged(ui,tab);
+    CHECK([gClipDrafts[tab].note isEqual:message] && !gClipDrafts[tab].items.count);
+    CHECK(!reopened.send.enabled && [reopened.status.stringValue isEqual:@"Page changed"]);
+    Choose(panel, ^{ [reopened submit:reopened.send]; });
+    CHECK(!reopened.sending && !reopened.send.enabled && !draft.recipient);
+    CHECK(![PageSessionRecordForTab(tab)[@"turns"] count]);
+    dismiss();
+    Choose(ui->_window, ^{ [ui reviewClips:nil]; });
+    CrabShareEditor *recovered = (id)ui->_pageConsent.contentViewController;
+    CHECK(recovered && [recovered.note.stringValue isEqual:message] && !recovered.send.enabled);
+    CHECK(recovered.draft != draft && !recovered.draft.recipient && !recovered.draft.items.count);
+    dismiss();
+    NSButton *resume = ReviewControl(ui->_chatContextStack,@selector(reviewClips:));
+    Choose(ui->_window, ^{ [ui reviewClips:resume]; });
+    CHECK(ui->_pageConsent && [(CrabShareEditor *)ui->_pageConsent.contentViewController draft] == recovered.draft);
+    dismiss();
+    recovered.draft.snip = snip;
+    ClipsChanged(tab);
+    Choose(ui->_window, ^{ [ui reviewClips:ReviewControl(ui->_chatContextStack,@selector(reviewClips:))]; });
+    CrabShareEditor *image = (id)ui->_pageConsent.contentViewController;
+    NSTextView *typing = (id)image.note.currentEditor;
+    CHECK(typing && [typing.string isEqual:message]);
+    typing.selectedRange = selected;
+    NSButton *enlarge = ReviewControl(image.view,@selector(toggleSnip:));
+    CGFloat height = image.preferredContentSize.height;
+    Choose(panel, ^{ [image toggleSnip:enlarge]; });
+    CHECK(image.enlarged && image.preferredContentSize.height > height);
+    CHECK(typing == image.note.currentEditor && NSEqualRanges(typing.selectedRange,selected));
+    dismiss();
+    NSButton *removeImage = ReviewControl(ui->_chatContextStack,@selector(removeClips:));
+    CHECK(removeImage && [removeImage.accessibilityLabel isEqual:@"Remove attachments"]);
+    Choose(WindowWithID(@"one")->_window, ^{ [ui removeClips:removeImage]; });
+    CHECK(gClipDrafts[tab].snip == snip);
+    Choose(ui->_window, ^{
+        [ui removeClips:removeImage];
+        [ui removeClips:removeImage]; // A detached button cannot delete the remaining note.
+    });
+    CHECK(!gClipDrafts[tab].snip && [gClipDrafts[tab].note isEqual:message]);
+    NSButton *removeNote = ReviewControl(ui->_chatContextStack,@selector(removeClips:));
+    CHECK([removeNote.accessibilityLabel isEqual:@"Remove unsent note"]);
+    Choose(ui->_window, ^{ [ui removeClips:removeNote]; });
+    CHECK(!gClipDrafts[tab]);
+    puts("Attachments: note selection, composition, Text/Element, Snip, Close and page replacement passed.");
+}
+
 static void TestPageActions(void) {
     CrabWindowController *ui = WindowWithID(@"two");
     NSWindow *window = ui->_window, *other = WindowWithID(@"one")->_window;
@@ -615,7 +718,7 @@ static void TestPageActions(void) {
     RefreshAgentMode(ui);
     CHECK(!ExistingConversation(ui) && PersonRecipient(@"reader"));
     CHECK(!SharedContextsForSession(psid, NO).count);
-    TestSnip(ui, page);
+    CrabSnip *snip = TestSnip(ui, page);
     TestExport(ui, page);
     TestTabConsent(ui, page);
 
@@ -676,7 +779,7 @@ static void TestPageActions(void) {
     CrabShareEditor *request = (id)ui->_pageConsent.contentViewController;
     CHECK([request.draft.source[@"text"] isEqual:@"A short passage."] && [request.note.stringValue isEqual:@"Read this"]);
     [request.recipientMenu selectItemAtIndex:1];
-    [request choose:request.recipientMenu];
+    Choose(review, ^{ [request choose:request.recipientMenu]; });
     CHECK(request.send.enabled);
     Choose(other, ^{ [request submit:request.send]; });
     CHECK(!request.sending && ![PageSessionRecordForTab(tid)[@"turns"] count]);
@@ -708,12 +811,12 @@ static void TestPageActions(void) {
     Choose(window, ^{
         CHECK(BrowserWindowReady(ui));
         [ui shareSelection:item];
-        read.ready(@{@"text":@"A short passage."});
+        read.ready(@{@"text":@"A short passage.", @"element":@{@"role":@"paragraph", @"tag":@"p",
+            @"box":@{@"x":@1, @"y":@2, @"width":@90, @"height":@21}, @"text":@"A short passage."}});
     });
     read.ready = nil;
     CHECK([gClipDrafts[tid].items.firstObject[@"text"] isEqual:@"A short passage."]);
-    dismiss();
-    DiscardClips(tid);
+    TestAttachmentNote(ui,review,snip,dismiss);
     gSharePoint = share;
 
     TestAgentSetup *setup = [[TestAgentSetup alloc] initForWindow:ui];
@@ -778,7 +881,7 @@ static void TestPageActions(void) {
     request = (id)ui->_pageConsent.contentViewController;
     CHECK([request.attachments isEqual:contexts]);
     [request.recipientMenu selectItemAtIndex:1];
-    [request choose:request.recipientMenu];
+    Choose(review, ^{ [request choose:request.recipientMenu]; });
     Choose(review, ^{ [request submit:request.send]; });
     NSArray *turns = PageSessionRecordForTab(tid)[@"turns"];
     CHECK(request.sending && turns.count == 1);

@@ -150,6 +150,13 @@ Switching windows, moving the text selection or typing before a page read
 finishes cancels that read. Choose **Share with Agent** or **Review Excerpt…**
 again when you’re ready. Only the open review can send its contents.
 
+**Close** or **Escape** keeps staged attachments and your note in this
+tab. Open **Agent → Review Attachments…** to continue. Changing the preview
+keeps your place in the note. If the page changes, Send turns off, old
+excerpts and the recipient are cleared, and a Snip needs to be retaken.
+The attachment row’s remove button clears attachments first. If you wrote
+a note, you can remove it separately. Unsent notes stay in memory.
+
 **Snip** (⇧⌘S) freezes the active web view. Drag, or press D for **Capture
 details**. Space selects the viewport, arrows move the region, Shift+arrows
 resize it, and Option changes the step to ten points. C/P/A/B/R select crop,

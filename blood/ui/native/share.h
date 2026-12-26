@@ -107,14 +107,8 @@ static void DiscardClips(NSString *tab) {
     ClipsChanged(tab);
 }
 
-static void PageClipsChanged(NSString *tab) {
-    CrabWindowController *ui = ControllerForTab(tab);
-    if (ui && [ui->_activeTab isEqual:tab]) StopMarkup(ui);
-    CrabClipDraft *draft = gClipDrafts[tab];
-    if (!draft) return;
-    if (!draft.snip) { DiscardClips(tab); return; }
-    draft.stale = YES;
-    ClipsChanged(tab);
+static BOOL EmptyClip(CrabClipDraft *draft) {
+    return !draft.items.count && !draft.snip && !draft.note.length;
 }
 
 static NSButton *ShareIcon(NSString *symbol, NSString *label, id target, SEL action) {
@@ -136,6 +130,7 @@ static NSView *ClipDraftRow(CrabWindowController *ui) {
         text.length ? SingleLineLabel(text, 80) : draft.items.count ? @"Page element" : @"Unsent note";
     if (draft.snip) title = draft.stale ? @"Page changed · Retake snip" :
         [NSString stringWithFormat:@"Snip · %@%@", draft.snip.dimensions, draft.items.count ? @" + text" : @""];
+    else if (draft.stale) title = @"Page changed · Review note";
     NSButton *review = [NSButton buttonWithTitle:title target:ui action:@selector(reviewClips:)];
     if (draft.snip) {
         NSImage *thumbnail = draft.snip.preview.copy;
@@ -152,7 +147,8 @@ static NSView *ClipDraftRow(CrabWindowController *ui) {
     review.cell.lineBreakMode = NSLineBreakByTruncatingTail;
     review.toolTip = @"Review attachments and add a note";
     [review setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
-    NSButton *remove = ShareIcon(@"xmark.circle.fill", @"Remove attachments", ui, @selector(removeClips:));
+    NSButton *remove = ShareIcon(@"xmark.circle.fill", draft.items.count || draft.snip ? @"Remove attachments" : @"Remove unsent note", ui, @selector(removeClips:));
+    review.cell.representedObject = remove.cell.representedObject = draft;
     NSStackView *row = SetupRow(@[review,remove]);
     row.spacing = 3;
     [remove.widthAnchor constraintEqualToConstant:22].active = YES;
@@ -170,9 +166,10 @@ static CrabClipDraft *DraftForPage(NSDictionary *source) {
     CrabClipDraft *draft = gClipDrafts[tid];
     if (!draft || draft.stale || ![draft.source[@"documentVersion"] isEqual:source[@"documentVersion"]] ||
         ![draft.source[@"url"] isEqual:source[@"url"]]) {
-        NSString *note = draft.note;
+        CrabClipDraft *previous = draft;
         draft = [CrabClipDraft new];
-        if (note.length) draft.note = note;
+        if (previous.note.length) draft.note = previous.note;
+        draft.composerNote = previous.composerNote;
         draft.source = source;
         gClipDrafts[tid] = draft;
     }
@@ -195,6 +192,7 @@ static CrabClipDraft *DraftForPage(NSDictionary *source) {
 @property(nonatomic,strong) NSPopUpButton *recipientMenu;
 @property(nonatomic,strong) NSButton *send, *connect;
 @property(nonatomic,strong) NSTextField *note, *status;
+@property(nonatomic,copy) NSArray<NSView *> *previews;
 @property(nonatomic,weak) NSPopover *popover;
 - (void)refreshRecipient:(BOOL)changed;
 - (void)present;
@@ -255,7 +253,7 @@ static NSScrollView *ReadOnlyPreview(NSString *text, NSString *label, NSRect fra
     _status.stringValue = message;
     _status.toolTip = message;
     _status.textColor = NSColor.systemOrangeColor;
-    if (![self chosen]) return;
+    if (![self chosen] || EditingText(self.view.window)) return;
     NSAccessibilityPostNotificationWithUserInfo(_status, NSAccessibilityAnnouncementRequestedNotification,
         @{NSAccessibilityAnnouncementKey:message, NSAccessibilityPriorityKey:@(NSAccessibilityPriorityMedium)});
 }
@@ -286,7 +284,7 @@ static NSScrollView *ReadOnlyPreview(NSString *text, NSString *label, NSRect fra
     BOOL content = _clip ? _draft.items.count > 0 || _draft.snip != nil :
         [_note.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length > 0;
     BOOL tooLong = [_note.stringValue lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 8000;
-    BOOL allowed = valid && content && !tooLong && _recipientMenu.selectedItem.representedObject != nil;
+    BOOL allowed = valid && content && !tooLong && [_recipientMenu.selectedItem.representedObject isEqual:_fixedRecipient ?: _draft.recipient];
     _send.enabled = allowed;
     NSString *stale = _reviewedAnswer ? @"Page or reply changed" : @"Page changed";
     if (!valid && ![_status.stringValue isEqual:stale]) [self showStatus:stale];
@@ -298,6 +296,8 @@ static NSScrollView *ReadOnlyPreview(NSString *text, NSString *label, NSRect fra
     }
 }
 - (void)choose:(id)sender {
+    if (sender != _recipientMenu || _fixedRecipient || _sending) return;
+    if (![self chosen] || ![self current]) { [self refreshRecipient:YES]; return; }
     _draft.recipient = _recipientMenu.selectedItem.representedObject;
     _recipientMenu.toolTip = _recipientMenu.selectedItem.toolTip;
     if (_draft.recipient && [_status.stringValue isEqual:@"Agent disconnected"]) {
@@ -307,55 +307,65 @@ static NSScrollView *ReadOnlyPreview(NSString *text, NSString *label, NSRect fra
     [self refreshRecipient:NO];
 }
 - (void)connectAgent:(id)sender {
-    if (![self chosen]) return;
+    if (![self chosen] || ![self current] || ComposingText(self.view.window)) return;
     [_popover close];
     [_owner showSetup:nil];
 }
 - (void)cancelOperation:(id)sender {
-    if (![self chosen]) return;
-    if (_clip && !_draft.snip) DiscardClips(_draft.source[@"tabId"]);
+    if (![self chosen] || ComposingText(self.view.window)) return;
     [_popover close];
 }
 - (void)popoverDidClose:(NSNotification *)note {
     CrabWindowController *ui = _owner;
     _sameTab = nil;
-    if (ui && ui->_pageConsent == note.object) ui->_pageConsent = nil;
+    if (ui && ui->_pageConsent == note.object) {
+        ui->_pageConsent = nil;
+        NSString *tab = _draft.source[@"tabId"];
+        if (_clip && gClipDrafts[tab] == _draft && EmptyClip(_draft)) DiscardClips(tab);
+    }
 }
 - (void)controlTextDidChange:(NSNotification *)notification {
+    CrabWindowController *ui = _owner;
+    if (notification.object != _note || !ui || !_popover || ui->_pageConsent != _popover) return;
     _draft.note = _note.stringValue;
     [self refreshRecipient:NO];
 }
+- (BOOL)canEditPreview:(NSControl *)control {
+    return _clip && !_sending && [self chosen] && [self current] && [control isDescendantOf:self.view] &&
+        !ComposingText(self.view.window);
+}
 - (void)changeFormat:(NSSegmentedControl *)control {
-    if (![self current] || ![_draft contentsAsElements:control.selectedSegment==1]) return;
+    if (![self canEditPreview:control] || ![_draft contentsAsElements:control.selectedSegment==1]) {
+        control.selectedSegment = _draft.asElements ? 1 : 0;
+        return;
+    }
     _draft.asElements = control.selectedSegment==1;
-    _draft.note = _note.stringValue;
     ClipsChanged(_draft.source[@"tabId"]);
-    [self build];
-    [self.view.window makeFirstResponder:_note];
+    [self updatePreviews];
 }
 - (void)remove:(NSButton *)sender {
-    if (![self current] || sender.tag < 0 || (NSUInteger)sender.tag >= _draft.items.count) return;
+    if (![self canEditPreview:sender] || sender.tag < 0 || (NSUInteger)sender.tag >= _draft.items.count) return;
     [_draft.items removeObjectAtIndex:(NSUInteger)sender.tag];
     ClipsChanged(_draft.source[@"tabId"]);
-    if (!_draft.items.count && !_draft.snip && !_note.stringValue.length) { [self cancelOperation:nil]; return; }
-    [self build];
-    [self.view.window makeFirstResponder:_note];
+    if (EmptyClip(_draft)) { [self cancelOperation:nil]; return; }
+    [self updatePreviews];
 }
 - (void)toggleSnip:(id)sender {
+    if (![self canEditPreview:sender]) return;
     _enlarged = !_enlarged;
-    [self build];
+    [self updatePreviews];
 }
 - (void)retake:(id)sender {
-    if (![self chosen]) return;
+    if (![self canEditPreview:sender]) return;
     [_popover close];
     [_owner snip:nil];
 }
 - (void)removeSnip:(id)sender {
-    if (![self current]) return;
+    if (![self canEditPreview:sender]) return;
     _draft.snip = nil;
     ClipsChanged(_draft.source[@"tabId"]);
-    if (!_draft.items.count && !_draft.note.length) { [self cancelOperation:nil]; return; }
-    [self build];
+    if (EmptyClip(_draft)) { [self cancelOperation:nil]; return; }
+    [self updatePreviews];
 }
 - (void)submit:(id)sender {
     if (_sending || ![self chosen] || [(NSTextView *)_note.currentEditor hasMarkedText]) return;
@@ -363,13 +373,13 @@ static NSScrollView *ReadOnlyPreview(NSString *text, NSString *label, NSRect fra
     NSDictionary *chosen = _recipientMenu.selectedItem.representedObject;
     NSString *sid = chosen[@"id"];
     RefreshCooperation();
+    if (![self current]) { [self refreshRecipient:NO]; return; }
     NSDictionary *recipient = PersonRecipient(sid);
-    if (![chosen isEqual:recipient] || (_fixedRecipient && ![_fixedRecipient isEqual:recipient])) {
+    if (![chosen isEqual:recipient] || ![chosen isEqual:_fixedRecipient ?: _draft.recipient]) {
         [self refreshRecipient:YES];
         [self showStatus:@"Choose a live agent"];
         return;
     }
-    if (![self current]) { [self refreshRecipient:NO]; return; }
     NSString *question = [_note.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if ([question lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 8000) { [self showStatus:@"Note is too long"]; return; }
     BOOL private = ActiveProfileIncognito(ui);
@@ -432,9 +442,10 @@ static NSScrollView *ReadOnlyPreview(NSString *text, NSString *label, NSRect fra
     [_popover close];
     PageRequestsChanged();
 }
-- (void)build {
-    const CGFloat width = 336, inset = 12, line = width - 2 * inset;
-    BOOL private = ActiveProfileIncognito(_owner);
+// Resize just the previews. Replacing the popover's root would detach
+// the note field from its editor and reset the recipient and selection.
+- (void)updatePreviews {
+    const CGFloat inset = 12, line = NSWidth(self.view.bounds) - 2 * inset;
     NSDictionary *ctx = _draft.source;
     NSMutableArray<NSView *> *previews = [NSMutableArray array];
     if (_clip && _draft.snip) {
@@ -511,6 +522,31 @@ static NSScrollView *ReadOnlyPreview(NSString *text, NSString *label, NSRect fra
     }
     CGFloat height = 120;
     for (NSView *preview in previews) height += NSHeight(preview.frame) + 5;
+    NSResponder *focus = self.view.window.firstResponder;
+    BOOL restore = NO;
+    for (NSView *prior in _previews) {
+        if ([focus isKindOfClass:NSView.class] && [(NSView *)focus isDescendantOf:prior]) restore = YES;
+        [prior removeFromSuperview];
+    }
+    _previews = previews;
+    NSSize size = NSMakeSize(line + 2 * inset, height);
+    [self.view setFrameSize:size];
+    self.preferredContentSize = size;
+    _popover.contentSize = size;
+    CGFloat y = height-33;
+    for (NSView *preview in previews) {
+        y -= NSHeight(preview.frame);
+        [preview setFrameOrigin:NSMakePoint(inset, y)];
+        [self.view addSubview:preview];
+        y -= 5;
+    }
+    if (restore && [self chosen]) [self.view.window makeFirstResponder:_note];
+    [self refreshRecipient:_recipientMenu.numberOfItems == 0];
+}
+- (void)build {
+    const CGFloat width = 336, inset = 12, line = width - 2 * inset, height = 120;
+    BOOL private = ActiveProfileIncognito(_owner);
+    NSDictionary *ctx = _draft.source;
     NSView *view = [[CrabShareBackground alloc] initWithFrame:NSMakeRect(0, 0, width, height)];
     NSString *site = _clip ? WebOrigin(_page.URL) : HostLabel(ctx[@"url"]);
     NSString *label = _clip ? @"Share with Agent" : _revision ? @"Revise selection" : _reviewedAnswer ? @"Follow up" :
@@ -518,6 +554,7 @@ static NSScrollView *ReadOnlyPreview(NSString *text, NSString *label, NSRect fra
     _status = [NSTextField labelWithString:private ? @"Private · In memory" : label];
     _status.font = [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
     _status.frame = NSMakeRect(inset,height-27,152,18);
+    _status.autoresizingMask = NSViewMinYMargin;
     _status.lineBreakMode = NSLineBreakByTruncatingTail;
     [view addSubview:_status];
     NSTextField *origin = [NSTextField labelWithString:site.length ? site : @"This page"];
@@ -527,14 +564,8 @@ static NSScrollView *ReadOnlyPreview(NSString *text, NSString *label, NSRect fra
     origin.alignment = NSTextAlignmentRight;
     origin.toolTip = private ? @"The agent may retain what you send." : @"The recipient can reply for five minutes. No live tab access.";
     origin.frame = NSMakeRect(166, height-27, width-166-inset, 18);
+    origin.autoresizingMask = NSViewMinYMargin;
     [view addSubview:origin];
-    CGFloat y = height-33;
-    for (NSView *preview in previews) {
-        y -= NSHeight(preview.frame);
-        [preview setFrameOrigin:NSMakePoint(inset, y)];
-        [view addSubview:preview];
-        y -= 5;
-    }
     _note = [NSTextField textFieldWithString:_draft.note ?: @""];
     _note.placeholderString = _clip ? @"Add a note (optional)" : _revision ? @"What should change in this passage?" :
         _reviewedAnswer ? @"Ask a follow-up question" : @"Your question";
@@ -553,7 +584,7 @@ static NSScrollView *ReadOnlyPreview(NSString *text, NSString *label, NSRect fra
     _connect = [NSButton buttonWithTitle:@"Connect an Agent…" target:self action:@selector(connectAgent:)];
     _connect.frame = _recipientMenu.frame;
     [view addSubview:_connect];
-    NSButton *cancel = [NSButton buttonWithTitle:@"Cancel" target:self action:@selector(cancelOperation:)];
+    NSButton *cancel = [NSButton buttonWithTitle:_clip ? @"Close" : @"Cancel" target:self action:@selector(cancelOperation:)];
     cancel.bordered = NO;
     cancel.keyEquivalent = @"\e";
     cancel.frame = NSMakeRect(174,10,57,29);
@@ -577,9 +608,7 @@ static NSScrollView *ReadOnlyPreview(NSString *text, NSString *label, NSRect fra
     _send.frame = _clip ? NSMakeRect(233,8,96,32) : NSMakeRect(208,8,123,32);
     [view addSubview:_send];
     self.view = view;
-    self.preferredContentSize = view.frame.size;
-    _popover.contentSize = view.frame.size;
-    [self refreshRecipient:YES];
+    [self updatePreviews];
 }
 - (void)present {
     CrabWindowController *ui = _owner;
@@ -610,12 +639,34 @@ static NSScrollView *ReadOnlyPreview(NSString *text, NSString *label, NSRect fra
 }
 @end
 
+// A review may still own the field editor when the page changes. Keep its
+// note editable, but retire the previous excerpts and recipient immediately.
+static void PageClipsChanged(NSString *tab) {
+    CrabWindowController *ui = ControllerForTab(tab);
+    if (ui && [ui->_activeTab isEqual:tab]) StopMarkup(ui);
+    CrabClipDraft *draft = gClipDrafts[tab];
+    if (!draft) return;
+    draft.stale = YES;
+    [draft.items removeAllObjects];
+    draft.recipient = nil;
+    CrabShareEditor *review = ui ? (id)ui->_pageConsent.contentViewController : nil;
+    if (review.draft == draft) [review refreshRecipient:YES];
+    else if (EmptyClip(draft)) { DiscardClips(tab); return; }
+    ClipsChanged(tab);
+}
+
 static BOOL ReviewClips(CrabWindowController *ui, NSString *note) {
     NSString *tab = ui->_activeTab;
     CrabClipDraft *draft = tab.length ? gClipDrafts[tab] : nil;
     if (!draft) return NO;
-    if (ui->_pageConsent || ui->_window.attachedSheet || ui->_markup) return YES;
-    if (draft.stale) { [ui snip:nil]; return YES; }
+    if (!BrowserWindowReady(ui) || ComposingText(ui->_window)) return YES;
+    WKWebView *page = gViews[tab];
+    if (!page || page.loading) { PanelNotice(ui->_window, @"Wait for the page to load before reviewing attachments."); return YES; }
+    if (draft.stale && draft.snip) { [ui snip:nil]; return YES; }
+    if (draft.stale) {
+        draft = DraftForPage(PageSource(ui,page));
+        ClipsChanged(tab);
+    }
     CrabShareEditor *editor = [CrabShareEditor new];
     editor.owner = ui;
     editor.page = gViews[tab];
@@ -629,7 +680,7 @@ static BOOL ReviewClips(CrabWindowController *ui, NSString *note) {
         else if (![draft.note isEqual:note]) draft.note = [NSString stringWithFormat:@"%@ %@", draft.note, note];
         draft.composerNote = ui->_chatInput.stringValue;
     }
-    if (![editor current]) { DiscardClips(tab); return YES; }
+    if (![editor current]) { PageClipsChanged(tab); return YES; }
     [editor present];
     return YES;
 }
@@ -784,7 +835,7 @@ static void ShareSelection(CrabWindowController *ui, id sender) {
     InteractionCheck current = TrackInteraction(ui, ui->_window, nil);
     void (^review)(NSDictionary *) = ^(NSDictionary *value) {
         if (!current() || !BrowserWindowReady(ui) || !CaptureCurrent(ui, source, web, intent)) return;
-        if (gClipDrafts[ui->_activeTab].stale) {
+        if (gClipDrafts[ui->_activeTab].stale && gClipDrafts[ui->_activeTab].snip) {
             PanelNotice(ui->_window, @"The attached snip is from a previous page. Remove it or retake it before sharing.");
             return;
         }

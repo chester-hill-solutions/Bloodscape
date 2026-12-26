@@ -5009,8 +5009,20 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
 }
 - (void)shareSelection:(id)sender { ShareSelection(self, sender); }
 - (void)snip:(id)sender { BeginSnip(self); }
-- (void)reviewClips:(id)sender { ReviewClips(self, nil); }
-- (void)removeClips:(id)sender { DiscardClips(self->_activeTab); }
+- (void)reviewClips:(id)sender {
+    if ([sender isKindOfClass:NSButton.class] && (!_activeTab || [(NSButton *)sender window] != _window ||
+        [(NSButton *)sender cell].representedObject != gClipDrafts[_activeTab])) return;
+    ReviewClips(self, nil);
+}
+- (void)removeClips:(NSButton *)sender {
+    if (!BrowserWindowReady(self) || ComposingText(_window) || !_activeTab || sender.window != _window) return;
+    CrabClipDraft *draft = gClipDrafts[_activeTab];
+    if (!draft || sender.cell.representedObject != draft) return;
+    if (!draft.note.length || (!draft.snip && !draft.items.count)) { DiscardClips(_activeTab); return; }
+    draft.snip = nil;
+    [draft.items removeAllObjects];
+    ClipsChanged(_activeTab);
+}
 - (void)keepAgentTab:(id)sender {
     if (gLocked || gClosed || _retired || !NSApp.active || _window.miniaturized || _window.attachedSheet) return;
     if (_agentPanel.keyWindow) {
