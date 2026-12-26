@@ -1,0 +1,130 @@
+namespace crab.browser
+
+// Use the same viewport coordinates and implicit roles for a tool point read
+// and the person's context menu. Only the first has a live tab grant.
+priv fn point_helpers() -> str {
+    r#"
+        const boxOf = r => ({x:r.x, y:r.y, width:r.width, height:r.height});
+        function roleOf(el) {
+            const roles = {a:'link',button:'button',textarea:'textbox',select:'combobox',
+                h1:'heading',h2:'heading',h3:'heading',h4:'heading',h5:'heading',h6:'heading',
+                p:'passage',li:'listitem',ul:'list',ol:'list',img:'img',nav:'navigation',
+                main:'main',article:'article',canvas:'canvas',table:'table',tr:'row',td:'cell'};
+            const inputs = {checkbox:'checkbox',radio:'radio',button:'button',submit:'button',range:'slider'};
+            const tag = el.localName;
+            return (el.getAttribute('role') || (tag==='input' ? inputs[el.type] || 'textbox' :
+                Object.hasOwn(roles, tag) ? roles[tag] : 'passage')).trim().slice(0,64);
+        }
+    "#
+}
+
+pub fn element_at_point_script(x: f64, y: f64) -> str {
+    let js = "(() => {${point_helpers()} const el = document.elementFromPoint($x, $y);"
+    js.push(r#"
+        if (!el) return {target:null};
+        return {target:{tag:el.localName,id:el.id||'',role:roleOf(el),
+            name:(el.getAttribute('aria-label')||el.innerText||el.title||'').trim().slice(0,256),
+            text:(el.innerText||'').trim().slice(0,512),box:boxOf(el.getBoundingClientRect())}};
+    })()"#)
+    js
+}
+
+// AppKit runs this once in WebKit's isolated world as the native menu opens.
+// The two previews are independent; the UI serializes only the chosen one.
+// Don't use outerHTML, field values, hidden descendants or whole-body text.
+pub fn share_point_script() -> str {
+    let js = point_helpers()
+    js.push(r#"
+        const s = getSelection();
+        const range = s && !s.isCollapsed && s.rangeCount ? s.getRangeAt(0) : null;
+        const bounds = range?.getBoundingClientRect();
+        const nodeElement = n => n?.nodeType === Node.ELEMENT_NODE ? n : n?.parentElement;
+        const editing = 'input,textarea,select,option,[contenteditable],[role="textbox"],[role="searchbox"]';
+        const excluded = editing + ',iframe,frame,object,embed,script,style,template,noscript,[hidden],[inert],[aria-hidden="true"]';
+        const blocked = n => !n || n.isContentEditable || !!n.closest(excluded);
+        const visible = n => {
+            const style = getComputedStyle(n);
+            return style.visibility === 'visible' && style.display !== 'none' &&
+                style.contentVisibility !== 'hidden' && Number(style.opacity) > 0 &&
+                (!style.webkitTextSecurity || style.webkitTextSecurity === 'none') &&
+                !style.clipPath?.startsWith('inset(50%') && style.clip === 'auto' &&
+                !((style.overflow === 'hidden' || style.overflow === 'clip') &&
+                  (n.clientWidth <= 1 || n.clientHeight <= 1) && style.display !== 'inline');
+        };
+        const visibleChain = n => {
+            for (let a=n; a; a=a.parentElement || a.getRootNode()?.host) {
+                if (a.matches(excluded) || a.isContentEditable || !visible(a)) return false;
+            }
+            return true;
+        };
+        const atPoint = Number.isFinite(point.x) && Number.isFinite(point.y);
+        const x = point.x * innerWidth, y = point.y * innerHeight;
+        let el = atPoint ? document.elementFromPoint(x,y) :
+            range ? nodeElement(s.anchorNode) : document.activeElement;
+        for (let i=0; atPoint && i<8 && el?.shadowRoot; ++i) {
+            const inner = el.shadowRoot.elementFromPoint?.(x,y);
+            if (!inner || inner===el || blocked(el)) break;
+            el=inner;
+        }
+        if (blocked(el) || !visibleChain(el)) return null;
+        let text = '';
+        const pointedSelection = range && (!atPoint || Array.from(range.getClientRects()).some(r =>
+            x>=r.left-2 && x<=r.right+2 && y>=r.top-2 && y<=r.bottom+2));
+        if (pointedSelection && !blocked(nodeElement(s.anchorNode)) && !blocked(nodeElement(s.focusNode)) &&
+            !document.activeElement?.closest(editing)) {
+            // Ranges can span editors and transparent content. WebKit may
+            // include such words in Selection.toString(). Fail closed.
+            const parent = nodeElement(range.commonAncestorContainer);
+            let safe = parent && visibleChain(parent), budget = 4096;
+            const walker = safe && document.createTreeWalker(parent,NodeFilter.SHOW_ELEMENT,{
+                acceptNode(n) {
+                    if (!safe || --budget < 0) { safe=false; return NodeFilter.FILTER_REJECT; }
+                    if (!range.intersectsNode(n)) return NodeFilter.FILTER_REJECT;
+                    if (n.matches(excluded) || !visible(n)) safe=false;
+                    return NodeFilter.FILTER_ACCEPT;
+                }
+            });
+            while (safe && walker.nextNode()) {}
+            if (safe) {
+                text = s.toString().replace(/[\r\n]+$/u,'').slice(0,16001);
+                if (!text.trim()) text = '';
+            }
+        }
+        const target = el.closest('a[href],button,[role],summary') || el;
+        let element = null;
+        if (!target.matches('body,html') && !blocked(target)) {
+            const r = target.getBoundingClientRect();
+            let ok = r.width > 0 && r.height > 0 && visibleChain(target);
+            // A bounded traversal skips excluded subtrees before reading text.
+            // In particular, textarea.textContent can include default values.
+            const parts=[], extent=document.createRange();
+            let remaining=2048, length=0;
+            function collect(n,depth) {
+                if (!ok || --remaining < 0 || depth > 32 || length > 16000) { ok=false; return; }
+                if (n.nodeType===Node.TEXT_NODE) {
+                    length += n.length;
+                    if (length > 16000) { ok=false; return; }
+                    extent.selectNodeContents(n);
+                    const size=extent.getBoundingClientRect();
+                    if (size.width && size.height) parts.push(n.data);
+                } else if (n.nodeType===Node.ELEMENT_NODE && !n.matches(excluded) && visible(n)) {
+                    const spaced = getComputedStyle(n).display!=='inline' || n.localName==='br';
+                    if (spaced) parts.push(' ');
+                    for (let c=n.firstChild; ok && c; c=c.nextSibling) collect(c,depth+1);
+                    if (spaced) parts.push(' ');
+                }
+            }
+            collect(target,0);
+            if (ok) {
+                const tag=target.localName.slice(0,64);
+                const label=(target.getAttribute('aria-label') || target.getAttribute('alt') || '').trim().slice(0,256);
+                const visibleText=parts.join('').replace(/\s+/gu,' ').trim();
+                if (visibleText || label || target.matches('button,img,canvas,video,svg,a[href],[role]'))
+                    element={tag,role:roleOf(target),label,text:visibleText,box:boxOf(r)};
+            }
+        }
+        if (!text && !element) return null;
+        return {text,element,anchor:text ? boxOf(bounds) : element.box,viewportWidth:innerWidth};
+    "#)
+    js
+}

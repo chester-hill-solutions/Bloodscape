@@ -89,3 +89,52 @@ test "select_option matches labels and supports accumulate on multi-select" {
         assert Engine.close_tab(mut e, "si_sel")
     }
 }
+
+test "sharing a point in WebKit produces distinct text and safe element choices" {
+    provide { kit.Native } {
+        let engine = Engine.new()
+        let _ = engine.open_tab("si_point", "about:blank", .None)?
+        let _ = engine.set_zoom("si_point", 1.5)?
+        let seed = r#"
+            (() => {
+                document.body.innerHTML = `<a href="/account?secret" aria-label="Route 8"><span>East pier</span>
+                    <input value="password"><span hidden>secret</span><span style="opacity:0">invisible</span>
+                    <span aria-hidden="true">hidden</span><textarea>unsubmitted</textarea></a>
+                    <p>Neighbor text</p><div contenteditable>draft</div>`;
+                const node=document.querySelector('span').firstChild;
+                const range=new Range();
+                range.setStart(node,0);
+                range.setEnd(node,4);
+                getSelection().addRange(range);
+                return 1;
+            })()
+        "#
+        let _ = engine.evaluate_value("si_point",seed)?
+        let script = share_point_script()
+        let read = "(point => {${script}})({})"
+        let data = engine.evaluate_value("si_point", read)?
+        let element = data.get("element")?
+        assert data.get("text")?.as_str() == .Some("East")
+        assert element.get("tag")?.as_str() == .Some("a")
+        assert element.get("role")?.as_str() == .Some("link")
+        assert element.get("text")?.as_str() == .Some("East pier")
+        assert element.get("label")?.as_str() == .Some("Route 8")
+        let raw = std.json.encode(data)
+        for bad in ["secret", "password", "invisible", "hidden", "unsubmitted", "Neighbor text", "draft"] {
+            assert !raw.contains(bad)
+        }
+        let _ = engine.evaluate_value("si_point", r#"(() => {
+            const p=document.querySelector('p');
+            p.innerHTML='Outside<span style="opacity:0">invisible</span>words';
+            getSelection().selectAllChildren(p);
+            return 1;
+        })()"#)?
+        let hidden = engine.evaluate_value("si_point", read)?
+        assert hidden.get("text")?.as_str() == .Some("")
+        assert !std.json.encode(hidden).contains("invisible")
+        let _ = engine.evaluate_value("si_point", "(() => {getSelection().selectAllChildren(document.querySelector('div'));return 1})()")?
+        let result = engine.evaluate_value("si_point", read)?
+        assert std.json.encode(result) == "null"
+        assert engine.close_tab("si_point")
+    }
+}

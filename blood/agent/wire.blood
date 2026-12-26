@@ -60,13 +60,23 @@ pub fn tools_list_json_mode(revision: str, read_only: bool) -> str {
 }
 
 pub fn success_json(envelope: crab.protocol.ToolResult, revision: str) -> str {
-    let text = std.json.encode(envelope.clone())
+    success_with_image(envelope, revision, "")
+}
+
+// Binary content must stay out of the ToolResult, which is also used for
+// structured text, journaling and injection checks. Emit the PNG just once.
+pub fn success_with_image(envelope: crab.protocol.ToolResult, revision: str, png: str) -> str {
+    let text = std.json.encode(envelope)
     let out = "{\"content\":[{\"type\":\"text\",\"text\":"
     out.push(std.json.encode(text))
+    if !png.is_empty() {
+        out.push("},{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":")
+        out.push(std.json.encode(png))
+    }
     out.push("}]")
     if revision >= "2025-06-18" {
         out.push(",\"structuredContent\":")
-        out.push(std.json.encode(envelope))
+        out.push(text)
     }
     out.push("}")
     out

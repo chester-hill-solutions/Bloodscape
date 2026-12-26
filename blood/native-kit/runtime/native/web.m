@@ -136,12 +136,12 @@ static BNKTab *NewTab(NSString *key) {
     return tab;
 }
 
-static void Configure(BNKTab *tab, WKWebViewConfiguration *config, NSRect rect, NSString *hook) {
+static void Configure(BNKTab *tab, WKWebViewConfiguration *config, NSRect rect, NSString *hook, Class viewClass) {
     WKUserContentController *controller = config.userContentController;
     if (tab.local) [controller addScriptMessageHandler:tab name:@"native"];
     [controller addScriptMessageHandler:tab name:@"diagnostics"];
     [controller addUserScript:[[WKUserScript alloc] initWithSource:hook injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES]];
-    tab.web = [[WKWebView alloc] initWithFrame:rect configuration:config];
+    tab.web = [[(viewClass ?: WKWebView.class) alloc] initWithFrame:rect configuration:config];
     tab.web.navigationDelegate = tab;
     [tab.web addObserver:tab forKeyPath:@"title" options:NSKeyValueObservingOptionOld | NSKeyValueObservingOptionNew context:&titleContext];
     tab.web.UIDelegate = tab;
@@ -158,14 +158,14 @@ void Popup(BNKTab *parent, NSURL *url) {
     WKWebViewConfiguration *config = parent.web.configuration;
     NSString *hook = config.userContentController.userScripts.firstObject.source;
     config.userContentController = [WKUserContentController new];
-    Configure(child,config,parent.web.bounds,hook);
+    Configure(child,config,parent.web.bounds,hook,Nil);
     [child navigate:@"preview_navigate" url:url timeout:15 done:^(Object status) {
         if (status[@"error"] || tabs[parent.key] != parent) [child dispose];
         [parent event:status[@"error"] ? @"popup.failed" : @"popup.opened" data:status];
     }];
 }
 
-static void Open(NSString *key, Object args, NSString *hook, double timeout, BOOL embedded, Reply done) {
+static void Open(NSString *key, Object args, NSString *hook, double timeout, Class embeddedView, Reply done) {
     if (tabs[key] || tabs.count >= 32) return done(Failure(@"Duplicate tab or tab limit reached"));
     NSURL *url = [NSURL URLWithString:args[@"url"]];
     NSString *root = args[@"root"];
@@ -217,10 +217,10 @@ static void Open(NSString *key, Object args, NSString *hook, double timeout, BOO
     Reply start = ^(Object result) {
         if (result[@"error"]) { [tab dispose]; return done(result); }
         NSRect rect = NSMakeRect(0,0,[args[@"width"] ?: @1024 doubleValue],[args[@"height"] ?: @768 doubleValue]);
-        Configure(tab,config,rect,hook);
+        Configure(tab,config,rect,hook,embeddedView);
         // The host attaches the view before starting navigation so even a
         // first-load auth challenge has the right parent window.
-        if (embedded) return done(@{});
+        if (embeddedView) return done(@{});
         if ([args[@"safari"] boolValue]) tab.web.customUserAgent = @"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
         BOOL offscreen = [args[@"offscreen"] boolValue];
         if (offscreen || [args[@"open"] boolValue]) Present(tab,offscreen);
@@ -245,12 +245,13 @@ static void Open(NSString *key, Object args, NSString *hook, double timeout, BOO
     }];
 }
 
-Object BNKOpenEmbeddedTab(Object args, NSString *hook) {
+Object BNKOpenEmbeddedTab(Object args, NSString *hook, Class viewClass) {
+    if (![viewClass isSubclassOfClass:WKWebView.class]) return Failure(@"Expected an embedded WebKit view");
     if (!tabs) tabs = [NSMutableDictionary dictionary];
     NSString *key = args[@"tabId"];
     if (!key.length || key.length > 128 || args[@"blockAssets"]) return Failure(@"Invalid embedded tab");
     __block Object result = nil;
-    Open(key, args, hook, 0, YES, ^(Object status) { result = status; });
+    Open(key, args, hook, 0, viewClass, ^(Object status) { result = status; });
     return result;
 }
 
@@ -268,7 +269,7 @@ void WebCall(NSString *name, Object args, NSString *script, Reply done) {
         ProxySocketPath = socketPath.length ? socketPath : nil;
         return done(@{@"configured": @(ProxySocketPath.length > 0)});
     }
-    if ([name isEqual:@"preview_open"]) return Open(key,args,script,timeout,NO,done);
+    if ([name isEqual:@"preview_open"]) return Open(key,args,script,timeout,Nil,done);
     if (ProxySocketPath.length && [ProxyScope[@"tabId"] isEqual:key]) {
         Object forwarded = ProxyForward(name, args, script, ProxyScope);
         return done(forwarded);

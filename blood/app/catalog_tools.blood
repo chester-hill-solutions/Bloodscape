@@ -474,11 +474,7 @@ pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.
         ensure_engine_tab(mut p, item.clone())
         let x = match ct_coord(args.clone(), "x") { .Ok(v) => v, .Err(e) => return .Err(e) }
         let y = match ct_coord(args.clone(), "y") { .Ok(v) => v, .Err(e) => return .Err(e) }
-        let js = "(() => { const el = document.elementFromPoint("
-        js.push(std.text.show(x))
-        js.push(", ")
-        js.push(std.text.show(y))
-        js.push("); if (!el) return {target: null}; const r = el.getBoundingClientRect(); const tag = el.localName; const roleMap = {a: 'link', button: 'button', textarea: 'textbox', select: 'combobox', h1: 'heading', h2: 'heading', h3: 'heading', h4: 'heading', h5: 'heading', h6: 'heading', p: 'passage', li: 'listitem', ul: 'list', ol: 'list', img: 'img', nav: 'navigation', main: 'main'}; const inputMap = {checkbox: 'checkbox', radio: 'radio', button: 'button', submit: 'button', range: 'slider'}; const role = el.getAttribute('role') || (tag === 'input' ? (inputMap[el.type] || 'textbox') : (roleMap[tag] || 'passage')); return {target: {tag, id: el.id || '', role, name: (el.getAttribute('aria-label') || el.innerText || el.title || '').trim().slice(0, 256), text: (el.innerText || '').trim().slice(0, 512), box: {x: r.x, y: r.y, width: r.width, height: r.height}}}; })()")
+        let js = crab.browser.element_at_point_script(x, y)
         let res = match ct_eval_obj(p.clone(), item.clone(), js) { .Ok(v) => v, .Err(e) => return .Err(e) }
         let out = "{\"tab_id\":"
         out.push(std.json.encode(item.clone()))

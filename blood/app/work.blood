@@ -60,9 +60,7 @@ priv fn list_session_work(mut p: LocalProvider, call: CallContext, args: Map<str
         let i = index.lookup(id) ?? { page.offset += 1; continue }
         if rows.len() >= limit { break }
         let row = std.json.encode(items[i])
-        // Newer MCP clients receive structuredContent as well as content.text.
-        let encoded = std.json.encode(row)
-        let cost = encoded.len() + std.json.encode(encoded).len() + 4
+        let cost = nested_result_cost(row)
         if cost > budget {
             if rows.is_empty() { return .Err(provider_error("out_of_range", "A saved work item exceeds the response limit.")) }
             break

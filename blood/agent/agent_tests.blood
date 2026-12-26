@@ -4,6 +4,19 @@ priv fn sid(raw: str) -> crab.protocol.StableId {
     crab.protocol.id(raw)
 }
 
+test "reviewed image is a single MCP content block separate from structured text" {
+    let result = crab.protocol.ToolResult { tool: "get_person_turns", data: "{\"count\":1}", provenance: .PageContent }
+    for rev in ["2024-11-05", "2025-06-18"] {
+        let encoded = success_with_image(result, rev, "iVBORw0KGgo=")
+        let response = std.json.decode<std.json.Value>(encoded)?
+        assert response.get("content")?.len() == 2
+        assert encoded.contains("\"type\":\"image\",\"mimeType\":\"image/png\"")
+        assert encoded.split("iVBORw0KGgo=").len() == 2
+        assert encoded.contains("structuredContent") == (rev >= "2025-06-18")
+        assert !success_json(result, rev).contains("image/png")
+    }
+}
+
 test "policy grants and ordering" {
     let pf = sid("pf_agent")
     let g = crab.protocol.acting_grant(pf.clone(), .Stdio)

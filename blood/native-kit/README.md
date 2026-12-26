@@ -15,6 +15,8 @@ Fork improvements carried here:
 - The host can create a tab with the same WebKit configuration, profile and
   script as `preview_open`, attach its view to a browser pane and then start
   navigation. Restoring windows never waits for a remote page to finish.
+  The embedded view class comes from the AppKit host, so the browser can
+  extend the native WebKit menu without exposing menu actions to callers.
 
 - Host-only helpers report Unix peer identity and process start times, and
   pump offscreen WebKit between requests. Main-frame navigation events

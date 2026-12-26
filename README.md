@@ -19,6 +19,27 @@ The Blood workspace lives at the root:
 |---|---|
 | ![Profiles and spaces](docs/screenshots/profiles.png) | ![Long page](docs/screenshots/long-page.png) |
 
+## Share a passage or a picture
+
+Highlight text and right-click **Share with Agent** (⇧⌘E). **Send as Text**
+shows the exact highlight. Switch to **Send as Element** to review the item
+you clicked, including its role, label, visible words and position. Right-click
+an item without highlighting to start in Element mode. Click outside to keep
+the draft and add another passage from the same page.
+
+For a picture, choose **Snip** (⇧⌘S). Drag over the page, then use the pen,
+arrow, box or solid redaction tool. Choose **Preview → Attach to Chat**.
+You can also press **D** for precise coordinates or **Space** for the whole
+visible page. The browser captures the web view only.
+
+Review the attachments, add a note if you like, choose a connected agent
+and press **Send** (⌘Return). Replies appear in the page's conversation.
+Sending a snapshot grants no live tab access. An agent can retain what you send.
+
+| Review a highlight or element | Draw and redact before sharing |
+|---|---|
+| ![A compact Share with Agent popover with an optional note](docs/screenshots/share.png) | ![Snip showing an arrow, box and solid redaction over a selected area](docs/screenshots/snip.png) |
+
 ## What runs today
 
 `crab` is an own-tab browser and agent surface built in Blood on embedded WebKit

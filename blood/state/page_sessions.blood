@@ -1,5 +1,34 @@
 namespace crab.state
 
+@derive(std.Json, std.Eq, std.Show, Copy)
+@std.Json(rename_all: "camelCase")
+pub struct ViewportBox {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+}
+
+// A frozen, person-reviewed description. Its clip_* ID cannot locate a live node.
+@derive(std.Json, std.Eq, std.Show)
+pub struct SharedElement {
+    pub handle: str
+    pub tag: str
+    pub role: str
+    pub label: str
+    pub text: str
+    pub box: ViewportBox
+}
+
+// Encoded bytes live in the UI process only. The persisted receipt is
+// descriptive; it is neither a path nor a permission to recapture the page.
+@derive(std.Json, std.Eq, std.Show)
+pub struct SharedSnip {
+    pub width: u64
+    pub height: u64
+    pub bytes: u64
+}
+
 @derive(std.Json, std.Eq, std.Show)
 @std.Json(rename_all: "camelCase")
 pub struct PageTurnContext {
@@ -8,6 +37,14 @@ pub struct PageTurnContext {
     pub title: str = ""
     pub text: str = ""
     pub selected_text: str = ""
+    @std.Json(omit_empty)
+    pub scope: str = ""
+    @std.Json(omit_empty)
+    pub highlights: Vec<str> = []
+    @std.Json(omit_empty)
+    pub elements: Vec<SharedElement> = []
+    @std.Json(omit_empty)
+    pub snip: Option<SharedSnip> = .None
     pub document_version: u64 = 0
 }
 

@@ -22,9 +22,11 @@ static void RefreshProfileMenus(void) {
 static void RetireWindow(CrabWindowController *ui) {
     if (ui->_retired || gWindows.count < 2) return;
     ui->_retired = YES;
+    StopMarkup(ui);
     ++ui->_captureIntent;
     SaveActiveSpaceState(ui);
     gWindowPlacements[ui->_windowId] = WindowPlacement(ui);
+    [ui->_pageConsent close];
     [ui->_setupPanel close];
     [ui->_agentPanel close];
     [ui->_pageThreadPanel close];

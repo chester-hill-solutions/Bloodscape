@@ -32,7 +32,7 @@ BOOL BNKWithStoreLock(NSString *path, BOOL (^body)(void));
 BOOL BNKWritePrivateData(NSString *path, NSData *data);
 
 // Host-only access. Never register these as agent or page tools.
-Object BNKOpenEmbeddedTab(Object args, NSString *hook);
+Object BNKOpenEmbeddedTab(Object args, NSString *hook, Class viewClass);
 uint64_t bnk_host_process_start(uint64_t pid);
 extern NSString *const BNKSitePermissionChanged;
 NSString *BNKPermissionLabel(NSString *kind);

@@ -31,6 +31,13 @@ priv fn rpc_error(id_json: str, code: i32, message: str) -> str {
     tx.to_str() ?? ""
 }
 
+// Newer clients receive both structuredContent and content.text. Account
+// for escaped strings at both nesting levels before mutating a batch.
+priv fn nested_result_cost(row: str) -> u64 {
+    let encoded = std.json.encode(row)
+    encoded.len() + std.json.encode(encoded).len() + 4
+}
+
 priv fn rpc_result(id_json: str, result_json: str) -> str {
     let tx = std.bytes.Bytes.new()
     jsonrpc.encode_result_raw_into(jsonrpc.parse_id(id_json) ?? .Null, result_json, mut tx) ?? return rpc_error(id_json, -32603, "Could not encode tool result")
@@ -330,7 +337,12 @@ pub fn mcp_handle_line(mut p: LocalProvider, line: str, mut state: McpState, sup
         let call = CallContext { session_id: state.session_id.clone(), grant, call_id: cid.clone(), tool: tool.clone(), arguments: args_json.clone() }
         let result = execute_mcp(mut p, call)
         match result {
-            .Ok(tr) => return rpc_result(id_json, crab.agent.success_json(tr, state.revision.clone()))
+            .Ok(tr) => {
+                if tr.tool == "get_person_turns" {
+                    return rpc_result(id_json, person_turn_response(p, state.session_id, tr, state.revision))
+                }
+                return rpc_result(id_json, crab.agent.success_json(tr, state.revision))
+            }
             .Err(e) => {
                 if e.code == "person_pending" {
                     state.prompt_rpc_id = .Some(id_json.clone())

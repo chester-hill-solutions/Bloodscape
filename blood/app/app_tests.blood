@@ -1784,3 +1784,56 @@ test "native site permissions isolate location, media, profiles, private memory 
         let _ = std.sys.Process.run(run)?
     }
 }
+
+test "a reviewed selection and element stay separate even with an empty note" {
+    let quote = "The north ferry leaves at 9:45."
+    let text = crab.state.PageTurnContext {
+        tab_id: "si_personal", url: "https://dock.test", scope: "selection", title: "Selected text",
+        selected_text: quote.clone(), text: quote.clone(), highlights: [quote], document_version: 8
+    }
+    let card = crab.state.SharedElement {
+        handle: "clip_123", tag: "a", role: "link", label: "Ferry times",
+        text: "The north ferry leaves at 9:45. Meet on deck.",
+        box: crab.state.ViewportBox { x: 28.5, y: 19.5, width: 158.0, height: 34.0 }
+    }
+    let element = crab.state.PageTurnContext {
+        tab_id: "si_personal", url: "https://dock.test", scope: "element", title: "Page element",
+        text: card.text.clone(), elements: [card], document_version: 8
+    }
+    let calls: Vec<crab.state.PageTurn> = [
+        crab.state.PageTurn { id: "pt_text", recipient_session_id: "reader", context: text, question: "", created_at: 1.0 },
+        crab.state.PageTurn { id: "pt_element", recipient_session_id: "other", context: element, question: "Which route?", created_at: 1.0 },
+    ]
+    let page = crab.state.PageSessionRecord { id: "ps_si_personal", tab_id: "si_personal", profile_id: "pf_personal", turns: calls }
+    let file = std.json.decode<crab.state.PageSessionsFile>(std.json.encode(crab.state.PageSessionsFile { sessions: [page] }))?
+    let call = CallContext { session_id: "reader", grant: person_grant(), call_id: "share", tool: "get_person_turns", arguments: "{}" }
+    let .Ok(.Some(q)) = pull_turns(mut file, "ps_si_personal", call, Map.new(), 10.0) else { assert false; return }
+    assert q.data.contains("\"question\":\"\"") && q.data.contains("\"highlights\":[\"The north ferry")
+    assert !q.data.contains("elements") && !q.data.contains("deck") && !q.data.contains("pt_element")
+    assert file.sessions[0].turns[1].state == "pending"
+    call.session_id = "other"
+    let .Ok(.Some(e)) = pull_turns(mut file, "ps_si_personal", call, Map.new(), 11.0) else { assert false; return }
+    assert e.data.contains("\"scope\":\"element\"") && e.data.contains("clip_123")
+    assert e.data.contains("Ferry times") && e.data.contains("\"x\":28.5")
+    assert !e.data.contains("highlights") && !e.data.contains("pt_text")
+}
+
+test "one waiting snip per batch, no delivery of expired or answered pixels" {
+    let snap = crab.state.PageSessionsFile { sessions: [crab.state.PageSessionRecord { id: "ps_1", tab_id: "one", profile_id: "a" }] }
+    let page = crab.state.PageTurnContext { scope: "snip", snip: .Some(crab.state.SharedSnip { width: 120, height: 60, bytes: 505 }) }
+    for i in 0..3 {
+        snap.sessions[0].turns.push(crab.state.PageTurn { id: "pt_$i", question: "", recipient_session_id: "reader", context: page.clone(), created_at: 7.0 })
+    }
+    let call = CallContext { session_id: "reader", grant: person_grant(), call_id: "img", tool: "get_person_turns", arguments: "{}" }
+    let .Ok(.Some(first)) = pull_turns(mut snap, "ps_1", call, Map.new(), 10.0) else { assert false; return }
+    assert first.data.contains("\"image_turn_id\":\"pt_0\"")
+    assert first.data.contains("\"total\":3") && first.data.contains("\"count\":1") && !first.data.contains("pt_1")
+    assert snap.sessions[0].turns[0].state == "received" && snap.sessions[0].turns[1].state == "pending"
+    let .Ok(.Some(second)) = pull_turns(mut snap, "ps_1", call, Map.new(), 11.0) else { assert false; return }
+    assert second.data.contains("\"image_turn_id\":\"pt_1\"") && !second.data.contains("pt_0")
+    snap.sessions[0].turns[0].state = "answered"
+    let args = parse_args("{\"include_answered\":true}")?
+    let .Ok(.Some(history)) = pull_turns(mut snap, "ps_1", call, args, 307.0) else { assert false; return }
+    assert history.data.contains("\"bytes\":505") && !history.data.contains("image_turn_id")
+    assert !history.data.contains("pt_1") && !history.data.contains("pt_2")
+}

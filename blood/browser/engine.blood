@@ -59,21 +59,12 @@ priv struct StatusReply {
     pub viewport: Viewport = Viewport { width: 0, height: 0 }
 }
 
-@derive(std.Json, std.Eq, std.Show, Copy)
-@std.Json(rename_all: "camelCase")
-priv struct BoxInfo {
-    pub x: f64 = 0.0
-    pub y: f64 = 0.0
-    pub width: f64 = 0.0
-    pub height: f64 = 0.0
-}
-
 @derive(std.Json, std.Eq, std.Show)
 @std.Json(rename_all: "camelCase")
 priv struct NativeElement {
     @std.Json(rename: "ref")
     pub ref_id: str = ""
-    pub box: BoxInfo = BoxInfo { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+    pub box: crab.state.ViewportBox = crab.state.ViewportBox { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
     pub role: str = ""
     pub name: str = ""
     pub disabled: bool = false

@@ -1,0 +1,19 @@
+namespace crab.ui
+
+priv extern service SnipCheck {
+    fn pixels(scale: u64) -> u64 = "crab_ui_check_snip";
+    fn proxy() -> u64 = "crab_ui_check_proxy";
+}
+
+test "agent proxy sends a full image beyond the local socket buffer" {
+    provide { SnipCheck } {
+        assert SnipCheck.proxy() == 1
+    }
+}
+
+test "flattened WebKit crops keep ink and opaque redactions at both display scales" {
+    provide { SnipCheck } {
+        assert SnipCheck.pixels(1) == 1
+        assert SnipCheck.pixels(2) == 1
+    }
+}

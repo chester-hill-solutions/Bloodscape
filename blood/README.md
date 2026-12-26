@@ -59,6 +59,30 @@ Workspace, history, audit (JSONL, content-free SHA-256 digests) and settings liv
 there. `workspace.json` uses the v7 envelope; unsupported schema versions are
 refused before decoding.
 
+### Reviewed attachments
+
+Use **Share with Agent** on a highlight or a page element. Up to four
+items (16,000 UTF-8 bytes of text combined) can be reviewed and removed
+individually. **Send as Text** shares just the highlighted passages;
+**Send as Element** shares a frozen description of each target with a
+non-actionable ID and viewport CSS box. The context includes the site
+origin. The private URL path, query, form values, HTML and any unrelated
+attached pages stay out of these requests. A note is optional.
+
+**Snip** (⇧⌘S) freezes the active web view. Drag, or press D for **Capture
+details**. Space selects the viewport, arrows move the region, Shift+arrows
+resize it, and Option changes the step to ten points. C/P/A/B/R select crop,
+pen, arrow, box and redaction. Use ⌘Z to undo a mark, Return to preview and
+Escape to cancel. Attaching only stages the image. Use **Agent → Review
+Attachments…** or the attachment row to inspect or remove it before sending.
+
+An authenticated recipient pulls the same addressed turn through MCP.
+`image_turn_id` associates one PNG content block with a waiting turn;
+`context.snip` records its dimensions and byte count. Pixels are temporary,
+limited to 1,440 px on the longest side and 384 KiB. They stay out of chat
+history, saved conversations and notifications. See the
+[delivery and retention contract](../.plan/hex-snippets.md#bloodscape-delivery-contract).
+
 ### Local MCP transports
 
 Use `crab mcp` for one stdio client. `crab serve` opens a private Unix
@@ -286,7 +310,7 @@ pane, reads `<support>/prompt-<id>.answer`, and returns the answer verbatim.
 To ask about a page, type a question and choose **Send**. The browser shows
 the exact selection or rendered excerpt, any current attachments and the
 recipient picker. **Send Request** authorizes just that snapshot for one live
-connection. The sheet rejects a changed document, recipient or attachment.
+connection. The popover rejects a changed document, recipient or attachment.
 The recipient gets a local `notifications/crab/person_turn` carrying only
 `{turn_id}`. Call `select_page_session(turn_id: …)` before `get_person_turns`,
 then `answer_turn`. A page or tab selector requires separate tab access.
