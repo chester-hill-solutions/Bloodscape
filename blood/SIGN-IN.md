@@ -36,6 +36,9 @@ authentication challenge waits under **View → Review Page Requests…** (⌥�
 Check the origin before entering credentials. The password is submitted to
 WebKit for that challenge only. Cancel if the connection is insecure or the
 origin is unexpected. A different tab can keep working while a page waits.
+Finish composing text before opening the review. If the sign-in window is
+minimized or another window is active when the sheet returns, CrabScape
+cancels the request and clears both fields. Reload the site to try again.
 
 **Account & Security… → Website passkeys** reports this build's access.
 Browser-wide platform passkeys require [Apple's managed browser

@@ -35,7 +35,7 @@ priv fn fixture_with_idle_peer(wire: str) -> str needs { std.sys.Net, std.sys.Po
     serve_fixture(std.os.into_raw(move listener), [FixturePage { path: "/ready", html: "ready" }])
 }
 
-test "the WebKit fixture skips idle sockets but rejects incomplete requests and leaked cookies" {
+test "the WebKit fixture skips idle sockets but rejects incomplete requests and unexpected credentials" {
     provide { std.sys.Host } {
         assert fixture_lost_peer(.Invalid, 0) == (std.os.target() is .MacOs)
         assert fixture_lost_peer(std.sys.io_of(std.os.ECONNRESET, "").kind, 1)
@@ -44,8 +44,10 @@ test "the WebKit fixture skips idle sockets but rejects incomplete requests and 
         let get = "GET /ready HTTP/1.1\r\nHost: localhost\r\n"
         assert fixture_with_idle_peer("$get\r\n")?.is_empty()
         assert fixture_with_idle_peer(get)? == "truncated request 0"
-        let issue = fixture_with_idle_peer("${get}Cookie: session=unexpected\r\n\r\n")?
-        assert issue == "unexpected method, path, form or cookie on request 0"
+        for header in ["Cookie: session=unexpected", "Authorization: Basic unexpected"] {
+            let issue = fixture_with_idle_peer("$get$header\r\n\r\n")?
+            assert issue == "unexpected method, path, form or headers on request 0"
+        }
     }
 }
 

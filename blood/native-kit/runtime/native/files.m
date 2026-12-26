@@ -320,6 +320,16 @@ static BOOL SameFolder(int fd, int parent, NSString *name, int flags) {
 }
 @end
 
+// AppKit can invoke the completion with the sheet still key or with
+// its parent already key. Never use a reply from a different window.
+static BOOL PageReviewChosen(NSWindow *host, NSWindow *sheet) {
+    if (!NSApp.active || !host.visible || host.miniaturized ||
+        (host.attachedSheet && host.attachedSheet != sheet) ||
+        (sheet.sheetParent && sheet.sheetParent != host)) return NO;
+    NSWindow *key = NSApp.keyWindow;
+    return key == host || (sheet && key == sheet);
+}
+
 @implementation BNKTab (Files)
 - (Object)pendingDialog {
     if (!self.dialogId.length) return nil;
@@ -366,8 +376,8 @@ static BOOL SameFolder(int fd, int parent, NSString *name, int flags) {
     NSString *dialogId = self.dialogId;
     [alert beginSheetModalForWindow:host completionHandler:^(NSModalResponse response) {
         if (![self.dialogId isEqualToString:dialogId]) return;
-        BOOL accepted = response == NSAlertFirstButtonReturn;
-        NSString *text = field ? field.stringValue : @"";
+        BOOL accepted = response == NSAlertFirstButtonReturn && PageReviewChosen(host, self.dialogAlert.window);
+        NSString *text = accepted && field ? field.stringValue : @"";
         [self resolveDialog:dialogId accept:accepted text:text];
     }];
 }
@@ -445,6 +455,11 @@ static BOOL SameFolder(int fd, int parent, NSString *name, int flags) {
     self.authSurfaceId = nil;
     self.authChallenge = nil;
     self.authAlert = nil;
+    // Also clear a cancelled sheet held by AppKit during dismissal.
+    for (NSTextField *field in alert.accessoryView.subviews) {
+        [field abortEditing];
+        field.stringValue = @"";
+    }
     if (completion) completion(disposition, credential);
     if (alert && alert.window.sheetParent) [alert.window.sheetParent endSheet:alert.window returnCode:NSModalResponseCancel];
     if (sid.length) [self event:@"surface.closed" data:@{@"id": sid, @"kind": @"http_auth"}];
@@ -550,8 +565,9 @@ static BOOL SameFolder(int fd, int parent, NSString *name, int flags) {
     NSString *sid = self.permissionSurfaceID;
     [alert beginSheetModalForWindow:host completionHandler:^(NSModalResponse response) {
         if (![self.permissionSurfaceID isEqual:sid]) return;
-        BOOL chosen = response == NSAlertFirstButtonReturn || response == NSAlertSecondButtonReturn;
-        [self finishPermission:response == NSAlertSecondButtonReturn remember:chosen && remember.state == NSControlStateValueOn];
+        BOOL chosen = (response == NSAlertFirstButtonReturn || response == NSAlertSecondButtonReturn) &&
+            PageReviewChosen(host, self.permissionAlert.window);
+        [self finishPermission:chosen && response == NSAlertSecondButtonReturn remember:chosen && remember.state == NSControlStateValueOn];
     }];
 }
 
@@ -794,7 +810,7 @@ static NSString *DownloadName(NSString *suggested) {
     NSString *sid = self.fileSurfaceId;
     [panel beginSheetModalForWindow:host completionHandler:^(NSModalResponse result) {
         if (![self.fileSurfaceId isEqualToString:sid]) return;
-        NSArray<NSURL *> *urls = result == NSModalResponseOK ? panel.URLs : nil;
+        NSArray<NSURL *> *urls = result == NSModalResponseOK && PageReviewChosen(host, panel) ? panel.URLs : nil;
         [self finishOpenPanel:urls];
     }];
 }
@@ -842,7 +858,7 @@ static NSString *DownloadName(NSString *suggested) {
     NSString *sid = self.authSurfaceId;
     [alert beginSheetModalForWindow:host completionHandler:^(NSModalResponse response) {
         if (![self.authSurfaceId isEqualToString:sid]) return;
-        if (response == NSAlertFirstButtonReturn) {
+        if (response == NSAlertFirstButtonReturn && PageReviewChosen(host, self.authAlert.window)) {
             NSURLCredential *cred = [NSURLCredential credentialWithUser:user.stringValue password:pass.stringValue persistence:NSURLCredentialPersistenceNone];
             [self finishAuth:NSURLSessionAuthChallengeUseCredential credential:cred];
         } else {
@@ -865,7 +881,7 @@ static NSString *DownloadName(NSString *suggested) {
 }
 
 - (BOOL)reviewRequest:(NSString *)request host:(NSWindow *)host {
-    if (!request.length || !host.isVisible || !host.keyWindow || !NSApp.active || host.attachedSheet) return NO;
+    if (!request.length || self.pageLocked || !PageReviewChosen(host, nil)) return NO;
     if ([request isEqual:self.dialogId] && !self.dialogAlert) [self presentDialog:host];
     else if ([request isEqual:self.permissionSurfaceID] && !self.permissionAlert) [self presentPermission:host];
     else if ([request isEqual:self.authSurfaceId] && !self.authAlert) [self presentSignIn:host];

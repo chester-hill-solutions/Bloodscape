@@ -26,10 +26,11 @@ static BOOL PanelReady(CrabWindowController *ui, NSWindow *panel) {
 }
 
 static BOOL EditingText(NSWindow *window) {
+    if (ComposingText(window)) return YES;
     NSResponder *responder = window.firstResponder;
     if (![responder isKindOfClass:NSTextView.class]) return NO;
     NSTextView *editor = (NSTextView *)responder;
-    return editor.hasMarkedText || (editor.editable && editor.string.length);
+    return editor.editable && editor.string.length;
 }
 
 // Feedback stays in the panel that received the action. Never create a
@@ -68,8 +69,8 @@ static InteractionCheck TrackInteraction(CrabWindowController *ui, NSWindow *hos
     NSRange selection = editor.selectedRange;
     return ^BOOL{
         if (input != gInputRevision || intent != ui->_captureIntent || !sameTab()) return NO;
-        BOOL focus = responder == host.firstResponder &&
-            (!editor || (!editor.hasMarkedText && NSEqualRanges(selection, editor.selectedRange)));
+        BOOL focus = responder == host.firstResponder && !ComposingText(host) &&
+            (!editor || NSEqualRanges(selection, editor.selectedRange));
         // A field action can run between ending the edit and AppKit
         // reselecting the submitted field. Accept only that transition.
         if (submitted && responder == host && submitted.currentEditor == host.firstResponder) {
@@ -263,16 +264,20 @@ static void RefreshSiteRequests(CrabWindowController *ui) {
               NSAccessibilityPriorityKey:@(NSAccessibilityPriorityLow)});
 }
 
+static BOOL CanReviewPageRequest(CrabWindowController *ui) {
+    return BrowserWindowReady(ui) && !ComposingText(ui->_window);
+}
+
 @implementation CrabWindowController (PageRequests)
 - (void)reviewPageRequest:(NSMenuItem *)sender {
-    if (!BrowserWindowReady(self)) return;
+    if (!CanReviewPageRequest(self)) return;
     NSDictionary *row = sender.representedObject;
     RefreshSiteRequests(self);
     if (![_pageRequests containsObject:row]) return;
     BNKReviewPageRequest(row[@"tab"], row[@"request"][@"id"], _window);
 }
 - (void)showPageRequests:(id)sender {
-    if (!BrowserWindowReady(self)) return;
+    if (!CanReviewPageRequest(self)) return;
     RefreshSiteRequests(self);
     if (!_pageRequests.count) return;
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Pages waiting for a response"];

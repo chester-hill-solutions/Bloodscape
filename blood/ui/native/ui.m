@@ -172,7 +172,7 @@ static BOOL ChosenWindow(NSWindow *window) {
 
 static BOOL ComposingText(NSWindow *window) {
     NSResponder *responder = window.firstResponder;
-    return [responder isKindOfClass:NSTextView.class] && [(NSTextView *)responder hasMarkedText];
+    return [responder respondsToSelector:@selector(hasMarkedText)] && [(id<NSTextInputClient>)responder hasMarkedText];
 }
 
 static NSDictionary *gWorkStamp;
@@ -5315,7 +5315,7 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
         item.title = web && [TabForId(self,self->_activeTab)[@"pinned"] boolValue] ? @"Unpin Tab" : @"Pin Tab";
         return web != nil;
     }
-    if (action == @selector(showPageRequests:)) return self->_pageRequests.count && !self->_window.attachedSheet;
+    if (action == @selector(showPageRequests:)) return self->_pageRequests.count && CanReviewPageRequest(self);
     if (action == @selector(zoomIn:)) return self->_zoomInButton.enabled;
     if (action == @selector(zoomOut:)) return self->_zoomOutButton.enabled;
     if (action == @selector(showFind:) || action == @selector(findNext:) || action == @selector(findPrevious:))

@@ -167,7 +167,7 @@ static void TestSnip(CrabWindowController *ui, TestCapturePage *page) {
 // Replace the system destination picker, never its web page or PDF data.
 @interface TestSavePanel : TestWorkPanel
 @property(copy) NSString *nameFieldStringValue, *message;
-@property(copy) NSArray *allowedFileTypes;
+@property(copy) NSArray *allowedFileTypes, *URLs;
 @property(copy) NSURL *URL, *directoryURL;
 @property BOOL canChooseFiles, canChooseDirectories, canCreateDirectories, allowsMultipleSelection;
 @property(copy) void (^finish)(NSModalResponse);
@@ -176,6 +176,7 @@ static void TestSnip(CrabWindowController *ui, TestCapturePage *page) {
 - (void)beginSheetModalForWindow:(NSWindow *)window completionHandler:(void (^)(NSModalResponse))handler {
     CHECK(NSApp.active && chosenWindow == window && !self.finish);
     if (self.canChooseDirectories) CHECK(!self.canChooseFiles && !self.allowsMultipleSelection && self.canCreateDirectories);
+    else if (self.canChooseFiles) CHECK(!self.allowsMultipleSelection && self.URLs.count == 1);
     else CHECK([self.allowedFileTypes isEqual:@[@"pdf"]] && [self.nameFieldStringValue isEqual:@"Page.pdf"]);
     self.finish = handler;
 }

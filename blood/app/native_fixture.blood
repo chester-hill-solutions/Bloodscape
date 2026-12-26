@@ -3,7 +3,7 @@ namespace crab.app.fixture
 // Feed the standalone AppKit harness production scripts and window data.
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } {
     let arg = std.sys.Env.arg(0) ?? ""
-    if arg == "navigation" { return crab.app.navigation_fixture() }
+    if arg == "navigation" || arg == "website" { return crab.app.navigation_fixture(arg == "website") }
     if arg == "google" { provide { kit.Native, crab.ui.Ui } { return crab.app.google_fixture() } }
     if !arg.is_empty() { return crab.app.window_fixture(arg) }
     let hooks: Vec<str> = [kit.embedded_page_hook(), kit.embedded_page_hook("preview_frames")]

@@ -5,6 +5,8 @@ priv struct FixturePage {
     html: str = ""
     post: str = ""
     cookie: str = ""
+    challenge: bool = false
+    authorization: str = ""
     redirect: str = ""
     delay_ms: i64 = 0
     set_cookie: str = ""
@@ -18,12 +20,16 @@ priv fn fixture_response(rx: [u8], req: http.WireRequest, page: FixturePage) -> 
     if req.head.method != (if page.post.is_empty() { http.Method.Get } else { http.Method.Post }) { return .None }
     let body = http.text(rx, req.body.off.to_u64(), rx.len()) ?? return .None
     if body != page.post { return .None }
-    let cookie = http.header(rx, req.head, "Cookie") ?? std.bytes.Span { off: 0, len: 0 }
-    let start = cookie.off.to_u64()
-    if (http.text(rx, start, start + cookie.len.to_u64()) ?? return .None) != page.cookie { return .None }
+    for name in ["Cookie", "Authorization"] {
+        let field = http.header(rx, req.head, name) ?? std.bytes.Span { off: 0, len: 0 }
+        let start = field.off.to_u64()
+        let expected = if name == "Cookie" { page.cookie } else { page.authorization }
+        if (http.text(rx, start, start + field.len.to_u64()) ?? return .None) != expected { return .None }
+    }
     let tx = std.bytes.Bytes.new()
-    let reply = http.begin_response(mut tx, if page.redirect.is_empty() { 200 } else { 303 }, "")
+    let reply = http.begin_response(mut tx, if page.challenge { 401 } else if page.redirect.is_empty() { 200 } else { 303 }, "")
     http.push_header_lines(mut tx, reply, "Connection: close\r\nCache-Control: no-store\r\nContent-Type: text/html; charset=utf-8\r\n")
+    if page.challenge { let _ = http.push_header(mut tx, reply, "WWW-Authenticate", "Basic realm=\"Fixture realm\"") }
     if !page.redirect.is_empty() { let _ = http.push_header(mut tx, reply, "Location", page.redirect) }
     if !page.set_cookie.is_empty() { let _ = http.push_header(mut tx, reply, "Set-Cookie", page.set_cookie) }
     if !page.attachment.is_empty() { let _ = http.push_header(mut tx, reply, "Content-Disposition", "attachment; filename=\"${page.attachment}\"") }
@@ -121,7 +127,7 @@ priv fn serve_fixture(raw: i32, pages: Vec<FixturePage>) -> str needs { std.sys.
                 .Refused { .. } => return "invalid HTTP request $page"
                 .Whole { req } => req
             }
-            let bytes = fixture_response(c.rx.view_of(), req, pages[page]) ?? return "unexpected method, path, form or cookie on request $page"
+            let bytes = fixture_response(c.rx.view_of(), req, pages[page]) ?? return "unexpected method, path, form or headers on request $page"
             if pages[page].delay_ms > 0 { std.time.sleep(std.time.millis(pages[page].delay_ms)) }
             if (std.sys.Net.send_from(conn, bytes, 0) ?? 0) != bytes.len() { return "writing response $page" }
             page += 1
@@ -134,7 +140,7 @@ priv fn serve_fixture(raw: i32, pages: Vec<FixturePage>) -> str needs { std.sys.
 // One process serves exactly the requests expected by the offscreen
 // browser. A second listener leaves connections unanswered so the test
 // controls when a provisional navigation stops, without a timer race.
-pub fn navigation_fixture() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn navigation_fixture(website: bool) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let idle = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 }) ?? return 1
     defer std.sys.Net.close_quiet(move idle)
     let waiting = std.sys.Net.local_port(idle) ?? return 1
@@ -143,12 +149,21 @@ pub fn navigation_fixture() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Po
     let fd = std.os.into_raw(move listener)
     if port == 0 { poll_close_fd(fd); return 1 }
     std.sys.Stdio.write_out("http://127.0.0.1:$port http://127.0.0.1:$waiting\n") ?? { poll_close_fd(fd); return 1 }
-    let pages: Vec<FixturePage> = [
+    let pages: Vec<FixturePage> = if website {
+        // Close, cancel, stop, navigate away, switch windows and sign in.
+        // Only the last challenge should reach either credential check.
+        let ask = FixturePage { path: "/members", challenge: true }
+        let rejected = std.enc.base64_str("reader:try-once", .Standard)
+        let proof = std.enc.base64_str("reader:fixture-only", .Standard)
+        [ask.clone(), ask.clone(), ask.clone(), ask.clone(), ask.clone(), ask,
+            FixturePage { path: "/members", authorization: "Basic $rejected", challenge: true },
+            FixturePage { path: "/members", authorization: "Basic $proof", html: "<!doctype html><title>Members</title>" }]
+    } else { [
         FixturePage { path: "/start", redirect: "/report" },
         FixturePage { path: "/report", html: "<!doctype html><title>First</title><main>First version</main>" },
         FixturePage { path: "/report", html: "<!doctype html><title>Reloaded</title><main>Second version</main>" },
         FixturePage { path: "/report", html: "<!doctype html><title>Revalidated</title><main>Latest version</main>" },
-    ]
+    ] }
     let problem = serve_fixture(fd, pages)
     if problem.is_empty() { return 0 }
     std.sys.Stdio.eprintln("navigation fixture: $problem")

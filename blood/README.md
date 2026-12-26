@@ -115,7 +115,9 @@ Choose **View → Review Page Requests…** (⌥⌘R) or the sidebar button. If 
 requests are waiting in this space, choose one by type and origin. A page
 may pause its script while you work elsewhere. Reviewing a request opens a
 sheet in that window; it does not select the requesting tab or open the next
-request. Agent approvals also wait for you to choose **Review** each time.
+request. Finish composing text before opening a review. If another window
+is active when the sheet returns its answer, the request is cancelled.
+Agent approvals also wait for you to choose **Review** each time.
 
 If you switch windows or resume typing while a command is pending, a late
 reply leaves your current tab, selection and draft alone. Leaving the

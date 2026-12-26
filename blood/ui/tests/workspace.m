@@ -111,7 +111,9 @@ static void KeepOffscreen(void) {
     CHECK(class_addMethod(CrabBrowserApplication.class, @selector(keyWindow),
         imp_implementationWithBlock(^NSWindow *(id app) { (void)app; return chosenWindow; }), method_getTypeEncoding(key)));
     OverrideWindow(@selector(isKeyWindow), ^BOOL(NSWindow *window) { return window == chosenWindow; });
-    OverrideWindow(@selector(isVisible), ^BOOL(NSWindow *window) { return window == chosenWindow; });
+    OverrideWindow(@selector(isVisible), ^BOOL(NSWindow *window) {
+        return window == chosenWindow || (window == finishingParent && chosenWindow == finishingSheet);
+    });
     NSWindow *(*attached)(id,SEL) = (void *)class_getMethodImplementation(NSWindow.class, @selector(attachedSheet));
     OverrideWindow(@selector(attachedSheet), ^NSWindow *(NSWindow *window) {
         return window == finishingParent ? finishingSheet : attached(window, @selector(attachedSheet));
@@ -1071,6 +1073,7 @@ static void TestInterruptedLaunch(NSString *support, BOOL recovered) {
     CHECK([first->_tabs[3][@"url"] isEqual:@"about:blank"] && !gViews[first->_tabs[3][@"id"]]);
     CHECK(!gUiRequest && !confirmation && !NSApp.active);
     TestNavigation(FrontWindow());
+    TestWebsiteSignIn(FrontWindow());
     TestFind(FrontWindow());
     TestUnsupportedTab(first);
     TestBrowserTabCapacity(first);

@@ -51,12 +51,10 @@ static void TestFailedLoad(CrabWindowController *ui, NSWindow *other, CrabWebVie
     }
 }
 
-// Exercise the actual menu targets, WebKit delegate, KVO, history and
-// field editor together. The only server is a disposable loopback fixture.
-static void TestNavigation(CrabWindowController *ui) {
+static NSTask *NavigationServer(NSString *kind, NSArray<NSString *> **addresses) {
     NSTask *server = [NSTask new];
     server.executableURL = [NSURL fileURLWithPath:@"fixture"];
-    server.arguments = @[@"navigation"];
+    server.arguments = @[kind];
     NSPipe *pipe = [NSPipe pipe];
     server.standardOutput = pipe;
     CHECK([server launchAndReturnError:nil]);
@@ -68,6 +66,233 @@ static void TestNavigation(CrabWindowController *ui) {
     NSString *origin = origins.firstObject, *waiting = origins.lastObject;
     CHECK([origin hasPrefix:@"http://127.0.0.1:"] && WebDestination(origin).port.integerValue);
     CHECK([waiting hasPrefix:@"http://127.0.0.1:"] && WebDestination(waiting).port.integerValue);
+    *addresses = origins;
+    return server;
+}
+
+// Exercise the same WebKit delegate with the real frame. No OS permission
+// request or file access is involved. Sheet callbacks run after a window
+// change, minimization, page lock, and finally in the chosen window.
+static void TestPageReview(CrabWindowController *ui, CrabWebView *web, NSWindow *other) {
+    NSWindow *window = ui->_window;
+    BNKTab *tab = (id)web.UIDelegate;
+    Until(^BOOL{ return BNKMainDocument(web.tabID) != nil; });
+    WKFrameInfo *frame = tab.documents[BNKMainDocument(web.tabID)];
+    CHECK(frame.isMainFrame && [frame.request.URL isEqual:web.URL]);
+    CHECK([tab.permissionScope isEqual:@"private"] && !BNKSitePermissions(nil, @"private").count);
+    TestSavePanel *picker = [TestSavePanel new];
+    picker.URLs = @[[NSURL fileURLWithPath:@"fixture.txt"]];
+    Method open = class_getClassMethod(NSOpenPanel.class, @selector(openPanel));
+    IMP fixture = imp_implementationWithBlock(^id(id type) { (void)type; return picker; });
+    IMP original = method_setImplementation(open, fixture);
+    for (NSUInteger step = 0; step < 4; ++step) {
+        BOOL allow = step == 3;
+        NSWindow *target = step ? window : other;
+        void (^review)(void) = ^{
+            CHECK(!confirmation && !picker.finish && BNKPageRequests(web.tabID).count == 1);
+            Choose(window, ^{ [ui showPageRequests:nil]; });
+            if (step == 1) minimized = window;
+            if (step == 2) BNKSetPageLocked(web.tabID, YES);
+        };
+        __block NSUInteger replies = 0;
+        [tab webView:web runJavaScriptTextInputPanelWithPrompt:@"Message" defaultText:@"" initiatedByFrame:frame
+            completionHandler:^(NSString *value) {
+                CHECK(allow ? [value isEqual:@"deliberate"] : !value);
+                replies++;
+            }];
+        review();
+        [(NSTextField *)confirmation.accessoryView setStringValue:@"deliberate"];
+        if (allow) {
+            finishingParent = window;
+            finishingSheet = confirmation.window;
+            AnswerPicker(finishingSheet, NSAlertFirstButtonReturn);
+            finishingParent = finishingSheet = nil;
+        } else AnswerPicker(target, NSAlertFirstButtonReturn);
+        minimized = nil;
+        BNKSetPageLocked(web.tabID, NO);
+        CHECK(replies == 1 && !tab.dialogId);
+
+        [tab webView:web requestMediaCapturePermissionForOrigin:frame.securityOrigin initiatedByFrame:frame
+            type:WKMediaCaptureTypeCamera decisionHandler:^(WKPermissionDecision decision) {
+                CHECK(decision == (allow ? WKPermissionDecisionGrant : WKPermissionDecisionDeny));
+                replies++;
+            }];
+        review();
+        CHECK([(NSButton *)confirmation.accessoryView state] == NSControlStateValueOn);
+        if (allow) [(NSButton *)confirmation.accessoryView setState:NSControlStateValueOff];
+        AnswerPicker(target, NSAlertSecondButtonReturn);
+        minimized = nil;
+        BNKSetPageLocked(web.tabID, NO);
+        CHECK(replies == 2 && !tab.permissionSurfaceID && !BNKSitePermissions(nil, @"private").count);
+
+        WKOpenPanelParameters *options = nil;
+        [tab webView:web runOpenPanelWithParameters:options initiatedByFrame:frame completionHandler:^(NSArray *urls) {
+            CHECK(allow ? [urls isEqual:picker.URLs] : !urls);
+            replies++;
+        }];
+        review();
+        CHECK(picker.finish && [picker.message containsString:@"127.0.0.1"]);
+        Choose(target, ^{ picker.finish(NSModalResponseOK); });
+        picker.finish = nil;
+        minimized = nil;
+        BNKSetPageLocked(web.tabID, NO);
+        CHECK(replies == 3 && !tab.fileSurfaceId && !BNKPageRequests(web.tabID).count);
+    }
+    method_setImplementation(open, original);
+    imp_removeBlock(fixture);
+    RefreshSiteRequests(ui);
+    CHECK(ui->_requestsButton.hidden && !confirmation && !NSApp.active);
+    puts("Page reviews: prompts, permissions and file choices respect the sheet, window, minimization and lock.");
+}
+
+// Text input clients such as an embedded page need not be NSTextViews.
+@interface TestMarkedInput : NSView
+@end
+@implementation TestMarkedInput
+- (BOOL)acceptsFirstResponder { return YES; }
+- (BOOL)hasMarkedText { return YES; }
+@end
+
+// A real WebKit challenge waits while a person types in another tab.
+// The server checks every request, including both deliberate attempts.
+static void TestWebsiteSignIn(CrabWindowController *ui) {
+    NSWindow *window = ui->_window, *other = gWindows.firstObject->_window;
+    NSString *initial = ui->_activeTab;
+    CHECK(window != other && !confirmation);
+    NSArray<NSString *> *addresses;
+    NSTask *server = NavigationServer(@"website", &addresses);
+    NSString *origin = addresses.firstObject;
+    NSURL *url = WebDestination([origin stringByAppendingString:@"/members"]);
+    Choose(window, ^{ NewBrowserTab(ui,url.absoluteString,NO); });
+    NSString *closed = ui->_activeTab;
+    BNKTab *closing = (id)gViews[closed].UIDelegate;
+    Until(^BOOL{ return BNKPageRequests(closed).count || !server.running; });
+    CHECK(closing.authCompletion && !confirmation && server.running);
+    Choose(window, ^{ [ui closeTab:nil]; });
+    CHECK(!gViews[closed] && !closing.authCompletion && !closing.authChallenge && !closing.authSurfaceId);
+    CHECK([ui->_activeTab isEqual:initial]);
+
+    Choose(window, ^{ [ui newTab:nil]; });
+    NSString *tid = ui->_activeTab;
+    CrabWebView *web = (id)gViews[tid];
+    CHECK(web && !web.configuration.websiteDataStore.persistent);
+    Until(^BOOL{ return !web.loading; });
+    NSMutableSet *requests = [NSMutableSet set];
+    void (^waitForRequest)(void) = ^{
+        Until(^BOOL{ return BNKPageRequests(tid).count || !server.running; });
+        RefreshSiteRequests(ui);
+        CHECK(ui->_pageRequests.count == 1 && !confirmation && !NSApp.active && server.running);
+        NSDictionary *request = ui->_pageRequests.firstObject[@"request"];
+        CHECK([request[@"kind"] isEqual:@"http_auth"] && [request[@"origin"] isEqual:origin]);
+        CHECK(![requests containsObject:request[@"id"]] && ![request.description containsString:@"Fixture realm"]);
+        [requests addObject:request[@"id"]];
+    };
+    void (^review)(NSString *) = ^(NSString *password) {
+        Choose(window, ^{ [ui showPageRequests:nil]; });
+        CHECK([confirmation.messageText isEqual:@"Sign in to this website"]);
+        CHECK([confirmation.informativeText hasPrefix:origin] && [confirmation.informativeText containsString:@"without encryption"]);
+        CHECK(![confirmation.informativeText containsString:@"Fixture realm"]);
+        NSTextField *user = confirmation.accessoryView.subviews.firstObject;
+        NSSecureTextField *pass = (id)confirmation.accessoryView.subviews.lastObject;
+        CHECK([pass isKindOfClass:NSSecureTextField.class] && !user.stringValue.length && !pass.stringValue.length);
+        user.stringValue = @"reader";
+        pass.stringValue = password;
+    };
+    void (^waitForEnd)(void) = ^{
+        Until(^BOOL{ return !web.loading && !web.activeLoad && !BNKPageRequests(tid).count; });
+        RefreshSiteRequests(ui);
+        CHECK(!ui->_pageRequests.count && ui->_requestsButton.hidden && !confirmation);
+        CHECK(!web.failedAddress && !web.pageError);
+    };
+
+    Choose(window, ^{ [ui openAddress:url]; });
+    SelectTab(ui, initial);
+    CHECK([window makeFirstResponder:ui->_address]);
+    NSTextView *editor = (id)ui->_address.currentEditor;
+    editor.string = @"looking up ";
+    [editor setMarkedText:@"名前" selectedRange:NSMakeRange(1,0) replacementRange:NSMakeRange(11,0)];
+    NSRange marked = editor.markedRange, selected = editor.selectedRange;
+    waitForRequest();
+    CHECK([ui->_activeTab isEqual:initial] && window.firstResponder == editor && editor.hasMarkedText);
+    CHECK([editor.string isEqual:@"looking up 名前"] && NSEqualRanges(marked,editor.markedRange));
+    CHECK(NSEqualRanges(selected,editor.selectedRange) && !ui->_requestsButton.hidden);
+    Choose(window, ^{ [ui showPageRequests:nil]; });
+    CHECK(!confirmation && editor.hasMarkedText && window.firstResponder == editor);
+    [editor unmarkText];
+    Choose(window, ^{ [editor doCommandBySelector:@selector(cancelOperation:)]; });
+    NSView *input = [TestMarkedInput new];
+    [window.contentView addSubview:input];
+    CHECK([window makeFirstResponder:input]);
+    Choose(window, ^{ [ui showPageRequests:nil]; });
+    CHECK(!confirmation && window.firstResponder == input && EditingText(window));
+    CHECK([window makeFirstResponder:gViews[initial]]);
+    [input removeFromSuperview];
+    Choose(other, ^{ [ui showPageRequests:nil]; });
+    CHECK(!confirmation && BNKPageRequests(tid).count == 1);
+    review(@"fixture-only");
+    CHECK([ui->_activeTab isEqual:initial]);
+    NSAlert *cancelled = confirmation;
+    AnswerPicker(window, NSAlertSecondButtonReturn);
+    for (NSTextField *field in cancelled.accessoryView.subviews) CHECK(!field.stringValue.length);
+    waitForEnd();
+    CHECK([ui->_activeTab isEqual:initial]);
+    SelectTab(ui,tid);
+
+    Choose(window, ^{ [ui openAddress:url]; });
+    waitForRequest();
+    Choose(window, ^{ [ui stop:nil]; });
+    waitForEnd();
+
+    Choose(window, ^{ [ui openAddress:url]; });
+    waitForRequest();
+    review(@"fixture-only");
+    void (^stale)(NSModalResponse) = answer;
+    NSAlert *abandoned = confirmation;
+    answer = nil;
+    confirmation = nil;
+    [web loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:@"about:blank"]]];
+    waitForEnd();
+    CHECK([web.URL.absoluteString isEqual:@"about:blank"]);
+    for (NSTextField *field in abandoned.accessoryView.subviews) CHECK(!field.stringValue.length);
+
+    Choose(window, ^{ [ui openAddress:url]; });
+    waitForRequest();
+    review(@"fixture-only");
+    Choose(window, ^{ stale(NSAlertFirstButtonReturn); });
+    CHECK(BNKPageRequests(tid).count == 1 && server.running);
+    AnswerPicker(other, NSAlertFirstButtonReturn);
+    waitForEnd();
+
+    Choose(window, ^{ [ui openAddress:url]; });
+    waitForRequest();
+    review(@"try-once");
+    AnswerPicker(window, NSAlertFirstButtonReturn);
+    waitForRequest();
+    review(@"fixture-only");
+    CHECK([confirmation.informativeText containsString:@"rejected"]);
+    NSAlert *accepted = confirmation;
+    AnswerPicker(window, NSAlertFirstButtonReturn);
+    for (NSTextField *field in accepted.accessoryView.subviews) CHECK(!field.stringValue.length);
+    waitForEnd();
+    Until(^BOOL{ return !server.running && [web.title isEqual:@"Members"]; });
+    CHECK(!server.terminationStatus && [web.URL isEqual:url] && !NSApp.active);
+    NSString *patch = [[NSString alloc] initWithData:WorkspacePatch() encoding:NSUTF8StringEncoding];
+    BNKTab *tab = (id)web.UIDelegate;
+    for (NSString *text in @[patch,Shell(@"state",ui->_windowId).description,tab.events.description]) {
+        CHECK(![text containsString:@"fixture-only"] && ![text containsString:@"try-once"] && ![text containsString:@"Fixture realm"]);
+    }
+    TestPageReview(ui, web, other);
+    [ui closeTab:nil];
+    CHECK([ui->_activeTab isEqual:initial] && !gViews[tid]);
+    puts("Website sign-in: challenge, composition, close, Cancel, Stop, navigation, stale reply, wrong window and retry passed.");
+}
+
+// Exercise the actual menu targets, WebKit delegate, KVO, history and
+// field editor together. The only server is a disposable loopback fixture.
+static void TestNavigation(CrabWindowController *ui) {
+    NSArray<NSString *> *origins;
+    NSTask *server = NavigationServer(@"navigation", &origins);
+    NSString *origin = origins.firstObject, *waiting = origins.lastObject;
     NSString *dest = [origin stringByAppendingString:@"/report"];
     NSString *initial = ui->_activeTab;
     NSWindow *window = ui->_window;

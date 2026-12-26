@@ -91,8 +91,11 @@ Fork improvements carried here:
   Proxy authentication and client certificates cannot open a password sheet. Requests
   stay pending until deliberate review. `BNKPageRequests` exposes only an ID,
   type and origin to browser chrome. `BNKReviewPageRequest` requires a visible
-  key window in the active app. Replacement, cancellation and page lock clear
-  callbacks before returning to WebKit, so late answers cannot apply twice.
+  key window in the active app. A reply requires the original window or its
+  sheet to be key. A different window, minimization or deactivation cancels
+  the response without delivering form input, files or a permission grant.
+  Replacement, cancellation and page lock clear callbacks before returning
+  to WebKit, so late answers cannot apply twice.
 - WebKit camera, microphone and location (macOS 27+) share a person-owned
   decision sheet. The private in-memory scope and persistent profile UUIDs
   are separate. The native host can inspect and forget saved decisions.
