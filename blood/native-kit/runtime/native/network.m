@@ -17,12 +17,16 @@ static id<BNKNavigationHost> NavigationHost(WKWebView *view) {
     return [view conformsToProtocol:@protocol(BNKNavigationHost)] ? (id)view : nil;
 }
 
+static BOOL CanDownload(BNKTab *tab) {
+    return !tab.pageLocked && (tab.downloadDirectory || [tab.web conformsToProtocol:@protocol(BNKDownloadHost)]);
+}
+
 @implementation BNKTab (Network)
 - (void)webView:(WKWebView *)view decidePolicyForNavigationAction:(WKNavigationAction *)action
         decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
     BOOL inlineFrame = action.targetFrame && !action.targetFrame.isMainFrame && [action.request.URL.absoluteString isEqual:@"about:srcdoc"];
     BOOL safe = inlineFrame || Permitted(action.request.URL,self.origin,self.local);
-    if (safe && action.shouldPerformDownload && self.downloadDirectory) return decide(WKNavigationActionPolicyDownload);
+    if (safe && action.shouldPerformDownload && CanDownload(self)) return decide(WKNavigationActionPolicyDownload);
     id<BNKNavigationHost> host = NavigationHost(view);
     if (host) {
         if ([host bnkHandleNavigation:action permitted:safe] || !action.targetFrame) return decide(WKNavigationActionPolicyCancel);
@@ -48,7 +52,7 @@ static id<BNKNavigationHost> NavigationHost(WKWebView *view) {
     Append(self.network, @{@"url":r.URL.absoluteString ?: @"", @"status":@(http.statusCode), @"type":@"navigation"});
     BOOL attachment = [[[http valueForHTTPHeaderField:@"Content-Disposition"] lowercaseString] hasPrefix:@"attachment"];
     BOOL safe = (!response.isForMainFrame && [r.URL.absoluteString isEqual:@"about:srcdoc"]) || Permitted(r.URL,self.origin,self.local);
-    if (safe && self.downloadDirectory && (attachment || !response.canShowMIMEType)) return decide(WKNavigationResponsePolicyDownload);
+    if (safe && (attachment || !response.canShowMIMEType) && CanDownload(self)) return decide(WKNavigationResponsePolicyDownload);
     BOOL allow = response.canShowMIMEType && !attachment && safe;
     if (!allow && response.isForMainFrame)
         [self event:@"navigation.failed" data:@{@"blocked":@YES}];

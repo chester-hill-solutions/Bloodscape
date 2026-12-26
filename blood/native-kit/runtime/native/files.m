@@ -252,6 +252,74 @@ static NSString *ProtectionOrigin(NSURLProtectionSpace *space) {
     return space.isProxy ? @"" : WebsiteOriginString(space.protocol, space.host, space.port);
 }
 
+// Keep both directory handles until publication or cancellation. Even if a
+// volume disappears or a different folder takes its place, cleanup can only
+// touch this transfer's private file. Never unlink the public destination.
+@interface BNKTransfer : NSObject {
+    int _folder, _stage;
+    NSString *_name, *_directory;
+}
+@property(nonatomic,strong) WKDownload *download;
+@property(nonatomic,copy) NSDictionary *metadata;
+- (instancetype)initWithDownload:(WKDownload *)download metadata:(NSDictionary *)metadata;
+- (NSURL *)partialURL;
+- (BOOL)readSize:(off_t *)size;
+- (BOOL)publish:(NSString *)target;
+- (void)discard;
+@end
+
+@implementation BNKTransfer
+- (instancetype)initWithDownload:(WKDownload *)download metadata:(NSDictionary *)metadata {
+    if (!(self = [super init])) return nil;
+    _download = download;
+    _metadata = metadata;
+    _directory = [metadata[@"path"] stringByDeletingLastPathComponent];
+    _name = [@".crab-" stringByAppendingString:metadata[@"id"]];
+    _stage = -1;
+    _folder = open(_directory.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (_folder < 0 || mkdirat(_folder, _name.fileSystemRepresentation, 0700)) return nil;
+    _stage = openat(_folder, _name.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (_stage < 0) {
+        unlinkat(_folder, _name.fileSystemRepresentation, AT_REMOVEDIR);
+        return nil;
+    }
+    return self;
+}
+- (NSURL *)partialURL {
+    NSString *dir = [_directory stringByAppendingPathComponent:_name];
+    return [NSURL fileURLWithPath:[dir stringByAppendingPathComponent:_metadata[@"fileName"]]];
+}
+- (BOOL)readSize:(off_t *)size {
+    struct stat file;
+    if (fstatat(_stage, [_metadata[@"fileName"] fileSystemRepresentation], &file, AT_SYMLINK_NOFOLLOW) ||
+        !S_ISREG(file.st_mode) || file.st_nlink != 1) return NO;
+    *size = file.st_size;
+    return YES;
+}
+static BOOL SameFolder(int fd, int parent, NSString *name, int flags) {
+    struct stat original, current;
+    return !fstat(fd, &original) && !fstatat(parent, name.fileSystemRepresentation, &current, flags) &&
+        original.st_dev == current.st_dev && original.st_ino == current.st_ino;
+}
+- (BOOL)publish:(NSString *)target {
+    return target.length && SameFolder(_folder, AT_FDCWD, _directory, 0) &&
+        !renameatx_np(_stage, [_metadata[@"fileName"] fileSystemRepresentation],
+            _folder, target.lastPathComponent.fileSystemRepresentation, RENAME_EXCL);
+}
+- (void)discard {
+    if (_stage < 0) return;
+    unlinkat(_stage, [_metadata[@"fileName"] fileSystemRepresentation], 0);
+    if (SameFolder(_stage, _folder, _name, AT_SYMLINK_NOFOLLOW))
+        unlinkat(_folder, _name.fileSystemRepresentation, AT_REMOVEDIR);
+    close(_stage);
+    _stage = -1;
+}
+- (void)dealloc {
+    [self discard];
+    if (_folder >= 0) close(_folder);
+}
+@end
+
 @implementation BNKTab (Files)
 - (Object)pendingDialog {
     if (!self.dialogId.length) return nil;
@@ -517,168 +585,159 @@ static NSString *ProtectionOrigin(NSURLProtectionSpace *space) {
 - (void)acceptDownload:(WKDownload *)download {
     download.delegate = self;
 }
-- (NSString *)uniqueDownloadFileName:(NSString *)suggested {
-    NSString *name = suggested.lastPathComponent ?: @"";
-    NSCharacterSet *bad = NSCharacterSet.controlCharacterSet;
-    name = [[name componentsSeparatedByCharactersInSet:bad] componentsJoinedByString:@""];
-    if (!name.length || [name isEqual:@"."] || [name isEqual:@".."]) name = @"download";
-    if (name.length > 180) {
-        NSString *ext = name.pathExtension;
-        NSString *stem = name.stringByDeletingPathExtension;
-        if (ext.length > 0 && ext.length <= 16) {
-            NSUInteger maxStem = 180 - ext.length - 1;
-            if (maxStem < 1) maxStem = 1;
-            name = [[[stem substringToIndex:MIN(stem.length, maxStem)] stringByAppendingString:@"."] stringByAppendingString:ext];
-        } else {
-            name = [name substringToIndex:180];
-        }
-    }
-    NSString *candidate = name;
-    NSString *stem = name.stringByDeletingPathExtension;
-    NSString *ext = name.pathExtension;
-    NSUInteger n = 1;
-    while ([NSFileManager.defaultManager fileExistsAtPath:[self.downloadDirectory stringByAppendingPathComponent:candidate]]) {
-        candidate = ext.length ? [NSString stringWithFormat:@"%@ (%lu).%@", stem, (unsigned long)n, ext]
-                               : [NSString stringWithFormat:@"%@ (%lu)", stem, (unsigned long)n];
-        n++;
-    }
-    return candidate;
+- (void)sendDownload:(NSString *)type data:(NSDictionary *)data {
+    id<BNKDownloadHost> host = (id)self.web;
+    if ([host conformsToProtocol:@protocol(BNKDownloadHost)]) [host bnkDownloadEvent:type data:data];
+    else [self event:type data:data];
 }
+
+// Allow a numeric suffix, respect the filesystem's UTF-8 byte limit and
+// avoid splitting surrogate pairs. A site cannot choose a hidden file.
+static NSString *DownloadName(NSString *suggested) {
+    NSString *name = suggested.lastPathComponent ?: @"";
+    name = [[name componentsSeparatedByCharactersInSet:NSCharacterSet.controlCharacterSet] componentsJoinedByString:@""];
+    name = [name stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!name.length || [name isEqual:@"."] || [name isEqual:@".."] || [name containsString:@"/"]) return @"download";
+    if ([name hasPrefix:@"."]) name = [@"download" stringByAppendingString:name];
+    if ([name lengthOfBytesUsingEncoding:NSUTF8StringEncoding] <= 180) return name;
+    NSString *ext = name.pathExtension;
+    if ([ext lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 24) ext = @"";
+    NSString *stem = ext.length ? name.stringByDeletingPathExtension : name;
+    NSUInteger end = 0, bytes = 0;
+    while (end < stem.length) {
+        NSRange range = [stem rangeOfComposedCharacterSequenceAtIndex:end];
+        bytes += [[stem substringWithRange:range] lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+        if (bytes > 155) break;
+        end = NSMaxRange(range);
+    }
+    stem = end ? [stem substringToIndex:end] : @"download";
+    return ext.length ? [stem stringByAppendingPathExtension:ext] : stem;
+}
+
+- (NSString *)availablePath:(NSString *)dir name:(NSString *)name {
+    NSString *stem = name.stringByDeletingPathExtension, *ext = name.pathExtension;
+    for (NSUInteger n = 0; n < 1000; n++) {
+        NSString *candidate = name;
+        if (n) {
+            candidate = [NSString stringWithFormat:@"%@ (%lu)", stem, (unsigned long)n];
+            if (ext.length) candidate = [candidate stringByAppendingPathExtension:ext];
+        }
+        NSString *path = [dir stringByAppendingPathComponent:candidate];
+        struct stat st;
+        if (!self.downloads[path] && lstat(path.fileSystemRepresentation, &st)) return errno == ENOENT ? path : nil;
+    }
+    return nil;
+}
+
 - (void)download:(WKDownload *)download decideDestinationUsingResponse:(NSURLResponse *)response
         suggestedFilename:(NSString *)filename completionHandler:(void (^)(NSURL *))complete {
-    if (!self.downloadDirectory || !Permitted(response.URL,self.origin,self.local)) return complete(nil);
-    if (!self.downloadMeta) self.downloadMeta = [NSMutableDictionary dictionary];
-    // Never interpret a server-supplied filename as a destination path.
-    NSString *fileName = [self uniqueDownloadFileName:filename];
-    NSString *destPath = [self.downloadDirectory stringByAppendingPathComponent:fileName];
-    long long expected = response.expectedContentLength;
-    if (expected < 0) expected = 0;
-    NSMutableDictionary *meta = [NSMutableDictionary dictionaryWithDictionary:@{
-        @"id": NSUUID.UUID.UUIDString,
-        @"path": destPath,
-        @"fileName": fileName,
-        @"suggestedName": filename ?: @"",
-        @"sourceURL": response.URL.absoluteString ?: @"",
-        @"totalBytes": @(expected),
-        @"startedAt": @([[NSDate date] timeIntervalSince1970])
-    }];
-    self.downloads[destPath] = download;
-    self.downloadMeta[destPath] = meta;
-    [self event:@"download.started" data:meta];
-    complete([NSURL fileURLWithPath:destPath]);
+    if (self.pageLocked || !Permitted(response.URL,self.origin,self.local)) return complete(nil);
+    id<BNKDownloadHost> host = (id)self.web;
+    NSString *dir = [host conformsToProtocol:@protocol(BNKDownloadHost)] ? [host bnkDownloadDirectory] : self.downloadDirectory;
+    NSString *path = dir.isAbsolutePath ? [self availablePath:dir name:DownloadName(filename)] : nil;
+    if (!path) {
+        [self sendDownload:@"download.failed" data:Failure(@"Download folder unavailable")];
+        return complete(nil);
+    }
+    NSDictionary *meta = @{
+        @"id": NSUUID.UUID.UUIDString, @"path":path, @"fileName":path.lastPathComponent,
+        @"sourceURL":response.URL.absoluteString ?: @"",
+        @"totalBytes":@(MAX(0LL, response.expectedContentLength)),
+        @"startedAt":@(NSDate.date.timeIntervalSince1970)
+    };
+    BNKTransfer *transfer = [[BNKTransfer alloc] initWithDownload:download metadata:meta];
+    if (!transfer) {
+        [self sendDownload:@"download.failed" data:Failure(@"Cannot create a partial download")];
+        return complete(nil);
+    }
+    self.downloads[path] = transfer;
+    [self sendDownload:@"download.started" data:meta];
+    complete(transfer.partialURL);
 }
+
+- (NSDictionary *)progressForPath:(NSString *)path {
+    BNKTransfer *transfer = self.downloads[path];
+    if (!transfer) return nil;
+    NSDictionary *meta = transfer.metadata;
+    NSProgress *progress = transfer.download.progress;
+    off_t onDisk = 0;
+    [transfer readSize:&onDisk];
+    long long received = MAX(onDisk, progress.completedUnitCount);
+    long long total = progress.totalUnitCount > 0 ? progress.totalUnitCount : [meta[@"totalBytes"] longLongValue];
+    NSMutableDictionary *info = meta.mutableCopy;
+    info[@"state"] = @"receiving";
+    info[@"receivedBytes"] = @(MAX(0LL,received));
+    info[@"totalBytes"] = @(total > 0 ? MAX(total, received) : 0);
+    return info;
+}
+
 - (NSArray *)activeDownloads {
     NSMutableArray *out = [NSMutableArray array];
     for (NSString *path in self.downloads.allKeys) {
-        WKDownload *download = self.downloads[path];
-        NSMutableDictionary *meta = [NSMutableDictionary dictionaryWithDictionary:self.downloadMeta[path] ?: @{
-            @"id": NSUUID.UUID.UUIDString,
-            @"path": path,
-            @"fileName": path.lastPathComponent ?: @"Download",
-            @"sourceURL": download.originalRequest.URL.absoluteString ?: @"",
-            @"totalBytes": @0,
-            @"startedAt": @([[NSDate date] timeIntervalSince1970])
-        }];
-        NSProgress *progress = download.progress;
-        long long total = progress.totalUnitCount > 0 ? progress.totalUnitCount : [meta[@"totalBytes"] longLongValue];
-        long long received = progress.completedUnitCount;
-        NSNumber *onDisk = nil;
-        [[NSURL fileURLWithPath:path] getResourceValue:&onDisk forKey:NSURLFileSizeKey error:nil];
-        if (onDisk && onDisk.longLongValue > received) received = onDisk.longLongValue;
-        if (total < received) total = received;
-        if (total <= 0) total = [meta[@"totalBytes"] longLongValue];
-        if (received < 0) received = 0;
-        if (total < 0) total = 0;
-        meta[@"state"] = @"receiving";
-        meta[@"receivedBytes"] = @(received);
-        meta[@"totalBytes"] = @(total);
-        [out addObject:meta];
+        NSDictionary *info = [self progressForPath:path];
+        if (info) [out addObject:info];
     }
     return out;
 }
+
+- (void)finishDownload:(NSString *)path state:(NSString *)state error:(NSString *)error {
+    NSMutableDictionary *info = [[self progressForPath:path] mutableCopy];
+    if (!info) return;
+    BNKTransfer *transfer = self.downloads[path];
+    WKDownload *download = transfer.download;
+    [self.downloads removeObjectForKey:path];
+    download.delegate = nil;
+    if ([state isEqual:@"canceled"]) {
+        [download cancel:^(NSData *data) { (void)data; }];
+    } else if ([state isEqual:@"completed"]) {
+        NSString *dir = path.stringByDeletingLastPathComponent;
+        NSString *target = [self availablePath:dir name:info[@"fileName"]];
+        off_t bytes = 0;
+        if (![transfer readSize:&bytes] || ![transfer publish:target]) {
+            state = @"failed";
+            error = @"Could not save this download";
+        } else {
+            info[@"path"] = target;
+            info[@"fileName"] = target.lastPathComponent;
+            info[@"receivedBytes"] = info[@"totalBytes"] = @(bytes);
+        }
+    }
+    [transfer discard];
+    info[@"state"] = state;
+    if (error.length) info[@"error"] = error;
+    info[@"finishedAt"] = @(NSDate.date.timeIntervalSince1970);
+    NSString *type = [state isEqual:@"completed"] ? @"download.finished" : [@"download." stringByAppendingString:state];
+    [self sendDownload:type data:info];
+}
+
 - (BOOL)cancelDownload:(NSString *)key {
     for (NSString *path in self.downloads.allKeys) {
-        WKDownload *download = self.downloads[path];
-        NSDictionary *meta = self.downloadMeta[path];
-        if (![path isEqualToString:key] && !(meta && [meta[@"id"] isEqual:key])) continue;
-        NSMutableDictionary *info = [NSMutableDictionary dictionaryWithDictionary:meta ?: @{
-            @"id": key,
-            @"path": path,
-            @"fileName": path.lastPathComponent ?: @"Download"
-        }];
-        [self.downloads removeObjectForKey:path];
-        [self.downloadMeta removeObjectForKey:path];
-        download.delegate = nil;
-        [download cancel:^(NSData *data) { (void)data; [NSFileManager.defaultManager removeItemAtPath:path error:nil]; }];
-        [NSFileManager.defaultManager removeItemAtPath:path error:nil];
-        info[@"path"] = path;
-        info[@"state"] = @"canceled";
-        info[@"finishedAt"] = @([[NSDate date] timeIntervalSince1970]);
-        [self event:@"download.canceled" data:info];
+        BNKTransfer *transfer = self.downloads[path];
+        if (![transfer.metadata[@"id"] isEqual:key]) continue;
+        [self finishDownload:path state:@"canceled" error:nil];
         return YES;
     }
     return NO;
 }
+- (NSString *)pathForDownload:(WKDownload *)download {
+    for (NSString *path in self.downloads) {
+        BNKTransfer *transfer = self.downloads[path];
+        if (transfer.download == download) return path;
+    }
+    return nil;
+}
 - (void)downloadDidFinish:(WKDownload *)download {
-    NSString *path = [self.downloads allKeysForObject:download].firstObject;
-    if (!path) return;
-    [self.downloads removeObjectForKey:path];
-    NSMutableDictionary *meta = [NSMutableDictionary dictionaryWithDictionary:self.downloadMeta[path] ?: @{
-        @"id": NSUUID.UUID.UUIDString,
-        @"path": path,
-        @"fileName": path.lastPathComponent ?: @"Download",
-        @"sourceURL": download.originalRequest.URL.absoluteString ?: @"",
-        @"totalBytes": @0,
-        @"startedAt": @([[NSDate date] timeIntervalSince1970])
-    }];
-    [self.downloadMeta removeObjectForKey:path];
-    NSNumber *size = nil;
-    [[NSURL fileURLWithPath:path] getResourceValue:&size forKey:NSURLFileSizeKey error:nil];
-    long long bytes = size ? size.longLongValue : [meta[@"receivedBytes"] longLongValue];
-    long long total = [meta[@"totalBytes"] longLongValue];
-    if (bytes < [meta[@"receivedBytes"] longLongValue]) bytes = [meta[@"receivedBytes"] longLongValue];
-    if (total < bytes) total = bytes;
-    meta[@"path"] = path;
-    meta[@"state"] = @"completed";
-    meta[@"receivedBytes"] = @(MAX((long long)0, bytes));
-    meta[@"totalBytes"] = @(MAX((long long)0, total));
-    meta[@"finishedAt"] = @([[NSDate date] timeIntervalSince1970]);
-    [self event:@"download.finished" data:meta];
+    NSString *path = [self pathForDownload:download];
+    if (path) [self finishDownload:path state:@"completed" error:nil];
 }
 - (void)download:(WKDownload *)download didFailWithError:(NSError *)error resumeData:(NSData *)data {
     (void)data;
-    NSString *path = [self.downloads allKeysForObject:download].firstObject;
-    if (!path) {
-        [self event:@"download.failed" data:Failure(error.localizedDescription)];
-        return;
-    }
-    NSMutableDictionary *meta = [NSMutableDictionary dictionaryWithDictionary:self.downloadMeta[path] ?: @{
-        @"id": NSUUID.UUID.UUIDString,
-        @"path": path,
-        @"fileName": path.lastPathComponent ?: @"Download",
-        @"sourceURL": download.originalRequest.URL.absoluteString ?: @"",
-        @"totalBytes": @0,
-        @"startedAt": @([[NSDate date] timeIntervalSince1970])
-    }];
-    [self.downloads removeObjectForKey:path];
-    [self.downloadMeta removeObjectForKey:path];
-    [NSFileManager.defaultManager removeItemAtPath:path error:nil];
-    meta[@"path"] = path;
-    meta[@"state"] = @"failed";
-    meta[@"error"] = error.localizedDescription ?: @"Download failed";
-    meta[@"finishedAt"] = @([[NSDate date] timeIntervalSince1970]);
-    [self event:@"download.failed" data:meta];
+    NSString *path = [self pathForDownload:download];
+    if (path) [self finishDownload:path state:@"failed" error:error.localizedDescription ?: @"Download failed"];
 }
 - (void)cancelTransfers {
     [self resetPageRequests];
-    for (NSString *path in self.downloads.allKeys) {
-        WKDownload *download = self.downloads[path];
-        download.delegate = nil;
-        [download cancel:^(NSData *data) { (void)data; [NSFileManager.defaultManager removeItemAtPath:path error:nil]; }];
-        [NSFileManager.defaultManager removeItemAtPath:path error:nil];
-    }
-    [self.downloads removeAllObjects];
-    [self.downloadMeta removeAllObjects];
+    for (NSString *path in self.downloads.allKeys) [self finishDownload:path state:@"canceled" error:nil];
     for (NSURL *url in self.uploads) [NSFileManager.defaultManager removeItemAtURL:url error:nil];
 }
 - (Object)prepareUpload:(NSString *)name {

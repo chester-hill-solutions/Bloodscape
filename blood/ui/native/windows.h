@@ -150,6 +150,7 @@ static void RetireWindow(CrabWindowController *ui) {
         }
         [profile[@"spaces"] removeObjectIdenticalTo:space];
         if ([profile[@"isIncognito"] boolValue] && ![profile[@"spaces"] count]) {
+            EndPrivateDownloads(profile[@"id"]);
             BNKEndPrivateSession();
             [gProfiles removeObject:profile];
         }
@@ -214,7 +215,7 @@ static CrabApplicationDelegate *gApplicationDelegate;
     // Let Blood commit the workspace and shut down the two local IPC listeners
     // before the process exits. NSTerminateNow would skip that handoff.
     if (gLocked && gLockWindow) [gLockWindow performClose:nil];
-    else RequestQuit();
+    else if (!ReviewClosingDownloads(FrontWindow(),nil,YES,^{ RequestQuit(); })) RequestQuit();
     return NSTerminateCancel;
 }
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)visible {

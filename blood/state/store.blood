@@ -351,12 +351,29 @@ pub fn save_downloads(path: str, d: Downloads) -> bool needs { std.sys.Fs } fail
 }
 
 // A browser and several local agents can finish downloads at the same time.
-pub fn update_download(path: str, id: str, row: Option<Download>) -> Option<Downloads> needs { std.sys.Fs } {
-    std.sys.Fs.with_lock("$path.lock", .Exclusive, || -> Option<Downloads> {
-        let d = load_downloads(path, DEFAULT_DOWNLOAD_LIMIT) ?? return .None
-        let changed = match row {
-            .Some(value) => d.record(value)
-            .None => d.remove_id(id)
+pub fn update_downloads(path: str, edits: Vec<DownloadEdit>, live: bool = false) -> Option<Downloads> needs { std.sys.Fs } {
+    std.sys.Fs.with_lock("$path.lock", if live { .ExclusiveNonBlocking } else { .Exclusive }, || -> Option<Downloads> {
+        // A live window can retry on the next idle turn. Leave recovery of a
+        // damaged snapshot to the normal startup or quit handoff.
+        let d = if live {
+            let latest = Downloads.new(DEFAULT_DOWNLOAD_LIMIT)
+            if (read_optional_text(path) ?? return .None) is .Some(raw) {
+                latest.rows = (std.json.decode<DownloadsSnapshot>(raw) ?? return .None).downloads
+            }
+            latest
+        } else { load_downloads(path, DEFAULT_DOWNLOAD_LIMIT) ?? return .None }
+        let changed = false
+        for edit in edits {
+            match edit {
+                .Record { row } => {
+                    if row.id.is_empty() { return .None }
+                    if d.record(row) { changed = true }
+                }
+                .Remove { id, profile, started_at } => {
+                    if id.is_empty() { return .None }
+                    if d.remove_id(id, profile, started_at) { changed = true }
+                }
+            }
         }
         if changed && !(save_downloads(path, d) ?? false) { return .None }
         .Some(d)

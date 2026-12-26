@@ -28,6 +28,7 @@ priv struct FixturePage {
     redirect: str = ""
     delay_ms: i64 = 0
     set_cookie: str = ""
+    attachment: str = ""
 }
 
 // Use the same HTTP framing as the local MCP server. WebKit can send the
@@ -45,6 +46,7 @@ priv fn fixture_response(rx: [u8], req: http.WireRequest, page: FixturePage) -> 
     http.push_header_lines(mut tx, reply, "Connection: close\r\nCache-Control: no-store\r\nContent-Type: text/html; charset=utf-8\r\n")
     if !page.redirect.is_empty() { let _ = http.push_header(mut tx, reply, "Location", page.redirect) }
     if !page.set_cookie.is_empty() { let _ = http.push_header(mut tx, reply, "Set-Cookie", page.set_cookie) }
+    if !page.attachment.is_empty() { let _ = http.push_header(mut tx, reply, "Content-Disposition", "attachment; filename=\"${page.attachment}\"") }
     let _ = http.push_header(mut tx, reply, "Content-Length", std.text.show(page.html.len()))
     http.finish_headers(mut tx, move reply)
     tx.push_str(page.html)
@@ -175,6 +177,56 @@ test "the WebKit fixture skips idle sockets but rejects incomplete requests and 
         assert fixture_with_idle_peer(get)? == "truncated request 0"
         let issue = fixture_with_idle_peer("${get}Cookie: session=unexpected\r\n\r\n")?
         assert issue == "unexpected method, path, form or cookie on request 0"
+    }
+}
+
+priv fn visit_attachment(dir: str, origin: str) -> str needs { std.sys.Fs, std.sys.Clock, kit.Native } {
+    let p = LocalProvider.new(test_workspace())
+    p.support_dir = dir.clone()
+    let folder = std.path.join(dir, "Agent Downloads")
+    std.sys.Fs.make_dir_all(folder) ?? return "creating destination"
+    p.engine.download_directory = folder.clone()
+    let original = std.path.join(folder, "receipt.txt")
+    if !(crab.state.write_text_atomic(original, "previous") ?? false) { return "writing original" }
+    let tab = "si_agent"
+    let _ = p.engine.open_tab(tab, "$origin/start", .None) ?? return "opening page"
+    defer { let _ = p.engine.close_tab(tab) }
+    let links = p.engine.elements(tab, .Some("a"), 1) ?? return "finding link"
+    if links.len() != 1 { return "missing link" }
+    let _ = p.engine.click(tab, links[0].handle) ?? return "clicking link"
+    let deadline = std.sys.Clock.now() + 8_000_000_000
+    while p.downloads.rows.is_empty() && std.sys.Clock.now() < deadline { collect_native_notices(mut p) }
+    if p.downloads.rows.len() != 1 { return "waiting for terminal event" }
+    let row = p.downloads.rows[0].clone()
+    if row.state != .Completed || row.id.is_empty() || row.profile_id != .Some(pid("pf_agent")) { return "completion" }
+    let path = std.path.join(folder, "receipt (1).txt")
+    if row.destination != .Some(path.clone()) || row.received_bytes != 6 || row.total_bytes != 6 { return "destination or size" }
+    if (std.sys.Fs.read_text(path) ?? "") != "second" || (std.sys.Fs.read_text(original) ?? "") != "previous" { return "file contents" }
+    if (std.sys.Fs.list(folder) ?? []).len() != 2 { return "partial files" }
+    let persisted = crab.state.load_downloads(std.path.join(dir, "downloads.json"), 10) ?? return "reading downloads"
+    if persisted.rows != [row] { return "stored row" }
+    ""
+}
+
+test "WebKit attachment downloads keep existing files and record the final bytes and profile" {
+    provide { std.sys.Host, kit.Native, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("crab-attachment")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        let origin = "http://127.0.0.1:${std.sys.Net.local_port(listener) ?? 0}"
+        let fd = std.os.into_raw(move listener)
+        let pages: Vec<FixturePage> = [
+            FixturePage { path: "/start", html: "<!doctype html><a href='/file'>Receipt</a>" },
+            FixturePage { path: "/file", attachment: "receipt.txt", html: "second" }
+        ]
+        scope {
+            let server = fork { serve_fixture(fd, pages) }
+            let visited = visit_attachment(tmp.path(), origin)
+            let problem = std.tasks.Task.join(move server).ok() ?? "joining listener"
+            if !problem.is_empty() { std.sys.Stdio.eprintln("attachment fixture: $problem") }
+            if !visited.is_empty() { std.sys.Stdio.eprintln("attachment browser: $visited") }
+            assert problem.is_empty() && visited.is_empty()
+        }
     }
 }
 

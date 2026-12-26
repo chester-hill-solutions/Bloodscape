@@ -42,6 +42,13 @@ BOOL BNKWritePrivateData(NSString *path, NSData *data);
 - (void)bnkFinishedNavigation:(WKNavigation *)navigation atURL:(NSURL *)url success:(BOOL)success;
 @end
 
+// Browser-owned files never enter a page or agent's event queue. Resolve
+// the folder when the response arrives, including for a background tab.
+@protocol BNKDownloadHost <NSObject>
+- (NSString *)bnkDownloadDirectory;
+- (void)bnkDownloadEvent:(NSString *)type data:(NSDictionary *)data;
+@end
+
 // Host-only access. Never register these as agent or page tools.
 Object BNKOpenEmbeddedTab(Object args, NSString *hook, Class viewClass);
 uint64_t bnk_host_process_start(uint64_t pid);

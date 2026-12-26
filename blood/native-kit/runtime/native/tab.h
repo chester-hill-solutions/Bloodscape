@@ -26,7 +26,6 @@ extern id<WKURLSchemeHandler> Assets(NSString *path);
 @property(strong) NSURL *upload;
 @property(copy) NSString *uploadRoot, *downloadDirectory;
 @property(strong) NSMutableDictionary *downloads;
-@property(strong) NSMutableDictionary *downloadMeta;
 @property(strong) NSMutableArray *uploads;
 @property(copy) NSString *dialogId, *dialogKind, *dialogMessage, *dialogDefaultText;
 @property(copy) NSString *dialogOrigin, *fileOrigin;

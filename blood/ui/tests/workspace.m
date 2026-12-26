@@ -293,6 +293,7 @@ static void WaitFor(int line, BOOL (^ready)(void)) {
 #import "prompts.h"
 #import "cooperation.h"
 #import "capture.h"
+#import "downloads.h"
 
 static void PutCookie(WKWebsiteDataStore *store, NSString *domain) {
     NSHTTPCookie *cookie = [NSHTTPCookie cookieWithProperties:@{
@@ -803,6 +804,7 @@ int main(int argc, char **argv) {
         TestLibraryActions();
         TestSavedConversations([NSString stringWithUTF8String:argv[2]]);
         TestSettingsPanels();
+        TestDownloads();
         @autoreleasepool { TestPageActions(); }
         TestWorkReplies();
         id activity = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep

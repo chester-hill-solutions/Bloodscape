@@ -155,7 +155,9 @@ pub fn extra_tool(mut p: LocalProvider, call: CallContext, frame_id: str) -> Res
             if pid != own_pid { return .Err(provider_error("foreign_profile", "profile_id must be this session's own profile.")) }
         }
         let limit = match arg_u64(args.clone(), "limit", 50, 1, 200) { .Ok(x) => x, .Err(e) => return .Err(e) }
-        let rows = crab.state.Downloads.recent_in_profile(p.downloads.clone(), call.grant.profile_id.clone(), limit)
+        let rows = p.downloads.recent_in_profile(call.grant.profile_id, limit)
+        // The file identity is only for Finder's local Reveal action.
+        for row in mut rows { row.file_identity = "" }
         let out = "{\"downloads\":"
         out.push(std.json.encode(rows))
         out.push(",\"count\":")

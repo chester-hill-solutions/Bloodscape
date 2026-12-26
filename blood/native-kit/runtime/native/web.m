@@ -161,7 +161,6 @@ static BNKTab *NewTab(NSString *key) {
     tab.network = [NSMutableArray array];
     tab.events = [NSMutableArray array];
     tab.downloads = [NSMutableDictionary dictionary];
-    tab.downloadMeta = [NSMutableDictionary dictionary];
     tab.uploads = [NSMutableArray array];
     return tab;
 }
@@ -380,13 +379,13 @@ void WebCall(NSString *name, Object args, NSString *script, Reply done) {
         if (!path || !path.isAbsolutePath || ![NSFileManager.defaultManager fileExistsAtPath:path isDirectory:&directory] || !directory)
             return done(Failure(@"Expected an absolute directory"));
         tab.downloadDirectory = path;
-        if (!tab.downloadMeta) tab.downloadMeta = [NSMutableDictionary dictionary];
         return done(@{@"enabled":@YES});
     }
     if ([name isEqual:@"preview_download_status"]) return done(@{@"downloads":[tab activeDownloads]});
     if ([name isEqual:@"preview_cancel_download"]) {
-        NSString *key = args[@"id"] ?: args[@"path"] ?: @"";
-        if (!key.length || ![tab cancelDownload:key]) return done(Problem(@"no_such_download",@"No active download matches"));
+        NSString *key = args[@"id"];
+        if (![key isKindOfClass:NSString.class] || !key.length || ![tab cancelDownload:key])
+            return done(Problem(@"no_such_download",@"No active download matches"));
         return done(@{@"canceled":@YES});
     }
     if ([@[@"preview_navigate",@"preview_back",@"preview_forward",@"preview_reload"] containsObject:name]) {

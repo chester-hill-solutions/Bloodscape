@@ -175,7 +175,7 @@ priv fn download_finished(mut p: LocalProvider, tab: str, ev: NativeEvent) needs
         total_bytes: (ev.data.lookup("totalBytes") ?? .Null).as_u64() ?? 0,
         started_at: (ev.data.lookup("startedAt") ?? .Null).as_f64() ?? 0.0
     }
-    if crab.state.update_download(std.path.join(p.support_dir, "downloads.json"), id, .Some(row)) is .Some(d) { p.downloads = d }
+    if crab.state.update_downloads(std.path.join(p.support_dir, "downloads.json"), [.Record { row }]) is .Some(d) { p.downloads = d }
 }
 
 priv fn collect_native_notices(mut p: LocalProvider) needs { kit.Native, std.sys.Fs } {

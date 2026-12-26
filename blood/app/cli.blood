@@ -558,18 +558,58 @@ priv struct LibraryEdit {
     url: str = ""
     at: f64 = 0.0
     file_name: str = "Download"
+    file_identity: str = ""
     source_url: str = ""
     destination: str = ""
-    state: str = "completed"
+    state: str = ""
     received_bytes: u64 = 0
     total_bytes: u64 = 0
-    started_at: f64 = 0.0
+    started_at: Option<f64> = .None
+}
+
+@derive(std.Json)
+priv struct DownloadBatch {
+    ops: Vec<LibraryEdit>
+}
+
+priv fn download_edit(move e: LibraryEdit) -> Option<crab.state.DownloadEdit> {
+    if e.id.is_empty() { return .None }
+    let profile = edit_profile(e)
+    if e.kind == "downloads_remove" {
+        return .Some(.Remove { profile, id: e.id, started_at: e.started_at })
+    }
+    if e.kind != "download_record" { return .None }
+    let state: crab.state.DownloadState = match e.state {
+        "completed" => .Completed
+        "failed" => .Failed
+        "canceled" => .Canceled
+        _ => return .None
+    }
+    .Some(.Record { row: crab.state.Download {
+        profile_id: profile, id: e.id, file_name: e.file_name, file_identity: e.file_identity, state,
+        source_url: if e.source_url.is_empty() { .None } else { .Some(e.source_url) },
+        destination: if e.destination.is_empty() { .None } else { .Some(e.destination) },
+        received_bytes: e.received_bytes, total_bytes: e.total_bytes, started_at: e.started_at ?? e.at
+    } })
+}
+
+priv fn sync_downloads(support: str, input: str) -> bool needs { std.sys.Fs } {
+    let batch = std.json.decode<DownloadBatch>(input) ?? return false
+    if batch.ops.is_empty() || batch.ops.len() > 100 { return false }
+    let w = (crab.state.load_workspace(workspace_path(support)) ?? return false) ?? return false
+    let edits: Vec<crab.state.DownloadEdit> = []
+    for e in batch.ops {
+        let pi = crab.state.profile_index(w, e.profile_id) ?? return false
+        if w.profiles[pi].is_incognito || w.profiles[pi].is_agent_profile || e.started_at.is_none() { return false }
+        edits.push(download_edit(e.clone()) ?? return false)
+    }
+    crab.state.update_downloads(std.path.join(support, "downloads.json"), edits, true).is_some()
 }
 
 priv struct UiChanges {
     history: Vec<crab.state.HistoryEdit> = []
     bookmarks: Vec<LibraryEdit> = []
-    downloads: Vec<LibraryEdit> = []
+    downloads: Vec<crab.state.DownloadEdit> = []
     // Only older builds put preferences in a pending quit patch.
     legacy_preferences: Option<crab.state.Preferences> = .None
 }
@@ -598,21 +638,9 @@ priv fn commit_ui_stores(changes: UiChanges, scene: UiScene, support: str) -> bo
         let path = std.path.join(support, "history.json")
         if !crab.state.update_history(path, scene.batch_id, changes.history) { return false }
     }
-    for e in changes.downloads {
-        if e.id.is_empty() { return false }
+    if !changes.downloads.is_empty() {
         let path = std.path.join(support, "downloads.json")
-        let row: Option<crab.state.Download> = if e.kind == "downloads_remove" { .None } else {
-            .Some(crab.state.Download {
-                id: e.id.clone(), file_name: e.file_name.clone(),
-                source_url: if e.source_url.is_empty() { .None } else { .Some(e.source_url.clone()) },
-                destination: if e.destination.is_empty() { .None } else { .Some(e.destination.clone()) },
-                received_bytes: e.received_bytes, total_bytes: e.total_bytes,
-                state: if e.state == "failed" { .Failed } else if e.state == "canceled" { .Canceled } else { .Completed },
-                started_at: if e.started_at > 0.0 { e.started_at } else { e.at },
-                profile_id: edit_profile(e)
-            })
-        }
-        if crab.state.update_download(path, e.id, row).is_none() { return false }
+        if crab.state.update_downloads(path, changes.downloads).is_none() { return false }
     }
     if changes.legacy_preferences.is_some() || (!scene.window_placements.is_empty() && !support.is_empty()) {
         let path = std.path.join(support, "settings.json")
@@ -763,7 +791,7 @@ priv fn apply_ui_ops(mut w: crab.state.Workspace, root: std.json.Value, support:
                 }
                 else { changes.history.push(.Remove { id: e.id, url: e.url, profile }) }
             }
-            else { changes.downloads.push(e) }
+            else { changes.downloads.push(download_edit(move e) ?? return false) }
         }
     }
     if scene is .Some(snapshot) {
@@ -808,6 +836,9 @@ priv fn ui_response(mut inbox: WorkInbox, mut google: GoogleLink, support: str, 
         return agent_tab_request(support, input, kind == .Some("keep_agent_tab"))
     }
     if kind == .Some("link") { return link_response(input) }
+    if kind == .Some("download_sync") {
+        return if sync_downloads(support, input) { r#"{"saved":true}"# } else { "{}" }
+    }
     if kind == .Some("settings_read") || kind == .Some("settings_save") {
         let edit: Option<crab.state.SettingsEdit> = if kind == .Some("settings_save") {
             .Some(std.json.decode<crab.state.SettingsEdit>(input) ?? return "{}")

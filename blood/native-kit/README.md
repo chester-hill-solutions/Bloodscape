@@ -65,10 +65,15 @@ Fork improvements carried here:
   ambiguous matches and never retries a denied read against another store.
   [Sign-in](../SIGN-IN.md) describes the host's consent and profile rules.
 - `preview_capture` accepts `maxSize` to downscale the longest edge.
-- Download capture: `preview_open`/`preview_set_downloads` choose a destination
-  directory, sanitized unique filenames are preserved, and
-  `preview_download_status` / `preview_cancel_download` expose live progress and
-  cancellation; `download.started/finished/failed/canceled` events carry stable ids.
+- Offscreen downloads use the `preview_open`/`preview_set_downloads` directory
+  and the existing `download.started/finished/failed/canceled` events.
+  Embedded views use `BNKDownloadHost` to resolve the folder at response
+  time and receive events directly, independently of `preview_events`.
+  `preview_download_status` reports active transfers. `preview_cancel_download`
+  requires the transfer ID; a reused path cannot cancel another transfer.
+  WebKit writes to a mode-0700 staging folder. Open folder descriptors bind
+  cleanup to that transfer, and `renameatx_np` with `RENAME_EXCL` publishes
+  a complete file without replacing an existing destination.
 - Native surfaces: `preview_dialog` / `preview_dialog_resolve` / `preview_surfaces` /
   `preview_cancel_surface` expose tab-bound JS dialogs (alert/confirm/prompt/
   before-unload), a person-owned file chooser and HTTP password challenges.

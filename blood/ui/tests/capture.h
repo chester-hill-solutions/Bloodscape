@@ -1,5 +1,4 @@
 #import <PDFKit/PDFKit.h>
-#import "../../native-kit/runtime/native/tab.h"
 
 @interface TestPrint : NSObject
 @property BOOL showsPrintPanel, showsProgressPanel;
@@ -189,8 +188,7 @@ static void TestPreferences(CrabWindowController *ui, TestWorkPanel *panel, NSWi
     double zoom = web.pageZoom;
     NSString *folder = [[NSURL fileURLWithPath:gSupportPath].path stringByAppendingPathComponent:@"Test Downloads"];
     CHECK(web && web == BNKView(ui->_activeTab) && ![NSFileManager.defaultManager fileExistsAtPath:folder]);
-    BNKTab *tab = (id)web.navigationDelegate;
-    CHECK([tab isKindOfClass:BNKTab.class]);
+    CHECK([web conformsToProtocol:@protocol(BNKDownloadHost)]);
     ui->_settingsZoomField = [NSTextField new];
     ui->_settingsRestoreCheckbox = [NSButton checkboxWithTitle:@"Restore" target:nil action:nil];
     [panel.contentView addSubview:ui->_settingsSearchField];
@@ -272,7 +270,7 @@ static void TestPreferences(CrabWindowController *ui, TestWorkPanel *panel, NSWi
     Choose(other, ^{ CompleteCommand(@{@"status":@"saved", @"preferences":desired}); });
     CHECK(!panel.dismissed && [ui->_settingsZoomField.stringValue isEqual:@"1.375"]);
     CHECK([gSettings isEqual:desired] && [ui->_settingsSnapshot isEqual:desired] && web.pageZoom == zoom);
-    CHECK([tab.downloadDirectory isEqual:folder]);
+    CHECK([[(CrabWebView *)web bnkDownloadDirectory] isEqual:folder]);
     Choose(panel, ^{
         save();
         NSDictionary *request = PendingCommand(@"settings_save");
@@ -281,7 +279,7 @@ static void TestPreferences(CrabWindowController *ui, TestWorkPanel *panel, NSWi
         CHECK(panel.dismissed && [gSettings isEqual:request[@"next"]]);
     });
     CHECK([gOps isEqual:ops] && ApplyPreferences(original));
-    CHECK(![tab.downloadDirectory isEqual:folder]);
+    CHECK(![[(CrabWebView *)web bnkDownloadDirectory] isEqual:folder]);
     CHECK([NSFileManager.defaultManager removeItemAtPath:folder error:nil]);
     gSettings = initial;
     ui->_settingsZoomField = nil;

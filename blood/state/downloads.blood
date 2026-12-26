@@ -21,6 +21,8 @@ pub struct Download {
     pub source_url: Option<str> = .None
     @std.Json(omit_empty)
     pub destination: Option<str> = .None
+    @std.Json(omit_empty)
+    pub file_identity: str = ""
     pub received_bytes: u64 = 0
     pub total_bytes: u64 = 0
     pub state: DownloadState
@@ -37,6 +39,11 @@ pub struct DownloadsSnapshot {
 pub struct Downloads {
     pub limit: u64
     pub rows: Vec<Download>
+}
+
+pub enum DownloadEdit {
+    Record { row: Download }
+    Remove { id: str, profile: Option<crab.protocol.StableId>, started_at: Option<f64> }
 }
 
 pub fn Downloads.new(limit: u64) -> Downloads {
@@ -64,8 +71,8 @@ pub fn Downloads.record(mut ds: Downloads, d: Download) -> bool {
     let row = d.clone()
     omit_sign_in_source(mut row)
     for i in 0..ds.rows.len() {
-        if ds.rows[i].id == d.id {
-            row.started_at = ds.rows[i].started_at
+        if ds.rows[i].id == d.id && ds.rows[i].profile_id == d.profile_id {
+            if ds.rows[i].started_at != d.started_at || ds.rows[i] == row { return false }
             ds.rows[i] = row
             return true
         }
@@ -77,14 +84,11 @@ pub fn Downloads.record(mut ds: Downloads, d: Download) -> bool {
     true
 }
 
-pub fn Downloads.remove_id(mut ds: Downloads, id: str) -> bool {
-    let keep: Vec<Download> = []
-    let found = false
-    for r in ds.rows {
-        if r.id == id { found = true } else { keep.push(r.clone()) }
-    }
-    ds.rows = keep
-    found
+pub fn Downloads.remove_id(mut ds: Downloads, id: str, profile: Option<crab.protocol.StableId>, started_at: Option<f64>) -> bool {
+    let count = ds.rows.len()
+    // Older quit patches have no timestamp. They are still profile-bound.
+    ds.rows = ds.rows.filter { r => r.id != id || r.profile_id != profile || (started_at.is_some() && started_at != .Some(r.started_at)) }
+    ds.rows.len() != count
 }
 
 pub fn Downloads.remove_all(mut ds: Downloads) -> bool {

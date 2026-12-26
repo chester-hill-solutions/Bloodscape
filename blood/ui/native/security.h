@@ -131,6 +131,11 @@ static NSStackView *SecurityStack(NSView *content, NSArray<NSView *> *views, CGF
 - (void)performClose:(id)sender { [self quit:sender]; }
 - (void)quit:(id)sender {
     CancelOwnerCheck();
+    if (ActiveDownloads(nil,nil).count) {
+        _note.stringValue = @"Wait for downloads to finish or unlock to manage them in Library.";
+        _unlock.enabled = YES;
+        return;
+    }
     if (!gWindows.count || RequestQuit()) _finished = YES;
     else {
         _note.stringValue = @"Couldn’t save your windows. Check free space, then try quitting again.";
@@ -347,6 +352,8 @@ static void PresentBrowserLock(void) {
     if (!AwaitUnlock()) return;
     gLocked = NO;
     for (NSString *tid in gViews.allKeys) BNKSetPageLocked(tid, NO);
+    for (CrabWindowController *ui in gWindows)
+        if ([ui->_libraryKind isEqual:@"downloads"]) RefreshLibraryTable(ui);
     NSApp.mainMenu = gUnlockedMenu;
     NSWindow *front = nil;
     for (NSWindow *window in gHiddenWindows.reverseObjectEnumerator) {

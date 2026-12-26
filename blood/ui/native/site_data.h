@@ -362,6 +362,10 @@ static void ForgetPrivateStore(WKWebView *web) {
 // writes. A subsequent link/unlink invalidates that check, even on failure.
 - (BOOL)validateMigration {
     if (!self.current || !gLegacyProfiles.count || _incognito) return NO;
+    if (ActiveDownloads(nil,nil).count) {
+        _legacyNote.stringValue = @"Finish or cancel downloads before separating storage.";
+        return NO;
+    }
     if (_checked && _linkRevision != gLinkRevision) {
         _checked = NO;
         _legacyNote.stringValue = @"Account settings changed. Check Google links again.";

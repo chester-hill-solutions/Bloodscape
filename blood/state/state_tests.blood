@@ -141,7 +141,7 @@ test "sign-in metadata stays out of downloads, page sessions and saved conversat
         let callback = "https://example.com/returned?code=one-use&state=s"
         let downloads = std.path.join(tmp.path(), "downloads.json")
         let file = Download { id: "d", file_name: "receipt.pdf", source_url: .Some(callback.clone()), state: .Completed }
-        let .Some(ds) = update_download(downloads, "d", .Some(file)) else { assert false; return }
+        let .Some(ds) = update_downloads(downloads, [.Record { row: file }]) else { assert false; return }
         assert ds.rows[0].source_url.is_none() && ds.rows[0].file_name == "receipt.pdf"
         let pages = std.path.join(tmp.path(), "page-sessions.json")
         let clip = SharedPageContext { id: "c", tab_id: "other", url: "https://example.com/done", title: "Return — $callback" }
@@ -184,6 +184,36 @@ test "bookmarks and downloads" {
     let _ = ds.record(d2)
     assert ds.rows.len() == 1 && ds.rows[0].file_name == "renamed.bin" && ds.rows[0].started_at == 4.0
     assert ds.search_in_profile(sid("pf_personal"), "example", 10).len() == 0
+}
+
+test "download updates and removal are scoped to the reviewed profile and transfer" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("crab-download-owners")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "downloads.json")
+        let one = Option.Some(sid("personal"))
+        let two = Option.Some(sid("work"))
+        let first = Download { id: "shared", profile_id: one.clone(), file_name: "one", started_at: 1.25, state: .Completed }
+        let other = Download { profile_id: two.clone(), file_name: "other", started_at: 5.0, ..first.clone() }
+        let replacement = Download { id: "next", destination: .Some("/same/path"), ..first.clone() }
+        let .Some(initial) = update_downloads(path, [
+            .Record { row: first.clone() }, .Record { row: other.clone() }, .Record { row: replacement.clone() }
+        ]) else { assert false; return }
+        assert initial.rows == [replacement.clone(), other.clone(), first.clone()]
+        let .Some(kept) = update_downloads(path, [
+            .Record { row: Download { started_at: 9.0, file_name: "different transfer", ..first.clone() } },
+            .Remove { id: "shared", profile: one.clone(), started_at: .Some(5.0) },
+            .Remove { id: "shared", profile: .None, started_at: .Some(1.25) },
+            .Remove { id: "next", profile: two.clone(), started_at: .Some(1.25) }
+        ]) else { assert false; return }
+        assert kept.rows == initial.rows
+        let remove = DownloadEdit.Remove { id: "shared", profile: one.clone(), started_at: .Some(1.25) }
+        let .Some(after) = update_downloads(path, [remove.clone(), remove]) else { assert false; return }
+        assert after.rows == [replacement.clone(), other.clone()]
+        assert load_downloads(path, 10)?.rows == after.rows
+        assert update_downloads(path, [.Remove { id: "", profile: one, started_at: .None }]).is_none()
+        assert load_downloads(path, 10)?.rows == after.rows
+    }
 }
 
 test "settings validation and omnibox" {

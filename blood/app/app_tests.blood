@@ -546,7 +546,7 @@ test "history bookmarks downloads are profile scoped" {
         let _ = p.bookmarks.add("https://own.example", "Own bookmark", .Some(own.clone()), 1.0)
         let _ = p.bookmarks.add("https://personal.example", "Personal bookmark", .Some(personal.clone()), 2.0)
         let _ = p.bookmarks.add("https://legacy.example", "Legacy bookmark", .None, 3.0)
-        let _ = p.downloads.record(crab.state.Download { id: "d1", file_name: "own.bin", source_url: .Some("https://own.example/f"), destination: .None, received_bytes: 1, total_bytes: 1, state: .Completed, started_at: 1.0, profile_id: .Some(own.clone()) })
+        let _ = p.downloads.record(crab.state.Download { id: "d1", file_name: "own.bin", file_identity: "local-identity", source_url: .Some("https://own.example/f"), destination: .None, received_bytes: 1, total_bytes: 1, state: .Completed, started_at: 1.0, profile_id: .Some(own.clone()) })
         let _ = p.downloads.record(crab.state.Download { id: "d2", file_name: "personal.bin", source_url: .Some("https://personal.example/f"), destination: .None, received_bytes: 1, total_bytes: 1, state: .Completed, started_at: 2.0, profile_id: .Some(personal.clone()) })
         let _ = p.downloads.record(crab.state.Download { id: "d3", file_name: "legacy.bin", source_url: .Some("https://legacy.example/f"), destination: .None, received_bytes: 1, total_bytes: 1, state: .Completed, started_at: 3.0, profile_id: .None })
         let hist = call(mut p, "search_history", "{\"query\":\"history\",\"limit\":10}", "h1")
@@ -572,6 +572,7 @@ test "history bookmarks downloads are profile scoped" {
             .Ok(tr) => {
                 assert tr.provenance is .PageContent
                 assert tr.data.contains("own.bin")
+                assert !tr.data.contains("local-identity") && !tr.data.contains("fileIdentity")
                 assert !tr.data.contains("personal.bin")
                 assert !tr.data.contains("legacy.bin")
             }

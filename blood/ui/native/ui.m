@@ -34,6 +34,8 @@ static NSString * const CrabTabType = @"com.crabscape.tab";
 @interface CrabWebView (Navigation) <BNKNavigationHost, WKScriptMessageHandler>
 - (void)clearLinkInput;
 @end
+@interface CrabWebView (Downloads) <BNKDownloadHost>
+@end
 
 @interface CrabHandoff : NSPanel
 @property(nonatomic,weak) CrabWindowController *owner;
@@ -113,9 +115,10 @@ static NSMutableArray *gBookmarks = nil;
 static NSMutableArray *gDownloads = nil;
 static NSMutableArray *gWorkItems = nil;
 static NSDictionary *gSettings = nil;
-static NSString *gDownloadsDirectory = nil;
 static NSString *gSupportPath = nil;
 static NSMutableArray<NSDictionary *> *gOps = nil;
+static BOOL gDownloadsPending;
+static NSTimeInterval gDownloadRetry;
 static NSString *NativeProfileUUID(NSString *storageId) {
     NSString *input = [@"crab-native-profile-v1|" stringByAppendingString:storageId ?: @""];
     NSData *data = [input dataUsingEncoding:NSUTF8StringEncoding];
@@ -883,6 +886,10 @@ static void UpdateChatVisibility(CrabWindowController *ui) {
     if (ui->_chatWidthConstraint) ui->_chatWidthConstraint.constant = show ? 300.0 : 0.0;
 }
 
+static BOOL DownloadOp(NSDictionary *op) {
+    return [op[@"kind"] isEqual:@"download_record"] || [op[@"kind"] isEqual:@"downloads_remove"];
+}
+
 static void AppendOp(NSDictionary *op) {
     if (!op || [op[@"incognito"] boolValue]) return;
     NSString *owner = op[@"profile_id"];
@@ -893,6 +900,7 @@ static void AppendOp(NSDictionary *op) {
         if (op[@"space_id"] && [[profile[@"spaces"] valueForKey:@"id"] containsObject:op[@"space_id"]]) return;
     }
     if (!gOps) gOps = [NSMutableArray array];
+    if (DownloadOp(op)) gDownloadsPending = YES;
     [gOps addObject:op];
 }
 
@@ -2370,12 +2378,19 @@ static BOOL LibraryOpensInBackground(CrabWindowController *ui) {
         (ui->_address && ![ui->_address.stringValue isEqual:CurrentTabAddress(ui)]);
 }
 
+static NSString *DownloadFileIdentity(NSString *path) {
+    struct stat file;
+    if (!path.isAbsolutePath || lstat(path.fileSystemRepresentation, &file) || !S_ISREG(file.st_mode)) return nil;
+    return [NSString stringWithFormat:@"%llu:%lld:%ld", (unsigned long long)file.st_ino,
+        (long long)file.st_birthtimespec.tv_sec, file.st_birthtimespec.tv_nsec];
+}
+
 static NSURL *RevealableDownload(NSDictionary *row) {
     NSString *path = ConversationString(row, @"destination");
-    if (![row[@"state"] isEqual:@"completed"] || !path.isAbsolutePath) return nil;
-    BOOL directory = NO;
-    return [NSFileManager.defaultManager fileExistsAtPath:path isDirectory:&directory] && !directory ?
-        [NSURL fileURLWithPath:path isDirectory:NO] : nil;
+    if (![row[@"state"] isEqual:@"completed"]) return nil;
+    NSString *expected = ConversationString(row, @"fileIdentity");
+    NSString *current = DownloadFileIdentity(path);
+    return current && (!expected.length || [expected isEqual:current]) ? [NSURL fileURLWithPath:path isDirectory:NO] : nil;
 }
 
 static void UpdateLibraryButtons(CrabWindowController *ui) {
@@ -2537,25 +2552,6 @@ static void ApplyDefaultZoom(WKWebView *web) {
     if (z < 0.999 || z > 1.001) web.pageZoom = z;
 }
 
-static NSString *DownloadsDirectory(void) {
-    if (gDownloadsDirectory.length) return gDownloadsDirectory;
-    NSFileManager *fm = NSFileManager.defaultManager;
-    NSString *configured = SettingsString(@"downloadDir", @"");
-    NSURL *dir = nil;
-    if (configured.length && configured.isAbsolutePath) {
-        dir = [NSURL fileURLWithPath:configured isDirectory:YES];
-    } else {
-        NSArray<NSURL *> *urls = [fm URLsForDirectory:NSDownloadsDirectory inDomains:NSUserDomainMask];
-        dir = urls.firstObject;
-    }
-    if (!dir) {
-        NSString *base = gSupportPath.length ? gSupportPath : NSTemporaryDirectory();
-        dir = [NSURL fileURLWithPath:[base stringByAppendingPathComponent:@"Downloads"] isDirectory:YES];
-    }
-    [fm createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil];
-    gDownloadsDirectory = dir.path;
-    return gDownloadsDirectory;
-}
 
 static void AttachPermissionArgs(CrabWindowController *ui, NSMutableDictionary *args) {
     if (!args) return;
@@ -2564,120 +2560,230 @@ static void AttachPermissionArgs(CrabWindowController *ui, NSMutableDictionary *
 }
 
 
-static NSMutableDictionary *FindDownloadRow(NSString *rowId, NSString *path) {
+static void PageError(CrabWindowController *ui, CrabWebView *web, NSString *message);
+
+static NSString *DownloadSummary(NSDictionary *item) {
+    NSString *state = item[@"state"];
+    NSString *label = [state isEqual:@"receiving"] ? @"Downloading" : [state capitalizedString];
+    NSString *bytes = FormatBytes(item[@"receivedBytes"]);
+    if ([state isEqual:@"receiving"] && [item[@"totalBytes"] unsignedLongLongValue] > 0)
+        bytes = [NSString stringWithFormat:@"%@ of %@",bytes,FormatBytes(item[@"totalBytes"])];
+    return [NSString stringWithFormat:@"%@ — %@ · %@",item[@"fileName"] ?: @"Download",label,bytes];
+}
+
+static void RefreshDownloadLibraries(NSString *profile) {
+    for (CrabWindowController *ui in gWindows) {
+        if (ui->_retired || !ui->_libraryPanel.visible || ![ui->_libraryKind isEqual:@"downloads"] ||
+            ![ui->_space[@"profileId"] isEqual:profile]) continue;
+        // Inserting a transfer above the viewport must not move what the
+        // person is reading. Keep the top edge pinned only at the top.
+        NSTableView *table = ui->_libraryTable;
+        NSPoint origin = table.visibleRect.origin;
+        NSInteger first = [table rowAtPoint:origin];
+        NSDictionary *anchor = first > 0 && (NSUInteger)first < ui->_libraryRows.count ? ui->_libraryRows[(NSUInteger)first] : nil;
+        RefreshLibraryTable(ui);
+        if (anchor) {
+            NSUInteger next = [ui->_libraryRows indexOfObjectIdenticalTo:anchor];
+            if (next != NSNotFound && next != (NSUInteger)first) {
+                origin.y += ((NSInteger)next-first) * (table.rowHeight + table.intercellSpacing.height);
+                [table scrollPoint:origin];
+            }
+        }
+    }
+}
+
+static void EndPrivateDownloads(NSString *pid) {
+    for (NSDictionary *row in gDownloads.copy)
+        if ([RowProfileId(row) isEqual:pid]) [gDownloads removeObjectIdenticalTo:row];
+}
+
+// Leave each operation in the normal quit handoff until Blood acknowledges
+// it. A new profile must first be committed with the workspace that owns it.
+static void SyncDownloads(NSTimeInterval now) {
+    if (!gDownloadsPending || gClosed || gLocked || gUiRequest || now < gDownloadRetry) return;
+    NSMutableSet *newProfiles = [NSMutableSet set];
+    NSMutableArray *batch = [NSMutableArray array];
+    for (NSDictionary *op in gOps) {
+        if ([op[@"kind"] isEqual:@"new_profile"]) [newProfiles addObject:op[@"profile_id"]];
+        if (!DownloadOp(op) || [newProfiles containsObject:op[@"profile_id"]]) continue;
+        [batch addObject:op];
+        if (batch.count == 100) break;
+    }
+    if (!batch.count) { gDownloadsPending = NO; return; }
+    QueueUIRequest(Encoded(@{@"kind":@"download_sync", @"ops":batch}), ^(NSDictionary *reply) {
+        BOOL saved = [reply[@"saved"] isEqual:@YES];
+        if (saved) for (NSDictionary *op in batch) [gOps removeObjectIdenticalTo:op];
+        gDownloadRetry = saved ? 0 : now + 5;
+        NSString *message = @"Couldn’t save the download list. CrabScape will retry.";
+        for (CrabWindowController *ui in gWindows) {
+            NSPanel *panel = ui->_libraryPanel;
+            if (saved && [panel.subtitle isEqual:message]) panel.subtitle = @"";
+            if (!saved && panel.visible && !panel.subtitle.length && [ui->_libraryKind isEqual:@"downloads"] &&
+                [[batch valueForKey:@"profile_id"] containsObject:ui->_space[@"profileId"]]) panel.subtitle = message;
+        }
+    });
+}
+
+static NSMutableDictionary *LiveDownload(NSString *tid, NSDictionary *info) {
+    NSString *rid = ConversationString(info, @"id");
+    if (!rid.length || !tid.length) return nil;
     for (NSMutableDictionary *row in gDownloads) {
-        if (rowId.length && [row[@"id"] isEqual:rowId]) return row;
-        if (path.length && [row[@"destination"] isEqual:path]) return row;
+        if ([row[@"_tabId"] isEqual:tid] && [row[@"id"] isEqual:rid] &&
+            [row[@"state"] isEqual:@"receiving"] && [row[@"startedAt"] isEqual:info[@"startedAt"]] &&
+            [RowProfileId(row) isEqual:FindTabOwner(tid)[@"profileId"]]) return row;
     }
     return nil;
 }
 
-static void CancelDownloadRow(NSDictionary *row) {
-    if (!row) return;
-    NSString *tid = row[@"_tabId"] ?: @"";
-    if (!tid.length) return;
-    WebCall(@"preview_cancel_download", @{
-        @"tabId": tid,
-        @"id": row[@"id"] ?: @"",
-        @"path": row[@"destination"] ?: @""
-    }, @"", ^(Object result) { (void)result; });
-}
-
-static void HandleDownloadEvent(CrabWindowController *ui, NSString *tid, NSString *type, NSDictionary *data) {
-    if (![data isKindOfClass:NSDictionary.class]) return;
-    NSString *rid = [data[@"id"] isKindOfClass:NSString.class] ? data[@"id"] : @"";
-    NSString *path = [data[@"path"] isKindOfClass:NSString.class] ? data[@"path"] : @"";
-    NSString *pid = ui->_space[@"profileId"] ?: @"";
-    NSMutableDictionary *row = FindDownloadRow(rid, path);
-    NSString *state = @"receiving";
-    if ([type isEqual:@"download.finished"]) state = @"completed";
-    else if ([type isEqual:@"download.failed"]) state = @"failed";
-    else if ([type isEqual:@"download.canceled"]) state = @"canceled";
-    NSNumber *now = @([[NSDate date] timeIntervalSince1970]);
-    if (!row) {
-        row = [NSMutableDictionary dictionary];
-        row[@"id"] = rid.length ? rid : UniqueUIId(@"d");
-        row[@"fileName"] = [data[@"fileName"] isKindOfClass:NSString.class] ? data[@"fileName"] : ([data[@"suggestedName"] isKindOfClass:NSString.class] ? data[@"suggestedName"] : (path.lastPathComponent ?: @"Download"));
-        row[@"sourceURL"] = [data[@"sourceURL"] isKindOfClass:NSString.class] ? data[@"sourceURL"] : @"";
-        row[@"destination"] = path;
-        row[@"receivedBytes"] = @0;
-        row[@"totalBytes"] = @0;
-        row[@"state"] = @"receiving";
-        row[@"startedAt"] = [data[@"startedAt"] isKindOfClass:NSNumber.class] ? data[@"startedAt"] : now;
-        row[@"profileID"] = @{@"rawValue": pid};
-        [gDownloads insertObject:row atIndex:0];
-    }
-    if (path.length) row[@"destination"] = path;
-    if ([data[@"fileName"] isKindOfClass:NSString.class] && ((NSString *)data[@"fileName"]).length) row[@"fileName"] = data[@"fileName"];
-    if ([data[@"sourceURL"] isKindOfClass:NSString.class] && ((NSString *)data[@"sourceURL"]).length) row[@"sourceURL"] = data[@"sourceURL"];
-    if ([data[@"receivedBytes"] isKindOfClass:NSNumber.class]) row[@"receivedBytes"] = data[@"receivedBytes"];
-    if ([data[@"totalBytes"] isKindOfClass:NSNumber.class]) row[@"totalBytes"] = data[@"totalBytes"];
-    if ([data[@"error"] isKindOfClass:NSString.class]) row[@"_error"] = data[@"error"];
-    row[@"state"] = state;
-    if ([state isEqual:@"receiving"]) {
-        if (tid.length) row[@"_tabId"] = tid;
-    } else {
-        row[@"finishedAt"] = [data[@"finishedAt"] isKindOfClass:NSNumber.class] ? data[@"finishedAt"] : now;
-        [row removeObjectForKey:@"_tabId"];
-        AppendOp(@{
-            @"kind": @"download_record",
-            @"id": row[@"id"] ?: @"",
-            @"file_name": row[@"fileName"] ?: @"Download",
-            @"source_url": TransientAddress(row[@"sourceURL"]) ? @"" : (row[@"sourceURL"] ?: @""),
-            @"destination": row[@"destination"] ?: @"",
-            @"received_bytes": row[@"receivedBytes"] ?: @0,
-            @"total_bytes": row[@"totalBytes"] ?: @0,
-            @"state": state,
-            @"started_at": row[@"startedAt"] ?: @0,
-            @"profile_id": pid
-        });
-    }
-    if (ui->_libraryTable && [ui->_libraryKind isEqual:@"downloads"]) RefreshLibraryTable(ui);
-}
-
-static void ProcessTabDownloads(CrabWindowController *ui) {
-    if (!ui->_tabs.count || !gViews.count) return;
-    NSArray *ids = ui->_tabs.copy;
-    for (NSDictionary *tab in ids) {
-        NSString *tid = tab[@"id"];
-        if (!tid.length || !gViews[tid]) continue;
-        __block NSArray *events = nil;
-        WebCall(@"preview_events", @{@"tabId": tid}, @"", ^(Object result) {
-            if ([result[@"events"] isKindOfClass:NSArray.class]) events = result[@"events"];
-        });
-        for (NSDictionary *ev in events ?: @[]) {
-            if (![ev isKindOfClass:NSDictionary.class]) continue;
-            NSString *type = ev[@"type"];
-            if (![type isKindOfClass:NSString.class] || ![type hasPrefix:@"download."]) continue;
-            id data = ev[@"data"];
-            if ([data isKindOfClass:NSDictionary.class]) HandleDownloadEvent(ui, tid, type, data);
+static BOOL CancelDownloadRow(NSDictionary *row) {
+    NSString *tid = row[@"_tabId"];
+    if (!tid.length || !gViews[tid] || gViews[tid] != BNKView(tid) || LiveDownload(tid,row) != row) return NO;
+    __block BOOL canceled = NO;
+    WebCall(@"preview_download_status", @{@"tabId":tid}, @"", ^(Object status) {
+        for (NSDictionary *info in status[@"downloads"]) {
+            if (LiveDownload(tid,info) != row || ![info[@"path"] isEqual:row[@"destination"]]) continue;
+            WebCall(@"preview_cancel_download", @{@"tabId":tid, @"id":row[@"id"]}, @"", ^(Object result) {
+                canceled = [result[@"canceled"] boolValue];
+            });
+            break;
         }
-    }
-    NSMutableSet<NSString *> *activeTabs = [NSMutableSet set];
+    });
+    return canceled;
+}
+
+static NSArray *ActiveDownloads(NSString *window, NSString *tab) {
+    NSMutableArray *active = [NSMutableArray array];
     for (NSDictionary *row in gDownloads) {
-        if ([row[@"state"] isEqual:@"receiving"] && [row[@"_tabId"] isKindOfClass:NSString.class]) [activeTabs addObject:row[@"_tabId"]];
+        NSString *tid = row[@"_tabId"];
+        if (!tid || (tab && ![tid isEqual:tab]) || (window && ![FindTabOwner(tid)[@"windowId"] isEqual:window])) continue;
+        [active addObject:@{@"_tabId":tid, @"id":row[@"id"], @"profileID":row[@"profileID"], @"startedAt":row[@"startedAt"]}];
     }
-    BOOL changed = NO;
-    for (NSString *tid in activeTabs) {
-        if (!gViews[tid]) continue;
-        __block NSArray *list = nil;
-        WebCall(@"preview_download_status", @{@"tabId": tid}, @"", ^(Object result) {
-            if ([result[@"downloads"] isKindOfClass:NSArray.class]) list = result[@"downloads"];
-        });
-        for (NSDictionary *info in list ?: @[]) {
-            if (![info isKindOfClass:NSDictionary.class]) continue;
-            NSMutableDictionary *row = FindDownloadRow([info[@"id"] isKindOfClass:NSString.class] ? info[@"id"] : @"", [info[@"path"] isKindOfClass:NSString.class] ? info[@"path"] : @"");
-            if (!row || ![row[@"state"] isEqual:@"receiving"]) continue;
-            NSNumber *received = [info[@"receivedBytes"] isKindOfClass:NSNumber.class] ? info[@"receivedBytes"] : @0;
-            NSNumber *total = [info[@"totalBytes"] isKindOfClass:NSNumber.class] ? info[@"totalBytes"] : @0;
-            if (![row[@"receivedBytes"] isEqual:received] || ![row[@"totalBytes"] isEqual:total]) {
-                row[@"receivedBytes"] = received;
-                row[@"totalBytes"] = total;
-                changed = YES;
+    return active;
+}
+
+// Guard the original close request. A progress update can pass; a different
+// transfer, tab, window or profile requires another deliberate action.
+static BOOL ReviewClosingDownloads(CrabWindowController *ui, NSString *tab, BOOL quit, void (^proceed)(void)) {
+    NSString *window = quit ? nil : ui->_windowId;
+    NSArray *reviewed = ActiveDownloads(window,tab);
+    if (!reviewed.count) return NO;
+    if (!BrowserWindowReady(ui)) {
+        PanelNotice(NSApp.keyWindow, @"Finish or cancel active downloads in Library before closing.");
+        return YES;
+    }
+    NSWindow *host = ui->_window;
+    if ([host.firstResponder isKindOfClass:NSTextView.class] && [(NSTextView *)host.firstResponder hasMarkedText]) return YES;
+    InteractionCheck same = TrackTab(ui);
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = reviewed.count == 1 ? @"Stop the active download?" :
+        [NSString stringWithFormat:@"Stop %lu active downloads?", (unsigned long)reviewed.count];
+    alert.informativeText = @"Unfinished files will be discarded. Choose Cancel to keep downloading.";
+    [alert addButtonWithTitle:@"Cancel"];
+    NSButton *stop = [alert addButtonWithTitle:quit ? @"Stop and Quit" : tab ? @"Stop and Close Tab" : @"Stop and Close Window"];
+    stop.hasDestructiveAction = YES;
+    stop.keyEquivalent = @"";
+    [alert beginSheetModalForWindow:host completionHandler:^(NSModalResponse response) {
+        if (response != NSAlertSecondButtonReturn) return;
+        AfterSheet(ui,host,alert.window,^{
+            if (!same() || !BrowserWindowReady(ui)) return;
+            if (![reviewed isEqual:ActiveDownloads(window,tab)]) {
+                PanelNotice(host,@"Downloads changed. Review them before closing.");
+                return;
             }
-        }
+            for (NSDictionary *item in reviewed) {
+                if (!CancelDownloadRow(LiveDownload(item[@"_tabId"],item))) {
+                    PanelNotice(host,@"Couldn’t stop a download. Check Library → Downloads.");
+                    return;
+                }
+            }
+            proceed();
+        });
+    }];
+    return YES;
+}
+
+// Events arrive on the originating view, even after switching spaces or
+// moving the tab. A destination is never an identifier: names can be reused.
+@implementation CrabWebView (Downloads)
+- (NSString *)bnkDownloadDirectory {
+    if (gClosed || gLocked || !self.tabID.length || gViews[self.tabID] != self || !FindTabOwner(self.tabID)) return nil;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *dir = SettingsString(@"downloadDir", @"");
+    if (!dir.length) dir = [fm URLsForDirectory:NSDownloadsDirectory inDomains:NSUserDomainMask].firstObject.path;
+    if (!dir.isAbsolutePath || ![fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil]) return nil;
+    return dir;
+}
+- (void)bnkDownloadEvent:(NSString *)type data:(NSDictionary *)data {
+    NSString *tid = self.tabID;
+    if (gClosed || !tid.length || gViews[tid] != self) return;
+    NSDictionary *owner = FindTabOwner(tid);
+    NSString *pid = owner[@"profileId"];
+    if (!pid.length) return;
+    NSString *rid = ConversationString(data,@"id"), *path = ConversationString(data,@"path");
+    if (!rid.length || !path.isAbsolutePath) {
+        CrabWindowController *ui = WindowWithID(owner[@"windowId"]);
+        if (ui && !gLocked && [type isEqual:@"download.failed"])
+            PageError(ui,self,@"Couldn’t save this download. Choose a folder in Settings.");
+        return;
     }
-    if (changed && ui->_libraryTable && [ui->_libraryKind isEqual:@"downloads"] && ui->_libraryPanel.visible) RefreshLibraryTable(ui);
+    if ([type isEqual:@"download.started"]) {
+        if (![data[@"startedAt"] isKindOfClass:NSNumber.class]) return;
+        for (NSDictionary *existing in gDownloads)
+            if ([existing[@"id"] isEqual:rid] && [RowProfileId(existing) isEqual:pid]) return;
+        NSString *source = ConversationString(data,@"sourceURL");
+        NSMutableDictionary *row = [@{@"id":rid, @"profileID":@{@"rawValue":pid}, @"_tabId":tid,
+            @"fileName":path.lastPathComponent, @"destination":path, @"state":@"receiving",
+            @"sourceURL":TransientAddress(source) ? @"" : source, @"startedAt":data[@"startedAt"],
+            @"receivedBytes":@0, @"totalBytes":data[@"totalBytes"] ?: @0} mutableCopy];
+        [gDownloads insertObject:row atIndex:0];
+    } else {
+        NSMutableDictionary *row = LiveDownload(tid,data);
+        NSString *state = [type isEqual:@"download.finished"] ? @"completed" :
+            [type isEqual:@"download.failed"] ? @"failed" : [type isEqual:@"download.canceled"] ? @"canceled" : nil;
+        if (!row || !state || ![path.stringByDeletingLastPathComponent isEqual:[row[@"destination"] stringByDeletingLastPathComponent]]) return;
+        row[@"fileName"] = path.lastPathComponent;
+        row[@"destination"] = path;
+        row[@"receivedBytes"] = data[@"receivedBytes"] ?: row[@"receivedBytes"];
+        row[@"totalBytes"] = data[@"totalBytes"] ?: row[@"totalBytes"];
+        row[@"state"] = state;
+        if ([state isEqual:@"completed"]) row[@"fileIdentity"] = DownloadFileIdentity(path) ?: @"unavailable";
+        [row removeObjectForKey:@"_tabId"];
+        AppendOp(@{@"kind":@"download_record", @"id":rid, @"profile_id":pid, @"file_name":row[@"fileName"],
+            @"source_url":row[@"sourceURL"], @"destination":path, @"state":state, @"started_at":row[@"startedAt"],
+            @"file_identity":row[@"fileIdentity"] ?: @"",
+            @"received_bytes":row[@"receivedBytes"], @"total_bytes":row[@"totalBytes"]});
+    }
+    if (!gLocked) RefreshDownloadLibraries(pid);
+}
+@end
+
+// Poll just the transfers displayed by an open Library, once per tab. No
+// page event draining or table reload while the byte counters change.
+static void RefreshDownloadProgress(void) {
+    NSMutableSet *tabs = [NSMutableSet set];
+    for (CrabWindowController *ui in gWindows) {
+        if (!ui->_libraryPanel.visible || ![ui->_libraryKind isEqual:@"downloads"]) continue;
+        for (NSDictionary *row in ui->_libraryRows) if (row[@"_tabId"]) [tabs addObject:row[@"_tabId"]];
+    }
+    for (NSString *tid in tabs) {
+        if (!gViews[tid]) continue;
+        WebCall(@"preview_download_status", @{@"tabId":tid}, @"", ^(Object result) {
+            for (NSDictionary *info in result[@"downloads"]) {
+                NSMutableDictionary *row = LiveDownload(tid,info);
+                if (!row || ![row[@"destination"] isEqual:info[@"path"]] ||
+                    ([row[@"receivedBytes"] isEqual:info[@"receivedBytes"]] && [row[@"totalBytes"] isEqual:info[@"totalBytes"]])) continue;
+                row[@"receivedBytes"] = info[@"receivedBytes"];
+                row[@"totalBytes"] = info[@"totalBytes"];
+                for (CrabWindowController *ui in gWindows) {
+                    if (!ui->_libraryPanel.visible || ![ui->_libraryKind isEqual:@"downloads"]) continue;
+                    NSUInteger index = [ui->_libraryRows indexOfObjectIdenticalTo:row];
+                    if (index == NSNotFound) continue;
+                    NSTableCellView *cell = [ui->_libraryTable viewAtColumn:0 row:(NSInteger)index makeIfNecessary:NO];
+                    cell.textField.stringValue = DownloadSummary(row);
+                }
+            }
+        });
+    }
 }
 
 static void LibraryRemoveRow(CrabWindowController *ui, NSDictionary *row, NSString *kind) {
@@ -2687,7 +2793,8 @@ static void LibraryRemoveRow(CrabWindowController *ui, NSDictionary *row, NSStri
     // LibrarySelection already checked the live object and the profile.
     [LibrarySource(kind) removeObjectIdenticalTo:row];
     if ([kind isEqual:@"downloads"]) {
-        AppendOp(@{@"kind":@"downloads_remove", @"id":rid, @"profile_id":pid});
+        AppendOp(@{@"kind":@"downloads_remove", @"id":rid, @"profile_id":pid, @"started_at":row[@"startedAt"] ?: @0});
+        RefreshDownloadLibraries(pid);
     } else {
         BOOL bookmark = [kind isEqual:@"bookmarks"];
         AppendOp(@{@"kind":bookmark ? @"bookmark_remove" : @"history_remove", @"id":rid,
@@ -2780,7 +2887,7 @@ static BOOL SavePatch(void) {
 
 static BOOL RequestQuit(void) {
     if (gClosed) return YES;
-    if (gSaving) return NO;
+    if (gSaving || ActiveDownloads(nil,nil).count) return NO;
     gSaving = YES;
     if (!SavePatch()) {
         PanelNotice(NSApp.keyWindow, @"CrabScape couldn’t save the windows. Check the support folder and available disk space, then quit again.");
@@ -2932,8 +3039,7 @@ static WKWebView *EmbeddedView(CrabWindowController *ui, NSDictionary *tab, NSSt
     NSString *tid = tab[@"id"];
     if (!tid.length) return nil;
     if (gViews[tid]) return gViews[tid];
-    NSMutableDictionary *args = [@{@"url":tab[@"url"] ?: @"about:blank", @"tabId":tid,
-        @"downloadDirectory":DownloadsDirectory()} mutableCopy];
+    NSMutableDictionary *args = [@{@"url":tab[@"url"] ?: @"about:blank", @"tabId":tid} mutableCopy];
     if (ui->_profileUUID.length) args[@"profile"] = ui->_profileUUID;
     AttachPermissionArgs(ui, args);
     args[@"frameHook"] = gFrameHook ?: @"";
@@ -4196,8 +4302,8 @@ static void ReleaseBrowserTab(CrabWindowController *ui, NSString *tid) {
     }
     ForgetPrivateStore(gViews[tid]);
     [gViews[tid] removeFromSuperview];
-    [gViews removeObjectForKey:tid];
     WebCall(@"preview_close", @{@"tabId":tid}, @"", ^(Object result) { (void)result; });
+    [gViews removeObjectForKey:tid];
 }
 
 static NSMutableDictionary *BlankTab(NSString *url) {
@@ -4657,12 +4763,7 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
                 label = [NSString stringWithFormat:@"%@%@  ·  %@", [item[@"isPrivate"] boolValue] ? @"Private · " : @"",
                     WorkStatus(item), ConversationString(item, @"title")];
             } else {
-                NSString *state = item[@"state"] ?: @"";
-                if ([state isEqual:@"receiving"]) state = @"Downloading";
-                else if ([state isEqual:@"completed"]) state = @"Completed";
-                else if ([state isEqual:@"failed"]) state = @"Failed";
-                else if ([state isEqual:@"canceled"]) state = @"Canceled";
-                label = [NSString stringWithFormat:@"%@ — %@ (%@ / %@)", item[@"fileName"] ?: @"Download", state, FormatBytes(item[@"receivedBytes"]), FormatBytes(item[@"totalBytes"])];
+                label = DownloadSummary(item);
             }
             cell.textField.stringValue = label;
         } else {
@@ -4895,6 +4996,7 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
 - (BOOL)windowShouldClose:(NSWindow *)sender {
     if (sender != self->_window) return YES;
     if (sender.attachedSheet) return NO;
+    if (ReviewClosingDownloads(self,nil,NO,^{ [self closeWindow:nil]; })) return NO;
     return gWindows.count > 1 || RequestQuit();
 }
 - (void)windowWillClose:(NSNotification *)note {
@@ -5038,6 +5140,7 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
 - (void)closeTab:(id)sender {
     if (!self->_activeTab.length || self->_window.attachedSheet) return;
     NSString *tid = self->_activeTab;
+    if (ReviewClosingDownloads(self,tid,NO,^{ [self closeTab:nil]; })) return;
     // A final tab closes its window. Keep it in the window undo stack,
     // without ever putting private browsing into that stack.
     if (gWindows.count > 1 && self->_tabs.count == 1) {
@@ -5318,12 +5421,13 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
         return;
     }
     LibraryRemoveRow(self, item, self->_libraryKind);
-    RefreshLibraryTable(self);
+    if (![_libraryKind isEqual:@"downloads"]) RefreshLibraryTable(self);
 }
 - (void)libraryCancelSelected:(id)sender {
     if (![_libraryKind isEqual:@"downloads"]) return;
     NSDictionary *item = LibrarySelection(self, sender);
-    if ([item[@"state"] isEqual:@"receiving"]) CancelDownloadRow(item);
+    if ([item[@"state"] isEqual:@"receiving"] && !CancelDownloadRow(item))
+        PanelNotice(_libraryPanel, @"This transfer changed. Check the Downloads list.");
 }
 - (void)libraryClearHistory:(id)sender {
     ReviewHistory(self);
@@ -5668,6 +5772,12 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     NSString *pid = self->_space[@"profileId"] ?: @"";
     NSMutableDictionary *profile = ProfileForId(pid);
     if (!profile) return;
+    for (NSDictionary *transfer in ActiveDownloads(nil,nil)) {
+        if ([RowProfileId(transfer) isEqual:pid]) {
+            PanelNotice(_window,@"Finish or cancel this profile’s downloads before deleting it.");
+            return;
+        }
+    }
     BOOL isPrivate = [profile[@"isIncognito"] boolValue];
     for (NSDictionary *window in gReopenWindows) {
         if ([gClosedWindows containsObject:window[@"id"]]) continue;
@@ -5692,7 +5802,7 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     for (NSDictionary *space in profile[@"spaces"]) {
         for (NSDictionary *tab in space[@"tabs"]) ReleaseBrowserTab(self, tab[@"id"]);
     }
-    if (isPrivate) BNKEndPrivateSession();
+    if (isPrivate) { EndPrivateDownloads(pid); BNKEndPrivateSession(); }
     else AppendOp(@{@"kind":@"delete_profile", @"profile_id":pid});
     [gProfiles removeObject:profile];
     if (self->_permissionPanel.visible) [self closePermissions:nil];
@@ -5728,16 +5838,7 @@ static BOOL ApplyPreferences(NSDictionary *p) {
     if (![p isKindOfClass:NSDictionary.class] || ![p[@"searchTemplate"] isKindOfClass:NSString.class] ||
         ![p[@"defaultZoom"] isKindOfClass:NSNumber.class] || ![p[@"downloadDir"] isKindOfClass:NSString.class] ||
         ![p[@"restoreSessionOnLaunch"] isKindOfClass:NSNumber.class]) return NO;
-    BOOL changed = ![SettingsString(@"downloadDir", @"") isEqual:p[@"downloadDir"]];
     gSettings = p;
-    if (!changed) return YES;
-    // Each embedded tab holds its own destination. Active transfers keep
-    // the path WebKit already chose. Zoom applies to new views only.
-    gDownloadsDirectory = nil;
-    NSString *dir = DownloadsDirectory();
-    for (NSString *tid in gViews.allKeys) {
-        WebCall(@"preview_set_downloads", @{@"tabId":tid, @"downloadDirectory":dir}, @"", ^(Object result) { (void)result; });
-    }
     return YES;
 }
 
@@ -7341,6 +7442,7 @@ static NSString *HandleShellControlRequest(CrabWindowController *ui, NSString *l
     }
     if ([op isEqual:@"close_window"]) {
         if (ui->_window.attachedSheet) return ShellSnapshotJSON(ui, op, NO, @"Finish the current sheet first");
+        if (ActiveDownloads(ui->_windowId,nil).count) return ShellSnapshotJSON(ui, op, NO, @"Downloads are active in this window.");
         [ui closeWindow:nil];
         return ShellSnapshotJSON(FrontWindow(), op, ui->_retired || gClosed, @"");
     }
@@ -7377,6 +7479,8 @@ static NSString *HandleShellControlRequest(CrabWindowController *ui, NSString *l
         NSString *tid = ShellArgString(req, @[@"tab_id", @"id", @"tab", @"item"]);
         if (tid.length && !TabForId(ui, tid)) return ShellSnapshotJSON(ui, op, NO, @"Unknown tab");
         if (!tid.length && !ui->_activeTab.length) return ShellSnapshotJSON(ui, op, NO, @"No active tab");
+        if (ActiveDownloads(ui->_windowId,tid.length ? tid : ui->_activeTab).count)
+            return ShellSnapshotJSON(ui, op, NO, @"This tab has an active download.");
         if (tid.length && ![tid isEqualToString:ui->_activeTab]) SelectTab(ui, tid);
         [ui closeTab:nil];
         return ShellSnapshotJSON(ui->_retired ? FrontWindow() : ui, op, YES, @"");
@@ -7484,6 +7588,7 @@ static NSString *HandleShellControlRequest(CrabWindowController *ui, NSString *l
         return ShellSnapshotJSON(ui, op, YES, @"Settings opened");
     }
     if ([op isEqualToString:@"quit"]) {
+        if (ActiveDownloads(nil,nil).count) return ShellSnapshotJSON(ui, op, NO, @"Downloads are active.");
         BOOL ok = RequestQuit();
         return ShellSnapshotJSON(ui, op, ok, ok ? @"quitting" : @"Couldn’t save the windows. Check available space and try again.");
     }
@@ -8374,6 +8479,8 @@ uint64_t crab_ui_open_workspace(const void *stateBytes, size_t stateLen, Metadat
         gConversationsArchiveError = nil;
         LoadSavedConversationsFromDisk();
         gOps = [NSMutableArray array];
+        gDownloadsPending = NO;
+        gDownloadRetry = 0;
         gHistory = [state[@"history"] isKindOfClass:NSArray.class] ? [state[@"history"] mutableCopy] : nil;
         gBookmarks = [NSMutableArray arrayWithArray:state[@"bookmarks"] ?: @[]];
         gDownloads = [NSMutableArray array];
@@ -8383,7 +8490,6 @@ uint64_t crab_ui_open_workspace(const void *stateBytes, size_t stateLen, Metadat
         for (NSDictionary *row in state[@"workItems"] ?: @[]) [gWorkItems addObject:[row mutableCopy]];
         gAgentPermissionScope = state[@"agentPermissionScope"];
         gSettings = [state[@"settings"] isKindOfClass:NSDictionary.class] ? state[@"settings"] : @{};
-        gDownloadsDirectory = nil;
         gCatalogueNames = [NSSet setWithArray:state[@"toolNames"] ?: @[]];
         NSDictionary *scene = state[@"scene"];
         gAgentProfileName = scene[@"agentProfileName"];
@@ -8495,8 +8601,9 @@ uint64_t crab_ui_run(void) {
                         UpdateSiteButton(ui);
                         RefreshChatPane(ui);
                         RefreshAgentMode(ui);
-                        ProcessTabDownloads(ui);
                     }
+                    RefreshDownloadProgress();
+                    SyncDownloads(now);
                     SyncWorkInbox(FrontWindow(), NO);
                 }
             }

@@ -235,6 +235,54 @@ test "Library opens only the reviewed saved conversation and distinguishes a tra
     }
 }
 
+test "live download batches save finished transfers and preserve busy, damaged and newer stores" {
+    provide { std.sys.Host, kit.Native, crab.ui.Ui } {
+        let tmp = std.test.TempDir.with_prefix("crab-live-download")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let path = std.path.join(dir, "downloads.json")
+        assert crab.state.save_workspace(workspace_path(dir), test_workspace())?
+        let inbox = WorkInbox {}
+        let google = GoogleLink {}
+        let file = r#"{"kind":"download_record","id":"first","file_name":"receipt.txt","source_url":"https://example.test/oauth?code=secret","destination":"/folder/receipt.txt","state":"completed","started_at":1500000000.125,"file_identity":"local","profile_id":"pf_personal","received_bytes":7,"total_bytes":7}"#
+        let batch = "{\"kind\":\"download_sync\",\"ops\":[$file]}"
+        for bad in [batch.replace("pf_personal", "missing"), batch.replace("pf_personal", "pf_agent"),
+                    batch.replace("completed", "receiving"), batch.replace("state", "unknown"),
+                    batch.replace("download_record", "history_add"), batch.replace("first", ""),
+                    batch.replace("started_at", "missing")] {
+            assert ui_response(mut inbox, mut google, dir, bad) == "{}"
+            assert !std.sys.Fs.exists(path)?
+        }
+        assert std.sys.Fs.with_lock("$path.lock", .Exclusive, || -> bool {
+            let local = WorkInbox {}
+            let account = GoogleLink {}
+            ui_response(mut local, mut account, dir, batch) == "{}"
+        })?
+        assert !std.sys.Fs.exists(path)?
+        assert crab.state.write_text_atomic(path, "{broken")?
+        assert ui_response(mut inbox, mut google, dir, batch) == "{}"
+        assert std.sys.Fs.read_text(path)? == "{broken"
+        assert !std.sys.Fs.exists(std.path.join(dir, "downloads.recovery-1.json"))?
+        std.sys.Fs.remove(path)?
+        let ok = r#"{"saved":true}"#
+        assert ui_response(mut inbox, mut google, dir, batch) == ok
+        let stored = crab.state.load_downloads(path, 10)?
+        assert stored.rows.len() == 1 && stored.rows[0].file_identity == "local"
+        assert stored.rows[0].source_url.is_none() && !std.sys.Fs.read_text(path)?.contains("secret")
+        assert (std.sys.Fs.stat(path)?.mode & 0o777) == 0o600
+        let other = crab.state.Download { id: "first", file_name: "agent", profile_id: .Some(pid("pf_agent")), state: .Completed }
+        assert crab.state.update_downloads(path, [.Record { row: other.clone() }]).is_some()
+        let remove = r#"{"kind":"downloads_remove","id":"first","profile_id":"pf_personal","started_at":1500000000.125}"#
+        let changed = "{\"kind\":\"download_sync\",\"ops\":[$remove,${file.replace("first", "second")}]}"
+        assert ui_response(mut inbox, mut google, dir, changed.replace("completed", "receiving")) == "{}"
+        assert crab.state.load_downloads(path, 10)?.rows.len() == 2
+        assert ui_response(mut inbox, mut google, dir, changed) == ok
+        assert ui_response(mut inbox, mut google, dir, changed) == ok
+        let final_rows = crab.state.load_downloads(path, 10)?.rows
+        assert final_rows.len() == 2 && final_rows[0].id == "second" && final_rows[1] == other
+    }
+}
+
 test "settings save commits only reviewed preferences and preserves window layout and later CLI edits" {
     provide { std.sys.Host, kit.Native, crab.ui.Ui } {
         let t = std.test.TempDir.with_prefix("crab-preferences")?

@@ -674,16 +674,28 @@ bookmarks, open tabs and website data are unaffected.
 
 ## Downloads and private spaces
 
-Native Kit saves downloads with unique, sanitized filenames in the chosen
-folder (by default `~/Downloads`). **Library → Downloads** shows progress.
-Use **Cancel** to stop an active transfer. **Remove** clears a finished entry
-from the list and leaves its file alone. **Reveal** selects a completed file
-in Finder if it still exists. Terminal rows (`completed`/`failed`/`canceled`) persist to
-`downloads.json` for the profile and feed `list_downloads`. **New Private
-Space…** in the sidebar switcher menu opens a session-only `isIncognito` profile
-whose WebKit data store is ephemeral; private history/bookmarks/downloads are not
-written to the shared stores, and private profiles/spaces are stripped from
-`workspace.json` on close.
+**Library → Downloads** shows transfers for the current profile, including
+tabs in other windows and spaces. **Cancel** stops one transfer. Closing a
+tab or window or quitting asks before discarding unfinished files. A shell
+command cannot accept that choice. **Remove** clears a finished entry and
+leaves its file alone. **Reveal** selects a completed file in Finder. New
+entries check that the original file still occupies that path.
+
+The browser writes into a private subfolder of the chosen directory (default
+`~/Downloads`) and gives the finished file a unique name. If `receipt.txt`
+already exists, the next copy becomes `receipt (1).txt`. A missing or
+unwritable destination leaves browsing available. Choose another folder in
+**Settings** and start the download again.
+
+Blood saves completed, failed and canceled entries to `downloads.json` while
+you browse. Busy stores are retried. Uncommitted entries and downloads in
+new profiles are saved with the workspace on quit. `list_downloads` reports
+only the calling session’s profile.
+
+**New Private Space…** in the sidebar switcher opens a session-only profile
+with ephemeral WebKit storage. Its history, bookmarks and download list stay
+out of the shared stores. Files you download remain on disk after closing
+the private space.
 
 ## Deliberate gaps in this pass
 
