@@ -245,7 +245,7 @@ priv fn update_attention(mut a: WorkAttention, items: Vec<crab.state.WorkItem>, 
 
 // A normal disconnect retires its own running claims. On UI launch, reconcile
 // abandoned runs without changing work still owned by another live process.
-priv fn stall_abandoned_work(support: str, departed: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+priv fn stall_abandoned_work(support: str, departed: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock, kit.Native } {
     if support.is_empty() { return true }
     let path = workspace_path(support)
     std.sys.Fs.with_lock("$path.lock", .Exclusive, || -> bool {

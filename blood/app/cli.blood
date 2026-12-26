@@ -796,7 +796,8 @@ pub fn cmd_ui(support: str, url_override: str, shell_control: bool) -> u8 needs 
 
 // UI commands round-trip to Blood on the main event loop. Search returns
 // only indices into the window's own transient list, never executable actions.
-priv fn ui_response(mut inbox: WorkInbox, mut google: GoogleLink, support: str, input: str) -> str needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native, crab.ui.Ui } {
+priv fn ui_response(mut inbox: WorkInbox, mut google: GoogleLink, support: str, input: str) -> str needs { std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Clock, kit.Native, crab.ui.Ui } {
+    if input.is_empty() { return "{}" }
     let c = std.json.Cursor.new(std.bytes.of_str(input))
     let kind = c.opt_str("kind") ?? .None
     if kind == .Some("google") {
@@ -807,6 +808,10 @@ priv fn ui_response(mut inbox: WorkInbox, mut google: GoogleLink, support: str, 
         return agent_tab_request(support, input, kind == .Some("keep_agent_tab"))
     }
     if kind == .Some("link") { return link_response(input) }
+    if kind == .Some("tab_consent") || kind == .Some("tab_control") {
+        let saved = if kind == .Some("tab_consent") { commit_tab_consent(support, input) } else { commit_tab_control(support, input) }
+        return if saved { r#"{"saved":true}"# } else { r#"{"saved":false}"# }
+    }
     if kind == .Some("address") {
         let tab = (c.opt_str("tab") ?? .None) ?? ""
         let address = (c.opt_str("input") ?? .None) ?? ""
@@ -1095,90 +1100,6 @@ priv fn locked_settings(path: str, rest: Vec<str>) -> u8 needs { std.sys.Fs, std
         }
     }
     std.sys.Stdio.eprintln("usage: crab [--support DIR] settings [get | reset | set KEY VALUE]")
-    2
-}
-
-pub fn cmd_cooperate(support: str, rest: Vec<str>) -> u8 needs { std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
-    let path = std.path.join(support, "cooperation.json")
-    std.sys.Fs.with_lock("$path.lock", .Exclusive, || -> u8 {
-        cooperate_locked(support, rest, path)
-    }) ?? 1
-}
-
-priv fn cooperate_locked(support: str, rest: Vec<str>, path: str) -> u8 needs { std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
-    let coop = crab.state.load_cooperation(path.clone())
-    if rest.is_empty() || rest[0] == "list" {
-        let line = std.json.encode(coop)
-        line.push("\n")
-        let _ = try { std.sys.Stdio.write_out(line)? } catch { _ => () }
-        return 0
-    }
-    let op = rest[0].clone()
-    let now = std.time.wall_ns().to_f64() / 1000000000.0
-    if op == "share" && rest.len() >= 3 {
-        let tab_id = rest[1].clone()
-        let session_id = rest[2].clone()
-        if !connected_writer(support, session_id) { std.sys.Stdio.eprintln("crab: choose a connected, writable agent session"); return 2 }
-        let w = match load_workspace_or_report(support.clone()) { .Some(x) => x, .None => return 1 }
-        let profile_id = match crab.state.item_location(w.clone(), tab_id.clone()) {
-            .Some(loc) => w.windows[loc.0].spaces[loc.1].profile_id.raw_value.clone(),
-            .None => { std.sys.Stdio.eprintln("crab: no tab with that id"); return 2 }
-        }
-        let mut_incognito = false
-        for p in w.profiles.clone() {
-            if p.id.raw_value == profile_id && p.is_incognito { mut_incognito = true }
-        }
-        if mut_incognito { std.sys.Stdio.eprintln("crab: private-profile tabs cannot be shared"); return 2 }
-        let loc = crab.state.item_location(w, tab_id) ?? return 2
-        let item = crab.state.space_item(w.windows[loc.0].spaces[loc.1], loc.2, loc.3) ?? return 2
-        let url = item.url() ?? ""
-        if !crab.state.is_http_url(url) { std.sys.Stdio.eprintln("crab: only web pages with an HTTP or HTTPS origin can be shared"); return 2 }
-        let origin = crab.agent.origin_of(url) ?? return 2
-        let share = coop.share(tab_id, profile_id, session_id, now, origin)
-        if !crab.state.save_cooperation(path.clone(), coop.clone()) { std.sys.Stdio.eprintln("crab: could not write cooperation.json"); return 1 }
-        let line = std.json.encode(share)
-        line.push("\n")
-        let _ = try { std.sys.Stdio.write_out(line)? } catch { _ => () }
-        return 0
-    }
-    if (op == "takeover" || op == "stop") && rest.len() >= 2 {
-        let removed = if op == "takeover" { coop.take_over(rest[1]) } else { coop.remove_share(rest[1]) }
-        if !crab.state.save_cooperation(path.clone(), coop.clone()) { std.sys.Stdio.eprintln("crab: could not write cooperation.json"); return 1 }
-        let line = if op == "takeover" { "{\"taken_over\":" } else { "{\"removed\":" }
-        line.push(if removed { "true" } else { "false" })
-        line.push("}\n")
-        let _ = try { std.sys.Stdio.write_out(line)? } catch { _ => () }
-        return 0
-    }
-    if op == "handback" && rest.len() >= 2 {
-        let note: Option<str> = .None
-        let i = 2
-        while i < rest.len() {
-            if rest[i] == "--note" && i + 1 < rest.len() {
-                let raw = rest[i + 1].trim()
-                if raw.len() > 8000 { std.sys.Stdio.eprintln("crab: handback note exceeds 8000 bytes"); return 2 }
-                if !raw.is_empty() { note = .Some(raw) }
-                i += 2
-                continue
-            }
-            i += 1
-        }
-        if !coop.handback(rest[1].clone(), note.clone(), now) { std.sys.Stdio.eprintln("crab: no shared tab with that id"); return 2 }
-        if !crab.state.save_cooperation(path.clone(), coop.clone()) { std.sys.Stdio.eprintln("crab: could not write cooperation.json"); return 1 }
-        let line = std.json.encode(coop)
-        line.push("\n")
-        let _ = try { std.sys.Stdio.write_out(line)? } catch { _ => () }
-        return 0
-    }
-    if op == "pause" || op == "resume" {
-        coop.set_paused(op == "pause")
-        if !crab.state.save_cooperation(path.clone(), coop.clone()) { std.sys.Stdio.eprintln("crab: could not write cooperation.json"); return 1 }
-        let line = std.json.encode(coop)
-        line.push("\n")
-        let _ = try { std.sys.Stdio.write_out(line)? } catch { _ => () }
-        return 0
-    }
-    std.sys.Stdio.eprintln("usage: crab [--support DIR] cooperate [list | share TAB_ID SESSION_ID | takeover TAB_ID | stop TAB_ID | handback TAB_ID [--note TEXT] | pause | resume]")
     2
 }
 

@@ -610,7 +610,7 @@ static void BeginSnip(CrabWindowController *ui) {
         ShowError(@"Make the page pane larger to use Snip.");
         return;
     }
-    CaptureError(ui, web, nil);
+    PageError(ui, web, nil);
     CrabMarkup *editor = [[CrabMarkup alloc] initWithFrame:web.frame];
     editor.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     editor.viewport = web.bounds.size;
@@ -631,7 +631,7 @@ static void BeginSnip(CrabWindowController *ui) {
         if (![editor current]) { StopMarkup(ui); return; }
         if (error || !shot) {
             StopMarkup(ui);
-            CaptureError(ui, web, @"Couldn’t capture the page. Try Snip again.");
+            PageError(ui, web, @"Couldn’t capture the page. Try Snip again.");
             return;
         }
         editor.frozen = shot;

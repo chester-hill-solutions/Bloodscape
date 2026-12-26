@@ -1,0 +1,158 @@
+namespace crab.app
+
+// Only the native window can attest to a live (possibly unsaved) page.
+// The control record and session registry are shared with other processes.
+// A handback is addressed to the exact writer and share the person reviewed.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct TabConsent {
+    tab: str
+    profile: str
+    origin: str
+    writer: AgentSessionRow
+    previous: Option<crab.state.CooperationShare> = .None
+    control_revision: u64
+    paused: bool
+    handback: bool
+    note: str = ""
+}
+
+priv fn tab_writer(support: str, control: crab.state.CooperationFile, id: str) -> Option<AgentSessionRow> needs { std.sys.Process, std.sys.Fs, kit.Native } {
+    let writer = live_writer(support, control, id) ?? return .None
+    if !writer.grants.contains("read:page") { return .None }
+    // Routine requests update activity without changing the recipient.
+    writer.last_request = 0.0
+    .Some(writer)
+}
+
+// The menu records Pause or Resume explicitly. Repeated pauses cannot
+// resume access. A resume only releases the grants shown in that menu.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct TabControl {
+    action: str
+    control_revision: u64
+    previous: Option<crab.state.CooperationShare> = .None
+    shares: Vec<crab.state.CooperationShare> = []
+}
+
+priv fn commit_tab_control(support: str, input: str) -> bool needs { std.sys.Fs } {
+    let request = std.json.decode<TabControl>(input) ?? return false
+    let path = std.path.join(support, "cooperation.json")
+    std.sys.Fs.with_lock("$path.lock", .ExclusiveNonBlocking, || -> bool {
+        let control = crab.state.load_cooperation(path)
+        if control.schema_version != 1 || control.ui_pid != std.os.current_pid().to_u64() { return false }
+        if request.action == "pause" || request.action == "resume" {
+            let pause = request.action == "pause"
+            if control.paused == pause { return true }
+            if !pause && (control.control_revision != request.control_revision || control.shares != request.shares) { return false }
+            control.set_paused(pause)
+        } else {
+            let prior = request.previous ?? return false
+            if control.find_share(prior.tab_id) != request.previous { return false }
+            if request.action == "takeover" {
+                if !control.take_over(prior.tab_id) { return false }
+            } else if request.action == "stop" {
+                if !control.remove_share(prior.tab_id) { return false }
+            } else { return false }
+        }
+        crab.state.save_cooperation(path, control)
+    }) ?? false
+}
+
+priv fn commit_tab_consent(support: str, input: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock, kit.Native } {
+    let review = std.json.decode<TabConsent>(input) ?? return false
+    if review.tab.is_empty() || review.profile.is_empty() || !crab.state.safe_navigation_url(review.origin) ||
+        crab.agent.origin_of(review.origin) != .Some(review.origin.clone()) || review.note.len() > 8000 { return false }
+    let path = std.path.join(support, "cooperation.json")
+    // Session retirement takes the registry lock first, then cooperation.
+    // A busy store must not stall AppKit or turn an old choice into a grant.
+    std.sys.Fs.with_lock(std.path.join(support, "agent-sessions.json.lock"), .SharedNonBlocking, || -> bool {
+        std.sys.Fs.with_lock("$path.lock", .ExclusiveNonBlocking, || -> bool {
+            let control = crab.state.load_cooperation(path)
+            if control.ui_pid != std.os.current_pid().to_u64() || control.control_revision != review.control_revision ||
+                control.paused != review.paused || control.find_share(review.tab) != review.previous { return false }
+            let writer = tab_writer(support, control, review.writer.id) ?? return false
+            if writer != review.writer { return false }
+            if review.handback {
+                let prior = review.previous ?? return false
+                if prior.profile_id != review.profile || prior.session_id != writer.id || prior.origin != review.origin { return false }
+                let note = review.note.trim()
+                if !control.handback(review.tab, if note.is_empty() { .None } else { .Some(note) }, now_seconds()) { return false }
+            } else {
+                if !review.note.is_empty() { return false }
+                let _ = control.share(review.tab, review.profile, writer.id, now_seconds(), review.origin)
+            }
+            crab.state.save_cooperation(path, control)
+        }) ?? false
+    }) ?? false
+}
+
+// A CLI share reads the saved page, so hold the workspace lock through
+// publication. Keep the registry → workspace → cooperation order used
+// by session retirement and Keep Agent Tab. Revocations need no registry.
+pub fn cmd_cooperate(support: str, rest: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, kit.Native } {
+    let op = rest.get_cloned(0) ?? "list"
+    if op != "share" && op != "handback" { return run_cooperation(support, op, rest) }
+    std.sys.Fs.with_lock(std.path.join(support, "agent-sessions.json.lock"), .Shared, || -> u8 {
+        if op != "share" { return run_cooperation(support, op, rest) }
+        let workspace = workspace_path(support)
+        std.sys.Fs.with_lock("$workspace.lock", .Shared, || -> u8 { run_cooperation(support, op, rest) }) ?? 1
+    }) ?? 1
+}
+
+priv fn run_cooperation(support: str, op: str, rest: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, kit.Native } {
+    let path = std.path.join(support, "cooperation.json")
+    std.sys.Fs.with_lock("$path.lock", .Exclusive, || -> u8 {
+        let coop = crab.state.load_cooperation(path)
+        let reply = ""
+        if op == "share" && rest.len() == 3 {
+            let tab = rest[1]
+            let session = rest[2]
+            if tab_writer(support, coop, session).is_none() {
+                std.sys.Stdio.eprintln("crab: choose a connected writer with page access")
+                return 2
+            }
+            let w = (crab.state.load_workspace(workspace_path(support)) ?? .None) ?? {
+                std.sys.Stdio.eprintln("crab: could not read the saved workspace")
+                return 1
+            }
+            let loc = crab.state.item_location(w, tab) ?? { std.sys.Stdio.eprintln("crab: no tab with that id"); return 2 }
+            let space = w.windows[loc.0].spaces[loc.1]
+            let profile = space.profile_id.raw_value.clone()
+            let pi = crab.state.profile_index(w, profile) ?? return 2
+            if w.profiles[pi].is_incognito { std.sys.Stdio.eprintln("crab: private-profile tabs cannot be shared"); return 2 }
+            let item = crab.state.space_item(space, loc.2, loc.3) ?? return 2
+            let url = item.url() ?? ""
+            if !crab.state.safe_result_url(url) { std.sys.Stdio.eprintln("crab: choose a web page without sign-in information"); return 2 }
+            let origin = crab.agent.origin_of(url) ?? return 2
+            reply = std.json.encode(coop.share(tab, profile, session, now_seconds(), origin))
+        } else if op == "handback" && (rest.len() == 2 || rest.len() == 4 && rest[2] == "--note") {
+            let prior = coop.find_share(rest[1]) ?? { std.sys.Stdio.eprintln("crab: no shared tab with that id"); return 2 }
+            if tab_writer(support, coop, prior.session_id).is_none() {
+                std.sys.Stdio.eprintln("crab: the shared session is no longer connected")
+                return 2
+            }
+            let text = if rest.len() == 4 { rest[3].trim() } else { "" }
+            if text.len() > 8000 { std.sys.Stdio.eprintln("crab: handback note exceeds 8000 bytes"); return 2 }
+            if !coop.handback(rest[1], if text.is_empty() { .None } else { .Some(text) }, now_seconds()) { return 2 }
+        } else if op == "takeover" && rest.len() == 2 {
+            reply = "{\"taken_over\":${coop.take_over(rest[1])}}"
+        } else if op == "stop" && rest.len() == 2 {
+            reply = "{\"removed\":${coop.remove_share(rest[1])}}"
+        } else if (op == "pause" || op == "resume") && rest.len() == 1 {
+            coop.set_paused(op == "pause")
+        } else if op != "list" || rest.len() > 1 {
+            std.sys.Stdio.eprintln("usage: crab [--support DIR] cooperate [list | share TAB_ID SESSION_ID | takeover TAB_ID | stop TAB_ID | handback TAB_ID [--note TEXT] | pause | resume]")
+            return 2
+        }
+        if op != "list" && !crab.state.save_cooperation(path, coop) {
+            std.sys.Stdio.eprintln("crab: could not write cooperation.json")
+            return 1
+        }
+        if reply.is_empty() { reply = std.json.encode(coop) }
+        reply.push("\n")
+        std.sys.Stdio.write_out(reply) ?? return 1
+        0
+    }) ?? 1
+}

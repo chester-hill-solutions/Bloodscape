@@ -316,7 +316,7 @@ static void LockWorkspace(void) {
         CrabWebView *view = (CrabWebView *)gViews[tid];
         [view clearLinkInput];
         view.blockedLink = nil;
-        view.captureError = nil;
+        view.pageError = nil;
         BNKSetPageLocked(tid, YES);
     }
     [gSentSnips removeAllObjects];

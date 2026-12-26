@@ -118,10 +118,41 @@ static void TestApprovalBridge(NSString *executable) {
         else CHECK([reply[@"structuredContent"][@"tool"] isEqual:@"open_tab"] && [reply.description containsString:url.lastPathComponent]);
         CHECK(![ReadJSONFile(AgentApprovalPath())[@"requests"] count]);
     }
+    // The CLI and the live stdio writer must agree on the same grant.
+    // This edits the saved workspace only; no external URL is loaded.
+    NSDictionary *writer = TabWriters().firstObject;
+    CHECK(writer && [writer[@"pid"] intValue] == agent.processIdentifier);
+    NSDictionary *(^cli)(NSArray *) = ^NSDictionary *(NSArray *args) {
+        NSTask *task = [NSTask new];
+        task.executableURL = agent.executableURL;
+        task.arguments = [@[@"--support",gSupportPath] arrayByAddingObjectsFromArray:args];
+        NSPipe *pipe = [NSPipe pipe];
+        task.standardOutput = pipe;
+        CHECK([task launchAndReturnError:nil]);
+        Until(^BOOL{ return !task.running; });
+        CHECK(!task.terminationStatus);
+        NSData *data = [pipe.fileHandleForReading readDataToEndOfFile];
+        return [args[0] isEqual:@"cooperate"] ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    };
+    cli(@[@"navigate", @"https://review.example.test/only-in-workspace?article=3"]);
+    NSDictionary *share = cli(@[@"cooperate", @"share", @"si_personal", writer[@"id"]]);
+    CHECK([share[@"origin"] isEqual:@"https://review.example.test"] && [share[@"sessionID"] isEqual:writer[@"id"]]);
+    CHECK(![share.description containsString:@"only-in-workspace"]);
+    CHECK([cli((@[@"cooperate",@"takeover",@"si_personal"]))[@"taken_over"] boolValue]);
+    cli(@[@"cooperate",@"handback",@"si_personal",@"--note",@"  Read the changes  "]);
+    cli(@[@"cooperate",@"pause"]);
+    cli(@[@"cooperate",@"pause"]);
+    cli(@[@"cooperate",@"resume"]);
+    NSDictionary *live = ShareInRoot(LoadCooperationRoot(), @"si_personal");
+    CHECK(CooperationGeneration(live) == 4 && [live[@"handbackNote"] isEqual:@"Read the changes"]);
+    send(@6, @"tools/call", @{@"name":@"get_cooperation", @"arguments":@{}});
+    NSDictionary *summary = receive(@6);
+    CHECK(![summary[@"isError"] boolValue] && [summary.description containsString:@"Read the changes"]);
     [input.fileHandleForWriting closeFile];
     Until(^BOOL{ return !agent.running; });
     CHECK(agent.terminationStatus == 0 && !LiveAgentSessions(YES).count && !NSApp.active);
-    puts("Blood ↔ AppKit: a real stdio client received Deny, Allow Once and scoped session decisions.");
+    CHECK(!ShareInRoot(LoadCooperationRoot(), @"si_personal"));
+    puts("Blood ↔ AppKit: stdio denial, one-time and session approvals, CLI share, handback and disconnect passed.");
 }
 
 static void TestAgentApproval(void) {

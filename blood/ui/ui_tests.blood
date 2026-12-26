@@ -1,5 +1,9 @@
 namespace crab.ui
 
+pub extern service ConsentFixture {
+    fn packet(input: [u8], mut out: [u8]) -> u64 = "crab_ui_check_tab_consent";
+}
+
 priv extern service UiCheck {
     fn site_home(input: [u8], mut bytes: [u8]) -> u64 = "crab_ui_check_site_home";
     fn link(mut bytes: [u8]) -> u64 = "crab_ui_check_link";

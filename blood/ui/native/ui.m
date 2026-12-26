@@ -26,7 +26,7 @@ static NSString * const CrabTabType = @"com.crabscape.tab";
 @property (nonatomic) BOOL muted, changingPlayback;
 @property (nonatomic, strong) WKNavigation *activeLoad, *restoredLoad;
 @property (nonatomic, copy) NSString *failedAddress;
-@property (nonatomic, copy) NSString *captureError;
+@property (nonatomic, copy) NSString *pageError;
 @property (nonatomic, strong) NSEvent *linkEvent;
 @property (nonatomic, copy) NSString *activatedLink;
 @property (nonatomic, copy) NSDictionary *blockedLink;
@@ -130,6 +130,7 @@ static NSMutableDictionary<NSString *, NSMutableArray *> *gPrivateWork;
 static NSData *gUiRequest;
 static NSUInteger gInputRevision;
 static void (^gUiReply)(NSDictionary *);
+static InteractionCheck gUiMaySend;
 static BOOL QueueUIRequest(NSData *data, void (^reply)(NSDictionary *)) {
     if (!data.length || gUiRequest || gClosed) return NO;
     gUiRequest = data;
@@ -266,20 +267,6 @@ static NSColor *SidebarFillColor(void) {
 static NSDictionary *TabForId(CrabWindowController *ui, NSString *tabId) {
     for (NSDictionary *tab in ui->_tabs) if ([tab[@"id"] isEqual:tabId]) return tab;
     return nil;
-}
-
-static NSString *PromptForNote(NSString *title, NSString *message) {
-    NSAlert *alert = [[NSAlert alloc] init];
-    alert.messageText = title;
-    alert.informativeText = message ?: @"";
-    NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 280, 24)];
-    field.placeholderString = @"Note (optional)";
-    alert.accessoryView = field;
-    [alert addButtonWithTitle:@"Save"];
-    [alert addButtonWithTitle:@"Cancel"];
-    [alert.window setInitialFirstResponder:field];
-    if ([alert runModal] != NSAlertFirstButtonReturn) return nil;
-    return [field.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
 }
 
 static NSString *PromptForText(NSString *title, NSString *message, NSString *initial, NSString *action) {
@@ -1989,9 +1976,7 @@ static NSString *CooperationDetailForTab(NSString *tid) {
 static NSArray *LiveAgentSessions(BOOL includeObservers) {
     if (!gSupportPath.length) return @[];
     NSString *path = [gSupportPath stringByAppendingPathComponent:@"agent-sessions.json"];
-    NSData *data = [NSData dataWithContentsOfFile:path];
-    id obj = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
-    if (![obj isKindOfClass:NSDictionary.class]) return @[];
+    NSDictionary *obj = ReadJSONFile(path);
     NSArray *raw = [obj[@"sessions"] isKindOfClass:NSArray.class] ? obj[@"sessions"] : @[];
     NSMutableArray *out = [NSMutableArray array];
     for (id item in raw) {
@@ -2000,10 +1985,13 @@ static NSArray *LiveAgentSessions(BOOL includeObservers) {
         if (pid < 1 || (kill(pid, 0) < 0 && errno == ESRCH)) continue;
         uint64_t start = ConversationNumber(item, @"hostStart").unsignedLongLongValue;
         if (start && start != bnk_host_process_start(pid)) continue;
+        pid_t peer = ConversationNumber(item, @"peerPid").intValue;
+        if (peer < 0 || (peer && kill(peer, 0) < 0 && errno == ESRCH)) continue;
         uint64_t peerStart = ConversationNumber(item, @"peerStart").unsignedLongLongValue;
-        if (peerStart && peerStart != bnk_host_process_start(ConversationNumber(item, @"peerPid").unsignedLongLongValue)) continue;
+        if (peerStart && peerStart != bnk_host_process_start(peer)) continue;
         if (![ConversationNumber(item, @"epoch") isEqual:ConversationNumber(gCooperation, @"agentEpoch")]) continue;
-        if (!includeObservers && [item[@"readOnly"] boolValue]) continue;
+        if (!includeObservers && [ConversationNumber(item, @"readOnly") boolValue]) continue;
+        if (item[@"grants"] && ![item[@"grants"] isKindOfClass:NSArray.class]) continue;
         NSString *sid = ConversationString(item, @"id");
         if (!sid.length || (!includeObservers && [sid hasPrefix:@"mcp_read_"])) continue;
         // Request timestamps change often; availability and grants drive this picker.
@@ -2031,62 +2019,44 @@ static NSUInteger LoopbackHTTPPort(void) {
     return 0;
 }
 
-static NSString *ShareActiveTabWithSession(CrabWindowController *ui, NSString *sessionId) {
-    NSString *tid = ui->_activeTab;
-    NSDictionary *owner = FindTabOwner(tid);
-    if (!owner || [owner[@"isIncognito"] boolValue]) return @"Only a nonprivate web tab can be shared.";
-    if (TransientAddress(gViews[tid].URL.absoluteString)) return @"Finish signing in before sharing this tab.";
-    NSString *origin = WebOrigin(gViews[tid].URL);
-    if (!origin.length) return @"Open an HTTP or HTTPS page before sharing.";
-    if (![[ConnectedAgentSessions() valueForKey:@"id"] containsObject:sessionId]) return @"That agent is no longer connected.";
-    BOOL ok = UpdateCooperation(^BOOL(NSMutableDictionary *root, NSMutableArray *shares) {
-        NSDictionary *old = ShareInRoot(root, tid);
-        if (old) [shares removeObject:old];
-        [shares addObject:@{@"tabID":tid, @"profileID":owner[@"profileId"], @"sessionID":sessionId,
-            @"origin":origin, @"sharedAt":@(NSDate.date.timeIntervalSince1970), @"takenOver":@NO,
-            @"generation":@(old ? CooperationGeneration(old) + 1 : 1)}];
-        return YES;
-    });
-    return ok ? nil : @"Could not save sharing changes. Try again.";
+// A closed tab or a change of origin revokes access immediately, even if
+// another process holds the store lock. Only retire that grant on retry.
+static NSMutableDictionary<NSString *, NSDictionary *> *gRevokedShares;
+
+static void RetireShare(NSMutableDictionary *root, NSMutableArray *shares, NSDictionary *share) {
+    [shares removeObject:share];
+    // Match CooperationFile.remove_share: a shared Agent tab stays under
+    // personal control after automatic revocation, too.
+    if ([share[@"profileID"] isEqual:@"pf_agent"]) {
+        NSMutableOrderedSet *personal = [NSMutableOrderedSet orderedSetWithArray:root[@"personTabs"] ?: @[]];
+        [personal addObject:share[@"tabID"]];
+        root[@"personTabs"] = personal.array;
+    }
 }
 
-static BOOL StopSharingTab(NSString *tid) {
-    return UpdateCooperation(^BOOL(NSMutableDictionary *root, NSMutableArray *shares) {
-        NSDictionary *share = ShareInRoot(root, tid);
-        if (!share) return NO;
-        [shares removeObject:share];
-        return YES;
-    });
-}
-
-static BOOL ChangeSharedControl(NSString *tid, BOOL takeOver, NSString *note) {
-    return UpdateCooperation(^BOOL(NSMutableDictionary *root, NSMutableArray *shares) {
-        NSDictionary *old = ShareInRoot(root, tid);
-        if (!old || (!takeOver && ![WebOrigin(gViews[tid].URL) isEqual:old[@"origin"]])) return NO;
-        NSMutableDictionary *share = [old mutableCopy];
-        share[@"generation"] = @(CooperationGeneration(old) + 1);
-        share[@"takenOver"] = @(takeOver);
-        share[@"sharedAt"] = @(NSDate.date.timeIntervalSince1970);
-        if (note.length && !takeOver) share[@"handbackNote"] = note;
-        else [share removeObjectForKey:@"handbackNote"];
-        shares[[shares indexOfObject:old]] = share;
-        return YES;
-    });
-}
-
-static BOOL ToggleSharedPause(void) {
-    return UpdateCooperation(^BOOL(NSMutableDictionary *root, NSMutableArray *shares) {
-        BOOL paused = ![root[@"paused"] boolValue];
-        root[@"paused"] = @(paused);
-        if (paused) {
-            for (NSUInteger i = 0; i < shares.count; i++) {
-                NSMutableDictionary *share = [shares[i] mutableCopy];
-                share[@"generation"] = @(CooperationGeneration(share) + 1);
-                shares[i] = share;
-            }
+static void FlushRevocations(void) {
+    if (!gRevokedShares.count) return;
+    NSDictionary *pending = gRevokedShares.copy;
+    __block BOOL unchanged = NO;
+    BOOL saved = UpdateCooperation(^BOOL(NSMutableDictionary *root, NSMutableArray *shares) {
+        NSUInteger before = shares.count;
+        for (NSDictionary *share in shares.copy) {
+            NSDictionary *prior = pending[share[@"tabID"]];
+            if ([prior[@"sessionID"] isEqual:share[@"sessionID"]] &&
+                [ConversationNumber(prior, @"sharedAt") isEqual:ConversationNumber(share, @"sharedAt")])
+                RetireShare(root, shares, share);
         }
-        return YES;
+        unchanged = shares.count == before;
+        return !unchanged;
     });
+    if (saved || unchanged) [gRevokedShares removeObjectsForKeys:pending.allKeys];
+}
+
+static void RevokeShare(NSDictionary *share) {
+    if (!share) return;
+    if (!gRevokedShares) gRevokedShares = [NSMutableDictionary dictionary];
+    gRevokedShares[share[@"tabID"]] = share;
+    FlushRevocations();
 }
 
 static NSDictionary *PageSessionRecordForTab(NSString *tabId) {
@@ -3275,7 +3245,7 @@ static void SyncWebViewState(CrabWindowController *ui, NSString *tabId);
             CrabWebView *page = (CrabWebView *)self.web;
             [page clearLinkInput];
             page.blockedLink = nil;
-            page.captureError = nil;
+            page.pageError = nil;
         }
         if ([key isEqualToString:@"loading"] && nowLoading) {
             PageClipsChanged(tab);
@@ -3290,8 +3260,10 @@ static void SyncWebViewState(CrabWindowController *ui, NSString *tabId);
             MarkObservationsForTabChanged(tab, @"Page address changed after the check.");
             MarkSharedContextsStaleForTab(ui, tab, @"address_changed");
             NSDictionary *share = ShareInRoot(LoadCooperationRoot(), tab);
-            if (share && (TransientAddress(gViews[tab].URL.absoluteString) || ![WebOrigin(gViews[tab].URL) isEqual:share[@"origin"]]))
-                StopSharingTab(tab);
+            // A redirect can have moved on again before this queued callback.
+            NSURL *url = [newValue isKindOfClass:NSURL.class] ? newValue : nil;
+            if (share && (url.user || url.password || TransientAddress(url.absoluteString) || ![WebOrigin(url) isEqual:share[@"origin"]]))
+                RevokeShare(share);
         }
         SyncWebViewState(ui, tab);
     });
@@ -3344,11 +3316,11 @@ static void UpdateNavigationBanner(CrabWindowController *ui) {
     NSDictionary *blocked = web.blockedLink;
     ui->_reviewPopup.hidden = YES;
     ui->_dismissNotice.hidden = YES;
-    if (blocked || web.captureError) {
+    if (blocked || web.pageError) {
         ui->_statusSpinner.hidden = YES;
         [ui->_statusSpinner stopAnimation:nil];
         ui->_statusIcon.hidden = blocked != nil;
-        ui->_statusLabel.stringValue = blocked ? @"Pop-up blocked" : web.captureError;
+        ui->_statusLabel.stringValue = blocked ? @"Pop-up blocked" : web.pageError;
         ui->_reviewPopup.hidden = !blocked[@"destination"];
         ui->_dismissNotice.accessibilityLabel = ui->_dismissNotice.toolTip = blocked ? @"Dismiss blocked pop-up" : @"Dismiss error";
         ui->_dismissNotice.hidden = NO;
@@ -3376,9 +3348,9 @@ static void UpdateNavigationBanner(CrabWindowController *ui) {
 
 // A WebKit callback can arrive while another window is being used.
 // Keep any failure on its own page, behind an outstanding pop-up review.
-static void CaptureError(CrabWindowController *ui, CrabWebView *web, NSString *message) {
-    if (!web || (web.captureError == nil && !message)) return;
-    web.captureError = message;
+static void PageError(CrabWindowController *ui, CrabWebView *web, NSString *message) {
+    if (!web || (web.pageError == nil && !message)) return;
+    web.pageError = message;
     UpdateNavigationBanner(ui);
 }
 
@@ -3710,12 +3682,14 @@ static BOOL DecideApproval(CrabWindowController *ui, NSDictionary *reviewed, NSS
 static void RegisterAgentWindow(BOOL active) {
     if (!gSupportPath.length) return;
     BOOL ok = UpdateCooperation(^BOOL(NSMutableDictionary *root, NSMutableArray *shares) {
-        if (!active && ConversationNumber(root, @"uiPID").intValue != getpid()) return NO;
-        if (ConversationNumber(root, @"uiPID").intValue != (active ? getpid() : 0)) {
+        int previous = ConversationNumber(root, @"uiPID").intValue;
+        if (!active && previous != getpid()) return NO;
+        if (previous != (active ? getpid() : 0)) {
             root[@"controlRevision"] = @(ConversationNumber(root, @"controlRevision").unsignedLongLongValue + 1);
         }
         root[@"uiPID"] = @(active ? getpid() : 0);
-        if (!active) [shares removeAllObjects];
+        if (!active || (previous && previous != getpid()))
+            for (NSDictionary *share in shares.copy) RetireShare(root, shares, share);
         return YES;
     });
     if (active && !ok) fprintf(stderr, "crab: agent controls unavailable; check support folder permissions\n");
@@ -3729,7 +3703,7 @@ static BOOL SetAgentControl(BOOL pause, BOOL end) {
         root[@"activitySince"] = @(NSDate.date.timeIntervalSince1970);
         if (end) {
             root[@"agentEpoch"] = @(ConversationNumber(root, @"agentEpoch").unsignedLongLongValue + 1);
-            [shares removeAllObjects];
+            for (NSDictionary *share in shares.copy) RetireShare(root, shares, share);
             NSMutableOrderedSet *detached = [NSMutableOrderedSet orderedSetWithArray:root[@"unclaimedTabs"] ?: @[]];
             for (NSDictionary *writer in root[@"writers"]) {
                 NSString *tid = ConversationString(writer, @"tabID");
@@ -4364,7 +4338,7 @@ static void ReleaseBrowserTab(CrabWindowController *ui, NSString *tid) {
     [gDraftQuestions removeObjectForKey:tid];
     [gChatDraftEdited removeObject:tid];
     [gTabDocumentVersions removeObjectForKey:tid];
-    if (ShareInRoot(LoadCooperationRoot(), tid)) StopSharingTab(tid);
+    RevokeShare(ShareInRoot(LoadCooperationRoot(), tid));
     if (gWebObservers[tid]) {
         WKWebView *web = gViews[tid];
         if (web) {
@@ -4420,6 +4394,7 @@ static void NewBrowserTab(CrabWindowController *ui, NSString *address, BOOL back
 #import "windows.h"
 #import "attention.h"
 #import "agent_tabs.h"
+#import "cooperation.h"
 #import "popups.h"
 
 // Blood has already saved a regular item. Private work belongs solely to
@@ -4491,14 +4466,8 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     CrabWebView *web = (CrabWebView *)gViews[tid];
     if ([web isKindOfClass:CrabWebView.class]) ReadPlayback(tid,web.muted ? @NO : @YES);
 }
-- (CrabWebView *)printablePage {
-    if (!BrowserWindowReady(self) || !_activeTab.length) return nil;
-    CrabWebView *web = (id)gViews[_activeTab];
-    if (web.window != _window || web.loading || !WebOrigin(web.URL).length || TransientAddress(web.URL.absoluteString)) return nil;
-    return web;
-}
 - (void)printPage:(id)sender {
-    WKWebView *web = [self printablePage];
+    WKWebView *web = LoadedWebPage(self);
     if (!web) return;
     NSPrintInfo *info = NSPrintInfo.sharedPrintInfo.copy;
     info.horizontalPagination = NSPrintingPaginationModeFit;
@@ -4508,7 +4477,7 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     [operation runOperationModalForWindow:self->_window delegate:nil didRunSelector:NULL contextInfo:NULL];
 }
 - (void)exportPDF:(id)sender {
-    CrabWebView *web = [self printablePage];
+    CrabWebView *web = LoadedWebPage(self);
     if (!web) return;
     NSDictionary *source = PageSource(self,web);
     NSUInteger intent = ++self->_captureIntent;
@@ -4525,15 +4494,15 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
         if (response != NSModalResponseOK) return;
         NSURL *destination = save.URL;
         AfterSheet(self, host, save, ^{
-            if (!sameTab() || web != [self printablePage] || !CaptureCurrent(self,source,web,intent)) return;
-            if (!destination.isFileURL) { CaptureError(self,web,@"Choose a folder on this Mac to save the PDF."); return; }
-            CaptureError(self,web,nil);
+            if (!sameTab() || web != LoadedWebPage(self) || !CaptureCurrent(self,source,web,intent)) return;
+            if (!destination.isFileURL) { PageError(self,web,@"Choose a folder on this Mac to save the PDF."); return; }
+            PageError(self,web,nil);
             [web createPDFWithConfiguration:nil completionHandler:^(NSData *data,NSError *error) {
                 // The person already confirmed this save. A different key
                 // window may keep working while the same document finishes.
                 if (!sameTab() || !CaptureCurrent(self,source,web,intent) || web.window != host) return;
                 if (error || !data.length || !BNKWritePrivateData(destination.path,data))
-                    CaptureError(self,web,@"Couldn’t save PDF. Try another location.");
+                    PageError(self,web,@"Couldn’t save PDF. Try another location.");
             }];
         });
     }];
@@ -4777,8 +4746,8 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
         NSDictionary *share = ShareInRoot(gCooperation, self->_activeTab);
         BOOL paused = [gCooperation[@"paused"] boolValue];
         BOOL taken = [share[@"takenOver"] boolValue];
-        BOOL canShare = ![FindTabOwner(self->_activeTab)[@"isIncognito"] boolValue] && WebOrigin(gViews[self->_activeTab].URL).length &&
-            !TransientAddress(gViews[self->_activeTab].URL.absoluteString);
+        CrabWebView *page = ShareablePage(self);
+        NSArray *writers = page ? TabWriters() : @[];
         for (NSMenuItem *item in menu.itemArray) {
             if (item.action == @selector(toggleMute:)) {
                 CrabWebView *web = (CrabWebView *)gViews[self->_activeTab];
@@ -4792,17 +4761,20 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
                 item.toolTip = CooperationDetailForTab(self->_activeTab);
                 item.enabled = NO;
             } else if (item.action == @selector(shareTabWithAgent:)) {
-                item.enabled = canShare && ConnectedAgentSessions().count > 0;
+                item.enabled = writers.count > 0;
                 item.title = share ? @"Share with Another Session…" : @"Share with Agent Session…";
             } else if (item.action == @selector(takeOverTab:)) {
                 item.hidden = !share || taken;
+                item.representedObject = TabControlRequest(@"takeover",share);
             } else if (item.action == @selector(stopSharingTab:)) {
                 item.hidden = !share;
+                item.representedObject = TabControlRequest(@"stop",share);
             } else if (item.action == @selector(handbackTabWithNote:)) {
                 item.hidden = !share;
-                item.enabled = canShare && [WebOrigin(gViews[self->_activeTab].URL) isEqual:share[@"origin"]];
+                item.enabled = [[writers valueForKey:@"id"] containsObject:share[@"sessionID"]] && [WebOrigin(page.URL) isEqual:share[@"origin"]];
             } else if (item.action == @selector(togglePauseAgentShares:)) {
                 item.title = paused ? @"Resume Agent Sharing" : @"Pause Agent Sharing";
+                item.representedObject = TabControlRequest(paused ? @"resume" : @"pause",nil);
                 item.hidden = !paused && ![gCooperation[@"shares"] count];
             }
         }
@@ -4923,7 +4895,7 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     if (action == @selector(keepAgentTab:)) return !ActiveProfileIncognito(self);
     if (action == @selector(openSiteExternally:)) return SiteHome(self) != nil;
     if (action == @selector(printPage:) || action == @selector(exportPDF:))
-        return [self printablePage] != nil;
+        return LoadedWebPage(self) != nil;
     if (action == @selector(back:)) return web.canGoBack;
     if (action == @selector(forward:)) return web.canGoForward;
     if (action == @selector(stop:)) return web.loading || (_activeTab && BNKPageRequests(_activeTab).count);
@@ -6394,50 +6366,19 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
     OpenPageThreadPanel(self);
 }
 - (void)shareTabWithAgent:(id)sender {
-    if (!self->_activeTab.length) return;
-    NSArray *sessions = ConnectedAgentSessions();
-    if (!sessions.count) {
-        ShowError(@"Connect an agent session before sharing a tab.");
-        return;
-    }
-    NSString *chosen = @"";
-    NSString *tid = self->_activeTab;
-    NSString *origin = WebOrigin(gViews[tid].URL);
-    {
-        NSAlert *alert = [[NSAlert alloc] init];
-        alert.messageText = @"Share This Tab with Agent Session";
-        alert.informativeText = [NSString stringWithFormat:@"One session can read and act on this tab at %@. Take over or stop sharing at any time. Changing sites ends access.", origin];
-        NSPopUpButton *popup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 320, 26) pullsDown:NO];
-        for (NSDictionary *session in sessions) {
-            NSString *sid = ConversationString(session, @"id");
-            NSString *name = ConversationString(session, @"name");
-            [popup addItemWithTitle:[NSString stringWithFormat:@"%@ — %@", name.length ? name : @"Agent", sid]];
-            popup.lastItem.representedObject = sid;
-        }
-        alert.accessoryView = popup;
-        [alert addButtonWithTitle:@"Share"];
-        [alert addButtonWithTitle:@"Cancel"];
-        if ([alert runModal] != NSAlertFirstButtonReturn) return;
-        chosen = [popup.selectedItem.representedObject isKindOfClass:NSString.class] ? popup.selectedItem.representedObject : @"";
-    }
-    if (![self->_activeTab isEqual:tid] || ![WebOrigin(gViews[tid].URL) isEqual:origin]) { ShowError(@"The page changed. Share the current page again."); return; }
-    NSString *error = ShareActiveTabWithSession(self, chosen);
-    if (error.length) ShowError(error);
+    ReviewTabConsent(self, NO);
 }
 - (void)takeOverTab:(id)sender {
-    if (!ChangeSharedControl(self->_activeTab, YES, nil)) ShowError(@"Could not take over the tab. Check sharing and try again.");
+    ApplyTabControl(self, sender, @"takeover");
 }
 - (void)stopSharingTab:(id)sender {
-    if (!StopSharingTab(self->_activeTab)) ShowError(@"Could not stop sharing. Check the tab and try again.");
+    ApplyTabControl(self, sender, @"stop");
 }
 - (void)handbackTabWithNote:(id)sender {
-    if (!self->_activeTab.length) return;
-    NSString *note = PromptForNote(@"Hand Back Tab", @"Add a note for the agent. It must read the page again before acting.");
-    if (!note) return;
-    if (!ChangeSharedControl(self->_activeTab, NO, TruncateText(note, 2000))) ShowError(@"The share or website changed. Share the current page again.");
+    ReviewTabConsent(self, YES);
 }
 - (void)togglePauseAgentShares:(id)sender {
-    if (!ToggleSharedPause()) ShowError(@"Could not change sharing. Try again.");
+    ApplyTabControl(self, sender, nil);
 }
 - (void)closePageThread:(id)sender {
     if (self->_pageThreadPanel) [self->_pageThreadPanel orderOut:nil];
@@ -6973,19 +6914,23 @@ static void StartAgentProxyServer(NSString *support) {
 }
 
 static BOOL ProxyMayAccess(NSDictionary *scope, NSString *tid, NSURL *destination) {
-    if (gLocked || gClosed || !tid.length || ![scope isKindOfClass:NSDictionary.class] || ![tid isEqual:scope[@"tabId"]]) return NO;
-    if (TransientAddress(gViews[tid].URL.absoluteString) || TransientAddress(destination.absoluteString)) return NO;
+    if (gLocked || gClosed || !tid.length || gRevokedShares[tid] || ![scope isKindOfClass:NSDictionary.class] || ![tid isEqual:scope[@"tabId"]]) return NO;
+    NSURL *url = gViews[tid].URL;
+    if (url.user || url.password || destination.user || destination.password ||
+        TransientAddress(url.absoluteString) || TransientAddress(destination.absoluteString)) return NO;
     NSDictionary *root = LoadCooperationRoot();
     NSDictionary *share = ShareInRoot(root, tid);
     NSDictionary *owner = FindTabOwner(tid);
-    if (!share || !owner || ![[ConnectedAgentSessions() valueForKey:@"id"] containsObject:share[@"sessionID"]] ||
+    if (!share || !owner || ConversationNumber(root, @"uiPID").intValue != getpid() ||
+        ![ConversationNumber(root, @"agentEpoch") isEqual:ConversationNumber(gCooperation, @"agentEpoch")] ||
+        ![[TabWriters() valueForKey:@"id"] containsObject:share[@"sessionID"]] ||
         [owner[@"isIncognito"] boolValue] || [root[@"paused"] boolValue] || [root[@"agentsPaused"] boolValue] ||
         [share[@"takenOver"] boolValue] || ![owner[@"profileId"] isEqual:share[@"profileID"]] ||
         ![share[@"sessionID"] isEqual:scope[@"sessionID"]] ||
         CooperationGeneration(share) != (NSUInteger)ConversationString(scope, @"generation").integerValue ||
         fabs(ConversationNumber(share, @"sharedAt").doubleValue - ConversationString(scope, @"sharedAt").doubleValue) > 0.000001) return NO;
     NSString *origin = ConversationString(share, @"origin");
-    return origin.length && [origin isEqual:WebOrigin(gViews[tid].URL)] && (!destination || [origin isEqual:WebOrigin(destination)]);
+    return origin.length && [origin isEqual:WebOrigin(url)] && (!destination || [origin isEqual:WebOrigin(destination)]);
 }
 
 static void ProcessAgentProxy(void) {
@@ -8372,6 +8317,9 @@ uint64_t crab_ui_open_workspace(const void *stateBytes, size_t stateLen, Metadat
 
 uint64_t crab_ui_read_request(void *out, size_t capacity) {
     if (!gUiRequest || gUiRequest.length != capacity) return 0;
+    // A sheet may finish inside nextEventMatchingMask: before AppKit
+    // dispatches one more event. Check live page grants at the handoff.
+    if (gUiMaySend && !gUiMaySend()) return 0;
     [gUiRequest getBytes:out length:capacity];
     return capacity;
 }
@@ -8380,6 +8328,7 @@ void crab_ui_complete(const void *bytes, size_t length) {
     @autoreleasepool {
         void (^reply)(NSDictionary *) = gUiReply;
         if (!reply) return;
+        gUiMaySend = nil;
         gUiReply = nil;
         gUiRequest = nil;
         id result = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:bytes length:length] options:0 error:nil];
@@ -8395,6 +8344,7 @@ uint64_t crab_ui_run(void) {
             // At this point no command has been handed to Blood. Do not
             // replay an edit or a review queued just before the lock.
             if (gLocked && gUiRequest) {
+                gUiMaySend = nil;
                 gUiRequest = nil;
                 gUiReply = nil;
                 gWorkStamp = nil;
@@ -8416,13 +8366,14 @@ uint64_t crab_ui_run(void) {
                                                          inMode:NSDefaultRunLoopMode dequeue:YES];
                 if (event) [NSApp sendEvent:event];
                 if (gClosed) break;
-                if (gLocked) continue;
+                if (gLocked || gUiRequest) continue;
                 if (gShellListenFd >= 0) ProcessShellControl(FrontWindow());
                 if (gClosed || gLocked) continue;
                 if (gAgentProxyListenFd >= 0) ProcessAgentProxy();
                 NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
                 if (now - lastDownloadPoll >= 0.35) {
                     lastDownloadPoll = now;
+                    FlushRevocations();
                     RefreshCooperation();
                     for (CrabWindowController *ui in gWindows.copy) {
                         for (NSDictionary *tab in ui->_tabs) ReadPlayback(tab[@"id"],nil);
@@ -8449,6 +8400,7 @@ uint64_t crab_ui_run(void) {
 
 void crab_ui_stop(void) {
     @autoreleasepool {
+        gUiMaySend = nil;
         gUiReply = nil;
         gUiRequest = nil;
         CloseSiteDataFor(nil);
@@ -8465,6 +8417,7 @@ void crab_ui_stop(void) {
             }
         }
         [gWindows removeAllObjects];
+        gRevokedShares = nil;
     }
 }
 

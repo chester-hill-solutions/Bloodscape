@@ -326,7 +326,7 @@ static void TestAuthentication(void) {
     capture.owner = other;
     [other->_window.contentView addSubview:capture];
     other->_markup = capture;
-    ((CrabWebView *)web).captureError = @"Test notice";
+    ((CrabWebView *)web).pageError = @"Test notice";
     ReviewGoogle(gSecurity.account);
     CHECK(QueueUIRequest(Encoded(@{@"kind":@"agent_tabs"}), ^(NSDictionary *reply) {
         (void)reply;
@@ -334,7 +334,7 @@ static void TestAuthentication(void) {
     }));
     [gApplicationDelegate lockForSleep:nil];
     CHECK(gLocked && !gSecurity && !gAccount && !ui->_siteData && gAccessFD < 0 && !savedLink);
-    CHECK(!capture.superview && !other->_markup && !((CrabWebView *)web).captureError);
+    CHECK(!capture.superview && !other->_markup && !((CrabWebView *)web).pageError);
     CHECK(gShellListenFd < 0 && gAgentProxyListenFd < 0 && !ShellMayEdit());
     CHECK(denied && !BNKPageRequests(@"two").count && !LiveAgentSessions(YES).count);
     CHECK(gAccountEvent && gUiRequest && crab_ui_run() && !gAccountEvent);

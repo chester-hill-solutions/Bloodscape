@@ -123,13 +123,13 @@ static void TestSnip(CrabWindowController *ui, TestCapturePage *page) {
     CHECK(!ui->_statusBanner.hidden && [ui->_statusLabel.stringValue containsString:@"capture"]);
     CHECK(ui->_reviewPopup.hidden && !ui->_dismissNotice.hidden);
     Choose(other, ^{ [ui dismissNotice:nil]; });
-    CHECK(page.captureError);
+    CHECK(page.pageError);
     Choose(window, ^{
         BlockLink(page, PageSource(ui, page), NO);
         CHECK(page.blockedLink && [ui->_statusLabel.stringValue isEqual:@"Pop-up blocked"]);
         [ui dismissNotice:nil];
     });
-    CHECK(!page.blockedLink && [ui->_statusLabel.stringValue isEqual:page.captureError]);
+    CHECK(!page.blockedLink && [ui->_statusLabel.stringValue isEqual:page.pageError]);
     Choose(window, ^{ [ui->_dismissNotice performClick:nil]; });
     CHECK(ui->_statusBanner.hidden);
 
@@ -254,14 +254,14 @@ static void TestExport(CrabWindowController *ui, TestCapturePage *page) {
     CHECK(page.exports == 3);
     save.URL = [NSURL URLWithString:@"https://example.test/not-a-file"];
     export(window, NSModalResponseOK);
-    CHECK(page.exports == 3 && page.captureError);
+    CHECK(page.exports == 3 && page.pageError);
     save.URL = saved;
     export(window, NSModalResponseOK);
     NSString *storage = profile[@"storageID"];
     profile[@"storageID"] = @"different";
     DeliverRead(page, window);
     profile[@"storageID"] = storage;
-    CHECK(![NSFileManager.defaultManager fileExistsAtPath:save.URL.path] && !page.captureError);
+    CHECK(![NSFileManager.defaultManager fileExistsAtPath:save.URL.path] && !page.pageError);
     method_setImplementation(open, original);
     imp_removeBlock(fixture);
     puts("Export: wrong window, cancellation, real PDF, private file mode, write failure and changed document passed.");
@@ -285,13 +285,15 @@ static void TestPageActions(void) {
     CHECK([window makeFirstResponder:page]);
     NSString *sessions = [gSupportPath stringByAppendingPathComponent:@"agent-sessions.json"];
     NSDictionary *before = ReadJSONFile(sessions);
-    NSDictionary *agent = @{@"id":@"reader", @"pid":@(getpid()), @"grants":@[@"ask:user", @"act:page"], @"eventChannel":@YES};
+    NSDictionary *agent = @{@"id":@"reader", @"name":@"Test writer", @"pid":@(getpid()),
+        @"grants":@[@"ask:user", @"act:page", @"read:page"], @"eventChannel":@YES};
     CHECK(WritePrivateJSON(sessions, @{@"sessions":@[agent]}));
     RefreshAgentMode(ui);
     CHECK(!ExistingConversation(ui) && PersonRecipient(@"reader"));
     CHECK(!SharedContextsForSession(psid, NO).count);
     TestSnip(ui, page);
     TestExport(ui, page);
+    TestTabConsent(ui, page);
 
     // Mount the real review in a hidden test panel. The popover must never
     // reach the Window Server, even if the action under test regresses.

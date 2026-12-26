@@ -133,8 +133,9 @@ static void KeepOffscreen(void) {
 }
 
 static uint64_t Remember(const void *bytes, size_t length, uint64_t title) {
-    (void)bytes; (void)length; (void)title;
-    return 1;
+    // Stand in for the metadata callback tested in ui_tests.blood.
+    (void)title;
+    return ![Text(bytes,length) isEqual:@"https://review.example.test/oauth?code=example"];
 }
 
 static NSDictionary *Space(NSString *name) {
@@ -282,6 +283,7 @@ static void WaitFor(int line, BOOL (^ready)(void)) {
 }
 
 #import "commands.h"
+#import "cooperation.h"
 #import "capture.h"
 
 static void PutCookie(WKWebsiteDataStore *store, NSString *domain) {

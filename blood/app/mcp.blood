@@ -95,7 +95,7 @@ priv fn initialize_result(revision: str) -> str {
     out
 }
 
-@derive(std.Json)
+@derive(std.Json, std.Eq)
 @std.Json(rename_all: "camelCase")
 priv struct AgentSessionRow {
     id: str
@@ -132,18 +132,23 @@ priv fn session_process_alive(pid: u64) -> bool needs { std.sys.Process } {
 }
 
 priv fn agent_sessions(path: str) -> AgentSessions needs { std.sys.Fs } {
-    let raw = std.sys.Fs.read_text(path) ?? return AgentSessions {}
+    let raw = (crab.state.read_optional_text(path) ?? return AgentSessions {}) ?? return AgentSessions {}
     std.json.decode<AgentSessions>(raw) ?? AgentSessions {}
 }
 
-priv fn connected_writer(support: str, id: str) -> bool needs { std.sys.Process, std.sys.Fs } {
-    let rows = agent_sessions(std.path.join(support, "agent-sessions.json"))
-    let coop = crab.state.load_cooperation(std.path.join(support, "cooperation.json"))
-    if coop.schema_version != 1 || coop.agents_paused { return false }
-    for row in rows.sessions {
-        if row.epoch == coop.agent_epoch && row.id == id && !row.read_only && session_process_alive(row.pid) { return true }
+priv fn live_writer(support: str, control: crab.state.CooperationFile, id: str) -> Option<AgentSessionRow> needs { std.sys.Process, std.sys.Fs, kit.Native } {
+    if id.is_empty() || id.starts_with("mcp_read_") || control.schema_version != 1 || control.agents_paused { return .None }
+    let writer: Option<AgentSessionRow> = .None
+    for row in agent_sessions(std.path.join(support, "agent-sessions.json")).sessions {
+        if row.id != id { continue }
+        if writer.is_some() || row.epoch != control.agent_epoch || row.read_only || !peer_alive(row) { return .None }
+        writer = .Some(row.clone())
     }
-    false
+    writer
+}
+
+priv fn connected_writer(support: str, id: str) -> bool needs { std.sys.Process, std.sys.Fs, kit.Native } {
+    live_writer(support, crab.state.load_cooperation(std.path.join(support, "cooperation.json")), id).is_some()
 }
 
 // One launch may have both a socket server and several independent stdio writers.

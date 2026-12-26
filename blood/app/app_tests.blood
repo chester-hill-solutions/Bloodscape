@@ -1759,7 +1759,7 @@ test "work attention coalesces, acknowledges exact submissions and excludes priv
 }
 
 test "work private data never enters durable workspace and running claims stall on departure" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, kit.Native } {
         let temp = std.test.TempDir.with_prefix("crab-work-state")?
         defer std.test.TempDir.close_quiet(move temp)
         let support = temp.path()

@@ -201,3 +201,116 @@ test "storage separation honours browser protection and ignores migration reques
         assert saved.last_ui_batch == scene.batch_id
     }
 }
+
+test "tab consent binds a live writer and exact previous grant under both store locks" {
+    provide { std.sys.Host, kit.Native, crab.ui.ConsentFixture, crab.ui.Ui } {
+        let tmp = std.test.TempDir.with_prefix("crab-tab-consent")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let path = std.path.join(dir, "cooperation.json")
+        let registry = std.path.join(dir, "agent-sessions.json")
+        let pid = std.os.current_pid().to_u64()
+        let control = crab.state.CooperationFile { ui_pid: pid, agent_epoch: 3, control_revision: 7 }
+        let writer = AgentSessionRow { id: "writer", name: "Reader", pid, epoch: 3, host_start: kit.Native.process_start(pid),
+            grants: ["read:page", "act:page"], connected_at: now_seconds() }
+        let review = TabConsent { tab: "two", profile: "sample", origin: "https://review.example.test",
+            writer: writer.clone(), handback: false, paused: false, control_revision: 7 }
+        let grant = std.json.encode(review)
+        assert crab.state.save_cooperation(path, control)
+        assert !commit_tab_consent(dir, grant)
+        let active = writer.clone()
+        active.last_request = 20.5
+        assert crab.state.write_text_atomic(registry, std.json.encode(AgentSessions { sessions: [active] }))?
+        for lock in ["$registry.lock", "$path.lock"] {
+            assert !std.sys.Fs.with_lock(lock, .ExclusiveNonBlocking, || -> bool { commit_tab_consent(dir, grant) })?
+        }
+        for origin in ["", "file://", "https://review.example.test/path", "https://example.test?code=x"] {
+            let changed = review.clone()
+            changed.origin = origin.clone()
+            assert !commit_tab_consent(dir, std.json.encode(changed))
+        }
+        assert crab.state.load_cooperation(path) == control
+        assert commit_tab_consent(dir, grant)
+        assert !commit_tab_consent(dir, grant)
+        control = crab.state.load_cooperation(path)
+        assert control.shares.len() == 1 && control.shares[0].session_id == "writer"
+        assert control.take_over("two")
+        assert crab.state.save_cooperation(path, control)
+        review.previous = control.find_share("two")
+        review.handback = true
+        review.note = "  Check the revised text  "
+        let handback = std.json.encode(review)
+        for i in 0..6 {
+            let changed = control.clone()
+            if i == 0 { changed.shares[0].session_id = "another" }
+            if i == 1 { changed.shares[0].generation += 1 }
+            if i == 2 { changed.shares[0].shared_at = 1000.0 }
+            if i == 3 { changed.control_revision += 1 }
+            if i == 4 { changed.ui_pid = pid + 1 }
+            if i == 5 { changed.paused = true }
+            assert crab.state.save_cooperation(path, changed)
+            assert !commit_tab_consent(dir, handback)
+            assert crab.state.load_cooperation(path) == changed
+        }
+        assert crab.state.save_cooperation(path, control)
+        for i in 0..7 {
+            let other = writer.clone()
+            if i == 0 { other.name = "different" }
+            if i == 1 { other.read_only = true }
+            if i == 2 { other.epoch += 1 }
+            if i == 3 { other.grants = ["ask:user"] }
+            if i == 4 { other.host_start += 1 }
+            if i == 5 { other.peer_pid = pid; other.peer_start = writer.host_start + 1 }
+            if i == 6 { other.connected_at += 1.0 }
+            assert crab.state.write_text_atomic(registry, std.json.encode(AgentSessions { sessions: [other.clone()] }))?
+            assert !commit_tab_consent(dir, handback)
+            if 1 <= i && i <= 5 { assert tab_writer(dir, control, other.id).is_none() }
+        }
+        assert crab.state.write_text_atomic(registry, std.json.encode(AgentSessions { sessions: [writer.clone(), writer.clone()] }))?
+        assert !commit_tab_consent(dir, handback)
+        assert crab.state.write_text_atomic(registry, std.json.encode(AgentSessions { sessions: [writer.clone()] }))?
+        let bytes = std.bytes.Bytes.zeroed(8192)
+        let size = crab.ui.ConsentFixture.packet(std.bytes.of_str(handback), mut bytes.slice_mut(0, 8192))
+        assert size > 0 && size <= 8192
+        let packet = std.text.from_utf8_slice(bytes.slice_mut(0, size))?
+        let inbox = WorkInbox {}
+        let google = GoogleLink {}
+        assert ui_response(mut inbox, mut google, dir, packet) == r#"{"saved":true}"#
+        let updated = crab.state.load_cooperation(path)
+        let final = updated.shares[0]
+        assert final.generation == 3 && !final.taken_over && final.handback_note == .Some("Check the revised text")
+        assert !commit_tab_consent(dir, handback)
+    }
+}
+
+test "the tab menu controls the displayed grant and never toggles a newer pause" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("crab-tab-control")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let path = std.path.join(dir, "cooperation.json")
+        let control = crab.state.CooperationFile { ui_pid: std.os.current_pid().to_u64(), control_revision: 2 }
+        let share = control.share("one", "pf_agent", "first", 10.0, "https://example.test")
+        assert crab.state.save_cooperation(path, control)
+        let take = std.json.encode(TabControl { action: "takeover", previous: .Some(share.clone()), control_revision: 2 })
+        let pause = std.json.encode(TabControl { action: "pause", control_revision: 2 })
+        let stop = std.json.encode(TabControl { action: "stop", previous: .Some(share), control_revision: 2 })
+        assert commit_tab_control(dir, take)
+        assert !commit_tab_control(dir, take) && !commit_tab_control(dir, stop)
+        assert commit_tab_control(dir, pause)
+        assert commit_tab_control(dir, pause)
+        control = crab.state.load_cooperation(path)
+        assert control.paused && control.shares[0].generation == 3 && control.shares[0].taken_over
+        let resume = TabControl { action: "resume", shares: control.shares.clone(), control_revision: 2 }
+        let next = control.share("one", "pf_agent", "second", 20.0, "https://example.test")
+        assert crab.state.save_cooperation(path, control)
+        assert !commit_tab_control(dir, std.json.encode(resume)) && !commit_tab_control(dir, stop)
+        assert crab.state.load_cooperation(path) == control
+        resume.shares = control.shares.clone()
+        assert commit_tab_control(dir, std.json.encode(resume))
+        assert !crab.state.load_cooperation(path).paused
+        assert commit_tab_control(dir, std.json.encode(TabControl { action: "stop", previous: .Some(next), control_revision: 2 }))
+        control = crab.state.load_cooperation(path)
+        assert control.shares.is_empty() && control.person_tabs.contains("one")
+    }
+}

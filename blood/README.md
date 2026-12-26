@@ -334,13 +334,20 @@ Call `ask_user`, `request_permission` and `fill_secret` individually, outside `r
   omits in-progress address edits and sign-in URLs. `review_request` always
   directs the person to the Agent menu. Locking closes the socket.
 - **Explicit tab cooperation (decision B)**: connect a writer, then use the
-  tab menu’s **Share with Agent Session…** on a nonprivate HTTP(S) page. The
-  sidebar shows the generation and **Shared**, **Your turn**, **Handback**
+  tab menu’s **Share with Agent Session…** on a loaded, nonprivate HTTP(S)
+  page. Check the origin and session in that window before choosing **Share**.
+  **Hand Back** can include a note for that same session. Changing pages,
+  profiles, sessions or grants during review cancels the operation. A busy
+  store leaves access unchanged. You can review the tab again when ready.
+  The sidebar shows the generation and **Shared**, **Your turn**, **Handback**
   or **Paused**. Hover for the session, origin and handback note. **Take Over
   Tab** suspends access until handback; **Stop Sharing** ends the grant.
   The CLI offers `crab cooperate list|share|takeover|handback|stop|pause|resume`.
   `share TAB_ID SESSION_ID` uses a live writer ID from `agent-sessions.json`.
   A CLI share uses the saved tab address; the native menu uses the live page.
+  Both require a connected writer with page access. Pausing twice leaves
+  access paused. If the list of grants changes while the tab menu is open,
+  reopen the menu before resuming.
 - `get_cooperation` exposes Agent-space tabs and only the personal tabs shared
   with the caller. Its `authority` fields are `state`, `reason`, `can_read`,
   `can_write` and `needs_fresh_read`. A handback note belongs to its recipient.
@@ -709,8 +716,10 @@ chat/ask_user timeout, and UI patch operations for tab rename/pin,
 profile/space creation, terminal download records and stripping session-only
 private profiles). Sign-in coverage includes S256 PKCE, callback validation,
 profile isolation, transient URL handling and credential consent. A loopback
-server verifies WebKit’s form POST, 303 redirect, HttpOnly cookie, isolation
-between temporary stores and logout. The native runner uses simulated Mac
+server delays its 303 response beyond the click wait, then verifies that
+WebKit follows the redirect, keeps the HttpOnly cookie in one store and
+clears it on logout. The native runner also connects a real stdio writer
+to check CLI sharing, handback and disconnect. It uses simulated Mac
 owner decisions and an in-memory Keychain for Google account review. It
 also checks Website Data with disposable WebKit profiles and verifies the
 surviving cookie and local preference in a new process.

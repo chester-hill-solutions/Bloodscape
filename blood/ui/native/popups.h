@@ -93,7 +93,7 @@ static void RequestLink(CrabWebView *web, NSURL *url, NSString *via, NSString *m
 - (void)bnkStartedNavigation:(WKNavigation *)navigation {
     [self clearLinkInput];
     self.blockedLink = nil;
-    self.captureError = nil;
+    self.pageError = nil;
     self.failedAddress = nil;
     self.activeLoad = navigation;
     if (self.restoredLoad != navigation) self.restoredLoad = nil;
@@ -159,7 +159,7 @@ static void CompleteLink(CrabWindowController *ui, NSDictionary *source, NSStrin
     if (!ChosenWindow(self->_window)) return;
     CrabWebView *web = self->_activeTab ? (CrabWebView *)gViews[self->_activeTab] : nil;
     if (web.blockedLink) web.blockedLink = nil;
-    else web.captureError = nil;
+    else web.pageError = nil;
     UpdateNavigationBanner(self);
 }
 - (void)reviewPopup:(id)sender {
