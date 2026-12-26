@@ -56,12 +56,8 @@ static CrabWebView *ShareablePage(CrabWindowController *ui) {
 static NSArray *TabWriters(void) {
     if ([gCooperation[@"agentsPaused"] boolValue]) return @[];
     NSMutableArray *sessions = [NSMutableArray array];
-    NSArray *rows = ConnectedAgentSessions();
-    NSCountedSet *ids = [NSCountedSet setWithArray:[rows valueForKey:@"id"]];
-    for (NSDictionary *writer in rows) {
-        if ([ids countForObject:writer[@"id"]] == 1 && [writer[@"grants"] containsObject:@"read:page"])
-            [sessions addObject:writer];
-    }
+    for (NSDictionary *writer in ConnectedAgentSessions())
+        if ([writer[@"grants"] containsObject:@"read:page"]) [sessions addObject:writer];
     return sessions;
 }
 

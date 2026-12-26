@@ -120,7 +120,7 @@
     NSButton *_pageThreadCancelButton;
     NSButton *_followUpButton, *_reviseButton;
     NSRange _latestAnswerRange;
-    NSString *_latestAnswerId;
+    NSDictionary *_latestAnswer;
     NSString *_pageThreadTabId;
     NSInteger _savedSyncSequence;
     NSView *_sidebarView;

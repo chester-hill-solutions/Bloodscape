@@ -284,6 +284,6 @@ static NSStackView *SetupRow(NSArray *views) {
     if (!PersonRecipient(_chosen)) return;
     NSString *q = [_question.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if (!q.length) q = _question.placeholderString;
-    PreparePageRequest(ui, q, _chosen, nil);
+    PreparePageRequest(ui, q, _chosen);
 }
 @end

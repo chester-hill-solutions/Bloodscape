@@ -260,6 +260,40 @@ pub fn load_history(path: str, limit: u64) -> History needs { std.sys.Fs } fails
     inspect_history(path, limit)?.value
 }
 
+@derive(std.Json)
+pub struct HistoryReview {
+    pub revision: str
+    pub count: u64
+    pub cleared: bool
+}
+
+// Library displays recent rows only. Review the complete profile under the
+// same lock as CLI visits, then recheck it before the confirmed atomic write.
+// A corrupt store must never look like an empty list in a deletion review.
+pub fn review_history(path: str, profile: crab.protocol.StableId, expected: Option<str>) -> Option<HistoryReview> needs { std.sys.Fs } {
+    if profile.raw_value.trim().is_empty() { return .None }
+    std.sys.Fs.with_lock("$path.lock", .ExclusiveNonBlocking, || -> Option<HistoryReview> {
+        let text = read_optional_text(path) ?? return .None
+        let snap = match text {
+            .Some(raw) => std.json.decode<HistorySnapshot>(raw) ?? return .None
+            .None => HistorySnapshot { entries: [] }
+        }
+        let target = Option.Some(profile.clone())
+        let rows = snap.entries.filter { row => row.profile_id == target }
+        let displayed = std.json.encode(profile)
+        displayed.push(std.json.encode(rows))
+        let revision = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(displayed)))
+        if expected is .Some(reviewed) {
+            if revision != reviewed { return .None }
+            if !rows.is_empty() {
+                snap.entries = snap.entries.filter { row => row.profile_id != target }
+                if !(write_text_atomic(path, std.json.encode(snap)) ?? false) { return .None }
+            }
+        }
+        .Some(HistoryReview { revision, count: rows.len(), cleared: expected.is_some() })
+    }) ?? .None
+}
+
 // The UI can replay a pending quit after another store failed. The receipt
 // belongs in the same atomic write as the visits. CLI updates preserve it.
 pub fn update_history(path: str, batch: str, edits: Vec<HistoryEdit>) -> bool needs { std.sys.Fs } {

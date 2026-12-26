@@ -760,7 +760,11 @@ priv fn apply_ui_ops(mut w: crab.state.Workspace, root: std.json.Value, support:
                 let profile = edit_profile(e)
                 if kind == "history_add" {
                     changes.history.push(.Visit { url: e.url, title: e.title, profile, at: e.at })
-                } else if kind == "history_clear" { changes.history.push(.Clear { profile }) }
+                } else if kind == "history_clear" {
+                    // Only pre-review recovery patches can contain this edit.
+                    if profile.is_none() { return false }
+                    changes.history.push(.Clear { profile })
+                }
                 else { changes.history.push(.Remove { id: e.id, url: e.url, profile }) }
             }
             else { changes.downloads.push(e) }
@@ -808,6 +812,14 @@ priv fn ui_response(mut inbox: WorkInbox, mut google: GoogleLink, support: str, 
         return agent_tab_request(support, input, kind == .Some("keep_agent_tab"))
     }
     if kind == .Some("link") { return link_response(input) }
+    if kind == .Some("history_review") || kind == .Some("history_clear") {
+        let profile = (c.opt_str("profile") ?? .None) ?? return "{}"
+        let expected: Option<str> = if kind == .Some("history_clear") {
+            .Some((c.opt_str("revision") ?? .None) ?? return "{}")
+        } else { .None }
+        let review = crab.state.review_history(std.path.join(support, "history.json"), pf_id(profile), expected) ?? return "{}"
+        return std.json.encode(review)
+    }
     if kind == .Some("tab_consent") || kind == .Some("tab_control") {
         let saved = if kind == .Some("tab_consent") { commit_tab_consent(support, input) } else { commit_tab_control(support, input) }
         return if saved { r#"{"saved":true}"# } else { r#"{"saved":false}"# }

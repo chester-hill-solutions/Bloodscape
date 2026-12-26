@@ -554,7 +554,7 @@ static void TestWorkReplies(void) {
     NSDictionary *session = @{@"id":@"ps_one", @"tabId":@"one", @"turns":@[turn]};
     CHECK(WritePrivateJSON(PageSessionsPath(), @{@"sessions":@[session]}));
     RefreshPageThreadPanel(ui);
-    CHECK([ui->_latestAnswerId isEqual:@"pt_test"] && UnreadCountForTab(@"one") == 1);
+    CHECK([ui->_latestAnswer isEqual:turn] && UnreadCountForTab(@"one") == 1);
     Choose(host, ^{ RefreshPageThreadPanel(ui); });
     CHECK(!UnreadCountForTab(@"one"));
     [ui keepReply:nil];

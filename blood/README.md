@@ -121,6 +121,8 @@ If you switch windows or resume typing while a command is pending, a late
 reply leaves your current tab, selection and draft alone. Leaving the
 address bar hides its suggestions without cancelling the edit. Work that
 arrives while the browser is in the background stays unread.
+Naming a tab, space or profile opens a sheet in its own window. If the
+document changes during a tab rename, the new page keeps its title.
 
 WebKit alerts, confirmations, prompts, leave-page questions, file choices,
 HTTP authentication and new site permission decisions use this flow. For
@@ -416,7 +418,9 @@ The UI and provider coordinate updates to `page-sessions.json` with a sibling
 lock and private atomic writes. Private chats, their questions, attachments and
 replies use the authenticated local socket in memory. Closing the private tab
 discards the thread. The recipient can retain any content you choose to send.
-Chat **Thread** → **Follow Up…** reuses the original excerpt with fresh consent.
+Chat **Thread** → **Follow Up…** opens an editable preview beside the reply
+with the original excerpt and recipient. The thread stays open. A changed
+answer, document or connection invalidates the preview before sending.
 Select text in the latest reply and choose **Revise Selection…** to request an
 exact replacement; the browser preserves the rest and retains the prior reply.
 A **Thread** button (and tab
@@ -647,6 +651,11 @@ settings file blocks opening or saving until the problem is fixed. Newer
 workspace schemas and damaged conversation archives stay untouched.
 History writes lock the full read, edit and atomic replacement across UI
 and CLI processes. The CLI reports failed writes with a nonzero status.
+
+**Library → History → Clear History…** names the profile and includes visits
+hidden by search. Confirming clears its history immediately. A new visit in
+that profile during review cancels the deletion. Later visits, other profiles,
+bookmarks, open tabs and website data are unaffected.
 
 ## Downloads and private spaces
 

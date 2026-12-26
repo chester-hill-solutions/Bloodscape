@@ -267,6 +267,109 @@ static void TestExport(CrabWindowController *ui, TestCapturePage *page) {
     puts("Export: wrong window, cancellation, real PDF, private file mode, write failure and changed document passed.");
 }
 
+static void TestFollowUp(CrabWindowController *ui, TestWorkPanel *review, NSDictionary *agent, void (^dismiss)(void)) {
+    NSString *tab = ui->_activeTab;
+    NSString *sessions = [gSupportPath stringByAppendingPathComponent:@"agent-sessions.json"];
+    NSWindow *other = WindowWithID(@"one")->_window;
+    TestWorkPanel *host = [TestWorkPanel new];
+    ui->_pageThreadPanel = host;
+    ui->_pageThreadTabId = tab;
+    ui->_pageThreadText = [[NSTextView alloc] initWithFrame:NSMakeRect(0,36,540,280)];
+    ui->_pageThreadText.editable = NO;
+    ui->_followUpButton = [NSButton buttonWithTitle:@"Follow Up" target:ui action:@selector(followUp:)];
+    ui->_reviseButton = [NSButton buttonWithTitle:@"Revise" target:ui action:@selector(followUp:)];
+    [ui->_followUpButton sizeToFit];
+    [ui->_reviseButton sizeToFit];
+    host.contentView = [[NSView alloc] initWithFrame:NSMakeRect(0,0,540,320)];
+    [host.contentView addSubview:ui->_pageThreadText];
+    [host.contentView addSubview:ui->_followUpButton];
+    [host.contentView addSubview:ui->_reviseButton];
+    NSMutableDictionary *reply = [PageSessionRecordForTab(tab)[@"turns"][0] mutableCopy];
+    reply[@"state"] = @"answered";
+    reply[@"answeredAt"] = @1;
+    void (^answerWith)(NSString *) = ^(NSString *text) {
+        NSMutableDictionary *root = LoadPageSessionsRoot();
+        NSMutableArray *sessions = [root[@"sessions"] mutableCopy];
+        NSUInteger index = [[sessions valueForKey:@"tabId"] indexOfObject:tab];
+        CHECK(index != NSNotFound);
+        NSMutableDictionary *page = [sessions[index] mutableCopy];
+        reply[@"answer"] = text;
+        page[@"turns"] = @[reply.copy];
+        sessions[index] = page;
+        root[@"sessions"] = sessions;
+        CHECK(SavePageSessionsRoot(root));
+    };
+    NSString *text = @"A 🦀 passage to review";
+    answerWith(text);
+    RefreshPageThreadPanel(ui);
+    CHECK(ui->_latestAnswerRange.length == text.length);
+    ui->_chatInput.stringValue = @"Keep this draft";
+    Choose(other, ^{ [ui followUp:ui->_followUpButton]; });
+    minimized = ui->_window;
+    Choose(host, ^{ [ui followUp:ui->_followUpButton]; });
+    minimized = nil;
+    Choose(host, ^{ [ui followUp:ui->_reviseButton]; });
+    CHECK(!ui->_pageConsent && !confirmation && !host.dismissed);
+    answerWith(@"Changed before the click");
+    Choose(host, ^{ [ui followUp:ui->_followUpButton]; });
+    CHECK(!ui->_pageConsent && [host.subtitle containsString:@"reply changed"]);
+    answerWith(text);
+    RefreshPageThreadPanel(ui);
+    CrabShareEditor *(^open)(NSButton *) = ^CrabShareEditor *(NSButton *button) {
+        Choose(host, ^{ [ui followUp:button]; });
+        CrabShareEditor *editor = (id)ui->_pageConsent.contentViewController;
+        CHECK(editor.host == host && !host.dismissed && !editor.note.stringValue.length && !editor.send.enabled);
+        CHECK(editor.reviewedAnswer && !editor.recipientMenu.enabled && [editor.fixedRecipient isEqual:agent]);
+        editor.note.stringValue = @"Please explain.";
+        [editor refreshRecipient:NO];
+        CHECK(editor.send.enabled);
+        return editor;
+    };
+    CrabShareEditor *follow = open(ui->_followUpButton);
+    Choose(ui->_window, ^{ [follow submit:follow.send]; });
+    CHECK(!follow.sending);
+    answerWith(@"Same ID, new answer");
+    Choose(review, ^{ [follow submit:follow.send]; });
+    CHECK(!follow.sending && !follow.send.enabled && [follow.status.stringValue containsString:@"changed"]);
+    dismiss();
+    answerWith(text);
+    RefreshPageThreadPanel(ui);
+    follow = open(ui->_followUpButton);
+    NSMutableDictionary *replacement = agent.mutableCopy;
+    replacement[@"connectedAt"] = @55;
+    CHECK(WritePrivateJSON(sessions, @{@"sessions":@[replacement]}));
+    Choose(review, ^{ [follow submit:follow.send]; });
+    CHECK(!follow.sending && !follow.send.enabled);
+    dismiss();
+    CHECK(WritePrivateJSON(sessions, @{@"sessions":@[agent]}));
+    CHECK([PageSessionRecordForTab(tab)[@"turns"] count] == 1);
+    NSRange wanted = [text rangeOfString:@"🦀 passage"];
+    NSRange selected = NSMakeRange(ui->_latestAnswerRange.location+wanted.location, wanted.length);
+    ui->_pageThreadText.selectedRange = selected;
+    CrabShareEditor *revise = open(ui->_reviseButton);
+    CHECK([revise.revision[@"targetQuote"] isEqual:@"🦀 passage"]);
+    CHECK([revise.revision[@"startUTF16"] unsignedIntegerValue] == wanted.location);
+    Choose(review, ^{ [revise submit:revise.send]; });
+    CHECK(revise.sending && !host.dismissed && NSEqualRanges(ui->_pageThreadText.selectedRange, selected));
+    dismiss();
+    NSArray *turns = PageSessionRecordForTab(tab)[@"turns"];
+    CHECK(turns.count == 2 && [turns[1][@"revisionOf"] isEqual:reply[@"id"]]);
+    CHECK([turns[1][@"lengthUTF16"] unsignedIntegerValue] == wanted.length);
+    follow = open(ui->_followUpButton);
+    Choose(review, ^{ [follow submit:follow.send]; });
+    dismiss();
+    turns = PageSessionRecordForTab(tab)[@"turns"];
+    CHECK(follow.sending && turns.count == 3 && !turns[2][@"revisionOf"]);
+    CHECK([turns[2][@"recipientSessionID"] isEqual:@"reader"] && [ui->_chatInput.stringValue isEqual:@"Keep this draft"]);
+    ui->_chatInput.stringValue = @"";
+    ui->_pageThreadPanel = nil;
+    ui->_pageThreadTabId = nil;
+    ui->_latestAnswer = nil;
+    ui->_pageThreadText = nil;
+    ui->_followUpButton = ui->_reviseButton = nil;
+    puts("Follow-up: same panel, exact answer, recipient replacement, UTF-16 selection and preserved draft passed.");
+}
+
 static void TestPageActions(void) {
     CrabWindowController *ui = WindowWithID(@"two");
     NSWindow *window = ui->_window, *other = WindowWithID(@"one")->_window;
@@ -301,7 +404,8 @@ static void TestPageActions(void) {
     Method show = class_getInstanceMethod(NSPopover.class, @selector(showRelativeToRect:ofView:preferredEdge:));
     IMP intercept = imp_implementationWithBlock(^(NSPopover *popover, NSRect rect, NSView *anchor, NSRectEdge edge) {
         (void)rect; (void)edge;
-        CHECK(anchor.window == window && chosenWindow == window && NSApp.active && popover == ui->_pageConsent);
+        NSWindow *expected = [(CrabShareEditor *)popover.contentViewController reviewedAnswer] ? ui->_pageThreadPanel : window;
+        CHECK(anchor.window == expected && chosenWindow == expected && NSApp.active && popover == ui->_pageConsent);
         review.contentView = popover.contentViewController.view;
     });
     IMP present = method_setImplementation(show, intercept);
@@ -323,7 +427,7 @@ static void TestPageActions(void) {
     DeliverRead(page, window);
     CHECK(!SharedContextsForSession(psid, NO).count && editor == window.firstResponder);
 
-    void (^ask)(void) = ^{ Choose(window, ^{ PreparePageRequest(ui, @"Read this", nil, nil); }); };
+    void (^ask)(void) = ^{ Choose(window, ^{ PreparePageRequest(ui, @"Read this", nil); }); };
     ask();
     editor.selectedRange = NSMakeRange(0,1);
     DeliverRead(page, window);
@@ -415,7 +519,7 @@ static void TestPageActions(void) {
     DeliverRead(page, setup);
     CHECK(!expectedHandoff && setup.dismissed && !setup.reading);
     CrabShareEditor *fixed = (id)ui->_pageConsent.contentViewController;
-    CHECK([fixed.fixedRecipient isEqual:@"reader"] && !fixed.recipientMenu.enabled && fixed.send.enabled);
+    CHECK([fixed.fixedRecipient isEqual:agent] && !fixed.recipientMenu.enabled && fixed.send.enabled);
     CHECK([fixed.note.stringValue isEqual:@"My question"]);
     dismiss();
     ui->_setupPanel = nil;
@@ -456,6 +560,7 @@ static void TestPageActions(void) {
     CHECK(request.sending && turns.count == 1);
     CHECK([turns[0][@"sharedContexts"] isEqual:contexts] && [turns[0][@"recipientSessionID"] isEqual:@"reader"]);
     dismiss();
+    TestFollowUp(ui, review, agent, dismiss);
     CHECK(WritePrivateJSON(sessions, before));
     method_setImplementation(show, present);
     imp_removeBlock(intercept);

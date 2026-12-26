@@ -28,6 +28,16 @@ static BOOL EditingText(NSWindow *window) {
     return editor.hasMarkedText || (editor.editable && editor.string.length);
 }
 
+// Feedback stays in the panel that received the action. Never create a
+// second window or take the field editor away from the person typing.
+static void PanelNotice(NSWindow *host, NSString *message) {
+    if (!ChosenWindow(host)) return;
+    host.subtitle = message;
+    if (!EditingText(host))
+        NSAccessibilityPostNotificationWithUserInfo(host, NSAccessibilityAnnouncementRequestedNotification,
+            @{NSAccessibilityAnnouncementKey:message, NSAccessibilityPriorityKey:@(NSAccessibilityPriorityLow)});
+}
+
 // A confirmed export may finish in the background, but never in another
 // profile or a replacement tab. Snapshot the mutable profile's identity.
 static InteractionCheck TrackTab(CrabWindowController *ui) {
@@ -88,6 +98,80 @@ static void AfterSheet(CrabWindowController *ui, NSWindow *host, NSWindow *sheet
     };
     if (ChosenWindow(host)) finish();
     else dispatch_async(dispatch_get_main_queue(), finish);
+}
+
+// Keep invalid input editable in the original sheet. Revalidate on Save:
+// another window may have taken the name while this one was open.
+typedef NS_ENUM(NSInteger, CrabNameKind) { TabName, SpaceName, ProfileName };
+@interface CrabNameField : NSTextField <NSTextFieldDelegate>
+@property(nonatomic) CrabNameKind kind;
+@property(nonatomic,weak) NSDictionary *profile;
+@property(nonatomic,weak) NSTextField *hint;
+@property(nonatomic,weak) NSButton *save;
+- (NSString *)validName;
+@end
+@implementation CrabNameField
+- (NSString *)validName {
+    NSString *name = [self.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSString *error = nil;
+    if ([name rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound)
+        error = @"Remove control characters from the name.";
+    else if (_kind == ProfileName && [name lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 64)
+        error = @"Use at most 64 UTF-8 bytes for a profile name.";
+    else if (TransientMetadata(name, YES)) error = @"Choose a name without a sign-in link.";
+    else if (_kind == ProfileName && name.length) {
+        BOOL taken = gAgentProfileName.length && [gAgentProfileName caseInsensitiveCompare:name] == NSOrderedSame;
+        for (NSDictionary *profile in gProfiles)
+            if (profile != _profile && [profile[@"name"] caseInsensitiveCompare:name] == NSOrderedSame) taken = YES;
+        if (taken) error = @"That profile name is already in use.";
+    }
+    _hint.stringValue = error ?: @"";
+    _save.enabled = name.length && !error && ![(NSTextView *)self.currentEditor hasMarkedText];
+    return _save.enabled ? name : nil;
+}
+- (void)controlTextDidChange:(NSNotification *)notification { [self validName]; }
+@end
+
+static void NameSheet(CrabWindowController *ui, CrabNameKind kind, NSString *initial, void (^apply)(NSString *)) {
+    if (!BrowserWindowReady(ui)) return;
+    NSWindow *host = ui->_window;
+    if ([host.firstResponder isKindOfClass:NSTextView.class] && [(NSTextView *)host.firstResponder hasMarkedText]) return;
+    BOOL create = initial == nil;
+    NSDictionary *profile = ProfileForId(ui->_space[@"profileId"]);
+    NSString *oldProfile = profile[@"name"], *oldSpace = ui->_space[@"title"];
+    InteractionCheck current = TrackTab(ui);
+    NSUInteger intent = ++ui->_captureIntent;
+    NSString *noun = kind == TabName ? @"Tab" : kind == SpaceName ? @"Space" : @"Profile";
+    NSAlert *sheet = [NSAlert new];
+    sheet.messageText = [NSString stringWithFormat:@"%@ %@", create ? @"New" : @"Rename", noun];
+    NSView *box = [[NSView alloc] initWithFrame:NSMakeRect(0,0,320,51)];
+    CrabNameField *field = [[CrabNameField alloc] initWithFrame:NSMakeRect(0,23,320,26)];
+    field.kind = kind;
+    field.profile = create ? nil : profile;
+    field.placeholderString = field.accessibilityLabel = [noun stringByAppendingString:@" name"];
+    field.stringValue = initial ?: @"";
+    field.usesSingleLineMode = YES;
+    field.delegate = field;
+    NSTextField *hint = [NSTextField labelWithString:@""];
+    hint.frame = NSMakeRect(0,0,320,18);
+    hint.font = [NSFont systemFontOfSize:12];
+    field.hint = hint;
+    [box addSubview:field];
+    [box addSubview:hint];
+    sheet.accessoryView = box;
+    field.save = [sheet addButtonWithTitle:create ? @"Create" : @"Rename"];
+    [sheet addButtonWithTitle:@"Cancel"];
+    sheet.window.initialFirstResponder = field;
+    [field validName];
+    [sheet beginSheetModalForWindow:host completionHandler:^(NSModalResponse result) {
+        if (result != NSAlertFirstButtonReturn || !field.validName) return;
+        AfterSheet(ui, host, sheet.window, ^{
+            if (!current() || !BrowserWindowReady(ui) || intent != ui->_captureIntent ||
+                ![oldProfile isEqual:profile[@"name"]] || ![oldSpace isEqual:ui->_space[@"title"]]) return;
+            NSString *name = field.validName;
+            if (name && ![name isEqual:initial]) apply(name);
+        });
+    }];
 }
 
 static void DispatchQuietEvent(void) {

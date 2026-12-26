@@ -212,6 +212,57 @@ test "bad pending UI files stay in place and older finished saves are preserved 
     }
 }
 
+test "history review clears only the confirmed profile immediately and refuses intervening visits" {
+    provide { std.sys.Host, kit.Native, crab.ui.Ui } {
+        let t = std.test.TempDir.with_prefix("crab-review-history")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let path = std.path.join(dir, "history.json")
+        let inbox = WorkInbox {}
+        let google = GoogleLink {}
+        let review = r#"{"kind":"history_review","profile":"personal"}"#
+        let first = ui_response(mut inbox, mut google, dir, review)
+        assert first.contains("\"count\":0") && !std.sys.Fs.exists(path)?
+        let a = Option.Some(pf_id("personal"))
+        let b = Option.Some(pf_id("work"))
+        assert crab.state.update_history(path, "last-quit", [
+            .Visit { url: "https://same.test", title: "Personal", profile: a.clone(), at: 1.0 },
+            .Visit { url: "https://same.test", title: "Work", profile: b.clone(), at: 1.0 },
+        ])
+        let seen = ui_response(mut inbox, mut google, dir, review)
+        assert seen.contains("\"count\":1") && !seen.contains("same.test")
+        let revision = std.json.Cursor.new(std.bytes.of_str(seen)).field("revision")?.as_str()?
+        let clear = "{\"kind\":\"history_clear\",\"profile\":\"personal\",\"revision\":\"$revision\"}"
+        let before = std.sys.Fs.read_text(path)?
+        for request in [clear.replace("personal", "work"), clear.replace("personal", ""), clear.replace(revision, ""), clear.replace("revision", "other")] {
+            assert ui_response(mut inbox, mut google, dir, request) == "{}"
+        }
+        assert std.sys.Fs.read_text(path)? == before
+        assert crab.state.update_history(path, "", [.Visit { url: "https://same.test", title: "Personal", profile: a.clone(), at: 1.0 }])
+        assert ui_response(mut inbox, mut google, dir, clear) == "{}"
+        let fresh = ui_response(mut inbox, mut google, dir, review)
+        let next = std.json.Cursor.new(std.bytes.of_str(fresh)).field("revision")?.as_str()?
+        let confirmed = clear.replace(revision, next)
+        assert std.sys.Fs.with_lock("$path.lock", .Exclusive, || -> bool {
+            crab.state.review_history(path, pf_id("personal"), .Some(next.clone())).is_none()
+        })?
+        assert crab.state.load_history(path, 10)?.entries.len() == 2
+        assert crab.state.update_history(path, "", [.Visit { url: "https://elsewhere.test", title: "", profile: b.clone(), at: 2.0 }])
+        let response = ui_response(mut inbox, mut google, dir, confirmed)
+        assert response.contains("\"cleared\":true")
+        let saved = crab.state.load_history(path, 10)?
+        assert saved.last_batch == "last-quit" && saved.entries.len() == 2
+        assert saved.entries[0].profile_id == b && saved.entries[1].profile_id == b
+        assert record_history(dir, "https://new.test", "", a.clone())
+        assert ui_response(mut inbox, mut google, dir, confirmed) == "{}"
+        assert crab.state.load_history(path, 10)?.entries.len() == 3
+        assert crab.state.write_text_atomic(path, "{damaged")?
+        assert ui_response(mut inbox, mut google, dir, review) == "{}"
+        assert ui_response(mut inbox, mut google, dir, confirmed) == "{}"
+        assert std.sys.Fs.read_text(path)? == "{damaged"
+    }
+}
+
 test "library additions and removals use the profile and URL even for transient view IDs" {
     provide { std.sys.Host } {
         let t = std.test.TempDir.with_prefix("crab-libscope")?

@@ -283,6 +283,7 @@ static void WaitFor(int line, BOOL (^ready)(void)) {
 }
 
 #import "commands.h"
+#import "prompts.h"
 #import "cooperation.h"
 #import "capture.h"
 
@@ -666,6 +667,8 @@ int main(int argc, char **argv) {
         TestAgentApproval();
         TestAgentActivity();
         TestDelayedCommands();
+        TestNamingSheets();
+        TestHistoryReview();
         @autoreleasepool { TestPageActions(); }
         TestWorkReplies();
         id activity = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep

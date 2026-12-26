@@ -40,7 +40,8 @@ static NSDictionary *SentSnipForRecipient(NSString *sid, NSString *tid, NSTimeIn
 @property(nonatomic) BOOL asElements;
 @property(nonatomic,strong) CrabSnip *snip;
 @property(nonatomic) BOOL stale;
-@property(nonatomic,copy) NSString *note, *recipient;
+@property(nonatomic,copy) NSString *note;
+@property(nonatomic,copy) NSDictionary *recipient;
 @property(nonatomic,copy) NSString *composerNote;
 @property(nonatomic) NSRect anchor;
 @end
@@ -185,8 +186,9 @@ static CrabClipDraft *DraftForPage(NSDictionary *source) {
 @property(nonatomic,weak) WKWebView *page;
 @property(nonatomic,strong) CrabClipDraft *draft;
 @property(nonatomic,copy) NSArray *attachments;
-@property(nonatomic,copy) NSDictionary *revision;
-@property(nonatomic,copy) NSString *fixedRecipient;
+@property(nonatomic,copy) NSDictionary *revision, *reviewedAnswer, *fixedRecipient;
+@property(nonatomic,copy) InteractionCheck sameTab;
+@property(nonatomic,weak) NSWindow *host;
 @property(nonatomic) NSUInteger intent;
 @property(nonatomic) BOOL clip, clearChat, sending;
 @property(nonatomic) BOOL enlarged;
@@ -237,12 +239,15 @@ static NSScrollView *SharePreview(NSString *text, NSString *label, NSRect frame)
     NSWindow *panel = self.viewIfLoaded.window;
     // AppKit can leave the browser key until a popover field is edited.
     return ui && !ui->_retired && !ui->_window.miniaturized && !ui->_window.attachedSheet &&
+        _host && _host == (_reviewedAnswer ? ui->_pageThreadPanel : ui->_window) && !_host.attachedSheet &&
+        (!_reviewedAnswer || (_host.visible && [ui->_activeTab isEqual:ui->_pageThreadTabId])) &&
         _popover && ui->_pageConsent == _popover && _popover.contentViewController == self &&
-        panel.visible && (ChosenWindow(panel) || ChosenWindow(ui->_window));
+        panel.visible && (ChosenWindow(panel) || ChosenWindow(_host));
 }
 - (BOOL)current {
     CrabWindowController *ui = _owner;
-    if (!ui || !CaptureCurrent(ui, _draft.source, _page, _intent)) return NO;
+    if (!ui || (_sameTab && !_sameTab()) || !CaptureCurrent(ui, _draft.source, _page, _intent)) return NO;
+    if (_reviewedAnswer && ![_reviewedAnswer isEqual:LatestAnswer(PageSessionRecordForTab(ui->_activeTab)[@"turns"])]) return NO;
     if (_clip) return !_draft.stale && gClipDrafts[ui->_activeTab] == _draft;
     return YES;
 }
@@ -258,21 +263,21 @@ static NSScrollView *SharePreview(NSString *text, NSString *label, NSRect frame)
     if (!_recipientMenu || _sending) return;
     if (changed) {
         NSArray *rows = PersonRecipients();
-        NSString *chosen = _fixedRecipient ?: _draft.recipient;
+        NSDictionary *chosen = _fixedRecipient ?: _draft.recipient;
         [_recipientMenu removeAllItems];
         [_recipientMenu addItemWithTitle:@"Choose agent…"];
         for (NSDictionary *row in rows) {
             NSString *sid = row[@"id"];
             NSString *line = [NSString stringWithFormat:@"%@ · %@", AgentName(row), sid];
             [_recipientMenu addItemWithTitle:line];
-            _recipientMenu.lastItem.representedObject = sid;
+            _recipientMenu.lastItem.representedObject = row;
             _recipientMenu.lastItem.toolTip = line;
-            if ([sid isEqual:chosen]) [_recipientMenu selectItem:_recipientMenu.lastItem];
+            if ([row isEqual:chosen]) [_recipientMenu selectItem:_recipientMenu.lastItem];
         }
-        _recipientMenu.enabled = !_fixedRecipient.length && rows.count > 0;
-        _connect.hidden = rows.count > 0;
+        _recipientMenu.enabled = !_fixedRecipient && rows.count > 0;
+        _connect.hidden = _fixedRecipient || rows.count > 0;
         _recipientMenu.hidden = !_connect.hidden;
-        if (chosen.length && !_recipientMenu.selectedItem.representedObject) {
+        if (chosen && !_recipientMenu.selectedItem.representedObject) {
             _draft.recipient = nil;
             [self showStatus:@"Agent disconnected"];
         }
@@ -283,7 +288,8 @@ static NSScrollView *SharePreview(NSString *text, NSString *label, NSRect frame)
     BOOL tooLong = [_note.stringValue lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 8000;
     BOOL allowed = valid && content && !tooLong && _recipientMenu.selectedItem.representedObject != nil;
     _send.enabled = allowed;
-    if (!valid && ![_status.stringValue isEqual:@"Page changed"]) [self showStatus:@"Page changed"];
+    NSString *stale = _reviewedAnswer ? @"Page or reply changed" : @"Page changed";
+    if (!valid && ![_status.stringValue isEqual:stale]) [self showStatus:stale];
     else if (valid && tooLong && ![_status.stringValue isEqual:@"Note is too long"]) [self showStatus:@"Note is too long"];
     else if (valid && !tooLong && [_status.stringValue isEqual:@"Note is too long"]) {
         _status.stringValue = ActiveProfileIncognito(_owner) ? @"Private · In memory" : _clip ? @"Share with Agent" : @"Page excerpt";
@@ -294,7 +300,7 @@ static NSScrollView *SharePreview(NSString *text, NSString *label, NSRect frame)
 - (void)choose:(id)sender {
     _draft.recipient = _recipientMenu.selectedItem.representedObject;
     _recipientMenu.toolTip = _recipientMenu.selectedItem.toolTip;
-    if (_draft.recipient.length && [_status.stringValue isEqual:@"Agent disconnected"]) {
+    if (_draft.recipient && [_status.stringValue isEqual:@"Agent disconnected"]) {
         _status.stringValue = ActiveProfileIncognito(_owner) ? @"Private · In memory" : @"Share with Agent";
         _status.textColor = NSColor.labelColor;
     }
@@ -312,6 +318,7 @@ static NSScrollView *SharePreview(NSString *text, NSString *label, NSRect frame)
 }
 - (void)popoverDidClose:(NSNotification *)note {
     CrabWindowController *ui = _owner;
+    _sameTab = nil;
     if (ui && ui->_pageConsent == note.object) ui->_pageConsent = nil;
 }
 - (void)controlTextDidChange:(NSNotification *)notification {
@@ -353,14 +360,16 @@ static NSScrollView *SharePreview(NSString *text, NSString *label, NSRect frame)
 - (void)submit:(id)sender {
     if (_sending || ![self chosen] || [(NSTextView *)_note.currentEditor hasMarkedText]) return;
     CrabWindowController *ui = _owner;
-    NSString *sid = _recipientMenu.selectedItem.representedObject;
+    NSDictionary *chosen = _recipientMenu.selectedItem.representedObject;
+    NSString *sid = chosen[@"id"];
+    RefreshCooperation();
     NSDictionary *recipient = PersonRecipient(sid);
-    if (!recipient || (_fixedRecipient.length && ![_fixedRecipient isEqual:sid])) {
+    if (![chosen isEqual:recipient] || (_fixedRecipient && ![_fixedRecipient isEqual:recipient])) {
         [self refreshRecipient:YES];
         [self showStatus:@"Choose a live agent"];
         return;
     }
-    if (![self current]) { [self showStatus:@"Page changed"]; return; }
+    if (![self current]) { [self refreshRecipient:NO]; return; }
     NSString *question = [_note.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if ([question lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 8000) { [self showStatus:@"Note is too long"]; return; }
     BOOL private = ActiveProfileIncognito(ui);
@@ -404,7 +413,7 @@ static NSScrollView *SharePreview(NSString *text, NSString *label, NSRect frame)
         @"recipientName":AgentName(recipient), @"sharedContexts":_attachments ?: @[], @"state":@"pending",
         @"answerMode":@"full_answer", @"createdAt":now, @"updatedAt":now, @"answer":@"", @"sourceQuotes":@[]} mutableCopy];
     if (_revision) [turn addEntriesFromDictionary:_revision];
-    if (!EnqueueTurn(ui, turn, private)) {
+    if (!EnqueueTurn(ui, turn, private, _reviewedAnswer)) {
         _sending = NO;
         [self refreshRecipient:NO];
         [self showStatus:@"Couldn’t save. Retry."];
@@ -416,8 +425,10 @@ static NSScrollView *SharePreview(NSString *text, NSString *label, NSRect frame)
                             @"png":_draft.snip.png, @"receipt":_draft.snip.receipt};
     }
     if (_clip) DiscardClips(tab);
-    if (_clearChat || (_clip && _draft.composerNote && [_draft.composerNote isEqual:ui->_chatInput.stringValue])) ClearSentDraft(ui, tab);
-    if (!_revision && _fixedRecipient.length) ui->_setupPanel.question.stringValue = @"";
+    if ((_clearChat || _clip) && [_draft.composerNote isEqual:ui->_chatInput.stringValue] &&
+        ![(NSTextView *)ui->_chatInput.currentEditor hasMarkedText]) ClearSentDraft(ui, tab);
+    if (!_reviewedAnswer && _fixedRecipient && [_draft.composerNote isEqual:ui->_setupPanel.question.stringValue])
+        ui->_setupPanel.question.stringValue = @"";
     [_popover close];
     PageRequestsChanged();
 }
@@ -502,7 +513,8 @@ static NSScrollView *SharePreview(NSString *text, NSString *label, NSRect frame)
     for (NSView *preview in previews) height += NSHeight(preview.frame) + 5;
     NSView *view = [[CrabShareBackground alloc] initWithFrame:NSMakeRect(0, 0, width, height)];
     NSString *site = _clip ? WebOrigin(_page.URL) : HostLabel(ctx[@"url"]);
-    NSString *label = _clip ? @"Share with Agent" : _attachments.count ? @"Review pages" : @"Page excerpt";
+    NSString *label = _clip ? @"Share with Agent" : _revision ? @"Revise selection" : _reviewedAnswer ? @"Follow up" :
+        _attachments.count ? @"Review pages" : @"Page excerpt";
     _status = [NSTextField labelWithString:private ? @"Private · In memory" : label];
     _status.font = [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
     _status.frame = NSMakeRect(inset,height-27,152,18);
@@ -524,8 +536,9 @@ static NSScrollView *SharePreview(NSString *text, NSString *label, NSRect frame)
         y -= 5;
     }
     _note = [NSTextField textFieldWithString:_draft.note ?: @""];
-    _note.placeholderString = _clip ? @"Add a note (optional)" : @"Your question";
-    _note.accessibilityLabel = _clip ? @"Note for the agent" : @"Your question";
+    _note.placeholderString = _clip ? @"Add a note (optional)" : _revision ? @"What should change in this passage?" :
+        _reviewedAnswer ? @"Ask a follow-up question" : @"Your question";
+    _note.accessibilityLabel = _clip ? @"Note for the agent" : _note.placeholderString;
     _note.delegate = self;
     _note.bezelStyle = NSTextFieldRoundedBezel;
     _note.usesSingleLineMode = YES;
@@ -570,7 +583,13 @@ static NSScrollView *SharePreview(NSString *text, NSString *label, NSRect frame)
 }
 - (void)present {
     CrabWindowController *ui = _owner;
-    if (!BrowserWindowReady(ui) || ![self current]) return;
+    if (!ui || ui->_retired || ui->_pageConsent || ui->_window.attachedSheet || ui->_window.miniaturized ||
+        ui->_markup || ui->_chooser || ![self current]) return;
+    _host = _reviewedAnswer ? ui->_pageThreadPanel : ui->_window;
+    if (!ChosenWindow(_host)) return;
+    NSView *anchor = _reviewedAnswer ? (_revision ? ui->_reviseButton : ui->_followUpButton) : (NSView *)_page;
+    if (anchor.window != _host) return;
+    _sameTab = TrackTab(ui);
     NSPopover *pop = [NSPopover new];
     _popover = pop;
     pop.behavior = NSPopoverBehaviorTransient;
@@ -579,8 +598,7 @@ static NSScrollView *SharePreview(NSString *text, NSString *label, NSRect frame)
     [self build];
     pop.contentViewController = self;
     ui->_pageConsent = pop;
-    NSView *anchor = _page;
-    NSRect region = _draft.anchor;
+    NSRect region = _reviewedAnswer ? anchor.bounds : _draft.anchor;
     if (NSIsEmptyRect(region)) {
         if (!ui->_chatPane.hidden) {
             anchor = ui->_chatInput;
@@ -616,20 +634,15 @@ static BOOL ReviewClips(CrabWindowController *ui, NSString *note) {
     return YES;
 }
 
-static void ReviewPageRequest(CrabWindowController *ui, NSString *question, NSString *recipient, NSDictionary *revision, NSDictionary *ctx, WKWebView *web, NSUInteger intent) {
-    if (!CaptureCurrent(ui, ctx, web, intent) || ui->_window.attachedSheet || ui->_pageConsent) return;
+static CrabShareEditor *PageRequestEditor(CrabWindowController *ui, NSDictionary *ctx, WKWebView *web, NSUInteger intent) {
     CrabShareEditor *editor = [CrabShareEditor new];
     editor.owner = ui;
     editor.page = web;
     editor.intent = intent;
     editor.draft = [CrabClipDraft new];
     editor.draft.source = ctx;
-    editor.draft.note = question;
-    editor.revision = revision;
-    editor.clearChat = !revision && !recipient.length;
-    editor.fixedRecipient = recipient;
     editor.attachments = [ctx[@"scope"] length] ? @[] : SendableContexts([@"ps_" stringByAppendingString:ctx[@"tabId"]], ActiveProfileIncognito(ui));
-    [editor present];
+    return editor;
 }
 
 // The menu retains this one read. The page can change while its menu is

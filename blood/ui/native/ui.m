@@ -84,6 +84,7 @@ static NSWindow *gLockWindow;
 static void PresentBrowserLock(void);
 static void ShowWithoutActivation(NSWindow *window);
 typedef BOOL (^InteractionCheck)(void);
+static InteractionCheck TrackTab(CrabWindowController *ui);
 static InteractionCheck TrackInteraction(CrabWindowController *ui, NSWindow *host, NSTextField *submitted);
 static BOOL BrowserWindowReady(CrabWindowController *ui);
 static void AfterSheet(CrabWindowController *ui, NSWindow *host, NSWindow *sheet, void (^confirmed)(void));
@@ -269,25 +270,6 @@ static NSDictionary *TabForId(CrabWindowController *ui, NSString *tabId) {
     return nil;
 }
 
-static NSString *PromptForText(NSString *title, NSString *message, NSString *initial, NSString *action) {
-    NSAlert *alert = [[NSAlert alloc] init];
-    alert.messageText = title;
-    alert.informativeText = message ?: @"";
-    NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 280, 24)];
-    field.stringValue = initial ?: @"";
-    alert.accessoryView = field;
-    [alert addButtonWithTitle:action];
-    [alert addButtonWithTitle:@"Cancel"];
-    [alert.window setInitialFirstResponder:field];
-    if ([alert runModal] != NSAlertFirstButtonReturn) return nil;
-    NSString *name = [field.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    return name.length ? name : nil;
-}
-
-static NSString *PromptForName(NSString *title, NSString *message, NSString *initial) {
-    return PromptForText(title, message, initial, @"Save");
-}
-
 static void ShowError(NSString *message) {
     if (gLocked || !NSApp.active) {
         fprintf(stderr, "crab: %s\n", gLocked ? "Browser locked" : message.UTF8String);
@@ -320,20 +302,6 @@ static BOOL ActiveProfileIncognito(CrabWindowController *ui) {
         if ([profile[@"id"] isEqual:pid]) return [profile[@"isIncognito"] boolValue];
     }
     return NO;
-}
-
-static BOOL CheckProfileName(NSString *name, NSDictionary *current) {
-    if ([name lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 64 ||
-        [name rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound) {
-        ShowError(@"Use a shorter profile name (up to 64 UTF-8 bytes) without control characters.");
-        return NO;
-    }
-    BOOL taken = gAgentProfileName.length && [gAgentProfileName caseInsensitiveCompare:name] == NSOrderedSame;
-    for (NSDictionary *profile in gProfiles) {
-        if (profile != current && [profile[@"name"] caseInsensitiveCompare:name] == NSOrderedSame) taken = YES;
-    }
-    if (taken) ShowError(@"That profile name is already in use. Choose a different name.");
-    return !taken;
 }
 
 static NSString *FormatWhen(id value) {
@@ -629,6 +597,7 @@ static void ClearPagePresentation(CrabWindowController *ui) {
     if (ui->_pageThreadPanel && [ui->_pageThreadTabId isEqual:ui->_activeTab]) {
         [ui->_pageThreadPanel orderOut:nil];
         ui->_pageThreadTabId = nil;
+        ui->_latestAnswer = nil;
         ui->_pageThreadText.string = @"";
         ui->_pageThreadHeader.stringValue = @"";
         ui->_pageThreadStatus.stringValue = @"";
@@ -832,7 +801,7 @@ static void ClearSentDraft(CrabWindowController *ui, NSString *tabId) {
     ScheduleSavedConversationSync(ui, tabId);
 }
 
-static void PreparePageRequest(CrabWindowController *ui, NSString *question, NSString *recipient, NSDictionary *revision);
+static void PreparePageRequest(CrabWindowController *ui, NSString *question, NSString *recipient);
 
 static void SendChatMessage(CrabWindowController *ui, NSString *raw) {
     NSString *text = [raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
@@ -848,7 +817,7 @@ static void SendChatMessage(CrabWindowController *ui, NSString *raw) {
     if (!pending.length && ReviewClips(ui, text)) return;
     if (!text.length) return;
     if (!pending.length) {
-        PreparePageRequest(ui, text, nil, nil);
+        PreparePageRequest(ui, text, nil);
         return;
     }
     if (!gSupportPath.length || ui->_chatPromptExpiry <= NSDate.date.timeIntervalSince1970 ||
@@ -2002,7 +1971,14 @@ static NSArray *LiveAgentSessions(BOOL includeObservers) {
     return out;
 }
 
-static NSArray *ConnectedAgentSessions(void) { return LiveAgentSessions(NO); }
+static NSArray *ConnectedAgentSessions(void) {
+    NSArray *rows = LiveAgentSessions(NO);
+    NSCountedSet *ids = [NSCountedSet setWithArray:[rows valueForKey:@"id"]];
+    if (ids.count == rows.count) return rows;
+    NSMutableArray *unique = [NSMutableArray array];
+    for (NSDictionary *row in rows) if ([ids countForObject:row[@"id"]] == 1) [unique addObject:row];
+    return unique;
+}
 
 static NSUInteger LoopbackHTTPPort(void) {
     if (!gSupportPath.length || [gCooperation[@"agentsPaused"] boolValue]) return 0;
@@ -2202,8 +2178,8 @@ static void RefreshPageThreadPanel(CrabWindowController *ui) {
         private ? @"Private · In memory only · " : @"", (unsigned long)turns.count, turns.count == 1 ? @"" : @"s", (unsigned long)waiting, (unsigned long)contexts.count];
     ui->_pageThreadCancelButton.enabled = (waiting > 0);
     NSDictionary *latest = LatestAnswer(turns);
-    ui->_latestAnswerId = latest[@"id"];
-    ui->_keepReply.enabled = ui->_latestAnswerId.length && [tabId isEqual:ui->_activeTab] && ConversationString(latest, @"recipientSessionID").length;
+    ui->_latestAnswer = latest.copy;
+    ui->_keepReply.enabled = ConversationString(latest, @"id").length && [tabId isEqual:ui->_activeTab] && ConversationString(latest, @"recipientSessionID").length;
     ui->_latestAnswerRange = NSMakeRange(NSNotFound, 0);
     ui->_followUpButton.enabled = ui->_reviseButton.enabled = [tabId isEqual:ui->_activeTab] && ConversationString(latest, @"recipientSessionID").length;
     NSMutableString *out = [NSMutableString string];
@@ -2246,7 +2222,7 @@ static void RefreshPageThreadPanel(CrabWindowController *ui) {
         }
         if (answer.length) {
             [out appendString:@"Reply:\n"];
-            if ([turn[@"id"] isEqual:ui->_latestAnswerId]) ui->_latestAnswerRange = NSMakeRange(out.length, answer.length);
+            if (turn == latest) ui->_latestAnswerRange = NSMakeRange(out.length, answer.length);
             [out appendFormat:@"%@\nAnswered: %@\n", answer, FormatWhen(turn[@"answeredAt"])];
             NSArray *quotes = [turn[@"sourceQuotes"] isKindOfClass:NSArray.class] ? turn[@"sourceQuotes"] : @[];
             for (NSString *quote in quotes) {
@@ -2552,7 +2528,7 @@ static void UpdateLibraryButtons(CrabWindowController *ui) {
         ui->_workCheckButton.hidden = !workKind;
         ui->_workCheckButton.enabled = workKind && has && ![DisplayedWork(ui)[@"isPrivate"] boolValue];
     }
-    if (ui->_libraryClearButton) ui->_libraryClearButton.hidden = !gHistory || ![ui->_libraryKind isEqual:@"history"];
+    if (ui->_libraryClearButton) ui->_libraryClearButton.hidden = !gHistory || ActiveProfileIncognito(ui) || ![ui->_libraryKind isEqual:@"history"];
     NSString *problem = savedKind ? gConversationsArchiveError : nil;
     if (!gHistory && [ui->_libraryKind isEqual:@"history"]) problem = @"History is unavailable. Check access to history.json and reopen CrabScape.";
     ui->_libraryNotice.hidden = !problem.length;
@@ -2856,15 +2832,6 @@ static void LibraryRemoveRow(CrabWindowController *ui, NSDictionary *row, NSStri
         }
         AppendOp(@{@"kind": @"downloads_remove", @"id": rid, @"profile_id": pid});
     }
-}
-
-static void LibraryClearHistory(CrabWindowController *ui) {
-    if (!gHistory) return;
-    NSString *pid = ui->_space[@"profileId"] ?: @"";
-    for (NSInteger i = (NSInteger)gHistory.count - 1; i >= 0; i--) {
-        if ([RowProfileId(gHistory[(NSUInteger)i]) isEqual:pid]) [gHistory removeObjectAtIndex:(NSUInteger)i];
-    }
-    AppendOp(@{@"kind": @"history_clear", @"profile_id": pid});
 }
 
 static void SelectTab(CrabWindowController *ui, NSString *tabId);
@@ -3205,7 +3172,7 @@ static void UpdateWindowTitle(CrabWindowController *ui) {
     if (!ui->_activeTab.length) { ui->_window.title = @"CrabScape"; return; }
     NSDictionary *tab = TabForId(ui, ui->_activeTab);
     WKWebView *web = ui->_activeTab ? gViews[ui->_activeTab] : nil;
-    NSString *title = WebTitle(web, tab[@"title"] ?: @"CrabScape");
+    NSString *title = [tab[@"renamed"] boolValue] ? PageTitle(tab[@"title"]) : WebTitle(web, tab[@"title"] ?: @"CrabScape");
     if (!title.length || [title isEqualToString:@"CrabScape"]) { ui->_window.title = @"CrabScape"; return; }
     ui->_window.title = [NSString stringWithFormat:@"CrabScape — %@", title];
 }
@@ -3818,7 +3785,7 @@ static void ExpirePrivatePrompts(CrabWindowController *ui, NSSet *live) {
     }
 }
 
-static BOOL EnqueueTurn(CrabWindowController *ui, NSDictionary *turn, BOOL private) {
+static BOOL EnqueueTurn(CrabWindowController *ui, NSDictionary *turn, BOOL private, NSDictionary *reviewedAnswer) {
     NSDictionary *ctx = turn[@"context"];
     NSString *tab = ctx[@"tabId"];
     if (gLocked || TransientAddress(ctx[@"url"]) || TransientAddress(gViews[tab].URL.absoluteString)) return NO;
@@ -3834,10 +3801,9 @@ static BOOL EnqueueTurn(CrabWindowController *ui, NSDictionary *turn, BOOL priva
         @"sharedContexts":SharedContextsForSession(page, private)} mutableCopy];
     if (![session[@"profileId"] isEqual:ui->_space[@"profileId"]]) return NO;
     NSMutableArray *turns = [session[@"turns"] mutableCopy] ?: [NSMutableArray array];
-    if (turn[@"revisionOf"]) {
-        NSDictionary *latest = LatestAnswer(turns);
-        if (![latest[@"id"] isEqual:turn[@"revisionOf"]] || ![latest[@"recipientSessionID"] isEqual:turn[@"recipientSessionID"]]) return NO;
-    }
+    if (reviewedAnswer && (![reviewedAnswer isEqual:LatestAnswer(turns)] ||
+        ![reviewedAnswer[@"recipientSessionID"] isEqual:turn[@"recipientSessionID"]])) return NO;
+    if (turn[@"revisionOf"] && ![reviewedAnswer[@"id"] isEqual:turn[@"revisionOf"]]) return NO;
     [turns addObject:turn];
     if (turns.count > 100) {
         if (WaitingTurn(turns.firstObject)) return NO;
@@ -3881,10 +3847,12 @@ static BOOL PageReviewReady(CrabWindowController *ui, NSWindow *host) {
         !ui->_window.miniaturized && !ui->_window.attachedSheet && !ui->_markup && !ui->_chooser && !ExistingConversation(ui);
 }
 
-static void PreparePageRequest(CrabWindowController *ui, NSString *question, NSString *recipient, NSDictionary *revision) {
-    BOOL setup = recipient.length && !revision;
+static void PreparePageRequest(CrabWindowController *ui, NSString *question, NSString *recipient) {
+    BOOL setup = recipient.length > 0;
     NSWindow *host = setup ? ui->_setupPanel : ui->_window;
     if (!PageReviewReady(ui, host)) return;
+    NSDictionary *writer = setup ? PersonRecipient(recipient) : nil;
+    if (setup && !writer) return;
     if ([question lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 8000) { ShowError(@"Shorten the question to 8,000 bytes or less."); return; }
     if (!PersonRecipients().count) {
         ShowError(@"Connect an agent with questions enabled in Agent → Connect an Agent. Your draft is still here.");
@@ -3896,6 +3864,7 @@ static void PreparePageRequest(CrabWindowController *ui, NSString *question, NSS
     if (TransientAddress(web.URL.absoluteString)) { ShowError(@"Finish signing in before sharing this page."); return; }
     NSUInteger intent = ++ui->_captureIntent;
     if (setup) { ui->_setupPanel.reading = intent; [ui->_setupPanel refresh]; }
+    NSString *originalDraft = setup ? ui->_setupPanel.question.stringValue : ui->_chatInput.stringValue;
     InteractionCheck current = TrackInteraction(ui, host, setup ? ui->_setupPanel.question : ui->_chatInput);
     NSDictionary *context = PageSource(ui, web);
     NSString *capture = @"(() => { const selected = document.activeElement?.matches('input,textarea') ? '' : (window.getSelection()?.toString() || '');"
@@ -3906,7 +3875,7 @@ static void PreparePageRequest(CrabWindowController *ui, NSString *question, NSS
             ui->_setupPanel.reading = 0;
             if (ui->_retired || gLocked || gClosed) return;
             [ui->_setupPanel refresh];
-            if (![recipient isEqual:ui->_setupPanel.chosen] || !PersonRecipient(recipient)) return;
+            if (![recipient isEqual:ui->_setupPanel.chosen] || ![writer isEqual:PersonRecipient(recipient)]) return;
         }
         if (!current() || !PageReviewReady(ui, host) || !CaptureCurrent(ui, context, web, intent)) return;
         if (error || ![value isKindOfClass:NSDictionary.class] || ![value[@"text"] isKindOfClass:NSString.class]) { ShowError(@"Couldn’t read this page. Your question was not sent."); return; }
@@ -3921,7 +3890,12 @@ static void PreparePageRequest(CrabWindowController *ui, NSString *question, NSS
             [host orderOut:nil];
             ShowWithoutActivation(ui->_window);
         }
-        ReviewPageRequest(ui, question, recipient, revision, ctx, web, intent);
+        CrabShareEditor *editor = PageRequestEditor(ui, ctx, web, intent);
+        editor.draft.note = question;
+        editor.draft.composerNote = originalDraft;
+        editor.clearChat = !setup;
+        editor.fixedRecipient = writer;
+        [editor present];
     }];
 }
 
@@ -4396,6 +4370,82 @@ static void NewBrowserTab(CrabWindowController *ui, NSString *address, BOOL back
 #import "agent_tabs.h"
 #import "cooperation.h"
 #import "popups.h"
+
+static BOOL LibraryReady(CrabWindowController *ui) {
+    return ui && !ui->_retired && !ui->_window.miniaturized && ChosenWindow(ui->_libraryPanel);
+}
+
+// A visit in a second window can change the review without touching the
+// history file. Include local additions and removals, even outside search.
+static NSArray *ProfileHistory(NSArray *items, NSString *pid) {
+    NSMutableArray *rows = [NSMutableArray array];
+    for (NSDictionary *item in items) {
+        if ([item[@"kind"] hasPrefix:@"history_"] ? [item[@"profile_id"] isEqual:pid] : [RowProfileId(item) isEqual:pid])
+            [rows addObject:item];
+    }
+    return rows;
+}
+
+static void ReviewHistory(CrabWindowController *ui) {
+    if (!LibraryReady(ui) || !gHistory || ![ui->_libraryKind isEqual:@"history"] || ActiveProfileIncognito(ui)) return;
+    NSPanel *host = ui->_libraryPanel;
+    NSString *pid = ui->_space[@"profileId"];
+    NSDictionary *profile = ProfileForId(pid);
+    NSString *name = profile[@"name"];
+    if (!pid.length || !name.length || [profile[@"isAgent"] boolValue]) return;
+    if (gUiRequest) { PanelNotice(host, @"Another browser update is in progress. Try again."); return; }
+    NSArray *rows = ProfileHistory(gHistory, pid), *pending = ProfileHistory(gOps, pid);
+    InteractionCheck sameTab = TrackTab(ui);
+    NSUInteger intent = ui->_captureIntent;
+    InteractionCheck current = ^BOOL{
+        return LibraryReady(ui) && ui->_libraryPanel == host && [ui->_libraryKind isEqual:@"history"] && sameTab() &&
+            intent == ui->_captureIntent && [name isEqual:profile[@"name"]] && gHistory &&
+            [rows isEqual:ProfileHistory(gHistory, pid)] && [pending isEqual:ProfileHistory(gOps, pid)];
+    };
+    host.subtitle = @"";
+    NSData *review = [NSJSONSerialization dataWithJSONObject:@{@"kind":@"history_review", @"profile":pid} options:0 error:nil];
+    RequestForWindow(ui, host, review, ^(NSDictionary *result, BOOL present) {
+        if (!present || !current()) return;
+        NSString *revision = ConversationString(result, @"revision");
+        if (!revision.length) { PanelNotice(host, @"Couldn’t read history. Check file access and try again."); return; }
+        if (!rows.count && ![result[@"count"] unsignedIntegerValue]) { PanelNotice(host, @"No browsing history to clear."); return; }
+        NSAlert *sheet = [NSAlert new];
+        sheet.messageText = [NSString stringWithFormat:@"Clear browsing history for %@?", name];
+        sheet.informativeText = @"This removes all visits in this profile, including those outside the search results. Bookmarks, website data and open tabs stay unchanged.";
+        [sheet addButtonWithTitle:@"Cancel"];
+        NSButton *clear = [sheet addButtonWithTitle:@"Clear History"];
+        clear.hasDestructiveAction = YES;
+        clear.keyEquivalent = @"";
+        [sheet beginSheetModalForWindow:host completionHandler:^(NSModalResponse response) {
+            if (response != NSAlertSecondButtonReturn) return;
+            AfterSheet(ui, host, sheet.window, ^{
+                if (!current() || gUiRequest) {
+                    if (sameTab() && [ui->_libraryKind isEqual:@"history"]) PanelNotice(host, @"History wasn’t cleared. Review it again.");
+                    return;
+                }
+                NSDictionary *request = @{@"kind":@"history_clear", @"profile":pid, @"revision":revision};
+                NSData *data = [NSJSONSerialization dataWithJSONObject:request options:0 error:nil];
+                if (QueueUIRequest(data, ^(NSDictionary *reply) {
+                    BOOL show = current();
+                    if (![reply[@"cleared"] boolValue] || ![revision isEqual:reply[@"revision"]]) {
+                        if (show) PanelNotice(host, @"History wasn’t cleared. Review it again.");
+                        return;
+                    }
+                    // Blood committed the deletion. Do not replay these visits
+                    // on quit or remove any newer visits from another window.
+                    [gHistory removeObjectsInArray:rows];
+                    [gOps removeObjectsInArray:pending];
+                    for (CrabWindowController *owner in gWindows) {
+                        if (![pid isEqual:owner->_space[@"profileId"]]) continue;
+                        if (owner->_chooser && owner->_chooser.mode == ChoiceAddress) DismissChooser(owner, NO);
+                        if ([owner->_libraryKind isEqual:@"history"]) RefreshLibraryTable(owner);
+                    }
+                    if (show) PanelNotice(host, @"Browsing history cleared.");
+                })) gUiMaySend = current;
+            });
+        }];
+    });
+}
 
 // Blood has already saved a regular item. Private work belongs solely to
 // its in-memory page. Changing what is on screen requires a current action.
@@ -5049,27 +5099,24 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     SelectTab(self, tab[@"id"]);
 }
 - (void)renameTab:(id)sender {
-    if (!self->_activeTab.length) return;
-    NSMutableDictionary *tab = (NSMutableDictionary *)TabForId(self, self->_activeTab);
-    if (!tab) return;
-    NSAlert *alert = [[NSAlert alloc] init];
-    alert.messageText = @"Rename Tab";
-    alert.informativeText = @"Enter a new title for the active tab.";
-    NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 280, 24)];
-    field.stringValue = tab[@"title"] ?: @"";
-    alert.accessoryView = field;
-    [alert addButtonWithTitle:@"Rename"];
-    [alert addButtonWithTitle:@"Cancel"];
-    if ([alert runModal] != NSAlertFirstButtonReturn) return;
-    NSString *name = [field.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    if (!name.length) return;
-    if (TransientMetadata(name, YES)) { ShowError(@"Choose a tab name without a sign-in link."); return; }
-    tab[@"title"] = name;
-    tab[@"renamed"] = @YES;
-    AppendOp(@{@"kind": @"tab_title", @"tab_id": self->_activeTab, @"title": name});
-    [self->_table reloadData];
-    SelectTab(self, self->_activeTab);
-    UpdateWindowTitle(self);
+    if (!BrowserWindowReady(self) || !_activeTab.length) return;
+    NSString *tid = _activeTab;
+    NSMutableDictionary *tab = (id)TabForId(self, tid);
+    WKWebView *web = gViews[tid];
+    if (!tab || !web) return;
+    NSDictionary *source = PageSource(self, web);
+    NSString *title = tab[@"title"] ?: @"";
+    NameSheet(self, TabName, title, ^(NSString *name) {
+        if (tab != TabForId(self,tid) || ![title isEqual:tab[@"title"] ?: @""] || web != gViews[tid] ||
+            ![source[@"documentVersion"] isEqual:gTabDocumentVersions[tid] ?: @0] ||
+            ![source[@"url"] isEqual:web.URL.absoluteString ?: @""]) return;
+        tab[@"title"] = name;
+        tab[@"renamed"] = @YES;
+        AppendOp(@{@"kind":@"tab_title", @"tab_id":tid, @"title":name});
+        [self->_table reloadDataForRowIndexes:[NSIndexSet indexSetWithIndex:[self->_tabs indexOfObjectIdenticalTo:tab]]
+            columnIndexes:[NSIndexSet indexSetWithIndex:0]];
+        UpdateWindowTitle(self);
+    });
 }
 - (void)togglePinTab:(id)sender {
     if (!self->_activeTab.length) return;
@@ -5108,6 +5155,7 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
 }
 - (void)openLibraryKind:(NSString *)kind {
     self->_libraryKind = kind ?: @"history";
+    self->_libraryPanel.subtitle = @"";
     if ([self->_libraryKind isEqual:@"work"] && !ActiveProfileIncognito(self)) SyncWorkInbox(self, YES);
     if ([self->_libraryKind isEqual:@"saved"]) {
         LoadSavedConversationsFromDisk();
@@ -5232,6 +5280,7 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     ShowWithoutActivation(self->_libraryPanel);
 }
 - (void)libraryKindChanged:(id)sender {
+    self->_libraryPanel.subtitle = @"";
     NSInteger idx = self->_libraryTabs.selectedSegment;
     if (idx == 3 && !ActiveProfileIncognito(self)) SyncWorkInbox(self, YES);
     self->_libraryKind = idx == 1 ? @"bookmarks" : (idx == 2 ? @"downloads" : (idx == 3 ? @"work" : (idx == 4 ? @"saved" : @"history")));
@@ -5246,6 +5295,7 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     RefreshLibraryTable(self);
 }
 - (void)libraryOpenSelected:(id)sender {
+    if (!LibraryReady(self)) return;
     NSInteger row = self->_libraryTable.selectedRow;
     if (row < 0 || (NSUInteger)row >= self->_libraryRows.count) return;
     NSDictionary *item = self->_libraryRows[(NSUInteger)row];
@@ -5275,6 +5325,7 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     }
 }
 - (void)libraryRemoveSelected:(id)sender {
+    if (!LibraryReady(self)) return;
     NSInteger row = self->_libraryTable.selectedRow;
     if (row < 0 || (NSUInteger)row >= self->_libraryRows.count) return;
     NSDictionary *item = self->_libraryRows[(NSUInteger)row];
@@ -5289,19 +5340,13 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     RefreshLibraryTable(self);
 }
 - (void)libraryCancelSelected:(id)sender {
+    if (!LibraryReady(self) || ![self->_libraryKind isEqual:@"downloads"]) return;
     NSInteger row = self->_libraryTable.selectedRow;
     if (row < 0 || (NSUInteger)row >= self->_libraryRows.count) return;
     CancelDownloadRow(self->_libraryRows[(NSUInteger)row]);
 }
 - (void)libraryClearHistory:(id)sender {
-    NSAlert *alert = [[NSAlert alloc] init];
-    alert.messageText = @"Clear History?";
-    alert.informativeText = @"This removes the history rows for the current profile.";
-    [alert addButtonWithTitle:@"Clear"];
-    [alert addButtonWithTitle:@"Cancel"];
-    if ([alert runModal] != NSAlertFirstButtonReturn) return;
-    LibraryClearHistory(self);
-    RefreshLibraryTable(self);
+    ReviewHistory(self);
 }
 // WebKit owns Find highlighting, scrolling and the keyboard selection. It
 // reports only a boolean. Count rendered text in an isolated world and omit
@@ -5493,7 +5538,7 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
 - (void)splitRight:(id)sender { SplitActive(self, YES); }
 - (void)splitDown:(id)sender { SplitActive(self, NO); }
 - (void)profileChanged:(id)sender {
-    if (self->_switching) return;
+    if (self->_switching || !BrowserWindowReady(self)) return;
     NSInteger idx = self->_profilePopup.indexOfSelectedItem;
     if (idx >= 0) {
         NSMenuItem *item = [self->_profilePopup itemAtIndex:idx];
@@ -5538,31 +5583,27 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     return space;
 }
 - (void)handleProfileMenuTag:(NSInteger)tag {
-    if (tag == 1001) {
-        NSString *name = PromptForName(@"New Space", @"Name the new space.", @"");
-        if (!name.length) return;
-        NSString *pid = self->_space[@"profileId"] ?: @"";
-        NSMutableDictionary *profile = ProfileForId(pid);
-        if (!profile) return;
-        NSMutableDictionary *space = [self makeEmptySpaceForProfile:profile title:name];
-        AppendOp(@{@"kind": @"new_space", @"window_id": self->_windowId, @"profile_id": pid, @"space_id": space[@"id"], @"title": name});
-        RebuildSpaceChoices(self);
-        RebuildProfilePopup(self);
-        SwitchToSpace(self, space);
-    } else if (tag == 1002) {
-        NSString *name = PromptForName(@"New Profile", @"Name the new profile.", @"Work");
-        if (!name.length || !CheckProfileName(name, nil)) return;
-        NSString *pid = UniqueUIId(@"pf");
-        NSString *storage = UniqueUIId(@"web");
-        NSString *uuid = NativeProfileUUID(storage);
-        NSMutableDictionary *profile = [NSMutableDictionary dictionaryWithDictionary:@{
-            @"id": pid, @"name": name, @"storageID": storage, @"isIncognito": @NO, @"isAgent": @NO, @"uuid": uuid, @"spaces": [NSMutableArray array]
-        }];
-        NSMutableDictionary *space = [self makeEmptySpaceForProfile:profile title:name];
-        [gProfiles addObject:profile];
-        AppendOp(@{@"kind": @"new_profile", @"window_id": self->_windowId, @"profile_id": pid, @"storage_id": storage, @"name": name, @"space_id": space[@"id"], @"space_title": name});
-        RefreshProfileMenus();
-        SwitchToSpace(self, space);
+    if (!BrowserWindowReady(self)) return;
+    if (tag == 1001 || tag == 1002) {
+        BOOL createProfile = tag == 1002;
+        NameSheet(self, createProfile ? ProfileName : SpaceName, nil, ^(NSString *name) {
+            NSMutableDictionary *profile = ProfileForId(self->_space[@"profileId"]);
+            if (createProfile) {
+                NSString *storage = UniqueUIId(@"web");
+                profile = [@{@"id":UniqueUIId(@"pf"), @"name":name, @"storageID":storage, @"uuid":NativeProfileUUID(storage),
+                             @"isIncognito":@NO, @"isAgent":@NO, @"spaces":[NSMutableArray array]} mutableCopy];
+                [gProfiles addObject:profile];
+            }
+            NSMutableDictionary *space = [self makeEmptySpaceForProfile:profile title:name];
+            if (createProfile)
+                AppendOp(@{@"kind":@"new_profile", @"window_id":self->_windowId, @"profile_id":profile[@"id"],
+                           @"storage_id":profile[@"storageID"], @"name":name, @"space_id":space[@"id"], @"space_title":name});
+            else
+                AppendOp(@{@"kind":@"new_space", @"window_id":self->_windowId, @"profile_id":profile[@"id"],
+                           @"space_id":space[@"id"], @"title":name});
+            RefreshProfileMenus();
+            SwitchToSpace(self, space);
+        });
     } else if (tag == 1003) {
         NSMutableDictionary *profile = nil;
         for (NSMutableDictionary *candidate in gProfiles) {
@@ -5603,28 +5644,25 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
         RebuildProfilePopup(self);
         SwitchToSpace(self, space);
     } else if (tag == 1004) {
-        NSString *name = PromptForName(@"Rename Space", @"Enter a new space name.", self->_space[@"title"] ?: @"");
-        if (!name.length) return;
-        self->_space[@"title"] = name;
-        AppendOp(@{@"kind": @"rename_space", @"space_id": self->_space[@"id"] ?: @"", @"title": name});
-        RebuildSpaceChoices(self);
-        RebuildProfilePopup(self);
+        NameSheet(self, SpaceName, _space[@"title"] ?: @"", ^(NSString *name) {
+            self->_space[@"title"] = name;
+            AppendOp(@{@"kind":@"rename_space", @"space_id":self->_space[@"id"], @"title":name});
+            RebuildProfilePopup(self);
+        });
     } else if (tag == 1005) {
-        NSString *pid = self->_space[@"profileId"] ?: @"";
-        NSMutableDictionary *profile = ProfileForId(pid);
-        if (!profile) return;
-        NSString *old = profile[@"name"] ?: @"";
-        NSString *name = PromptForName(@"Rename Profile", @"Enter a new profile name.", old);
-        if (!name.length || [name isEqual:old] || !CheckProfileName(name, profile)) return;
-        profile[@"name"] = name;
-        for (NSMutableDictionary *space in (NSArray *)profile[@"spaces"]) {
-            space[@"profileName"] = ProfileDisplayName(profile);
-            if ([space[@"title"] isEqual:old]) space[@"title"] = name;
-        }
-        AppendOp(@{@"kind": @"rename_profile", @"profile_id": pid, @"name": name});
-        RefreshProfileMenus();
+        NSMutableDictionary *profile = ProfileForId(_space[@"profileId"]);
+        if (!profile || [profile[@"isAgent"] boolValue]) return;
+        NSString *old = profile[@"name"];
+        NameSheet(self, ProfileName, old, ^(NSString *name) {
+            profile[@"name"] = name;
+            for (NSMutableDictionary *space in profile[@"spaces"]) {
+                space[@"profileName"] = ProfileDisplayName(profile);
+                if ([space[@"title"] isEqual:old]) space[@"title"] = name;
+            }
+            AppendOp(@{@"kind":@"rename_profile", @"profile_id":profile[@"id"], @"name":name});
+            RefreshProfileMenus();
+        });
     } else if (tag == 1006) {
-        if (!BrowserWindowReady(self)) return;
         NSDictionary *profile = ProfileForId(_space[@"profileId"]);
         if (!profile || [profile[@"isAgent"] boolValue]) return;
         NSString *uuid = profile[@"uuid"], *name = profile[@"name"];
@@ -6053,7 +6091,7 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
     NSWindow *host = self->_pageThreadPanel;
     if (gUiRequest || _retired || !ChosenWindow(host) || ![_pageThreadTabId isEqual:_activeTab]) return;
     NSDictionary *turn = LatestAnswer(PageSessionRecordForTab(self->_activeTab)[@"turns"]);
-    if (!self->_latestAnswerId.length || ![turn[@"id"] isEqual:self->_latestAnswerId]) { RefreshPageThreadPanel(self); return; }
+    if (![turn isEqual:_latestAnswer]) { RefreshPageThreadPanel(self); return; }
     BOOL private = ActiveProfileIncognito(self);
     NSString *tab = _activeTab;
     NSUInteger intent = _captureIntent;
@@ -6384,13 +6422,24 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
     if (self->_pageThreadPanel) [self->_pageThreadPanel orderOut:nil];
 }
 - (void)followUp:(id)sender {
-    if (![self->_pageThreadTabId isEqual:self->_activeTab] || !self->_latestAnswerId.length) return;
+    NSPanel *host = _pageThreadPanel;
+    if (_retired || !ChosenWindow(host) || _window.miniaturized || _window.attachedSheet || _pageConsent ||
+        _markup || _chooser || ![_pageThreadTabId isEqual:_activeTab] || !_latestAnswer) return;
     NSDictionary *turn = LatestAnswer(PageSessionRecordForTab(self->_activeTab)[@"turns"]);
+    if (![turn isEqual:_latestAnswer]) {
+        RefreshPageThreadPanel(self);
+        PanelNotice(host, @"The reply changed. Review it before following up.");
+        return;
+    }
     NSDictionary *ctx = turn[@"context"];
-    NSString *recipient = ConversationString(turn, @"recipientSessionID");
+    NSDictionary *recipient = PersonRecipient(ConversationString(turn, @"recipientSessionID"));
+    if (![ctx isKindOfClass:NSDictionary.class]) {
+        PanelNotice(host, @"Start a new question from the page.");
+        return;
+    }
     if (ctx[@"snip"]) {
         if (![ctx[@"text"] length]) {
-            ShowError(@"The temporary image was cleared after the reply. Use Snip to review a new image.");
+            PanelNotice(host, @"The image expired. Use Snip to review a new one.");
             return;
         }
         NSMutableDictionary *remaining = [ctx mutableCopy];
@@ -6399,35 +6448,32 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
     }
     WKWebView *web = gViews[self->_activeTab];
     NSUInteger intent = ++self->_captureIntent;
-    if (![turn[@"id"] isEqual:self->_latestAnswerId] || !PersonRecipient(recipient) || !web ||
-        !CaptureCurrent(self, ctx, web, intent)) {
-        ShowError(@"The page, reply or agent changed. Send a new question from the current page.");
+    if (!recipient || !CaptureCurrent(self, ctx, web, intent)) {
+        PanelNotice(host, @"Page or agent changed. Start a new question from the page.");
         return;
     }
-    BOOL revise = sender == self->_reviseButton;
-    NSDictionary *revision = @{};
+    BOOL revise = sender && sender == self->_reviseButton;
+    NSDictionary *revision = nil;
     if (revise) {
         NSRange range = self->_pageThreadText.selectedRange;
         if (!range.length || self->_latestAnswerRange.location == NSNotFound ||
+            NSMaxRange(self->_latestAnswerRange) > self->_pageThreadText.string.length ||
+            ![[self->_pageThreadText.string substringWithRange:self->_latestAnswerRange] isEqual:turn[@"answer"]] ||
             !NSEqualRanges(NSIntersectionRange(range, self->_latestAnswerRange), range) ||
             !NSEqualRanges([self->_pageThreadText.string rangeOfComposedCharacterSequencesForRange:range], range)) {
-            ShowError(@"Select the passage you want to replace within the latest reply.");
+            PanelNotice(host, @"Select a passage within the latest reply.");
             return;
         }
         revision = @{@"answerMode":@"replace_passage", @"revisionOf":turn[@"id"],
             @"targetQuote":[self->_pageThreadText.string substringWithRange:range],
             @"startUTF16":@(range.location - self->_latestAnswerRange.location), @"lengthUTF16":@(range.length)};
     }
-    NSString *question = PromptForText(revise ? @"Revise a passage" : @"Follow up on this reply",
-        revise ? @"What should change in this passage?" : @"What else would you like to ask about this excerpt?", @"", @"Review…");
-    if (!question.length) return;
-    if ([question lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 8000) { ShowError(@"Shorten your question to 8,000 bytes."); return; }
-    if (!CaptureCurrent(self, ctx, web, intent) || ![turn[@"id"] isEqual:LatestAnswer(PageSessionRecordForTab(self->_activeTab)[@"turns"])[@"id"]]) {
-        ShowError(@"The page or answer changed. Review the latest reply before asking again.");
-        return;
-    }
-    [self->_pageThreadPanel orderOut:nil];
-    ReviewPageRequest(self, question, recipient, revision, ctx, web, intent);
+    host.subtitle = @"";
+    CrabShareEditor *editor = PageRequestEditor(self, ctx, web, intent);
+    editor.reviewedAnswer = turn;
+    editor.fixedRecipient = recipient;
+    editor.revision = revision;
+    [editor present];
 }
 - (void)showCancelTurnMenu:(id)sender {
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Cancel Request"];
