@@ -28,30 +28,38 @@ static BOOL EditingText(NSWindow *window) {
     return editor.hasMarkedText || (editor.editable && editor.string.length);
 }
 
-// Blood processes one UI request at a time. Bind the reply to its caller
-// before yielding, including input that changes and returns to the same tab.
-// A completed save still belongs to its destination even after focus moves.
-static void RequestForWindow(CrabWindowController *ui, NSWindow *host, NSData *data, void (^reply)(NSDictionary *, BOOL)) {
-    if (!ui || ui->_retired || gLocked) return;
+// A WebKit read and a Blood reply can both outlive the interaction that
+// started them, even when the same tab is frontmost again on completion.
+static InteractionCheck TrackInteraction(CrabWindowController *ui, NSWindow *host, NSTextField *submitted) {
     NSUInteger input = gInputRevision, intent = ui->_captureIntent;
     NSDictionary *space = ui->_space;
     NSString *profile = space[@"profileId"], *tab = ui->_activeTab;
+    BOOL isPrivate = ActiveProfileIncognito(ui);
     NSResponder *responder = host.firstResponder;
     NSTextView *editor = [responder isKindOfClass:NSTextView.class] ? (id)responder : nil;
     NSRange selection = editor.selectedRange;
-    QueueUIRequest(data, ^(NSDictionary *result) {
-        if (ui->_retired || gClosed) return;
+    return ^BOOL{
+        if (ui->_retired || gClosed || gLocked || input != gInputRevision || intent != ui->_captureIntent ||
+            ui->_space != space || ![profile isEqual:space[@"profileId"]] || isPrivate != ActiveProfileIncognito(ui) ||
+            (tab != ui->_activeTab && ![tab isEqual:ui->_activeTab])) return NO;
         BOOL focus = responder == host.firstResponder &&
             (!editor || (!editor.hasMarkedText && NSEqualRanges(selection, editor.selectedRange)));
         // A field action can run between ending the edit and AppKit
-        // reselecting the address. Accept only that exact transition.
-        if (responder == host && host == ui->_window && ui->_address.currentEditor == host.firstResponder) {
-            NSTextView *field = (id)ui->_address.currentEditor;
-            focus = field && !field.hasMarkedText && NSEqualRanges(field.selectedRange, NSMakeRange(0, field.string.length));
+        // reselecting the submitted field. Accept only that transition.
+        if (submitted && responder == host && submitted.currentEditor == host.firstResponder) {
+            NSTextView *field = (id)submitted.currentEditor;
+            return field && !field.hasMarkedText && NSEqualRanges(field.selectedRange, NSMakeRange(0, field.string.length));
         }
-        BOOL current = focus && !gLocked && ui->_space == space && [profile isEqual:space[@"profileId"]] &&
-            (tab == ui->_activeTab || [tab isEqual:ui->_activeTab]) && input == gInputRevision && intent == ui->_captureIntent;
-        reply(result, current);
+        return focus;
+    };
+}
+
+// A completed save still belongs to its destination even after focus moves.
+static void RequestForWindow(CrabWindowController *ui, NSWindow *host, NSData *data, void (^reply)(NSDictionary *, BOOL)) {
+    if (!ui || ui->_retired || gLocked) return;
+    InteractionCheck current = TrackInteraction(ui, host, nil);
+    QueueUIRequest(data, ^(NSDictionary *result) {
+        if (!ui->_retired && !gClosed) reply(result, current());
     });
 }
 

@@ -82,6 +82,9 @@ static BOOL gLocked;
 static NSWindow *gLockWindow;
 static void PresentBrowserLock(void);
 static void ShowWithoutActivation(NSWindow *window);
+typedef BOOL (^InteractionCheck)(void);
+static InteractionCheck TrackInteraction(CrabWindowController *ui, NSWindow *host, NSTextField *submitted);
+static BOOL BrowserWindowReady(CrabWindowController *ui);
 static void AfterSheet(CrabWindowController *ui, NSWindow *host, NSAlert *sheet, void (^confirmed)(void));
 static NSURL *SiteHome(CrabWindowController *ui);
 static void CloseSecurityFor(CrabWindowController *ui);
@@ -1271,7 +1274,7 @@ static void RefreshChatContextStrip(CrabWindowController *ui) {
 }
 
 static void ShareTabWithPageChat(CrabWindowController *ui, NSString *sourceTabId, NSString *targetTabId) {
-    if (!sourceTabId.length || !targetTabId.length) return;
+    if (!BrowserWindowReady(ui) || !sourceTabId.length || ![targetTabId isEqual:ui->_activeTab]) return;
     NSDictionary *sourceOwner = FindTabOwner(sourceTabId);
     NSDictionary *targetOwner = FindTabOwner(targetTabId);
     if (!sourceOwner || !targetOwner) {
@@ -1298,11 +1301,20 @@ static void ShareTabWithPageChat(CrabWindowController *ui, NSString *sourceTabId
     NSString *sourceProfile = sourceOwner[@"profileId"] ?: @"";
     NSString *sourceSpace = sourceOwner[@"spaceId"] ?: @"";
     NSNumber *docVersion = gTabDocumentVersions[sourceTabId] ?: @0;
+    NSNumber *targetVersion = gTabDocumentVersions[targetTabId] ?: @0;
+    WKWebView *targetWeb = gViews[targetTabId];
+    NSString *targetAddress = targetWeb.URL.absoluteString ?: @"";
+    ++ui->_captureIntent;
+    InteractionCheck current = TrackInteraction(ui, ui->_window, nil);
     NSString *psid = [@"ps_" stringByAppendingString:targetTabId];
     NSString *script = @"(function(){var t=document.body?(document.body.innerText||''):'';var cap=t.slice(0,8000);return JSON.stringify({url:location.href||'',title:document.title||'',text:cap,ready:document.readyState||''});})()";
     [web evaluateJavaScript:script inFrame:nil inContentWorld:WKContentWorld.defaultClientWorld completionHandler:^(id result, NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (gLocked || gClosed || ui->_retired || !NSApp.active || !ui->_window.keyWindow) return;
+            if (!current() || !BrowserWindowReady(ui) || targetWeb != gViews[targetTabId] ||
+                ![targetAddress isEqual:targetWeb.URL.absoluteString ?: @""] ||
+                ![targetVersion isEqual:gTabDocumentVersions[targetTabId] ?: @0] ||
+                web != gViews[sourceTabId] || ![expectedURL isEqual:web.URL.absoluteString ?: @""] ||
+                ![docVersion isEqual:gTabDocumentVersions[sourceTabId] ?: @0]) return;
             if (error || ![result isKindOfClass:NSString.class]) {
                 ShowError(@"The page could not be read for sharing.");
                 return;
@@ -1314,18 +1326,15 @@ static void ShareTabWithPageChat(CrabWindowController *ui, NSString *sourceTabId
                 return;
             }
             NSDictionary *nowOwner = FindTabOwner(sourceTabId);
-            WKWebView *nowWeb = gViews[sourceTabId];
             NSString *nowProfile = nowOwner ? (nowOwner[@"profileId"] ?: @"") : @"";
             NSString *nowSpace = nowOwner ? (nowOwner[@"spaceId"] ?: @"") : @"";
-            if (nowWeb != web || !nowOwner || ![nowProfile isEqualToString:sourceProfile] || ![nowSpace isEqualToString:sourceSpace]) {
-                ShowError(@"The page changed before it could be shared.");
-                return;
-            }
+            if (!nowOwner || ![nowProfile isEqual:sourceProfile] || ![nowSpace isEqual:sourceSpace] ||
+                [nowOwner[@"isIncognito"] boolValue] != isPrivate) return;
             NSString *url = [parsed[@"url"] isKindOfClass:NSString.class] ? parsed[@"url"] : @"";
             if (TransientAddress(url)) { ShowError(@"Finish signing in before sharing this page."); return; }
             NSString *title = PageTitle(parsed[@"title"]);
             NSString *text = [parsed[@"text"] isKindOfClass:NSString.class] ? parsed[@"text"] : @"";
-            if (nowWeb.loading || ![docVersion isEqual:gTabDocumentVersions[sourceTabId] ?: @0] || [parsed[@"ready"] isEqual:@"loading"] || (expectedURL.length && url.length && ![expectedURL isEqualToString:url])) {
+            if (web.loading || [parsed[@"ready"] isEqual:@"loading"] || ![expectedURL isEqual:url]) {
                 ShowError(@"The page was still loading or changed before it could be shared.");
                 return;
             }
@@ -1349,7 +1358,6 @@ static void ShareTabWithPageChat(CrabWindowController *ui, NSString *sourceTabId
             NSMutableArray *updated = [NSMutableArray arrayWithArray:existing];
             [updated addObject:ctx];
             NSDictionary *targetTab = TabForId(ui, targetTabId);
-            WKWebView *targetWeb = gViews[targetTabId];
             NSString *targetTitle = WebTitle(targetWeb, targetTab[@"title"] ?: @"");
             NSString *targetURL = targetWeb.URL.absoluteString ?: (targetTab[@"url"] ?: @"");
             if (!SaveSharedContextsForSession(psid, updated, isPrivate, targetTab, profileId, targetTitle, targetURL)) {
@@ -3882,9 +3890,16 @@ static BOOL EnqueueTurn(CrabWindowController *ui, NSDictionary *turn, BOOL priva
 #import "share.h"
 #import "markup.h"
 
+static BOOL PageReviewReady(CrabWindowController *ui, NSWindow *host) {
+    if (host == ui->_window) return BrowserWindowReady(ui);
+    return host == ui->_setupPanel && ChosenWindow(host) && !ui->_retired &&
+        !ui->_window.miniaturized && !ui->_window.attachedSheet && !ui->_markup && !ui->_chooser && !ExistingConversation(ui);
+}
+
 static void PreparePageRequest(CrabWindowController *ui, NSString *question, NSString *recipient, NSDictionary *revision) {
-    if (ui->_markup) { NSBeep(); return; }
-    if (ui->_pageConsent || ui->_window.attachedSheet) return;
+    BOOL setup = recipient.length && !revision;
+    NSWindow *host = setup ? ui->_setupPanel : ui->_window;
+    if (!PageReviewReady(ui, host)) return;
     if ([question lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 8000) { ShowError(@"Shorten the question to 8,000 bytes or less."); return; }
     if (!PersonRecipients().count) {
         ShowError(@"Connect an agent with questions enabled in Agent → Connect an Agent. Your draft is still here.");
@@ -3895,21 +3910,20 @@ static void PreparePageRequest(CrabWindowController *ui, NSString *question, NSS
     if (!web || web.loading) { ShowError(@"Wait for the page to finish loading, then send the question again."); return; }
     if (TransientAddress(web.URL.absoluteString)) { ShowError(@"Finish signing in before sharing this page."); return; }
     NSUInteger intent = ++ui->_captureIntent;
-    BOOL setup = recipient.length && !revision;
     if (setup) { ui->_setupPanel.reading = intent; [ui->_setupPanel refresh]; }
+    InteractionCheck current = TrackInteraction(ui, host, setup ? ui->_setupPanel.question : ui->_chatInput);
     NSDictionary *context = PageSource(ui, web);
     NSString *capture = @"(() => { const selected = document.activeElement?.matches('input,textarea') ? '' : (window.getSelection()?.toString() || '');"
         "return {selected: !!selected, text: (selected || document.body?.innerText || '').slice(0,16001)}; })()";
     [web evaluateJavaScript:capture inFrame:nil inContentWorld:WKContentWorld.defaultClientWorld completionHandler:^(id value, NSError *error) {
         if (setup) {
-            if (ui->_setupPanel.reading != intent || !ui->_setupPanel.visible) return;
+            if (host != ui->_setupPanel || ui->_setupPanel.reading != intent) return;
             ui->_setupPanel.reading = 0;
-            if (!NSApp.active || !ui->_setupPanel.keyWindow || !CaptureCurrent(ui, context, web, intent) ||
-                ExistingConversation(ui) || !PersonRecipient(recipient)) { [ui->_setupPanel refresh]; return; }
-            [ui->_setupPanel orderOut:nil];
-            ShowWithoutActivation(ui->_window);
+            if (ui->_retired || gLocked || gClosed) return;
+            [ui->_setupPanel refresh];
+            if (![recipient isEqual:ui->_setupPanel.chosen] || !PersonRecipient(recipient)) return;
         }
-        if (!NSApp.active || !ui->_window.keyWindow || !CaptureCurrent(ui, context, web, intent)) return;
+        if (!current() || !PageReviewReady(ui, host) || !CaptureCurrent(ui, context, web, intent)) return;
         if (error || ![value isKindOfClass:NSDictionary.class] || ![value[@"text"] isKindOfClass:NSString.class]) { ShowError(@"Couldn’t read this page. Your question was not sent."); return; }
         NSMutableDictionary *ctx = [context mutableCopy];
         ctx[@"text"] = Excerpt(value[@"text"], 16000);
@@ -3918,6 +3932,10 @@ static void PreparePageRequest(CrabWindowController *ui, NSString *question, NSS
             return;
         }
         if ([value[@"selected"] boolValue]) ctx[@"selectedText"] = ctx[@"text"];
+        if (setup) {
+            [host orderOut:nil];
+            ShowWithoutActivation(ui->_window);
+        }
         ReviewPageRequest(ui, question, recipient, revision, ctx, web, intent);
     }];
 }
@@ -4971,7 +4989,7 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     UpdateControlAvailability(self);
 }
 - (void)navigate:(id)sender {
-    if ([(NSTextView *)_address.currentEditor hasMarkedText]) return;
+    if (_retired || gLocked || [(NSTextView *)_address.currentEditor hasMarkedText]) return;
     DismissChooser(self,NO);
     WKWebView *web = self->_activeTab ? gViews[self->_activeTab] : nil;
     if (!web || !self->_address) return;
@@ -4984,8 +5002,9 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
         @"search":SettingsString(@"searchTemplate",@"https://duckduckgo.com/?q=%s"), @"tab":self->_activeTab} options:0 error:nil];
     BOOL foreground = NSApp.active;
     NSString *input = _address.stringValue;
-    RequestForWindow(self, _window, request, ^(NSDictionary *result, BOOL current) {
-        if (!current || ![input isEqual:self->_address.stringValue] || web != gViews[self->_activeTab] ||
+    InteractionCheck current = TrackInteraction(self, _window, _address);
+    QueueUIRequest(request, ^(NSDictionary *result) {
+        if (!current() || ![input isEqual:self->_address.stringValue] || web != gViews[self->_activeTab] ||
             [(NSTextView *)self->_address.currentEditor hasMarkedText]) return;
         if (foreground ? !BrowserWindowReady(self) : !ShellMayEdit() || self->_window.miniaturized) return;
         [self openResolvedAddress:result];

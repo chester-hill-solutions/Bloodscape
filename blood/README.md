@@ -140,6 +140,10 @@ non-actionable ID and viewport CSS box. The context includes the site
 origin. The private URL path, query, form values, HTML and any unrelated
 attached pages stay out of these requests. A note is optional.
 
+Switching windows, moving the text selection or typing before a page read
+finishes cancels that read. Choose **Share with Agent** or **Review Excerpt…**
+again when you’re ready. Only the open review can send its contents.
+
 **Snip** (⇧⌘S) freezes the active web view. Drag, or press D for **Capture
 details**. Space selects the viewport, arrows move the region, Shift+arrows
 resize it, and Option changes the step to ten points. C/P/A/B/R select crop,

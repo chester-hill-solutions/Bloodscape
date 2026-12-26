@@ -232,6 +232,14 @@ static NSScrollView *SharePreview(NSString *text, NSString *label, NSRect frame)
 @end
 
 @implementation CrabShareEditor
+- (BOOL)chosen {
+    CrabWindowController *ui = _owner;
+    NSWindow *panel = self.viewIfLoaded.window;
+    // AppKit can leave the browser key until a popover field is edited.
+    return ui && !ui->_retired && !ui->_window.miniaturized && !ui->_window.attachedSheet &&
+        _popover && ui->_pageConsent == _popover && _popover.contentViewController == self &&
+        panel.visible && (ChosenWindow(panel) || ChosenWindow(ui->_window));
+}
 - (BOOL)current {
     CrabWindowController *ui = _owner;
     if (!ui || !CaptureCurrent(ui, _draft.source, _page, _intent)) return NO;
@@ -242,6 +250,7 @@ static NSScrollView *SharePreview(NSString *text, NSString *label, NSRect frame)
     _status.stringValue = message;
     _status.toolTip = message;
     _status.textColor = NSColor.systemOrangeColor;
+    if (![self chosen]) return;
     NSAccessibilityPostNotificationWithUserInfo(_status, NSAccessibilityAnnouncementRequestedNotification,
         @{NSAccessibilityAnnouncementKey:message, NSAccessibilityPriorityKey:@(NSAccessibilityPriorityMedium)});
 }
@@ -292,10 +301,12 @@ static NSScrollView *SharePreview(NSString *text, NSString *label, NSRect frame)
     [self refreshRecipient:NO];
 }
 - (void)connectAgent:(id)sender {
+    if (![self chosen]) return;
     [_popover close];
     [_owner showSetup:nil];
 }
 - (void)cancelOperation:(id)sender {
+    if (![self chosen]) return;
     if (_clip && !_draft.snip) DiscardClips(_draft.source[@"tabId"]);
     [_popover close];
 }
@@ -328,6 +339,7 @@ static NSScrollView *SharePreview(NSString *text, NSString *label, NSRect frame)
     [self build];
 }
 - (void)retake:(id)sender {
+    if (![self chosen]) return;
     [_popover close];
     [_owner snip:nil];
 }
@@ -339,7 +351,7 @@ static NSScrollView *SharePreview(NSString *text, NSString *label, NSRect frame)
     [self build];
 }
 - (void)submit:(id)sender {
-    if (_sending) return;
+    if (_sending || ![self chosen] || [(NSTextView *)_note.currentEditor hasMarkedText]) return;
     CrabWindowController *ui = _owner;
     NSString *sid = _recipientMenu.selectedItem.representedObject;
     NSDictionary *recipient = PersonRecipient(sid);
@@ -348,7 +360,7 @@ static NSScrollView *SharePreview(NSString *text, NSString *label, NSRect frame)
         [self showStatus:@"Choose a live agent"];
         return;
     }
-    if (![self current] || ui->_window.attachedSheet) { [self showStatus:@"Page changed"]; return; }
+    if (![self current]) { [self showStatus:@"Page changed"]; return; }
     NSString *question = [_note.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if ([question lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 8000) { [self showStatus:@"Note is too long"]; return; }
     BOOL private = ActiveProfileIncognito(ui);
@@ -558,7 +570,7 @@ static NSScrollView *SharePreview(NSString *text, NSString *label, NSRect frame)
 }
 - (void)present {
     CrabWindowController *ui = _owner;
-    if (!ui || !NSApp.active || !ui->_window.keyWindow || ui->_window.attachedSheet || ui->_pageConsent || ![self current]) return;
+    if (!BrowserWindowReady(ui) || ![self current]) return;
     NSPopover *pop = [NSPopover new];
     _popover = pop;
     pop.behavior = NSPopoverBehaviorTransient;
@@ -677,17 +689,17 @@ static CrabPointRead *ReadPoint(CrabWindowController *ui, WKWebView *web, NSDict
 - (void)openLink:(NSMenuItem *)item {
     CrabPointRead *read = item.representedObject;
     CrabWindowController *ui = ControllerForTab(_tabID);
-    if (!ui || ui->_window.attachedSheet) return;
+    if (!BrowserWindowReady(ui)) return;
     BOOL window = item.tag==1;
     NSUInteger intent = ++ui->_captureIntent;
+    InteractionCheck current = TrackInteraction(ui, ui->_window, nil);
     __weak CrabPointRead *weakRead = read;
     void (^open)(NSDictionary *) = ^(NSDictionary *result) {
         (void)result;
-        if (!NSApp.active || !ui->_window.keyWindow) return;
+        if (!current() || !BrowserWindowReady(ui)) return;
         CrabPointRead *click = weakRead;
-        if (!click.destination || !CaptureCurrent(ui,click.source,self,intent) || ui->_window.attachedSheet) {
-            NSBeep(); return;
-        }
+        if (!CaptureCurrent(ui,click.source,self,intent)) return;
+        if (!click.destination) { NSBeep(); return; }
         RequestLink(self,click.destination,window ? @"menu_window" : @"menu_tab",@"GET",nil);
     };
     if (read.finished) open(read.result);
@@ -748,15 +760,17 @@ static CrabPointRead *ReadPoint(CrabWindowController *ui, WKWebView *web, NSDict
 @end
 
 static void ShareSelection(CrabWindowController *ui, id sender) {
+    if (!BrowserWindowReady(ui)) return;
     WKWebView *web = ui->_activeTab.length ? gViews[ui->_activeTab] : nil;
     if (TransientAddress(web.URL.absoluteString)) { ShowError(@"Finish signing in before sharing this page."); return; }
-    if (!web || web.loading || !gSharePoint.length || ui->_window.attachedSheet || ui->_pageConsent) { NSBeep(); return; }
+    if (!web || web.loading || !gSharePoint.length) { NSBeep(); return; }
     CrabPointRead *read = [sender isKindOfClass:NSMenuItem.class] ? [sender representedObject] : nil;
     if (!read) read = ReadPoint(ui, web, @{});
     NSDictionary *source = read.source;
     NSUInteger intent = ++ui->_captureIntent;
+    InteractionCheck current = TrackInteraction(ui, ui->_window, nil);
     void (^review)(NSDictionary *) = ^(NSDictionary *value) {
-        if (!NSApp.active || !ui->_window.keyWindow || !CaptureCurrent(ui, source, web, intent)) return;
+        if (!current() || !BrowserWindowReady(ui) || !CaptureCurrent(ui, source, web, intent)) return;
         if (gClipDrafts[ui->_activeTab].stale) {
             ShowError(@"The attached snip is from a previous page. Remove it or retake it before sharing.");
             return;

@@ -76,7 +76,7 @@ static void ResignApplication(void) {
         [NSNotification notificationWithName:NSApplicationDidResignActiveNotification object:NSApp]];
 }
 
-static NSWindow *minimized;
+static NSWindow *minimized, *expectedHandoff;
 static NSUInteger orders;
 
 // Exercise actual field editors without ever putting a window on the desktop.
@@ -121,8 +121,9 @@ static void KeepOffscreen(void) {
     });
     OverrideWindow(@selector(isMiniaturized), ^BOOL(NSWindow *window) { return window == minimized; });
     OverrideWindow(@selector(makeKeyAndOrderFront:), ^(NSWindow *window, id sender) {
-        (void)window; (void)sender;
-        CHECK(!"background window requested focus");
+        CHECK(window == expectedHandoff && NSApp.active && !sender);
+        chosenWindow = window;
+        expectedHandoff = nil;
     });
     [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidBecomeActiveNotification
         object:nil queue:nil usingBlock:^(NSNotification *event) {
@@ -281,6 +282,7 @@ static void WaitFor(int line, BOOL (^ready)(void)) {
 }
 
 #import "commands.h"
+#import "capture.h"
 
 static void PutCookie(WKWebsiteDataStore *store, NSString *domain) {
     NSHTTPCookie *cookie = [NSHTTPCookie cookieWithProperties:@{
@@ -662,6 +664,7 @@ int main(int argc, char **argv) {
         TestAgentApproval();
         TestAgentActivity();
         TestDelayedCommands();
+        @autoreleasepool { TestPageActions(); }
         TestWorkReplies();
         id activity = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
             reason:@"Checking persistent WebKit stores offscreen"];

@@ -267,7 +267,8 @@ static NSStackView *SetupRow(NSArray *views) {
 }
 - (void)prepareQuestion:(id)sender {
     CrabWindowController *ui = _owner;
-    if (!ui) return;
+    if (!ui || ui->_retired || ui->_setupPanel != self || !ChosenWindow(self) ||
+        ui->_window.miniaturized || [(NSTextView *)_question.currentEditor hasMarkedText]) return;
     (void)sender;
     [self refresh];
     if (!_review.enabled) return;
