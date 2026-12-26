@@ -133,7 +133,8 @@ static NSArray *ChoiceRows(CrabWindowController *ui, CrabChoiceMode mode) {
             @"symbol":@"macwindow", @"hint":[tid isEqual:ui->_activeTab] ? @"Current" : @"Switch to Tab"}];
     }
     if (mode == ChoiceTabs || private) return rows;
-    for (NSArray *source in @[gBookmarks,gHistory]) {
+    // A failed history recovery leaves recording disabled for this session.
+    for (NSArray *source in @[gBookmarks, gHistory ?: @[]]) {
         BOOL saved = source==gBookmarks;
         for (NSDictionary *row in source) {
             if (![RowProfileId(row) isEqual:ui->_space[@"profileId"]]) continue;

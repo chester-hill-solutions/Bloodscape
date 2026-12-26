@@ -29,7 +29,14 @@ blood check
 blood test
 blood lint
 blood build crab.app.main -o ./crab
+blood/check-native.sh
 ```
+
+[Blood CI](../.github/workflows/blood.yml) runs these checks on Apple Silicon
+with the pinned compiler and `package.lock`. The native checks use a temporary
+support folder, simulated Keychain entries and real AppKit field editors.
+They intercept window ordering in the test process, so testing a background
+request never requires bringing a browser window forward.
 
 `blood check/test/lint` compile the vendored native WebKit runtime, the native
 window host and run real background-tab tests against `about:blank` pages.

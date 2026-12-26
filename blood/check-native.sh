@@ -1,0 +1,33 @@
+#!/bin/bash
+# Native regressions exercise production adapters in standalone executables.
+set -euo pipefail
+cd "$(dirname "$0")"
+ulimit -c 0
+base="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
+if [[ -d "$base/opencode" ]]; then base="$base/opencode"; fi
+scratch="$(mktemp -d "$base/bloodscape.XXXXXXXX")"
+trap 'rm -rf "$scratch"' EXIT
+mkdir "$scratch/home" "$scratch/profile"
+export MACOSX_DEPLOYMENT_TARGET=15.0
+cc=(xcrun clang -fobjc-arc -Wall -Wextra -Werror -framework AppKit -framework WebKit -framework Security)
+kit=native-kit/runtime
+
+# Launch, recovery, attachments and page callbacks must never force activation.
+if grep -nE 'activateIgnoringOtherApps|activateWithOptions:|activateFromApplication:|\[NSApp activate|requestUserAttention:|orderFrontRegardless' \
+    ui/native/*.[hm] "$kit"/native/*.[hm]; then
+    echo "Do not activate the browser or demand attention in the background." >&2
+    exit 1
+fi
+
+"${cc[@]}" "$kit/tests/secrets.m" -o "$scratch/secrets"
+"${cc[@]}" "$kit/tests/permissions.m" "$kit/native/files.m" -o "$scratch/permissions"
+"${cc[@]}" -Wno-deprecated-declarations ui/tests/workspace.m "$kit"/native/*.m \
+    -framework LocalAuthentication -framework AuthenticationServices -framework AVFoundation \
+    -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreGraphics \
+    -framework CoreText -framework ImageIO -framework UniformTypeIdentifiers -lz -o "$scratch/workspace"
+
+export HOME="$scratch/home" CFFIXED_USER_HOME="$scratch/home"
+cd "$scratch"
+"$scratch/secrets"
+"$scratch/permissions" "$scratch/profile"
+"$scratch/workspace" profile

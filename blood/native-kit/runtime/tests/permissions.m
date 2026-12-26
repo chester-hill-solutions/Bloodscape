@@ -27,6 +27,13 @@ BOOL Permitted(NSURL *url, NSURL *origin, BOOL local) {
 @implementation TestOrigin
 @end
 
+// Call the adapter implementation directly even with an SDK that predates
+// WebKit's macOS 27 location callback. This never invokes a system API.
+@interface BNKTab (TestLocation)
+- (void)webView:(WKWebView *)web requestGeolocationPermissionForOrigin:(WKSecurityOrigin *)origin
+    initiatedByFrame:(WKFrameInfo *)frame decisionHandler:(void (^)(WKPermissionDecision))handler;
+@end
+
 static NSInteger answers, outcome;
 static void request(BNKTab *tab, TestOrigin *origin, BOOL camera) {
     answers = 0;
