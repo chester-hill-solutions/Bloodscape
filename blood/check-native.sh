@@ -9,13 +9,13 @@ base="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
 if [[ -d "$base/opencode" ]]; then base="$base/opencode"; fi
 scratch="$(mktemp -d "$base/bloodscape.XXXXXXXX")"
 trap 'rm -rf "$scratch"' EXIT
-mkdir "$scratch/home" "$scratch/profile"
+mkdir "$scratch/home" "$scratch/profile" "$scratch/windows"
 export MACOSX_DEPLOYMENT_TARGET=15.0
 if [[ -z "$crab" ]]; then
     crab="$scratch/crab"
     (cd ..; blood build crab.app.main -o "$crab")
 fi
-(cd ..; blood run crab.app.fixture.main > "$scratch/hooks.json")
+(cd ..; blood build crab.app.fixture.main -o "$scratch/fixture")
 cc=(xcrun clang -fobjc-arc -Wall -Wextra -Werror -framework AppKit -framework WebKit -framework Security)
 kit=native-kit/runtime
 
@@ -35,6 +35,11 @@ fi
 
 export HOME="$scratch/home" CFFIXED_USER_HOME="$scratch/home"
 cd "$scratch"
+./fixture > hooks.json
+./fixture scene > scene.json
+./workspace windows --checkpoint
+TMPDIR="$scratch" ./fixture recover < windows/ui-patch.json > recovered.json
+./workspace windows --recovered
 "$scratch/secrets"
 "$scratch/permissions" "$scratch/profile"
 "$scratch/workspace" profile "$crab"

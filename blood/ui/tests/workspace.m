@@ -174,6 +174,8 @@ static void TestQuietLaunch(void) {
     CHECK(orders == 3 && !one->_window.visible && !two->_window.visible);
 }
 
+static void TestWindowCheckpoints(void);
+
 static void TestAttention(void) {
     CrabWindowController *one = WindowWithID(@"one"), *two = WindowWithID(@"two");
     WKWebView *web = gViews[@"two"];
@@ -201,6 +203,9 @@ static void TestAttention(void) {
     NSRange mark = editor.markedRange, selection = editor.selectedRange;
     NSString *text = [editor.string copy];
     CHECK(editor.hasMarkedText && mark.length == 2);
+    TestWindowCheckpoints();
+    CHECK(editor == one->_window.firstResponder && [editor.string isEqual:text]);
+    CHECK(editor.hasMarkedText && NSEqualRanges(mark, editor.markedRange) && NSEqualRanges(selection, editor.selectedRange));
 
     // Real WebKit UI delegate; a background tab can only queue a request.
     __block int replies = 0;
@@ -287,6 +292,88 @@ static void WaitFor(int line, BOOL (^ready)(void)) {
     }
     if (!ready()) { fprintf(stderr, "%s:%d: timed out\n", __FILE__, line); exit(1); }
     CHECK(NSApp.active == active);
+}
+
+static void TestWindowCheckpoints(void) {
+    CrabWindowController *one = WindowWithID(@"one"), *two = WindowWithID(@"two");
+    NSString *originalPath = gPatchPath;
+    NSMutableArray *originalOps = gOps;
+    BOOL pending = gLibraryPending;
+    gOps = [NSMutableArray array];
+    gPatchPath = [gSupportPath stringByAppendingPathComponent:@"window-checkpoint.json"];
+    NSString *callback = @"https://review.example.test/oauth?code=example";
+    NSMutableDictionary *closed = BlankTab(callback);
+    [two->_space[@"recentlyClosed"] addObject:closed];
+    NSMutableDictionary *secret = [@{@"id":@"private-profile", @"isIncognito":@YES,
+        @"spaces":@[Space(@"private-window")]} mutableCopy];
+    [gProfiles addObject:secret];
+    AppendOp(@{@"kind":@"tab_title", @"tab_id":@"private-window", @"title":@"private edit"});
+    AppendOp(@{@"kind":@"history_add", @"profile_id":@"sample", @"url":@"https://visit.test/"});
+    CHECK(!gCheckpointDue && gOps.count == 1);
+    NewBrowserTab(two,callback,YES);
+    NSMutableDictionary *created = two->_tabs.lastObject;
+    CHECK(gCheckpointDue && !gViews[created[@"id"]]);
+    NSTimeInterval due = gCheckpointDue;
+    AppendOp(@{@"kind":@"tab_pin", @"tab_id":created[@"id"], @"pinned":@YES});
+    CHECK(gCheckpointDue == due);
+    CheckpointWindows(due-0.05);
+    CHECK(!gCheckpointWriting);
+    gLocked = YES;
+    CheckpointWindows(due);
+    gLocked = NO;
+    CHECK(gCheckpointDue == due && !gCheckpointWriting);
+    CheckpointWindows(due);
+    CHECK(gCheckpointWriting && !gCheckpointDue);
+    // Mutate the next revision before the first write completes.
+    created[@"url"] = @"https://later.test/";
+    created[@"title"] = @"Résumé 🦀";
+    created[@"renamed"] = @YES;
+    WorkspaceChanged();
+    Until(^BOOL{ return !gCheckpointWriting; });
+    CHECK(gCheckpointDue && !gUiRequest && !confirmation && one == FrontWindow());
+    NSDictionary *first = ReadJSONFile(gPatchPath);
+    struct stat st;
+    CHECK(!lstat(gPatchPath.fileSystemRepresentation,&st) && (st.st_mode & 0777) == 0600);
+    CHECK([first[@"windows"] count] == 2 && [first[@"windowPlacements"] count] == 2 && [first[@"profiles"] count] == 1);
+    CHECK([first[@"ops"] count] == 1 && [first[@"ops"][0][@"kind"] isEqual:@"tab_pin"]);
+    CHECK([first[@"batchID"] length] && [first[@"baseBatchID"] isEqual:@"previous"] && [first[@"focusedWindow"] isEqual:@"one"]);
+    NSString *wire = [[NSString alloc] initWithData:Encoded(first) encoding:NSUTF8StringEncoding];
+    for (NSString *excluded in @[@"private-", @"private edit", @"code=example", @"visit.test", @"address being", @"Unsent reply", @"later.test"])
+        CHECK(![wire containsString:excluded]);
+    NSDictionary *space = first[@"profiles"][0][@"spaces"][1];
+    CHECK([space[@"tabs"][2][@"url"] isEqual:@"about:blank"] && [space[@"recentlyClosed"][0][@"url"] isEqual:@"about:blank"]);
+    CHECK([closed[@"url"] isEqual:callback] && !gViews[created[@"id"]]);
+    // A failure keeps the previous revision and schedules a quiet retry.
+    NSString *path = gPatchPath;
+    gPatchPath = [path stringByAppendingPathComponent:@"blocked"];
+    CheckpointWindows(gCheckpointDue);
+    Until(^BOOL{ return !gCheckpointWriting; });
+    CHECK(gCheckpointDue && [ReadJSONFile(path) isEqual:first] && [two->_window.subtitle containsString:@"retry"]);
+    gPatchPath = path;
+    CheckpointWindows(gCheckpointDue);
+    Until(^BOOL{ return !gCheckpointWriting; });
+    NSDictionary *second = ReadJSONFile(path);
+    NSDictionary *tab = second[@"profiles"][0][@"spaces"][1][@"tabs"][2];
+    CHECK([tab[@"title"] isEqual:created[@"title"]] && [tab[@"url"] isEqual:created[@"url"]]);
+    CHECK(![second[@"batchID"] isEqual:first[@"batchID"]] && !two->_window.subtitle.length);
+    WorkspaceChanged();
+    CheckpointWindows(gCheckpointDue);
+    CHECK(gCheckpointWriting);
+    [two->_tabs removeLastObject];
+    [two->_space[@"recentlyClosed"] removeLastObject];
+    CHECK(SavePatch());
+    Until(^BOOL{ return !gCheckpointWriting; });
+    NSDictionary *final = ReadJSONFile(path);
+    CHECK([final[@"ops"] isEqual:gOps] && [final[@"profiles"][0][@"spaces"][1][@"tabs"] count] == 2);
+    CHECK(![final.description containsString:@"later.test"] && ![final.description containsString:@"private-window"]);
+    CHECK(!unlink(path.fileSystemRepresentation));
+    [gProfiles removeObjectIdenticalTo:secret];
+    [two->_table noteNumberOfRowsChanged];
+    gPatchPath = originalPath;
+    gOps = originalOps;
+    gLibraryPending = pending;
+    gCheckpointDue = 0;
+    puts("Window recovery: private data, marked text, changed tabs, retry, atomic saves and final write ordering passed.");
 }
 
 static NSString *PageString(WKWebView *page, NSString *script) {
@@ -777,11 +864,74 @@ static void TestSeparation(void) {
     puts("Legacy storage: connected agent, unavailable Keychain, linked account, cancellation, stale check and explicit quit passed.");
 }
 
+// Each half runs in a separate process. The first exits without invoking
+// the quit path. Blood consumes only its checkpoint before the second opens.
+static void TestInterruptedLaunch(NSString *support, BOOL recovered) {
+    NSMutableDictionary *state = [ReadJSONFile(recovered ? @"recovered.json" : @"scene.json") mutableCopy];
+    NSArray *hooks = [NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:@"hooks.json"] options:0 error:nil];
+    state[@"support"] = support;
+    state[@"patch"] = [support stringByAppendingPathComponent:@"ui-patch.json"];
+    state[@"pageHook"] = hooks[0];
+    state[@"frameHook"] = hooks[1];
+    for (NSDictionary *profile in state[@"scene"][@"profiles"]) {
+        CHECK(![profile[@"uuid"] length]);
+        for (NSDictionary *space in profile[@"spaces"]) CHECK(![space[@"profileUUID"] length]);
+    }
+    NSData *data = Encoded(state);
+    CHECK(crab_ui_open_workspace(data.bytes,data.length,Remember));
+    CrabWindowController *first = WindowWithID(@"ws_1");
+    CHECK(first && !NSApp.active && !gViews[@"si_personal"].configuration.websiteDataStore.persistent);
+    if (!recovered) {
+        CHECK(gWindows.count == 1 && gCheckpointDue);
+        Choose(first->_window, ^{ [first renameTab:nil]; });
+        CrabNameField *name = (id)confirmation.window.initialFirstResponder;
+        name.stringValue = @"Reference 📚";
+        AnswerPicker(first->_window,NSAlertFirstButtonReturn);
+        [first togglePinTab:nil];
+        SplitActive(first, YES);
+        CHECK(first->_paneItems.count == 2);
+        SetSidebarCollapsedState(first,YES);
+        NewBrowserTab(first,@"https://read.example.test/later",YES);
+        NewBrowserTab(first,@"https://review.example.test/oauth?code=example",YES);
+        [first newTab:nil];
+        [first closeTab:nil];
+        CHECK([first->_space[@"recentlyClosed"] count] == 1);
+        CrabWindowController *second = NewBrowserWindow(first,nil,nil);
+        CHECK(second && gWindows.count == 2 && FrontWindow() == second);
+        Choose(second->_window, ^{ [second handleProfileMenuTag:1003]; });
+        CHECK(ActiveProfileIncognito(second));
+        NewBrowserTab(second,@"https://private.example.test/secret",YES);
+        CheckpointWindows(gCheckpointDue);
+        CHECK(gCheckpointWriting);
+        Until(^BOOL{ return !gCheckpointWriting; });
+        NSString *wire = [NSString stringWithContentsOfFile:gPatchPath encoding:NSUTF8StringEncoding error:nil];
+        CHECK([wire containsString:@"read.example.test"] && ![wire containsString:@"private.example.test"]);
+        CHECK(![wire containsString:@"code=example"] && ![wire containsString:second->_space[@"id"]]);
+        CHECK(!gClosed && !gSaving && !NSApp.active);
+        _exit(0);
+    }
+    CHECK(gBaseBatchID.length && gWindows.count == 2 && FrontWindow() != first);
+    CHECK(gProfiles.count == 1 && !ActiveProfileIncognito(FrontWindow()) && FrontWindow()->_tabs.count == 1);
+    CHECK(first->_sidebarCollapsed && first->_tabs.count == 4 && first->_paneItems.count == 2);
+    CHECK([first->_layout[@"kind"] isEqual:@"split"] && [first->_space[@"recentlyClosed"] count] == 1);
+    CHECK([first->_tabs[0][@"title"] isEqual:@"Reference 📚"] && [first->_tabs[0][@"pinned"] boolValue]);
+    CHECK([first->_tabs[2][@"url"] isEqual:@"https://read.example.test/later"] && !gViews[first->_tabs[2][@"id"]]);
+    CHECK([first->_tabs[3][@"url"] isEqual:@"about:blank"] && !gViews[first->_tabs[3][@"id"]]);
+    CHECK(!gUiRequest && !confirmation && !NSApp.active);
+    RegisterAgentWindow(NO);
+    crab_ui_stop();
+    puts("Interrupted launch: Blood restored both windows, panes, focus, names, pins, lazy tabs and undo without private or sign-in data.");
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         NSString *home = [NSFileManager.defaultManager.currentDirectoryPath stringByAppendingPathComponent:@"home"];
         CHECK([NSHomeDirectory().stringByResolvingSymlinksInPath isEqual:home.stringByResolvingSymlinksInPath]);
         KeepOffscreen();
+        if (argc == 3 && (!strcmp(argv[2], "--checkpoint") || !strcmp(argv[2], "--recovered"))) {
+            TestInterruptedLaunch([NSString stringWithUTF8String:argv[1]], !strcmp(argv[2], "--recovered"));
+            return 0;
+        }
         if (argc == 3 && !strcmp(argv[2], "--relaunch")) {
             TestRelaunch([NSString stringWithUTF8String:argv[1]]);
             return 0;
@@ -793,7 +943,7 @@ int main(int argc, char **argv) {
         CHECK(hooks.count == 2 && [hooks[0] length] && [hooks[1] length]);
         NSData *scene = Encoded(@{@"pageHook":hooks[0], @"frameHook":hooks[1],
             @"support":[NSString stringWithUTF8String:argv[1]], @"toolNames":@[@"fill_secret",@"navigate",@"open_tab"],
-            @"scene":@{@"focusedWindow":@"one", @"profiles":@[profile],
+            @"scene":@{@"focusedWindow":@"one", @"baseBatchID":@"previous", @"profiles":@[profile],
                 @"windows":@[@{@"id":@"one", @"activeSpace":@"one"}, @{@"id":@"two", @"activeSpace":@"two"}]}});
         NSString *marker = [[NSString stringWithUTF8String:argv[1]] stringByAppendingPathComponent:@"browser-lock"];
         CHECK(crab_ui_begin_access(marker.UTF8String, [marker lengthOfBytesUsingEncoding:NSUTF8StringEncoding], 0));

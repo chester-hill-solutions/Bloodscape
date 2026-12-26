@@ -55,6 +55,8 @@ priv struct UiProfile {
 priv struct UiScene {
     @std.Json(rename: "batchID")
     batch_id: str = ""
+    @std.Json(rename: "baseBatchID")
+    base_batch_id: Option<str> = .None
     windows: Vec<UiWindow> = []
     agent_profile_name: str = ""
     profiles: Vec<UiProfile> = []
@@ -92,7 +94,7 @@ priv fn project_space(space: crab.state.Space, wid: str, uuid: str) -> UiSpace {
 }
 
 priv fn project_scene(w: crab.state.Workspace, override_url: str) -> UiScene {
-    let scene = UiScene {}
+    let scene = UiScene { base_batch_id: .Some(w.last_ui_batch.clone()) }
     let profiles: Map<str, u64> = Map.new()
     for p in w.profiles {
         if p.is_agent_profile { scene.agent_profile_name = p.name.clone(); continue }
@@ -260,7 +262,7 @@ priv fn reconcile_windows(mut w: crab.state.Workspace, scene: UiScene) -> bool {
     let spaces: Set<str> = Set.new()
     for profile in scene.profiles {
         let pi = crab.state.profile_index(w, profile.id) ?? return false
-        if w.profiles[pi].is_incognito || w.profiles[pi].is_agent_profile { return false }
+        if w.profiles[pi].is_incognito || w.profiles[pi].is_agent_profile || w.profiles[pi].storage_id != profile.storage_id { return false }
         for row in profile.spaces {
             if row.profile_id != profile.id || !live.contains(row.window_id) || !spaces.insert(row.id.clone()) { return false }
             if !reconcile_tabs(mut w, row, mut tabs) { return false }
@@ -325,6 +327,9 @@ priv fn trim_archive(mut w: crab.state.Workspace, closed: Vec<str>, spaces: Opti
 priv fn apply_ui_patch(mut w: crab.state.Workspace, text: str, support: str) -> bool needs { std.sys.Fs } {
     let scene = std.json.decode<UiScene>(text) ?? return false
     if !scene.batch_id.is_empty() && scene.batch_id == w.last_ui_batch { return true }
+    // A checkpoint and the final handoff both describe the complete scene
+    // since launch. A different launch may already have committed a newer one.
+    if scene.base_batch_id is .Some(base) && base != w.last_ui_batch { return false }
     let root = std.json.decode<std.json.Value>(text) ?? return false
     let next = w.clone()
     next.last_ui_batch = scene.batch_id.clone()

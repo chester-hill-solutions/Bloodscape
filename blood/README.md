@@ -521,8 +521,13 @@ History records a completed visit at its final address, including ordinary
 links and redirects. Automatic session restoration, private tabs, cancelled
 loads, downloads and failed requests do not add visits.
 
-Only one UI process can own a support directory. With `ui --agent-ui`, the
-local person-level shell accepts an optional `window_id` on every request;
+Only one UI process can own a support directory. Commands such as
+`crab new-tab`, `navigate` and `close-tab` edit saved tabs while an unprotected
+workspace is closed. If the browser stopped unexpectedly, reopen it first
+to recover the latest window changes. `crab state` and `crab tabs` read
+the last committed workspace.
+
+With `ui --agent-ui`, the local shell accepts an optional `window_id` on every request;
 `state` returns the window IDs and focus. For example:
 
 ```sh
@@ -664,17 +669,26 @@ file selection retain their separate approval rules.
 Blood saves history and bookmark changes as you browse. A busy file waits
 five seconds for another attempt while other lists keep saving. Removing
 a visit or renaming a bookmark applies only to the entry you saw. A later
-visit or a replacement bookmark survives. New profiles and any edits still
-waiting to be saved go into the normal quit handoff.
+visit or a replacement bookmark survives.
 
-On quit, AppKit writes the public window state and pending edits to a private
-`ui-patch.json`. Blood checks the window and profile relationships, applies
-the edits and removes the file after the workspace save succeeds. If a save
-fails, leave the patch in place, check permissions and free space, and open
-CrabScape again. It retries the pending save before opening a window.
-The history, bookmarks and workspace files record the batch ID with the change, so a
-retry after a partial save does not count visits twice or undo a later
-workspace edit. An older build's unnumbered handoff is copied aside for
+About a second after a window or tab changes, CrabScape saves a recovery
+copy in `ui-patch.json` (mode `0600`). It includes regular tabs, splits,
+the active space, window positions and recently closed tabs. Private pages,
+address drafts and unsent chat text stay out of this file. Sign-in links
+reopen as blank tabs. After an interruption the browser recovers the last
+completed copy, subject to **Restore session on launch**. Recent changes
+can be lost if the app stops before the write finishes.
+
+Quitting replaces that copy with the final window state and pending Library
+edits, including those for newly created profiles. Blood checks the workspace
+revision and profile storage identities before applying the changes. It
+removes the file only after a successful save. If a save fails, leave the
+file in place, check permissions and free space, and open CrabScape again.
+It retries the save before opening a window.
+
+History, bookmarks and the workspace record a batch ID with each change.
+Retrying a partial save keeps visit counts intact and preserves later
+workspace edits. An older build’s unnumbered handoff is copied aside for
 manual recovery because it may already have been applied.
 
 Damaged library files or settings are copied byte for byte to a numbered

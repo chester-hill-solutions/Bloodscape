@@ -95,6 +95,7 @@ static void BeginHandoff(CrabWindowController *ui) {
 // their controls, pending sheets, editor and layout.
 static void BindWindowCommands(CrabWindowController *ui) {
     if (!ui || ui->_retired) return;
+    if (gFocusedWindow != ui) WorkspaceChanged();
     gFocusedWindow = ui;
     for (NSMenuItem *section in NSApp.mainMenu.itemArray) {
         for (NSMenuItem *item in section.submenu.itemArray) {
@@ -167,6 +168,7 @@ static void RetireWindow(CrabWindowController *ui) {
         }
     }
     [gClosedWindows addObject:ui->_windowId];
+    WorkspaceChanged();
     gDiscardedTabs[ui->_windowId] = discarded;
     [gWindows removeObjectIdenticalTo:ui];
     ui->_window.delegate = nil;

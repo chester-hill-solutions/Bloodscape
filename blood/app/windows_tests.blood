@@ -189,6 +189,44 @@ test "pending UI batch retries after a later write fails without losing CLI visi
     }
 }
 
+test "window checkpoints survive interruption and refuse a different workspace or a newer launch" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("crab-checkpoint")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let before = load_or_init_workspace(dir)?
+        let path = std.path.join(dir, "ui-patch.json")
+        let scene = project_scene(before, "https://read.test/")
+        scene.batch_id = "checkpoint"
+        scene.window_placements = [crab.state.WindowPlacement { id: "ws_1", frame: "stored frame", sidebar_collapsed: true }]
+        scene.focused_window = "ws_1"
+        scene.profiles[0].spaces[0].tabs.push(UiTab { id: "lazy", url: "https://later.test/", title: "Later" })
+        let bytes = std.json.encode(scene)
+        let foreign = load_or_init_workspace(std.path.join(dir, "other"))?
+        let unchanged = foreign.clone()
+        assert !apply_ui_patch(mut foreign, bytes, dir) && foreign == unchanged
+        assert !std.sys.Fs.exists(std.path.join(dir, "settings.json"))?
+        assert crab.state.write_text_atomic(path, bytes)?
+        assert finish_ui_patch(dir, false)
+        let saved = load_or_init_workspace(dir)?
+        assert saved.last_ui_batch == "checkpoint" && crab.state.item_location(saved, "lazy").is_some()
+        assert crab.state.current_url(saved, pf_id("ws_1")) == .Some("https://read.test/")
+        let settings = crab.state.load_settings(std.path.join(dir, "settings.json"))?
+        assert settings.focused_window == "ws_1" && settings.window_placements == scene.window_placements
+        assert !std.sys.Fs.exists(path)?
+        let stale = project_scene(before, "https://stale.test/")
+        stale.batch_id = "older"
+        assert crab.state.write_text_atomic(path, std.json.encode(stale))?
+        assert !finish_ui_patch(dir, false)
+        assert load_or_init_workspace(dir)? == saved && std.sys.Fs.read_text(path)? == std.json.encode(stale)
+        let next = project_scene(saved, "https://next.test/")
+        next.batch_id = "next"
+        assert crab.state.write_text_atomic(path, std.json.encode(next))?
+        assert finish_ui_patch(dir, false)
+        assert crab.state.current_url(load_or_init_workspace(dir)?, pf_id("ws_1")) == .Some("https://next.test/")
+    }
+}
+
 test "bad pending UI files stay in place and older finished saves are preserved without replay" {
     provide { std.sys.Host } {
         let t = std.test.TempDir.with_prefix("crab-previous")?

@@ -424,6 +424,23 @@ priv fn cmd_tab(support: str, cmd: str, rest: Vec<str>) -> u8 needs { std.sys.Ra
         return 2
     }
     ensure_support(support) ?? { std.sys.Stdio.eprintln("crab: cannot open the support directory"); return 1 }
+    // An offline edit cannot update live panes. Exclude UI startup and
+    // shutdown for the whole edit, including its history write. Only the UI
+    // can authenticate a protected workspace and replay a pending handoff.
+    std.sys.Fs.with_lock(std.path.join(support, "ui.lock"), .SharedNonBlocking, || -> u8 {
+        let pending = crab.state.read_store_bytes(std.path.join(support, "ui-patch.json")) ?? {
+            std.sys.Stdio.eprintln("crab: could not check ui-patch.json. Check the support folder before editing tabs.")
+            return 1
+        }
+        if browser_access(support) != .Unprotected || pending.is_some() {
+            std.sys.Stdio.eprintln("crab: open crab ui to unlock or recover these windows before editing tabs")
+            return 1
+        }
+        save_tab_command(support, cmd, arg, navigates)
+    }) ?? { std.sys.Stdio.eprintln("crab: cannot edit saved tabs while the browser owns this workspace. Use the open window or quit and try again."); return 1 }
+}
+
+priv fn save_tab_command(support: str, cmd: str, arg: str, navigates: bool) -> u8 needs { std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let path = workspace_path(support)
     std.sys.Fs.with_lock("$path.lock", .Exclusive, || -> u8 {
         let w = read_or_create_workspace(path) ?? { std.sys.Stdio.eprintln("crab: cannot open workspace.json"); return 1 }

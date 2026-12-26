@@ -34,6 +34,7 @@ static void ShowAgentResults(CrabWindowController *ui, NSMutableDictionary *targ
         NSMutableDictionary *tab = [@{@"url":url, @"id":tid, @"title":HostLabel(url), @"pinned":@NO,
                                       @"existing":@YES, @"movable":@YES} mutableCopy];
         [target[@"tabs"] addObject:tab];
+        WorkspaceChanged();
         if (target != ui->_space) return;
         [ui->_table noteNumberOfRowsChanged];
         if (!present) return;

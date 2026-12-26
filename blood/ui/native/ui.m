@@ -89,6 +89,10 @@ static CrabWindowController *FrontWindow(void) {
 
 static NSMutableDictionary<NSString *, WKWebView *> *gViews = nil;
 static NSString *gPatchPath = nil;
+static NSString *gBaseBatchID;
+static dispatch_queue_t gPatchWriter;
+static NSTimeInterval gCheckpointDue;
+static BOOL gCheckpointWriting;
 static BOOL gClosed = NO;
 static BOOL gLaunched = NO;
 static BOOL gLocked;
@@ -896,6 +900,12 @@ static NSString *LibraryStore(NSDictionary *op) {
     return nil;
 }
 
+// Coalesce rapid changes without continually pushing a save into the future.
+static void WorkspaceChanged(void) {
+    if (!gRestoringWindows && !gSaving && !gClosed && !gCheckpointDue && gPatchPath.length)
+        gCheckpointDue = NSProcessInfo.processInfo.systemUptime + 1;
+}
+
 static void AppendOp(NSDictionary *op) {
     if (!op || [op[@"incognito"] boolValue]) return;
     NSString *owner = op[@"profile_id"];
@@ -907,6 +917,7 @@ static void AppendOp(NSDictionary *op) {
     }
     if (!gOps) gOps = [NSMutableArray array];
     if (LibraryStore(op)) gLibraryPending = YES;
+    else WorkspaceChanged();
     [gOps addObject:op];
 }
 
@@ -2867,14 +2878,21 @@ static void AssignTabToPane(CrabWindowController *ui, NSString *paneId, NSString
 static void SplitActive(CrabWindowController *ui, BOOL rowSplit);
 static void SwitchToSpace(CrabWindowController *ui, NSMutableDictionary *space);
 
+static void ProjectActiveSpace(CrabWindowController *ui, NSMutableDictionary *space) {
+    space[@"tabs"] = ui->_tabs;
+    space[@"panes"] = ui->_paneItems;
+    space[@"layout"] = ui->_layout;
+    space[@"active"] = ui->_activeTab ?: @"";
+    space[@"activePane"] = ui->_activePane ?: @"";
+}
+
 static void SaveActiveSpaceState(CrabWindowController *ui) {
     if (!ui->_space) return;
-    if (!ActiveProfileIncognito(ui)) ui->_lastPublicSpace = ui->_space[@"id"];
-    ui->_space[@"tabs"] = ui->_tabs;
-    ui->_space[@"panes"] = ui->_paneItems;
-    ui->_space[@"layout"] = ui->_layout;
-    ui->_space[@"active"] = ui->_activeTab ?: @"";
-    ui->_space[@"activePane"] = ui->_activePane ?: @"";
+    if (!ActiveProfileIncognito(ui)) {
+        ui->_lastPublicSpace = ui->_space[@"id"];
+        WorkspaceChanged();
+    }
+    ProjectActiveSpace(ui, ui->_space);
     for (NSMutableDictionary *tab in ui->_tabs) {
         NSString *tid = tab[@"id"];
         WKWebView *web = gViews[tid];
@@ -2888,22 +2906,24 @@ static NSDictionary *WindowPlacement(CrabWindowController *ui) {
              @"sidebarCollapsed":@(ui->_sidebarCollapsed)};
 }
 
-// Project copies only. A failed quit must leave the live WebKit document
-// and the person's undo stack exactly as they were.
+// Never modify a live tab or the undo stack while projecting a checkpoint.
+// Page titles are recomputed on load. Only a person's custom name is needed.
 static NSDictionary *SavedProfile(NSDictionary *profile) {
     NSMutableDictionary *copy = [profile mutableCopy];
     NSMutableArray *spaces = [NSMutableArray array];
     for (NSDictionary *space in profile[@"spaces"]) {
         NSMutableDictionary *snapshot = [space mutableCopy];
+        CrabWindowController *ui = WindowWithID(space[@"windowId"]);
+        if (ui && ui->_space == space) ProjectActiveSpace(ui,snapshot);
         for (NSString *key in @[@"tabs",@"recentlyClosed"]) {
-            NSMutableArray *tabs = [space[key] mutableCopy];
+            NSMutableArray *tabs = [snapshot[key] mutableCopy];
             if (!tabs) continue;
             for (NSUInteger i=0; i<tabs.count; ++i) {
-                BOOL transient = TransientAddress(tabs[i][@"url"]);
-                if (!transient && !TransientMetadata(tabs[i][@"title"], YES)) continue;
                 NSMutableDictionary *tab = [tabs[i] mutableCopy];
-                if (transient) tab[@"url"] = @"about:blank";
-                tab[@"title"] = transient && ![tab[@"renamed"] boolValue] ? @"New Tab" : PageTitle(tab[@"title"]);
+                NSString *url = [key isEqual:@"tabs"] ? gViews[tab[@"id"]].URL.absoluteString : nil;
+                if (!url.length) url = tab[@"url"];
+                tab[@"url"] = !url.length || TransientAddress(url) ? @"about:blank" : url;
+                tab[@"title"] = [tab[@"renamed"] boolValue] ? PageTitle(tab[@"title"]) : @"";
                 tabs[i] = tab;
             }
             snapshot[key] = tabs;
@@ -2914,34 +2934,76 @@ static NSDictionary *SavedProfile(NSDictionary *profile) {
     return copy;
 }
 
-// A single atomic handoff to Blood. Include the final owner for every
-// public space and tab, including background windows. Private rows never
-// cross this boundary, even if the private space was selected at quit.
-static BOOL SavePatch(void) {
-    if (!gPatchPath.length) return NO;
+// Both checkpoint and quit describe all changes since launch. Library
+// batches save independently: replaying an earlier visit on startup would
+// duplicate it or resurrect history the person has since cleared.
+static NSData *WorkspacePatch(BOOL quitting) {
+    if (!gPatchPath.length || !gWindows.count) return nil;
     NSMutableArray *windows = [NSMutableArray array];
+    NSMutableDictionary *placements = gWindowPlacements.mutableCopy;
     for (CrabWindowController *ui in gWindows) {
-        SaveActiveSpaceState(ui);
-        if (ui->_activeTab.length) SyncSavedConversationForTabIfSaved(ui, ui->_activeTab);
-        for (NSString *tab in ui->_savedSyncs.allKeys) SyncSavedConversationForTabIfSaved(ui, tab);
-        NSString *sid = ui->_lastPublicSpace;
-        if (!sid.length) return NO;
+        NSString *sid = ActiveProfileIncognito(ui) ? ui->_lastPublicSpace : ui->_space[@"id"];
+        if (!sid.length || ui->_retired) return nil;
         [windows addObject:@{@"id":ui->_windowId, @"activeSpace":sid}];
-        gWindowPlacements[ui->_windowId] = WindowPlacement(ui);
+        placements[ui->_windowId] = WindowPlacement(ui);
     }
     NSMutableArray *profiles = [NSMutableArray array];
     for (NSDictionary *profile in gProfiles) {
-        if ([profile[@"isIncognito"] boolValue]) continue;
+        if ([profile[@"isIncognito"] boolValue] || [profile[@"isAgent"] boolValue]) continue;
         [profiles addObject:SavedProfile(profile)];
     }
+    NSMutableArray *ops = [NSMutableArray array];
+    for (NSDictionary *op in gOps) if (quitting || !LibraryStore(op)) [ops addObject:op];
     NSMutableArray *discarded = [NSMutableArray array];
     for (NSArray *ids in gDiscardedTabs.allValues) [discarded addObjectsFromArray:ids];
-    [gWindowPlacements removeObjectsForKeys:gClosedWindows.array];
-    NSDictionary *patch = @{@"batchID":NSUUID.UUID.UUIDString, @"focusedWindow":FrontWindow()->_windowId, @"windowPlacements":gWindowPlacements.allValues,
+    [placements removeObjectsForKeys:gClosedWindows.array];
+    NSDictionary *patch = @{@"batchID":NSUUID.UUID.UUIDString, @"baseBatchID":gBaseBatchID,
+        @"focusedWindow":FrontWindow()->_windowId, @"windowPlacements":placements.allValues,
         @"windows":windows, @"closedWindows":gClosedWindows.array, @"discardedTabs":discarded,
-        @"profiles":profiles, @"ops":gOps};
+        @"profiles":profiles, @"ops":ops};
     NSData *data = [NSJSONSerialization dataWithJSONObject:patch options:0 error:nil];
-    return data && data.length <= 64 * 1024 * 1024 && BNKWritePrivateData(gPatchPath, data);
+    return data.length <= 64 * 1024 * 1024 ? data : nil;
+}
+
+static void CheckpointWindows(NSTimeInterval now) {
+    if (!gCheckpointDue || now < gCheckpointDue || gCheckpointWriting || gSaving || gClosed ||
+        gLocked || gRestoringWindows || gDraggingTab) return;
+    for (CrabWindowController *ui in gWindows) if (ui->_window.inLiveResize) return;
+    NSData *data = WorkspacePatch(NO);
+    NSString *path = gPatchPath;
+    dispatch_queue_t writer = gPatchWriter;
+    gCheckpointWriting = YES;
+    gCheckpointDue = 0;
+    // Only immutable bytes reach the worker. Edits during this write set
+    // another deadline; completion must not mark those edits as saved.
+    dispatch_async(writer, ^{
+        BOOL saved = data && BNKWritePrivateData(path, data);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (writer != gPatchWriter) return;
+            gCheckpointWriting = NO;
+            if (gClosed) return;
+            if (!saved) gCheckpointDue = NSProcessInfo.processInfo.systemUptime + 5;
+            NSString *notice = @"Couldn’t save the windows. CrabScape will retry.";
+            for (CrabWindowController *ui in gWindows) {
+                NSWindow *window = ui->_window;
+                if (saved && [window.subtitle isEqual:notice]) window.subtitle = @"";
+                if (!saved && !gLocked && !window.subtitle.length) window.subtitle = notice;
+            }
+        });
+    });
+}
+
+static BOOL SavePatch(void) {
+    for (CrabWindowController *ui in gWindows) {
+        if (ui->_activeTab.length) SyncSavedConversationForTabIfSaved(ui, ui->_activeTab);
+        for (NSString *tab in ui->_savedSyncs.allKeys) SyncSavedConversationForTabIfSaved(ui, tab);
+    }
+    NSData *data = WorkspacePatch(YES);
+    if (!data) return NO;
+    // The final handoff always follows any checkpoint already in flight.
+    __block BOOL saved;
+    dispatch_sync(gPatchWriter, ^{ saved = BNKWritePrivateData(gPatchPath, data); });
+    return saved;
 }
 
 static BOOL RequestQuit(void) {
@@ -3286,11 +3348,15 @@ static void SyncWebViewState(CrabWindowController *ui, NSString *tabId) {
     if (!tabId.length || !gViews) return;
     WKWebView *web = gViews[tabId];
     if (!web) return;
-    NSMutableDictionary *row = FindTabOwner(tabId)[@"tab"];
+    NSDictionary *owner = FindTabOwner(tabId);
+    NSMutableDictionary *row = owner[@"tab"];
     NSString *previous = row[@"url"];
     NSString *address = web.URL.absoluteString;
     if (address.length && TabForId(ui,tabId)) UpdateStartView(ui,web,address);
-    if (address.length && ![address isEqual:previous]) row[@"url"] = address;
+    if (address.length && ![address isEqual:previous]) {
+        row[@"url"] = address;
+        if (![owner[@"isIncognito"] boolValue]) WorkspaceChanged();
+    }
     NSString *title = WebTitle(web, row[@"title"]);
     if (![row[@"renamed"] boolValue] && title.length && ![title isEqual:row[@"title"]]) {
         row[@"title"] = title;
@@ -4381,6 +4447,7 @@ static void NewBrowserTab(CrabWindowController *ui, NSString *address, BOOL back
     [ui->_tabs addObject:tab];
     [ui->_table noteNumberOfRowsChanged];
     if (background) {
+        if (!ActiveProfileIncognito(ui)) WorkspaceChanged();
         NSAccessibilityPostNotificationWithUserInfo(ui->_table, NSAccessibilityAnnouncementRequestedNotification,
             @{NSAccessibilityAnnouncementKey:@"Link opened in a background tab", NSAccessibilityPriorityKey:@(NSAccessibilityPriorityMedium)});
         return;
@@ -5132,7 +5199,9 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
             !gLocked && FrontWindow()==self && self->_window.visible) [self->_window makeKeyWindow];
     });
 }
+- (void)windowDidMove:(NSNotification *)note { WorkspaceChanged(); }
 - (void)windowDidResize:(NSNotification *)note {
+    WorkspaceChanged();
     if (self->_chooser) [self->_chooser filter];
     LayoutPanes(self);
     UpdateChatVisibility(self);
@@ -6766,6 +6835,7 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
 
 static void SelectTab(CrabWindowController *ui, NSString *tabId) {
     if (!tabId.length || ui->_retired || !TabForId(ui, tabId)) return;
+    if (!ActiveProfileIncognito(ui)) WorkspaceChanged();
     DismissChooser(ui,NO);
     if (!ui->_findBar.hidden && ![ui->_activeTab isEqual:tabId]) [ui closeFind:nil];
     if (![ui->_activeTab isEqual:tabId]) EndHandoff(ui);
@@ -7466,6 +7536,7 @@ static NSDictionary *ResizeLayoutNode(NSDictionary *node, NSString *paneId, doub
 }
 
 static void SetSidebarCollapsedState(CrabWindowController *ui, BOOL collapsed) {
+    if (ui->_sidebarCollapsed != collapsed) WorkspaceChanged();
     ui->_sidebarCollapsed = collapsed;
     if (ui->_sidebarWidthConstraint) ui->_sidebarWidthConstraint.constant = collapsed ? 0.0 : 250.0;
     if (ui->_sidebarView) ui->_sidebarView.hidden = collapsed;
@@ -8636,6 +8707,10 @@ uint64_t crab_ui_open_workspace(const void *stateBytes, size_t stateLen, Metadat
         gSettings = [state[@"settings"] isKindOfClass:NSDictionary.class] ? state[@"settings"] : @{};
         gCatalogueNames = [NSSet setWithArray:state[@"toolNames"] ?: @[]];
         NSDictionary *scene = state[@"scene"];
+        gBaseBatchID = scene[@"baseBatchID"] ?: @"";
+        gPatchWriter = dispatch_queue_create("com.crabscape.workspace", DISPATCH_QUEUE_SERIAL);
+        gCheckpointDue = 0;
+        gCheckpointWriting = NO;
         gAgentProfileName = scene[@"agentProfileName"];
         // Mutable containers are the live representation of Blood's typed scene.
         for (NSMutableDictionary *profile in scene[@"profiles"]) {
@@ -8672,6 +8747,7 @@ uint64_t crab_ui_open_workspace(const void *stateBytes, size_t stateLen, Metadat
         CrabWindowController *front = WindowWithID(preferred) ?: gWindows.firstObject;
         if (NSApp.active) ShowWithoutActivation(front->_window);
         BindWindowCommands(front);
+        WorkspaceChanged();
         if ([state[@"shellControl"] boolValue] && gSupportPath.length) StartShellControlServer(gSupportPath);
         if (gSupportPath.length) StartAgentProxyServer(gSupportPath);
         RegisterAgentWindow(YES);
@@ -8747,6 +8823,7 @@ uint64_t crab_ui_run(void) {
                         RefreshAgentMode(ui);
                     }
                     RefreshDownloadProgress();
+                    CheckpointWindows(NSProcessInfo.processInfo.systemUptime);
                     SyncLibrary(now);
                     SyncWorkInbox(FrontWindow(), NO);
                 }

@@ -1,7 +1,9 @@
 namespace crab.app.fixture
 
-// Feed the standalone AppKit harness the production document-start scripts.
-pub fn main() -> u8 needs { std.sys.Stdio } {
+// Feed the standalone AppKit harness production scripts and window data.
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let arg = std.sys.Env.arg(0) ?? ""
+    if !arg.is_empty() { return crab.app.window_fixture(arg) }
     let hooks: Vec<str> = [kit.embedded_page_hook(), kit.embedded_page_hook("preview_frames")]
     std.sys.Stdio.write_out(std.json.encode(hooks)) ?? return 1
     0

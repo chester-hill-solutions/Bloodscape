@@ -1,0 +1,29 @@
+namespace crab.app
+
+// The offscreen harness starts and recovers the same disposable workspace.
+// The second process sees only the checkpoint written by the first.
+pub fn window_fixture(arg: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let w = default_workspace()
+    let settings = crab.state.Settings.default()
+    if arg == "recover" {
+        let t = std.test.TempDir.with_prefix("crab-window-recovery") ?? return 1
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let data = std.sys.Stdio.read_all_bytes(1048576) ?? return 1
+        let patch = std.path.join(dir, "ui-patch.json")
+        if !(crab.state.save_workspace(workspace_path(dir), w) ?? false) ||
+           !(crab.state.write_text_atomic(patch, data.to_str() ?? return 1) ?? false) ||
+           !finish_ui_patch(dir, true) || (std.sys.Fs.exists(patch) ?? true) { return 1 }
+        w = (crab.state.load_workspace(workspace_path(dir)) ?? return 1) ?? return 1
+        settings = crab.state.load_settings(std.path.join(dir, "settings.json")) ?? return 1
+    } else if arg != "scene" { return 2 }
+    let scene = project_scene(w, "")
+    configure_launch(mut scene, w, settings, "")
+    // Never open a named persistent WebKit store from a synthetic profile.
+    for profile in mut scene.profiles {
+        profile.uuid = ""
+        for space in mut profile.spaces { space.profile_uuid = "" }
+    }
+    std.sys.Stdio.write_out("{\"scene\":${std.json.encode(scene)},\"settings\":${std.json.encode(settings)}}") ?? return 1
+    0
+}
