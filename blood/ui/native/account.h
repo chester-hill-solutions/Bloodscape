@@ -34,17 +34,22 @@ static NSDictionary *RegularProfile(CrabWindowController *ui) {
     return profile;
 }
 
-static NSString *AccountScope(CrabWindowController *ui) {
-    NSDictionary *profile = RegularProfile(ui);
-    if (!profile) return nil;
+static NSString *ProfileAccountScope(NSDictionary *profile) {
+    if (!profile || !gSupportPath.length || ![profile[@"uuid"] length]) return nil;
     // The default profile ID can repeat across independent support folders.
     NSString *path = [NSURL fileURLWithPath:gSupportPath isDirectory:YES].URLByResolvingSymlinksInPath.path;
     return AuditHexDigest([NSJSONSerialization dataWithJSONObject:@[path,profile[@"id"],profile[@"uuid"]] options:0 error:nil]);
 }
 
+static NSString *AccountScope(CrabWindowController *ui) {
+    return ProfileAccountScope(RegularProfile(ui));
+}
+
 // Serialize link, unlink and profile deletion, including work completing
 // after a panel closes. Only an explicit person action enters Keychain.
+static NSUInteger gLinkRevision;
 static void ProfileKeychain(NSString *scope, NSString *operation, NSDictionary *identity, void (^done)(NSDictionary *)) {
+    if ([operation isEqual:@"preview_secret_set"] || [operation isEqual:@"preview_secret_delete"]) gLinkRevision++;
     NSMutableDictionary *args = [@{@"service":@"com.crabscape.profile-google.v1", @"account":scope} mutableCopy];
     if (identity) {
         NSData *value = [NSJSONSerialization dataWithJSONObject:identity options:0 error:nil];

@@ -31,3 +31,4 @@ cd "$scratch"
 "$scratch/secrets"
 "$scratch/permissions" "$scratch/profile"
 "$scratch/workspace" profile
+"$scratch/workspace" profile --relaunch

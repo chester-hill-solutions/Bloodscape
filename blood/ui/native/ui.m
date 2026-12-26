@@ -84,6 +84,8 @@ static void PresentBrowserLock(void);
 static void ShowWithoutActivation(NSWindow *window);
 static NSURL *SiteHome(CrabWindowController *ui);
 static void CloseSecurityFor(CrabWindowController *ui);
+static void CloseSiteDataFor(CrabWindowController *ui);
+static void ForgetPrivateStore(WKWebView *web);
 static void CheckProfileLinkBeforeDeletion(CrabWindowController *ui);
 static BOOL gDraggingTab = NO;
 static NSMutableArray<NSMutableDictionary *> *gProfiles = nil;
@@ -4327,6 +4329,7 @@ static void ReleaseBrowserTab(CrabWindowController *ui, NSString *tid) {
         }
         [gWebObservers removeObjectForKey:tid];
     }
+    ForgetPrivateStore(gViews[tid]);
     [gViews[tid] removeFromSuperview];
     [gViews removeObjectForKey:tid];
     WebCall(@"preview_close", @{@"tabId":tid}, @"", ^(Object result) { (void)result; });
@@ -5784,8 +5787,13 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
         NSButton *sites = [NSButton buttonWithTitle:@"Site Permissions…" target:self action:@selector(showPermissions:)];
         sites.translatesAutoresizingMaskIntoConstraints = NO;
         [root addSubview:sites];
-        [sites.leadingAnchor constraintEqualToAnchor:self->_settingsRestoreCheckbox.leadingAnchor].active = YES;
-        [sites.topAnchor constraintEqualToAnchor:self->_settingsRestoreCheckbox.bottomAnchor constant:18].active = YES;
+        NSButton *data = [NSButton buttonWithTitle:@"Website Data…" target:self action:@selector(showSiteData:)];
+        data.translatesAutoresizingMaskIntoConstraints = NO;
+        [root addSubview:data];
+        [data.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:16].active = YES;
+        [data.topAnchor constraintEqualToAnchor:self->_settingsRestoreCheckbox.bottomAnchor constant:18].active = YES;
+        [sites.leadingAnchor constraintEqualToAnchor:data.trailingAnchor constant:8].active = YES;
+        [sites.centerYAnchor constraintEqualToAnchor:data.centerYAnchor].active = YES;
         NSButton *security = [NSButton buttonWithTitle:@"Account & Security…" target:self action:@selector(showSecurity:)];
         security.translatesAutoresizingMaskIntoConstraints = NO;
         [root addSubview:security];
@@ -6511,6 +6519,7 @@ static void BuildAndSelectForSpace(CrabWindowController *ui) {
 static void SwitchToSpace(CrabWindowController *ui, NSMutableDictionary *space) {
     if (!space || space == ui->_space || ![space[@"windowId"] isEqual:ui->_windowId]) return;
     CloseSecurityFor(ui);
+    CloseSiteDataFor(ui);
     SaveActiveSpaceState(ui);
     if (ui->_activeTab.length && ui->_chatInput) {
         if (!gChatDrafts) gChatDrafts = [NSMutableDictionary dictionary];
@@ -7407,6 +7416,7 @@ static void ProcessShellControl(CrabWindowController *ui) {
 
 #import "account.h"
 #import "security.h"
+#import "site_data.h"
 
 static void InstallBrowserMenus(CrabWindowController *ui) {
     if (NSApp.mainMenu) return;
@@ -7492,6 +7502,7 @@ static void InstallBrowserMenus(CrabWindowController *ui) {
     [viewMenu addItemWithTitle:@"Mute Tab and Pause Media" action:@selector(toggleMute:) keyEquivalent:@""].target = ui;
     [viewMenu addItemWithTitle:@"Bookmark This Page" action:@selector(toggleBookmark:) keyEquivalent:@"d"].target = ui;
     [viewMenu addItemWithTitle:@"Site Permissions…" action:@selector(showPermissions:) keyEquivalent:@""].target = ui;
+    [viewMenu addItemWithTitle:@"Website Data…" action:@selector(showSiteData:) keyEquivalent:@""].target = ui;
     [viewMenu addItemWithTitle:@"Open Site in Default Browser…" action:@selector(openSiteExternally:) keyEquivalent:@""].target = ui;
     NSMenuItem *requests = [viewMenu addItemWithTitle:@"Review Page Requests…" action:@selector(showPageRequests:) keyEquivalent:@"r"];
     requests.keyEquivalentModifierMask = NSEventModifierFlagOption | NSEventModifierFlagCommand;
@@ -8137,6 +8148,8 @@ uint64_t crab_ui_open_workspace(const void *stateBytes, size_t stateLen, Metadat
         gWindowPlacements = [NSMutableDictionary dictionary];
         gPageHook = state[@"pageHook"] ?: @"";
         gGoogleConfigured = [state[@"googleConfigured"] boolValue];
+        gSeparateStorage = 0;
+        gLegacyProfiles = state[@"legacyProfiles"] ?: @[];
         gFrameHook = state[@"frameHook"] ?: @"";
         gSharePoint = state[@"sharePoint"];
         gFindCount = state[@"findCount"];
@@ -8300,6 +8313,7 @@ uint64_t crab_ui_run(void) {
 
 void crab_ui_stop(void) {
     @autoreleasepool {
+        CloseSiteDataFor(nil);
         [gSecurity done:nil];
         gAccountEvent = nil;
         ShutdownShellControl();

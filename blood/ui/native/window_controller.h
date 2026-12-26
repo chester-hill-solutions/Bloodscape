@@ -1,7 +1,7 @@
 // One controller owns presentation and selection for exactly one window.
 // Callbacks retain their originating controller; tab-bound WebKit events
 // resolve the current owner after a move. No ambient "current window" swap.
-@class CrabAgentSetup, CrabMarkup, CrabChooser;
+@class CrabAgentSetup, CrabMarkup, CrabChooser, CrabSiteData;
 @interface CrabWindowController : NSResponder <NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate, NSMenuDelegate, NSTextFieldDelegate> {
 @public
     NSString *_windowId;
@@ -84,6 +84,7 @@
     NSButton *_permissionForget, *_permissionClear;
     NSTextField *_permissionStatus;
     NSPanel *_settingsPanel;
+    CrabSiteData *_siteData;
     NSTextField *_settingsSearchField;
     NSTextField *_settingsZoomField;
     NSTextField *_settingsDownloadField;

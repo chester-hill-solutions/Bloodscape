@@ -43,6 +43,11 @@ pub fn load_or_init_workspace(support: str) -> crab.state.Workspace needs { std.
     result ?? fail std.sys.IoError { kind: .Invalid, path: path.clone() }
 }
 
+priv fn new_web_storage() -> Option<str> needs { std.sys.Random } {
+    let id = std.Uuid.v4() ?? return .None
+    .Some("web_${id.text()}")
+}
+
 priv fn read_or_create_workspace(path: str) -> crab.state.Workspace needs { std.sys.Random, std.sys.Fs } fails { std.sys.IoError, std.Malformed, crab.state.StateError } {
     if crab.state.load_workspace(path)? is .Some(w) { return w }
     let w = default_workspace()
@@ -50,8 +55,7 @@ priv fn read_or_create_workspace(path: str) -> crab.state.Workspace needs { std.
     // shared by every process with the same app identity. Mint independent
     // storage IDs once, under the creation lock, before any tab can open.
     for profile in mut w.profiles {
-        let id = std.Uuid.v4() ?? fail std.sys.io_of(std.os.EIO, path)
-        profile.storage_id = "web_${id.text()}"
+        profile.storage_id = new_web_storage() ?? fail std.sys.io_of(std.os.EIO, path)
     }
     let _ = crab.state.save_workspace(path, w)?
     w
@@ -208,8 +212,12 @@ priv fn agent_permission_scope(w: crab.state.Workspace) -> str {
 }
 
 pub fn make_provider(support: str) -> LocalProvider needs { std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Clock, kit.Native } fails { std.sys.IoError, std.Malformed, crab.state.StateError } {
-    let ws = load_or_init_workspace(support.clone())?
+    // Join first: a provider waiting for the workspace lock must observe
+    // the post-quit storage IDs if a separation completed while it waited.
+    ensure_support(support)?
     if !enter_runtime(support) { fail crab.state.StateError.InvalidDocument { message: "could not open the live Agent tabs" } }
+    if !browser_available(support) { fail crab.state.StateError.InvalidDocument { message: "workspace locked" } }
+    let ws = load_or_init_workspace(support)?
     let p = LocalProvider.new(ws)
     p.support_dir = support.clone()
     p.agent_epoch = load_provider_cooperation(p).agent_epoch
@@ -906,6 +914,9 @@ priv fn run_workspace_ui(support: str, url_override: str, shell_control: bool) -
     state_json.push(std.json.encode(support.clone()))
     state_json.push(",\"agentPermissionScope\":")
     state_json.push(std.json.encode(agent_permission_scope(w)))
+    let legacy = legacy_profiles(w)
+    state_json.push(",\"legacyProfiles\":")
+    state_json.push(std.json.encode(legacy))
     state_json.push(",\"history\":")
     state_json.push(if history.value.limit == 0 { "null" } else { std.json.encode(history.value.entries) })
     state_json.push(",\"bookmarks\":")
@@ -940,6 +951,14 @@ priv fn run_workspace_ui(support: str, url_override: str, shell_control: bool) -
         crab.ui.Ui.complete(std.bytes.of_str(reply))
     }
     if !finish_ui_patch(support, true) { return pending_notice(support) }
+    let separation = crab.ui.Ui.separate_storage()
+    if separation != 0 {
+        kit.Native.transient_close()
+        if separation > 2 || !separate_legacy_storage(support, legacy, separation == 2) {
+            ui_storage_notice(support, "Storage was not separated", "Your windows were saved. Close agent connections and credential commands, check the support folder is writable, then reopen Website Data and review the profiles again.")
+            return 1
+        }
+    }
     0
 }
 
@@ -1261,6 +1280,17 @@ pub fn cmd_credentials(support: str, rest: Vec<str>) -> u8 needs { std.sys.Rando
         std.sys.Stdio.eprintln("usage: crab [--support DIR] credentials [list | set ORIGIN USERNAME --password-stdin [--user-presence] | delete ORIGIN USERNAME] [--profile PF_ID]")
         return 2
     }
+    // Do not let a command waiting on stdin or Keychain write to a service
+    // that the browser has since detached. Never hold the workspace lock here.
+    ensure_support(support) ?? return 1
+    std.sys.Fs.with_lock(std.path.join(support, "credentials.lock"), .SharedNonBlocking, || -> u8 {
+        if !browser_available(support) { return 1 }
+        active_credentials(support, profile_id, positional, presence)
+    }) ?? { std.sys.Stdio.eprintln("crab: credential storage is busy or unavailable"); return 1 }
+}
+
+priv fn active_credentials(support: str, profile_id: str, positional: Vec<str>, presence: bool) -> u8 needs { std.sys.Random, std.sys.Fs, std.sys.Stdio, kit.Native } {
+    let op = positional[0]
     let workspace = load_workspace_or_report(support) ?? return 1
     let .Some((profile, service)) = credential_scope(workspace, profile_id) else {
         std.sys.Stdio.eprintln("crab: choose a saved profile in this workspace")

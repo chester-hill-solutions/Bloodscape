@@ -94,6 +94,7 @@ static NSString *CommandSymbol(NSString *key, NSMenuItem *item) {
         @"actualSize:":@"1.magnifyingglass", @"zoomIn:":@"plus.magnifyingglass", @"zoomOut:":@"minus.magnifyingglass",
         @"renameTab:":@"pencil", @"togglePinTab:":@"pin", @"toggleMute:":@"speaker.slash",
         @"toggleBookmark:":@"star", @"showPermissions:":@"lock", @"showCookies:":@"internaldrive",
+        @"showSiteData:":@"externaldrive",
         @"handoff:":@"hand.raised", @"shareSelection:":@"text.quote", @"snip:":@"crop",
         @"reviewClips:":@"paperclip", @"showSetup:":@"person.crop.circle.badge.plus", @"reviewAgent:":@"checkmark.shield",
         @"showWork:":@"tray", @"keepAgentTab:":@"rectangle.badge.plus", @"pauseAgents:":@"pause.circle", @"endAgents:":@"stop.circle",

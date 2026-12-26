@@ -102,3 +102,102 @@ test "a protected workspace revokes existing launches independently of cooperati
         assert crab.state.load_cooperation(coop).agent_epoch == 17
     }
 }
+
+test "separating legacy stores requires the reviewed profiles and exclusive use, and preserves unrelated data" {
+    provide { std.sys.Host, kit.Native } {
+        let tmp = std.test.TempDir.with_prefix("crab-isolation")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let path = workspace_path(dir)
+        let w = default_workspace()
+        w.profiles.push(crab.state.Profile { id: pf_id("pf_saved"), storage_id: "web_existing",
+            name: "Work", is_incognito: false, is_agent_profile: false })
+        let reviewed = legacy_profiles(w)
+        assert reviewed.len() == 2
+        let source = w.to_envelope_json().replace("\"schemaVersion\":", "\"extra\":{\"keep\":true},\"schemaVersion\":")
+        assert source.contains("\"extra\"")
+        assert crab.state.write_text_atomic(path, source)?
+        let lease = std.path.join(dir, "agent-tabs.lock")
+        defer kit.Native.transient_close()
+        assert enter_runtime(dir)
+        assert !separate_legacy_storage(dir, reviewed, false)
+        let owner = std.sys.Fs.open(std.path.join(dir, "ui.lock"), .ReadWriteCreateTrunc)?
+        defer std.sys.Fs.close_quiet(move owner)
+        std.sys.Fs.lock(owner, .ExclusiveNonBlocking)?
+        assert !separate_legacy_storage(dir, reviewed, false)
+        kit.Native.transient_close()
+        let patch = std.path.join(dir, "ui-patch.json")
+        assert crab.state.write_text_atomic(patch, "{}")?
+        assert !separate_legacy_storage(dir, reviewed, false)
+        std.sys.Fs.remove(patch)?
+        assert !separate_legacy_storage(dir, reviewed, true)
+        let changed = reviewed.clone()
+        changed[0].storage_id = "different"
+        assert !separate_legacy_storage(dir, changed, false)
+        assert !separate_legacy_storage(dir, [], false)
+        for lock in [lease, "$path.lock", std.path.join(dir, "credentials.lock")] {
+            assert !std.sys.Fs.with_lock(lock, .SharedNonBlocking, || -> bool {
+                separate_legacy_storage(dir, reviewed, false)
+            })?
+        }
+        assert std.sys.Fs.read_text(path)? == source
+        assert separate_legacy_storage(dir, reviewed, false)
+        let saved = load_or_init_workspace(dir)?
+        assert legacy_profiles(saved).is_empty()
+        assert saved.profiles[2] == w.profiles[2] && saved.windows == w.windows
+        assert std.sys.Fs.read_text(path)?.contains("\"extra\":{\"keep\":true}")
+        for i in 0..2 {
+            let id = w.profiles[i].id.raw_value
+            assert saved.profiles[i].id == w.profiles[i].id
+            assert saved.profiles[i].storage_id.starts_with("web_")
+            assert credential_scope(saved, id) != credential_scope(w, id)
+        }
+        assert saved.profiles[0].storage_id != saved.profiles[1].storage_id
+        assert project_scene(w, "").profiles[0].uuid != project_scene(saved, "").profiles[0].uuid
+        assert agent_permission_scope(saved) != agent_permission_scope(w)
+        let after = std.sys.Fs.read_text(path)?
+        assert !separate_legacy_storage(dir, reviewed, false)
+        assert std.sys.Fs.read_text(path)? == after
+    }
+}
+
+test "storage separation honours browser protection and ignores migration requests in recovered UI patches" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("crab-protected-storage")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let w = default_workspace()
+        let reviewed = legacy_profiles(w)
+        let path = workspace_path(dir)
+        assert crab.state.save_workspace(path, w)?
+        let scene = project_scene(w, "https://edited.test")
+        scene.batch_id = "ordinary-save"
+        let wire = std.json.encode(scene)
+        let patch = wire[..wire.len()-1].clone()
+        patch.push(r#","ops":[],"separateStorage":2,"legacyProfiles":["pf_personal"]}"#)
+        assert crab.state.write_text_atomic(std.path.join(dir, "ui-patch.json"), patch)?
+        assert finish_ui_patch(dir, false)
+        let recovered = load_or_init_workspace(dir)?
+        assert recovered.profiles == w.profiles && recovered.last_ui_batch == scene.batch_id
+        assert crab.state.current_url(recovered, pf_id("ws_1")) == .Some("https://edited.test")
+        assert crab.state.write_text_atomic(std.path.join(dir, "agent-tabs.lock"), "")?
+        assert !separate_legacy_storage(dir, reviewed, false)
+        let owner = std.sys.Fs.open(std.path.join(dir, "ui.lock"), .ReadWriteCreateTrunc)?
+        defer std.sys.Fs.close_quiet(move owner)
+        std.sys.Fs.lock(owner, .ExclusiveNonBlocking)?
+        let marker = browser_lock_path(dir)
+        assert crab.state.write_text_atomic(marker, "broken")?
+        assert !separate_legacy_storage(dir, reviewed, true)
+        assert crab.state.write_text_atomic(marker, "")?
+        assert !separate_legacy_storage(dir, reviewed, false)
+        assert !std.sys.Fs.with_lock(marker, .ExclusiveNonBlocking, || -> bool {
+            separate_legacy_storage(dir, reviewed, true)
+        })?
+        assert load_or_init_workspace(dir)? == recovered
+        assert separate_legacy_storage(dir, reviewed, true)
+        assert browser_access(dir) == .Locked
+        let saved = load_or_init_workspace(dir)?
+        assert legacy_profiles(saved).is_empty() && saved.windows == recovered.windows
+        assert saved.last_ui_batch == scene.batch_id
+    }
+}

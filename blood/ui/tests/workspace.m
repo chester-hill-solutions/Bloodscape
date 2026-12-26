@@ -3,7 +3,9 @@
 // Including a .m as a header otherwise enables header-only nullability warnings.
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wnullability-completeness"
+#define SecretCall FixtureSecretCall
 #import "../native/ui.m"
+#undef SecretCall
 #pragma clang diagnostic pop
 #import <objc/runtime.h>
 
@@ -17,6 +19,46 @@
 @implementation TestFrame
 @end
 
+// Record confirmation sheets instead of presenting them. NSApp's foreground
+// signal changes only during a synchronous action; no OS activation is sent.
+@interface TestSitePanel : CrabSiteData
+@end
+@implementation TestSitePanel
+- (BOOL)isKeyWindow { return NSApp.active; }
+@end
+
+static NSAlert *confirmation;
+static void (^answer)(NSModalResponse);
+static void AsFrontmost(void (^perform)(void)) {
+    Method active = class_getInstanceMethod(NSApplication.class, @selector(isActive));
+    IMP signal = imp_implementationWithBlock(^BOOL(id app) { (void)app; return YES; });
+    class_replaceMethod(CrabBrowserApplication.class, @selector(isActive), signal, method_getTypeEncoding(active));
+    perform();
+    class_replaceMethod(CrabBrowserApplication.class, @selector(isActive),
+        method_getImplementation(active), method_getTypeEncoding(active));
+    imp_removeBlock(signal);
+    CHECK(!NSApp.active);
+}
+
+static void Respond(NSModalResponse response) {
+    CHECK(confirmation && answer && [confirmation.buttons.firstObject.title isEqual:@"Cancel"]);
+    CHECK(confirmation.buttons.lastObject.hasDestructiveAction);
+    AsFrontmost(^{ answer(response); });
+    confirmation = nil;
+    answer = nil;
+}
+
+static NSString *expectedAccount;
+static NSDictionary *linkReply;
+static NSUInteger linkLookups;
+Object FixtureSecretCall(NSString *operation, Object args) {
+    CHECK([operation isEqual:@"preview_secret_list"]);
+    CHECK([args[@"service"] isEqual:@"com.crabscape.profile-google.v1"]);
+    CHECK([args[@"account"] isEqual:expectedAccount] && !args[@"value"]);
+    linkLookups++;
+    return linkReply;
+}
+
 static NSWindow *minimized;
 static NSUInteger orders;
 
@@ -29,6 +71,12 @@ static void OverrideWindow(SEL selector, id block) {
 }
 
 static void KeepOffscreen(void) {
+    Method begin = class_getInstanceMethod(NSAlert.class, @selector(beginSheetModalForWindow:completionHandler:));
+    method_setImplementation(begin, imp_implementationWithBlock(^(NSAlert *alert, NSWindow *parent, void (^reply)(NSModalResponse)) {
+        CHECK(!confirmation && [parent isKindOfClass:CrabSiteData.class] && [(CrabSiteData *)parent current] && NSApp.active);
+        confirmation = alert;
+        answer = [reply copy];
+    }));
     OverrideWindow(@selector(orderBack:), ^(NSWindow *window, id sender) {
         CHECK(!NSApp.active && !window.keyWindow && !sender);
         orders++;
@@ -163,29 +211,332 @@ static void TestAttention(void) {
     minimized = nil;
     CHECK([Shell(@"move_tab_to_window", @"one")[@"ok"] boolValue]);
     CHECK(one->_tabs.count == 1 && two->_tabs.count == 3 && !NSApp.active);
-    // Simulate the foreground signal without actually activating the app.
-    Method active = class_getInstanceMethod(NSApplication.class, @selector(isActive));
-    CHECK(class_addMethod(CrabBrowserApplication.class, @selector(isActive),
-        imp_implementationWithBlock(^BOOL(id app) { (void)app; return YES; }), method_getTypeEncoding(active)));
-    CHECK(NSApp.active && !ShellMayEdit());
-    RefuseEdits(@"one");
-    class_replaceMethod(CrabBrowserApplication.class, @selector(isActive),
-        method_getImplementation(active), method_getTypeEncoding(active));
+    AsFrontmost(^{
+        CHECK(NSApp.active && !ShellMayEdit());
+        RefuseEdits(@"one");
+    });
+}
+
+#define Until(...) WaitFor(__LINE__, __VA_ARGS__)
+static void WaitFor(int line, BOOL (^ready)(void)) {
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:20];
+    while (!ready() && deadline.timeIntervalSinceNow > 0) {
+        @autoreleasepool {
+            [NSRunLoop.mainRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+        }
+    }
+    if (!ready()) { fprintf(stderr, "%s:%d: timed out\n", __FILE__, line); exit(1); }
+    CHECK(!NSApp.active);
+}
+
+static void PutCookie(WKWebsiteDataStore *store, NSString *domain) {
+    NSHTTPCookie *cookie = [NSHTTPCookie cookieWithProperties:@{
+        NSHTTPCookieName:@"session", NSHTTPCookieValue:@"fixture-only", NSHTTPCookieDomain:domain,
+        NSHTTPCookiePath:@"/", NSHTTPCookieSecure:@"TRUE", @"HttpOnly":@"TRUE",
+        NSHTTPCookieExpires:[NSDate dateWithTimeIntervalSinceNow:600]}];
+    CHECK(cookie && cookie.HTTPOnly);
+    __block BOOL saved = NO;
+    [store.httpCookieStore setCookie:cookie completionHandler:^{ saved = YES; }];
+    Until(^BOOL{ return saved; });
+}
+
+static NSUInteger CountCookies(WKWebsiteDataStore *store) {
+    __block NSArray *items;
+    [store.httpCookieStore getAllCookies:^(NSArray *cookies) { items = cookies; }];
+    Until(^BOOL{ return items != nil; });
+    return items.count;
+}
+
+// A live document in each store exercises the same WebKit network process
+// lifetime as an open tab. The inline page loads no external resources.
+static WKWebView *PreferencePage(WKWebsiteDataStore *store) {
+    WKWebViewConfiguration *config = [WKWebViewConfiguration new];
+    // This fixture is deliberately detached from every window. Keep the
+    // document running while WebKit commits the initial site preferences.
+    config.preferences.inactiveSchedulingPolicy = WKInactiveSchedulingPolicyNone;
+    config.websiteDataStore = store;
+    WKWebView *page = [[WKWebView alloc] initWithFrame:NSZeroRect configuration:config];
+    [page loadHTMLString:@"<script>localStorage.setItem('theme','blue');document.title='Stored'</script>"
+        baseURL:[NSURL URLWithString:@"https://mail.example.org/"]];
+    Until(^BOOL{ return [page.title isEqual:@"Stored"]; });
+    return page;
+}
+
+static void CheckPreference(WKWebView *page, BOOL cleared) {
+    __block BOOL checked = NO;
+    [page evaluateJavaScript:@"localStorage.getItem('theme')" completionHandler:^(id result, NSError *error) {
+        CHECK(!error && [result isEqual:(cleared ? (id)NSNull.null : @"blue")]);
+        checked = YES;
+    }];
+    Until(^BOOL{ return checked; });
+}
+
+#define WaitForWebsiteData(panel) CheckWebsiteData(panel, __LINE__)
+static void CheckWebsiteData(CrabSiteData *panel, int line) {
+    NSString *operation = panel.status.stringValue;
+    WaitFor(line, ^BOOL{ return !panel.busy; });
+    if (!panel.records || [panel.status.stringValue hasPrefix:@"Some data remains"]) {
+        NSLog(@"Website Data at line %d (%@): %@ (%@)", line, operation, panel.status.stringValue, panel.records.allKeys);
+        for (NSString *name in panel.records) NSLog(@"%@: %@", name, SiteDataKinds(panel.records[name]));
+    }
+    CHECK(panel.records);
+}
+
+static void TestWebsiteData(void) {
+    CrabWindowController *ui = WindowWithID(@"one");
+    NSMutableDictionary *profile = ProfileForId(@"sample");
+    NSUUID *otherID = NSUUID.UUID;
+    NSString *storage = UniqueUIId(@"web");
+    NSUUID *uuid = [[NSUUID alloc] initWithUUIDString:NativeProfileUUID(storage)];
+    @autoreleasepool {
+        // No valid ID: never read or clear the default store as a fallback.
+        CHECK(!SiteStores(profile));
+        profile[@"storageID"] = storage;
+        profile[@"uuid"] = uuid.UUIDString.lowercaseString;
+        WKWebsiteDataStore *regular = SiteStores(profile).firstObject;
+        WKWebsiteDataStore *other = [WKWebsiteDataStore dataStoreForIdentifier:otherID];
+        CHECK(regular.persistent && [regular.identifier isEqual:uuid]);
+        [ui showSiteData:nil];
+        CHECK(!ui->_siteData);
+        CrabSiteData *panel = [[TestSitePanel alloc] initForWindow:ui];
+        ui->_siteData = panel;
+        [panel.contentView layoutSubtreeIfNeeded];
+        [panel reload:nil];
+        CHECK(panel.canBecomeKeyWindow && panel.busy && !panel.removeAll.enabled);
+        WaitForWebsiteData(panel);
+        CHECK(!panel.sites.count && !panel.removeSite.enabled);
+        CHECK([panel.status.stringValue hasPrefix:@"No website data"]);
+        WKWebView *page = PreferencePage(regular);
+        WKWebView *peer = PreferencePage(other);
+        PutCookie(regular, @"mail.example.org");
+        PutCookie(regular, @"shop.example.com");
+        PutCookie(other, @"mail.example.org");
+        [panel reload:nil];
+        WaitForWebsiteData(panel);
+        // The network process batches writes after setCookie completes.
+        // Ensure both cookies have reached disk before testing deletion
+        // across relaunch. Inspect only file names in the isolated home.
+        Until(^BOOL{
+            BOOL a = NO, b = NO;
+            for (NSString *path in [NSFileManager.defaultManager enumeratorAtPath:NSHomeDirectory()]) {
+                if (![path.pathExtension isEqual:@"binarycookies"]) continue;
+                if ([path localizedCaseInsensitiveContainsString:uuid.UUIDString]) a = YES;
+                if ([path localizedCaseInsensitiveContainsString:otherID.UUIDString]) b = YES;
+            }
+            return a && b;
+        });
+        CHECK(panel.sites.count == 2 && panel.removeAll.enabled && !panel.removeSite.enabled);
+        CHECK([SiteDataKinds(panel.records[@"example.org"]) containsString:@"Cookies"]);
+        CHECK([SiteDataKinds(panel.records[@"example.org"]) containsString:@"Storage"]);
+        panel.search.stringValue = @"ORG";
+        [panel filter];
+        CHECK(panel.sites.count == 1 && !panel.removeAll.enabled);
+        [panel.table selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];
+        CHECK([panel.selectedSite isEqual:@"example.org"] && panel.removeSite.enabled);
+        // Real inactive actions and stale confirmations cannot start deletion.
+        [panel confirmRemoval:panel.removeSite];
+        CHECK(!confirmation && !panel.busy);
+        AsFrontmost(^{ [panel confirmRemoval:panel.removeSite]; });
+        CHECK([confirmation.messageText containsString:@"example.org"] && [confirmation.messageText containsString:@"Sample"]);
+        Respond(NSAlertFirstButtonReturn);
+        CHECK(!panel.busy && CountCookies(regular) == 2);
+        for (NSString *key in @[@"storageID", @"uuid", @"isIncognito"]) {
+            id original = profile[key];
+            AsFrontmost(^{ [panel confirmRemoval:panel.removeSite]; });
+            profile[key] = [key isEqual:@"isIncognito"] ? (id)@YES : otherID.UUIDString;
+            Respond(NSAlertSecondButtonReturn);
+            CHECK(!panel.busy && CountCookies(regular) == 2 && CountCookies(other) == 1);
+            profile[key] = original;
+        }
+        AsFrontmost(^{ [panel confirmRemoval:panel.removeSite]; });
+        gLocked = YES;
+        Respond(NSAlertSecondButtonReturn);
+        gLocked = NO;
+        CHECK(!panel.busy && CountCookies(regular) == 2);
+        AsFrontmost(^{ [panel confirmRemoval:panel.removeSite]; });
+        Respond(NSAlertSecondButtonReturn);
+        CHECK(panel.busy);
+        WaitForWebsiteData(panel);
+        CHECK(panel.records.count == 1 && panel.records[@"example.com"] && !panel.sites.count);
+        CHECK(CountCookies(regular) == 1 && CountCookies(other) == 1);
+        CheckPreference(page, YES);
+        CheckPreference(peer, NO);
+        panel.search.stringValue = @"";
+        [panel filter];
+        CHECK(panel.removeAll.enabled);
+        AsFrontmost(^{ [panel confirmRemoval:panel.removeAll]; });
+        CHECK([confirmation.messageText containsString:@"all website data"]);
+        Respond(NSAlertSecondButtonReturn);
+        WaitForWebsiteData(panel);
+        CHECK(!panel.records.count && [panel.status.stringValue hasPrefix:@"All website data removed"]);
+        CHECK(!CountCookies(regular) && CountCookies(other) == 1);
+        [panel done:nil];
+
+        // Multiple private tabs have separate memory stores for the same site.
+        profile[@"isIncognito"] = @YES;
+        profile[@"uuid"] = @"";
+        NSArray *temporary = SiteStores(profile);
+        CHECK(temporary.count >= 2);
+        for (WKWebsiteDataStore *store in temporary) {
+            CHECK(!store.persistent);
+            PutCookie(store, @"shop.example.org");
+        }
+        CrabSiteData *session = [[TestSitePanel alloc] initForWindow:ui];
+        ui->_siteData = session;
+        [session reload:nil];
+        WaitForWebsiteData(session);
+        CHECK([session.records[@"example.org"] count] == temporary.count);
+        session.search.stringValue = @"example";
+        [session filter];
+        [session.table selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];
+        AsFrontmost(^{ [session confirmRemoval:session.removeSite]; });
+        ForgetPrivateStore(gViews[@"two"]);
+        Respond(NSAlertSecondButtonReturn);
+        CHECK(!session.busy && !session.records && !session.stores && session.current);
+        CHECK([session.search.stringValue isEqual:@"example"] && !session.removeSite.enabled);
+        for (WKWebsiteDataStore *store in temporary) CHECK(CountCookies(store) == 1);
+        [session reload:nil];
+        WaitForWebsiteData(session);
+        [session.table selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];
+        AsFrontmost(^{ [session confirmRemoval:session.removeSite]; });
+        Respond(NSAlertSecondButtonReturn);
+        WaitForWebsiteData(session);
+        for (WKWebsiteDataStore *store in temporary) CHECK(!CountCookies(store));
+        CHECK(CountCookies(other) == 1);
+        [session reload:nil];
+        CloseSiteDataFor(ui);
+        CHECK(!ui->_siteData && !session.current);
+        profile[@"isIncognito"] = @NO;
+        profile[@"storageID"] = @"sample";
+    }
+    CHECK(BNKWritePrivateData([gSupportPath stringByAppendingPathComponent:@"stores.json"],
+        Encoded(@{@"storageID":storage, @"uuid":uuid.UUIDString, @"other":otherID.UUIDString})));
+    puts("Website data: HttpOnly cookies, local storage, site removal, whole profile, private tabs and isolation passed.");
+}
+
+// The runner removes this entire temporary home after both processes exit.
+// WebKit can keep the first store open in the network process until then.
+static void TestRelaunch(NSString *support) {
+    StartQuietApplication();
+    NSDictionary *profile = ReadJSONFile([support stringByAppendingPathComponent:@"stores.json"]);
+    WKWebsiteDataStore *regular = SiteStores(profile).firstObject;
+    NSUUID *otherID = [[NSUUID alloc] initWithUUIDString:profile[@"other"]];
+    CHECK(regular && otherID && ![regular.identifier isEqual:otherID]);
+    WKWebsiteDataStore *other = [WKWebsiteDataStore dataStoreForIdentifier:otherID];
+    CHECK(CountCookies(regular) == 0 && CountCookies(other) == 1);
+    for (WKWebsiteDataStore *store in @[regular, other]) {
+        __block NSArray *stored;
+        [store fetchDataRecordsOfTypes:[NSSet setWithObject:WKWebsiteDataTypeLocalStorage]
+            completionHandler:^(NSArray *records) { stored = records; }];
+        Until(^BOOL{ return stored != nil; });
+        CHECK(stored.count == (store == regular ? 0 : 1));
+    }
+    puts("Relaunch: cleared profile stayed empty and the other profile kept its cookie and preference.");
+}
+
+static void TestSeparation(void) {
+    CrabWindowController *ui = WindowWithID(@"one");
+    NSMutableDictionary *profile = ProfileForId(@"sample");
+    NSString *legacy = UniqueUIId(@"legacy");
+    profile[@"storageID"] = legacy;
+    profile[@"uuid"] = NativeProfileUUID(legacy);
+    gLegacyProfiles = @[@{@"id":@{@"rawValue":@"sample"}, @"name":@"Sample", @"storageID":legacy, @"isAgentProfile":@NO},
+        @{@"id":@{@"rawValue":@"pf_agent"}, @"name":@"Agent", @"storageID":@"agent", @"isAgentProfile":@YES}];
+    expectedAccount = AccountScope(ui);
+    CHECK(expectedAccount.length);
+    CrabSiteData *panel = [[TestSitePanel alloc] initForWindow:ui];
+    ui->_siteData = panel;
+    [panel.contentView layoutSubtreeIfNeeded];
+    CHECK(panel.separate && !panel.checked && !linkLookups);
+    CHECK(panel.table.enclosingScrollView.frame.size.height > 100 && !panel.table.enclosingScrollView.hasAmbiguousLayout);
+    [panel checkLinks];
+    CHECK(!panel.checking && !linkLookups && [panel.legacyNote.stringValue containsString:@"Disconnect"]);
+    CHECK(BNKWritePrivateData([gSupportPath stringByAppendingPathComponent:@"agent-sessions.json"], Encoded(@{@"sessions":@[]})));
+    CHECK(BNKWritePrivateData(gAccessPath, [NSData data]));
+    AsFrontmost(^{ [panel separate:nil]; });
+    CHECK(!panel.checking && !linkLookups && [panel.legacyNote.stringValue containsString:@"protection changed"]);
+    CHECK(!unlink(gAccessPath.fileSystemRepresentation));
+    CrabWindowController *second = WindowWithID(@"two");
+    second->_siteData = [[TestSitePanel alloc] initForWindow:second];
+    AsFrontmost(^{ [panel separate:nil]; });
+    CHECK(second->_siteData.current && !panel.checking && !linkLookups);
+    CloseSiteDataFor(second);
+    CHECK(panel.current && !second->_siteData);
+    for (NSDictionary *reply in @[@{@"error":@"locked"}, @{@"accounts":@[expectedAccount]}, @{@"accounts":@[]}]) {
+        linkReply = reply;
+        AsFrontmost(^{ [panel separate:nil]; });
+        CHECK(panel.checking);
+        Until(^BOOL{ return !panel.checking; });
+        CHECK(!gClosed && !crab_ui_separate_storage() && !confirmation);
+        CHECK(panel.checked == (!reply[@"error"] && ![reply[@"accounts"] count]));
+    }
+    CHECK(linkLookups == 3 && panel.checked);
+    AsFrontmost(^{ [panel separate:nil]; });
+    CHECK([confirmation.informativeText containsString:@"Sample, Agent"]);
+    Respond(NSAlertFirstButtonReturn);
+    CHECK(!crab_ui_separate_storage() && !gClosed);
+    AsFrontmost(^{ [panel separate:nil]; });
+    gLinkRevision++;
+    Respond(NSAlertSecondButtonReturn);
+    CHECK(!panel.checked && !crab_ui_separate_storage() && !gClosed);
+    AsFrontmost(^{ [panel separate:nil]; });
+    Until(^BOOL{ return panel.checked; });
+    AsFrontmost(^{ [panel separate:nil]; });
+    Respond(NSAlertSecondButtonReturn);
+    CHECK(gClosed && crab_ui_separate_storage() == 1);
+    // Crash recovery must only be able to replay normal workspace edits.
+    NSDictionary *patch = ReadJSONFile(gPatchPath);
+    CHECK([patch[@"batchID"] length] && !patch[@"legacyProfiles"] && !patch[@"separateStorage"]);
+    [panel done:nil];
+    puts("Legacy storage: connected agent, unavailable Keychain, linked account, cancellation, stale check and explicit quit passed.");
+}
+
+static void TestLocalAuthentication(void) {
+    __block BOOL refused = NO;
+    CheckOwner(@"inactive request", ^(BOOL success, NSString *message) {
+        refused = !success && message.length > 0;
+    });
+    CHECK(refused && !gOwnerCheck);
+    NSTextField *label = SetupLabel(@"", NO);
+    NSButton *allow = [NSButton new];
+    DescribePasskeys(label, allow);
+    CHECK(label.stringValue.length && (BrowserPasskeyEntitlement() || allow.hidden));
+    // Read device capability only; don't call evaluatePolicy or request access.
+    LAContext *context = [LAContext new];
+    BOOL available = [context canEvaluatePolicy:LAPolicyDeviceOwnerAuthentication error:nil];
+    printf("Mac owner policy: %s. Passkey entitlement: %s. No authentication requested.\n",
+        available ? OwnerMethod().UTF8String : "unavailable", BrowserPasskeyEntitlement() ? "present" : "absent");
 }
 
 int main(int argc, char **argv) {
     @autoreleasepool {
-        CHECK(argc == 2);
+        NSString *home = [NSFileManager.defaultManager.currentDirectoryPath stringByAppendingPathComponent:@"home"];
+        CHECK([NSHomeDirectory().stringByResolvingSymlinksInPath isEqual:home.stringByResolvingSymlinksInPath]);
         KeepOffscreen();
+        if (argc == 3 && !strcmp(argv[2], "--relaunch")) {
+            TestRelaunch([NSString stringWithUTF8String:argv[1]]);
+            return 0;
+        }
+        CHECK(argc == 2);
         NSDictionary *profile = @{@"id":@"sample", @"name":@"Sample", @"storageID":@"sample", @"uuid":@"",
             @"spaces":@[Space(@"one"), Space(@"two")]};
         NSData *scene = Encoded(@{@"support":[NSString stringWithUTF8String:argv[1]], @"toolNames":@[@"fill_secret"],
             @"scene":@{@"focusedWindow":@"one", @"profiles":@[profile],
                 @"windows":@[@{@"id":@"one", @"activeSpace":@"one"}, @{@"id":@"two", @"activeSpace":@"two"}]}});
+        NSString *marker = [[NSString stringWithUTF8String:argv[1]] stringByAppendingPathComponent:@"browser-lock"];
+        CHECK(crab_ui_begin_access(marker.UTF8String, [marker lengthOfBytesUsingEncoding:NSUTF8StringEncoding], 0));
         CHECK(crab_ui_open_workspace(scene.bytes, scene.length, Remember));
         TestAttention();
+        id activity = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
+            reason:@"Checking persistent WebKit stores offscreen"];
+        TestWebsiteData();
+        [NSProcessInfo.processInfo endActivity:activity];
+        TestLocalAuthentication();
+        gPatchPath = [gSupportPath stringByAppendingPathComponent:@"ui-patch.json"];
+        TestSeparation();
         RegisterAgentWindow(NO);
         crab_ui_stop();
+        crab_ui_end_access();
         CHECK(!NSApp.active);
         puts("Attention: two windows, field editor, IME, drafts, pending reviews and shell guards passed.");
     }

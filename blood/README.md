@@ -93,6 +93,15 @@ files from other programs running as your macOS user.
 For website sessions, Google OAuth client setup, passkey availability and
 agent credentials, see [Signing in with CrabScape](SIGN-IN.md).
 
+### Website data
+
+Open **Settings → Website Data…** to find a domain and clear its cookies,
+cache and local storage. Clear the search for **Remove All…**. The sheet
+names the current profile and asks for confirmation. Private profiles show
+only their open tabs. Older workspaces with shared storage IDs can
+[separate their profiles](SIGN-IN.md#separate-older-profiles) without
+deleting the old sessions or saved logins.
+
 ### Page requests and focus
 
 Launch and restoration leave the foreground application alone. Click a browser
@@ -673,4 +682,6 @@ chat/ask_user timeout, and UI patch operations for tab rename/pin,
 profile/space creation, terminal download records and stripping session-only
 private profiles). Sign-in coverage includes S256 PKCE, callback validation,
 profile isolation, transient URL handling, credential consent and actual
-WebKit field checks. See [Sign-in](SIGN-IN.md) for local build requirements.
+WebKit field checks. The native runner checks Website Data with disposable
+WebKit profiles, then verifies deletion and isolation in a new process.
+See [Sign-in](SIGN-IN.md) for local build requirements.

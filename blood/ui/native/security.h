@@ -296,6 +296,7 @@ static void LockWorkspace(void) {
     if (gLocked || gClosed || gAccessFD < 0) return;
     gLocked = YES;
     DropBrowserAccess();
+    CloseSiteDataFor(nil);
     [gSecurity done:nil];
     NSWindow *modal = NSApp.modalWindow;
     if (modal) { [NSApp abortModal]; [modal orderOut:nil]; }

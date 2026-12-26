@@ -58,9 +58,10 @@ Start the sign-in again there. The resulting session stays in that browser.
   storage. Each newly initialized workspace gets independent storage IDs.
 - Existing profiles keep their storage IDs and saved logins. Two older
   workspaces with the same `personal` or `agent` storage ID can still share
-  data under the same application identity. A copied workspace also carries
-  its IDs. For isolation, initialize a fresh support folder instead of copying
-  `workspace.json`.
+  data under the same application identity. You can [separate older
+  profiles](#separate-older-profiles). Copying `workspace.json` also copies
+  its IDs, even for a new profile. Start a fresh workspace for an independent
+  copy.
 - WebKit receives the full live redirect. Recognized OAuth, SAML and
   credential-bearing addresses are excluded from history, bookmarks,
   retained Agent results, download source addresses and saved page metadata.
@@ -72,6 +73,44 @@ Start the sign-in again there. The resulting session stays in that browser.
 - These checks recognize URL fields. A site can still display sensitive
   information in its content. Check excerpts, screenshots and notes before
   sending them. Existing backups are left intact.
+
+### Manage website data
+
+Open **Settings → Website Data…** or **View → Website Data…** in the profile
+you want to manage. Search for a site, select its row and choose **Remove…**.
+WebKit groups sites by domain, so removing `example.org` can also sign you
+out of `mail.example.org`. Clear the search to enable **Remove All…** for
+the whole profile. Both actions ask for confirmation.
+
+Removal clears cookies, including HttpOnly cookies, caches and local website
+storage. Save offline work first. An open page can store data again. Close
+its tabs and choose **Refresh** to check. In a private profile, the list
+combines the temporary stores of its open tabs. History, bookmarks, saved
+passwords, Google links and site permissions stay intact.
+
+### Separate older profiles
+
+If two workspaces use the same storage ID, clearing a site in either affects
+both. **Separate Storage…** gives older profiles fresh storage IDs without
+clearing their shared data. It appears only for workspaces with legacy IDs.
+
+1. Save work in open forms and private tabs. Disconnect agents and finish
+   any `crab credentials` commands.
+2. In a regular profile, open **Website Data… → Check Google Links**. This
+   checks Keychain for links on the affected regular profiles. If one is
+   linked, [unlink it](#link-a-google-account) and check again.
+3. Choose **Separate Storage…**. Review the names, including the Agent
+   profile if listed. **Cancel** keeps the current IDs. **Separate & Quit**
+   saves your windows and closes the browser, including private tabs.
+4. Reopen the workspace. Regular tabs, history and bookmarks stay with their
+   profiles. Sign in again, review new permission requests, and add any
+   saved logins you still need.
+
+The old website data, Keychain entries and permission decisions stay under
+their old IDs. Nothing imports or deletes them. Browser lock keeps its
+setting. If the workspace is busy or the reviewed profiles have changed,
+the browser leaves their IDs alone. Reopen Website Data to try again.
+Recovering a pending window save never retries a storage change.
 
 ## Link a Google account
 

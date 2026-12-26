@@ -48,3 +48,36 @@ priv fn browser_available(support: str) -> bool needs { std.sys.Fs } {
     let access = browser_access(support)
     access == .Unprotected || access == .Unlocked
 }
+
+priv fn legacy_profiles(w: crab.state.Workspace) -> Vec<crab.state.Profile> {
+    w.profiles.filter { profile => !profile.is_incognito && !profile.storage_id.starts_with("web_") }
+}
+
+// Called only after a person has confirmed and a normal quit has committed.
+// The UI still owns ui.lock. Never replay this choice from a recovery file,
+// import a shared website session or copy the old Keychain credentials.
+priv fn separate_legacy_storage(support: str, reviewed: Vec<crab.state.Profile>, protected: bool) -> bool needs { std.sys.Random, std.sys.Fs } {
+    if reviewed.is_empty() { return false }
+    let path = workspace_path(support)
+    std.sys.Fs.with_lock("$path.lock", .ExclusiveNonBlocking, || -> bool {
+        let lease = std.sys.Fs.open(std.path.join(support, "agent-tabs.lock"), .ReadNonBlockNoFollow) ?? return false
+        defer std.sys.Fs.close_quiet(move lease)
+        let stat = std.sys.Fs.stat_fd(lease) ?? return false
+        if stat.kind != .File || stat.nlink != 1 || stat.len != 0 || stat.mode & 0o077 != 0 { return false }
+        std.sys.Fs.lock(lease, .ExclusiveNonBlocking) ?? return false
+        std.sys.Fs.with_lock(std.path.join(support, "credentials.lock"), .ExclusiveNonBlocking, || -> bool {
+            // Quit releases the authenticated lease before handing back to
+            // Blood. Keep protection in place and refuse new recovery work.
+            let expected: BrowserAccess = if protected { .Locked } else { .Unprotected }
+            if !ui_owner_present(support) || browser_access(support) != expected { return false }
+            if (crab.state.read_store_bytes(std.path.join(support, "ui-patch.json")) ?? return false).is_some() { return false }
+            let latest = (crab.state.load_workspace(path) ?? return false) ?? return false
+            if crab.state.validate_profiles(latest.profiles).is_some() || legacy_profiles(latest) != reviewed { return false }
+            for profile in mut latest.profiles {
+                if reviewed.contains(profile) { profile.storage_id = new_web_storage() ?? return false }
+            }
+            if crab.state.validate_profiles(latest.profiles).is_some() { return false }
+            crab.state.save_workspace(path, latest) ?? false
+        }) ?? false
+    }) ?? false
+}

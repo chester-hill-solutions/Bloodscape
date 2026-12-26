@@ -19,6 +19,8 @@ pub extern service Ui {
     fn metadata_policy() -> std.ffi.CFn<fn([u8], u64) -> u64>
     fn open_workspace(state: [u8], remember: std.ffi.CFn<fn([u8], u64) -> u64>) -> u64 = "crab_ui_open_workspace";
     fn run() -> u64 = "crab_ui_run";
+    // Explicit quit only: 0 = no request, 1 = unprotected, 2 = protected.
+    fn separate_storage() -> u64 = "crab_ui_separate_storage";
     fn read_request(mut bytes: [u8]) -> u64 = "crab_ui_read_request";
     fn complete(response: [u8]) -> () = "crab_ui_complete";
     fn stop() -> () = "crab_ui_stop";
