@@ -38,8 +38,22 @@ pub fn is_http_url(raw: str) -> bool {
     }
 }
 
-pub fn parse_href(raw: str) -> Option<str> {
-    try { .Some(std.url.parse(raw)?.href()) } catch { std.Malformed { .. } => .None }
+// Validate the spelling before URL normalization can discard controls or
+// turn a backslash into a path separator. WebKit refuses embedded logins.
+priv fn web_url(raw: str) -> Option<std.url.Url> {
+    if !is_http_url(raw) || raw.contains("\\") { return .None }
+    for ch in raw.chars() {
+        if ch < 32 || ch == 127 || (ch >= 8234 && ch <= 8238) || (ch >= 8294 && ch <= 8297) { return .None }
+    }
+    let parsed = std.url.parse(raw) ?? return .None
+    if !parsed.username().is_empty() || !parsed.password().is_empty() || parsed.origin() == "null" { return .None }
+    .Some(parsed)
+}
+
+// Reviewed links must already be exact. Only typed input can turn spaces
+// in a path or a query into percent escapes.
+pub fn safe_navigation_url(raw: str) -> bool {
+    raw.len() <= 8192 && !raw.contains(" ") && web_url(raw).is_some()
 }
 
 // Callback parameters are for the current document only. Compare decoded

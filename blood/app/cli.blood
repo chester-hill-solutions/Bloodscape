@@ -412,6 +412,16 @@ priv fn edit_tab(mut w: crab.state.Workspace, loc: (u64, u64), cmd: str, arg: st
     fail .UnknownItem
 }
 
+// A CLI argument can name a website, never an implicit search. Reuse the
+// address field's normalization, including local development addresses.
+priv fn cli_address(raw: str) -> Option<str> needs { std.sys.Stdio } {
+    let address = crab.state.resolve_with_search(raw, "") ?? {
+        std.sys.Stdio.eprintln("crab: enter a web address or about:blank")
+        return .None
+    }
+    .Some(address.url)
+}
+
 priv fn cmd_tab(support: str, cmd: str, rest: Vec<str>) -> u8 needs { std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let navigates = cmd == "navigate" || cmd == "open" || cmd == "new-tab"
     if rest.len() < 2 && (cmd == "select-tab" || cmd == "focus-page" || (navigates && cmd != "new-tab")) {
@@ -419,6 +429,7 @@ priv fn cmd_tab(support: str, cmd: str, rest: Vec<str>) -> u8 needs { std.sys.Ra
         return 2
     }
     let arg = if rest.len() > 1 { rest[1].clone() } else if cmd == "new-tab" { "about:blank" } else { "" }
+    if navigates { arg = cli_address(arg) ?? return 2 }
     if navigates && crab.state.is_sign_in_address(arg) {
         std.sys.Stdio.eprintln("crab: sign-in links cannot be saved as tabs. Open the site in a browser window.")
         return 2
@@ -1541,7 +1552,7 @@ pub fn run_cli() -> u8 needs { std.sys.Random, std.sys.Process, std.sys.Fs, std.
             else if !rest[i].starts_with("--") { url = rest[i].clone() }
             i += 1
         }
-        return cmd_ui(support, url, shell_control)?
+        return cmd_ui(support, cli_address(url) ?? return 2, shell_control)?
     }
     if cmd == "doctor" { return cmd_doctor(support, rest.slice(1, rest.len()))? }
     if cmd == "serve" {

@@ -260,6 +260,42 @@ test "settings validation and omnibox" {
     assert c.url == "http://localhost:8000/x" && c.kind is .Url
 }
 
+test "address entry keeps web destinations and malformed links out of search" {
+    let search = "https://search.test/?q=%s"
+    for (input, expected) in [
+        ("example.org:8443/docs/a b?q=two words#top", "https://example.org:8443/docs/a%20b?q=two%20words#top"),
+        ("HTTPS://EXAMPLE.ORG:443/path", "https://example.org/path"),
+        ("127.0.0.2:8080/status", "http://127.0.0.2:8080/status"),
+        ("localhost:8000/forms", "http://localhost:8000/forms"),
+        ("printer.local:631", "http://printer.local:631/"),
+        ("192.168.1.2:8443", "https://192.168.1.2:8443/"),
+        ("[2001:db8::1]/a", "https://[2001:db8::1]/a"),
+        ("::1/notes", "http://[::1]/notes"),
+        ("//example.org/page", "https://example.org/page"),
+        ("café.example/été", "https://xn--caf-dma.example/%C3%A9t%C3%A9"),
+        ("example.中国", "https://example.xn--fiqs8s/"),
+        ("example.test/redirect?code=only-here", "https://example.test/redirect?code=only-here"),
+        ("about:blank", "about:blank")
+    ] {
+        let address = resolve_with_search(input, search) ?? ResolvedAddress { url: "", kind: .Search }
+        assert address.kind == .Url && address.url == expected
+        assert resolve_with_search(input, "") == .Some(address)
+    }
+    for input in ["file:///document/test", "data:text/plain,hello", "ftp://files.test/", "javascript:void(0)",
+                  "about:history", "mailto:someone@example.test", "https://bad host.test", "https://",
+                  "https://sample:example@host.test/", "sample:example@host.test", "https://bad.test\\other",
+                  "example.test:99999/path?code=sensitive", "localhost:bad/path", "[::1]:80800/",
+                  "https://exam\nple.test/", "https://example.test/\u{202e}a",
+                  "explain https://sample.test/callback?code=private"] {
+        assert resolve_with_search(input, search).is_none()
+    }
+    for query in ["1.25", "boats and tides", "site:example.org waves", "example.org facts", "hello 🦀"] {
+        let address = resolve_with_search(query, search) ?? ResolvedAddress { url: "", kind: .Url }
+        assert address.kind == .Search && address.url.starts_with("https://search.test/")
+        assert resolve_with_search(query, "").is_none()
+    }
+}
+
 test "store roundtrip" {
     provide { std.sys.Host } {
         let t = std.test.TempDir.with_prefix("crab-state")?

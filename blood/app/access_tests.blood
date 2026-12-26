@@ -108,6 +108,24 @@ test "offline tab commands leave live, protected and unrecovered windows untouch
     }
 }
 
+test "offline tab commands save only destinations the browser can load" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("crab-tab-address")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        for cmd in ["new-tab", "open", "navigate"] {
+            for value in ["file:///document/test", "plain words", "https://bad host.test",
+                          "https://name:example@sample.test/", "sample.test/?code=private"] {
+                assert cmd_tab(dir, cmd, [cmd.clone(), value.clone()]) == 2
+            }
+        }
+        assert !std.sys.Fs.exists(workspace_path(dir))?
+        assert !std.sys.Fs.exists(std.path.join(dir, "history.json"))?
+        assert cmd_tab(dir, "new-tab", ["new-tab", "example.test/road map"]) == 0
+        assert crab.state.current_url(load_or_init_workspace(dir)?, pf_id("ws_1")) == .Some("https://example.test/road%20map")
+    }
+}
+
 test "a protected workspace revokes existing launches independently of cooperation writes" {
     provide { std.sys.Host } {
         let tmp = std.test.TempDir.with_prefix("crab-revoke")?

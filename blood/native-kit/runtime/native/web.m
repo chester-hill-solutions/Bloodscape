@@ -207,7 +207,9 @@ void Popup(BNKTab *parent, NSURL *url) {
 }
 
 static void Open(NSString *key, Object args, NSString *hook, double timeout, Class embeddedView, Reply done) {
-    if (tabs[key] || tabs.count >= 32) return done(Failure(@"Duplicate tab or tab limit reached"));
+    // Only the native browser can supply a view class. Keep the automation
+    // and popup limit without disabling the person's next browser tab.
+    if (tabs[key] || (!embeddedView && tabs.count >= 32)) return done(Failure(@"Duplicate tab or tab limit reached"));
     NSURL *url = [NSURL URLWithString:args[@"url"]];
     NSString *root = args[@"root"];
     if (!Permitted(url,nil,root != nil)) return done(Failure(@"Expected HTTP(S), about:blank or kit://app/ with root"));

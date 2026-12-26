@@ -50,37 +50,28 @@ priv fn namepart(host: str) -> str {
     host.clone()
 }
 
-priv fn is_loopback(s: str) -> bool {
-    let name = lower_ascii(namepart(hostpart(s)))
-    name == "localhost" || name == "127.0.0.1" || name == "::1" || name == "[::1]" || name.ends_with(".local")
-}
-
-priv fn looks_like_host(s: str) -> bool {
-    let name = namepart(hostpart(s))
+priv fn looks_like_host(name: str) -> bool {
+    if name.starts_with("[") { return true }
     if !name.contains(".") || name.starts_with(".") || name.ends_with(".") { return false }
-    for i in 0..name.len() {
-        let c = name.byte(i)
-        if c == ' ' || c == 9 || c == 10 || c == 13 { return false }
-    }
-    let last = name.len() - 1
     let start = 0
     for i in 0..name.len() {
-        if name.byte(i) == '.' {
-            if i == last { start = i + 1; break }
-            start = i + 1
-        }
+        if name.byte(i) == '.' { start = i + 1 }
     }
-    if start > last { return false }
+    if name[start..].starts_with("xn--") { return true }
     for i in start..name.len() {
         let c = name.byte(i)
-        let alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
-        if !alpha { return false }
+        if c < 128 && !(c >= 'a' && c <= 'z') { return false }
     }
     true
 }
 
+priv fn destination(raw: str) -> Option<ResolvedAddress> {
+    let url = if raw == "about:blank" { raw.clone() } else { (web_url(raw) ?? return .None).href() }
+    .Some(ResolvedAddress { url, kind: .Url })
+}
+
 priv fn make_search(q: str, template: str) -> Option<ResolvedAddress> {
-    if !valid_search_template(template) { return .None }
+    if !valid_search_template(template) || is_sign_in_title(q) { return .None }
     let enc = ""
     std.url.encode_component(mut enc, q)
     let url = template.replace("%s", enc)
@@ -94,27 +85,23 @@ pub fn resolve_address(input: str) -> Option<ResolvedAddress> {
 pub fn resolve_with_search(input: str, template: str) -> Option<ResolvedAddress> {
     let trimmed = input.trim()
     if trimmed.is_empty() { return .None }
-    if explicit_scheme(trimmed) {
-        let url = parse_href(trimmed) ?? trimmed.clone()
-        return .Some(ResolvedAddress { url, kind: .Url })
+    if trimmed.starts_with("//") { return destination("https:$trimmed") }
+    if explicit_scheme(trimmed) { return destination(trimmed) }
+    let authority = hostpart(trimmed)
+    if authority.contains(" ") { return make_search(trimmed, template) }
+    // Never send an address with credentials or a malformed port to search.
+    if authority.contains("@") { return .None }
+    if authority.contains(":") && (try std.sys.IpAddr.parse(authority)) is .Ok(.V6(address)) {
+        let host = address.text()
+        let scheme = if host == "::1" { "http" } else { "https" }
+        return destination("$scheme://[$host]${trimmed[authority.len()..]}")
     }
-    if trimmed.contains(" ") { return make_search(trimmed, template) }
-    if is_loopback(trimmed) {
-        let candidate = "http://"
-        candidate.push(trimmed)
-        match parse_href(candidate.clone()) {
-            .Some(u) => return .Some(ResolvedAddress { url: u, kind: .Url })
-            .None => {}
-        }
+    let name = lower_ascii(namepart(authority))
+    let ipv4 = (try std.sys.IpAddr.parse(name)) is .Ok(.V4(_))
+    if name == "localhost" || name == "[::1]" || name.ends_with(".local") || (ipv4 && name.starts_with("127.")) {
+        return destination("http://$trimmed")
     }
-    if looks_like_host(trimmed) {
-        let candidate = "https://"
-        candidate.push(trimmed)
-        match parse_href(candidate.clone()) {
-            .Some(u) => return .Some(ResolvedAddress { url: u, kind: .Url })
-            .None => {}
-        }
-    }
+    if ipv4 || looks_like_host(name) { return destination("https://$trimmed") }
     make_search(trimmed, template)
 }
 

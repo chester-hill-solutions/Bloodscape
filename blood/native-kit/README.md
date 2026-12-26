@@ -21,6 +21,8 @@ Fork improvements carried here:
   navigation. Restoring windows never waits for a remote page to finish.
   The embedded view class comes from the AppKit host, so the browser can
   extend the native WebKit menu without exposing menu actions to callers.
+  The 32-view limit applies to `preview_open` and automatic pop-ups. Only
+  the native host can open more views, as the person selects browser tabs.
 
 - `BNKNavigationHost` lets the embedded view handle link actions received
   through either WebKit delegate. The browser decides whether to create a

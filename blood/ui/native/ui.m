@@ -1763,7 +1763,11 @@ static NSString *WebOrigin(NSURL *url) {
 static NSURL *WebDestination(NSString *address) {
     if (![address isKindOfClass:NSString.class] || !address.length) return nil;
     NSURL *url = [NSURL URLWithString:address];
-    return WebOrigin(url).length && !url.user && !url.password ? url : nil;
+    return WebOrigin(url).length && !url.user && !url.password && url.port.unsignedIntegerValue <= 65535 ? url : nil;
+}
+
+static NSURL *TabDestination(NSString *address) {
+    return [address isEqual:@"about:blank"] ? [NSURL URLWithString:address] : WebDestination(address);
 }
 
 static NSDictionary *ReadJSONFile(NSString *path) {
@@ -3160,7 +3164,9 @@ static WKWebView *EmbeddedView(CrabWindowController *ui, NSDictionary *tab, NSSt
     NSString *tid = tab[@"id"];
     if (!tid.length) return nil;
     if (gViews[tid]) return gViews[tid];
-    NSMutableDictionary *args = [@{@"url":tab[@"url"] ?: @"about:blank", @"tabId":tid} mutableCopy];
+    // Create the view independently of its saved address. The first load
+    // happens only after attachment, including on a recovered workspace.
+    NSMutableDictionary *args = [@{@"url":@"about:blank", @"tabId":tid} mutableCopy];
     if (ui->_profileUUID.length) args[@"profile"] = ui->_profileUUID;
     AttachPermissionArgs(ui, args);
     args[@"frameHook"] = gFrameHook ?: @"";
@@ -3194,7 +3200,7 @@ static void AttachPaneItems(CrabWindowController *ui) {
         NSView *container = ui->_paneViews[pid];
         NSString *item = ui->_paneItems[pid] ?: @"";
         if (ui->_handoff && [item isEqual:ui->_activeTab]) continue;
-        NSDictionary *tab = item.length ? TabForId(ui, item) : nil;
+        NSMutableDictionary *tab = item.length ? (id)TabForId(ui, item) : nil;
         NSString *problem = nil;
         BOOL fresh = tab && !gViews[item];
         WKWebView *web = tab ? EmbeddedView(ui, tab, &problem) : nil;
@@ -3204,9 +3210,17 @@ static void AttachPaneItems(CrabWindowController *ui) {
         if (web) {
             AttachWebView(web, container);
             if (fresh) {
-                NSURL *url = [NSURL URLWithString:tab[@"url"] ?: @"about:blank"];
-                WKNavigation *load = [web loadRequest:[NSURLRequest requestWithURL:url]];
-                if (gRestoringWindows && [tab[@"existing"] boolValue]) ((CrabWebView *)web).restoredLoad = load;
+                NSURL *url = TabDestination(tab[@"url"]);
+                if (url) {
+                    WKNavigation *load = [web loadRequest:[NSURLRequest requestWithURL:url]];
+                    if (gRestoringWindows && [tab[@"existing"] boolValue]) ((CrabWebView *)web).restoredLoad = load;
+                } else {
+                    // Earlier versions could save arbitrary text here. Do
+                    // not open it as a file or send it to the search engine.
+                    tab[@"url"] = @"about:blank";
+                    if (![tab[@"renamed"] boolValue]) tab[@"title"] = @"New Tab";
+                    ((CrabWebView *)web).pageError = @"Couldn’t reopen this tab. Enter a web address to continue.";
+                }
             }
             UpdateStartView(ui,web,web.URL.absoluteString ?: tab[@"url"]);
         } else {
@@ -3446,7 +3460,7 @@ static void UpdateControlAvailability(CrabWindowController *ui) {
     UpdateSiteButton(ui);
     WKWebView *web = ui->_activeTab ? gViews[ui->_activeTab] : nil;
     BOOL hasTab = (ui->_activeTab.length > 0 && web != nil);
-    if (ui->_closeButton) ui->_closeButton.enabled = hasTab;
+    if (ui->_closeButton) ui->_closeButton.enabled = ui->_activeTab.length > 0;
     if (ui->_snipButton) ui->_snipButton.enabled = hasTab && !web.loading && WebOrigin(web.URL).length > 0 && !TransientAddress(web.URL.absoluteString);
     if (ui->_backButton) ui->_backButton.enabled = hasTab && web.canGoBack;
     if (ui->_forwardButton) ui->_forwardButton.enabled = hasTab && web.canGoForward;
@@ -5253,7 +5267,7 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
         if (foreground ? !BrowserWindowReady(self) : !ShellMayEdit() || self->_window.miniaturized) return;
         if (![result[@"tab"] isEqual:self->_activeTab]) return;
         NSString *address = ConversationString(result, @"address");
-        NSURL *url = [address isEqual:@"about:blank"] ? [NSURL URLWithString:address] : WebDestination(address);
+        NSURL *url = TabDestination(address);
         if (url) [self openAddress:url];
         else PanelNotice(self->_window, @"Enter an HTTP or HTTPS address, or type words to search.");
     });

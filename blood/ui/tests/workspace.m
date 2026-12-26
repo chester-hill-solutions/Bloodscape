@@ -864,6 +864,56 @@ static void TestSeparation(void) {
     puts("Legacy storage: connected agent, unavailable Keychain, linked account, cancellation, stale check and explicit quit passed.");
 }
 
+// An older CLI could save arbitrary text as a tab URL. Selecting the row
+// must still give the person a working address field and Close command.
+static void TestUnsupportedTab(CrabWindowController *ui) {
+    NSString *initial = ui->_activeTab;
+    NSMutableDictionary *legacy = BlankTab(@"file:///document/test");
+    legacy[@"title"] = @"Reference";
+    legacy[@"renamed"] = @YES;
+    [ui->_tabs addObject:legacy];
+    [ui->_table noteNumberOfRowsChanged];
+    SelectTab(ui,legacy[@"id"]);
+    CrabWebView *page = (id)gViews[legacy[@"id"]];
+    CHECK(page && page.window == ui->_window && ui->_closeButton.enabled);
+    CHECK(!page.loading && !page.URL && !gUiRequest && !confirmation);
+    CHECK([legacy[@"url"] isEqual:@"about:blank"] && [legacy[@"title"] isEqual:@"Reference"]);
+    CHECK(!ui->_address.stringValue.length && !ui->_statusBanner.hidden && !ui->_dismissNotice.hidden);
+    CHECK(![ui->_statusLabel.stringValue containsString:@"document/test"]);
+    Choose(ui->_window, ^{ [ui openAddress:[NSURL URLWithString:@"about:blank"]]; });
+    Until(^BOOL{ return !page.loading && [page.URL.absoluteString isEqual:@"about:blank"] && !page.pageError; });
+    [ui closeTab:nil];
+    CHECK(!BNKView(legacy[@"id"]) && !NSApp.active);
+    SelectTab(ui,initial);
+}
+
+// Exercise the real WebKit registry without launching dozens of network
+// loads. An agent at its limit must not strand the person's next tab.
+static void TestBrowserTabCapacity(CrabWindowController *ui) {
+    NSString *initial = ui->_activeTab;
+    WKWebView *original = gViews[initial];
+    CHECK(original && gViews.count < 32);
+    while (gViews.count < 32) {
+        NewBrowserTab(ui,nil,YES);
+        NSDictionary *row = ui->_tabs.lastObject;
+        CHECK(!gViews[row[@"id"]] && EmbeddedView(ui,row,nil));
+    }
+    __block NSDictionary *result;
+    WebCall(@"preview_open", @{@"tabId":@"agent-overflow", @"url":@"about:blank"}, @"", ^(Object reply) { result = reply; });
+    CHECK(result[@"error"] && !BNKView(@"agent-overflow") && gViews.count == 32);
+    NewBrowserTab(ui,nil,NO);
+    NSString *fresh = ui->_activeTab;
+    CHECK(![initial isEqual:fresh] && ui->_tabs.lastObject == TabForId(ui,fresh));
+    CHECK(gViews[fresh] && gViews[fresh].window == ui->_window && ui->_closeButton.enabled);
+    CHECK(gViews[initial] == original && BNKView(initial) == original);
+    CHECK(BNKOpenEmbeddedTab(@{@"url":@"about:blank", @"tabId":fresh},gPageHook,CrabWebView.class)[@"error"]);
+    [ui closeTab:nil];
+    CHECK(!BNKView(fresh) && !gViews[fresh] && !NSApp.active);
+    SelectTab(ui, initial);
+    CHECK(gViews[initial] == original && original.window == ui->_window);
+    puts("Browser tabs: opened and closed a 33rd view, preserved the original page and kept the automation limit.");
+}
+
 // Each half runs in a separate process. The first exits without invoking
 // the quit path. Blood consumes only its checkpoint before the second opens.
 static void TestInterruptedLaunch(NSString *support, BOOL recovered) {
@@ -918,6 +968,8 @@ static void TestInterruptedLaunch(NSString *support, BOOL recovered) {
     CHECK([first->_tabs[2][@"url"] isEqual:@"https://read.example.test/later"] && !gViews[first->_tabs[2][@"id"]]);
     CHECK([first->_tabs[3][@"url"] isEqual:@"about:blank"] && !gViews[first->_tabs[3][@"id"]]);
     CHECK(!gUiRequest && !confirmation && !NSApp.active);
+    TestUnsupportedTab(first);
+    TestBrowserTabCapacity(first);
     RegisterAgentWindow(NO);
     crab_ui_stop();
     puts("Interrupted launch: Blood restored both windows, panes, focus, names, pins, lazy tabs and undo without private or sign-in data.");

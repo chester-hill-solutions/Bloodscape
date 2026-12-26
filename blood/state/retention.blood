@@ -9,16 +9,6 @@ pub fn is_agent_space(w: Workspace, space: Space) -> bool {
     false
 }
 
-pub fn safe_navigation_url(raw: str) -> bool {
-    if raw.len() > 8192 || !is_http_url(raw) || raw.contains("\\") { return false }
-    let parsed = std.url.parse(raw) ?? return false
-    if !parsed.username().is_empty() || !parsed.password().is_empty() || parsed.origin() == "null" { return false }
-    for ch in raw.chars() {
-        if ch <= 32 || ch == 127 || (ch >= 8234 && ch <= 8238) || (ch >= 8294 && ch <= 8297) { return false }
-    }
-    true
-}
-
 pub fn safe_result_url(raw: str) -> bool {
     safe_navigation_url(raw) && !is_sign_in_address(raw)
 }

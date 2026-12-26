@@ -502,6 +502,16 @@ session-only. New Window from a private space opens a blank regular window.
   Previous tabs remain in the sidebar, and **Reopen Closed Window** can open
   the other saved windows on demand. Only visible panes load at launch.
 
+The address field accepts web addresses and searches. A bare domain or IP
+address uses HTTPS, except for loopback and `.local` hosts, which use HTTP.
+You can include a port, spaces in a path, or an international domain name.
+The CLI accepts the same addresses and `about:blank`. It never turns a
+command-line argument into a search. If an older workspace contains an
+unsupported address, the tab opens on the start page with a notice.
+
+The 32-view limit on automated browsing doesn’t limit your browser tabs.
+Selecting a new tab leaves the other pages and their unsent edits in memory.
+
 ### Links and pop-ups
 
 Clicking a link that requests a new window opens a tab in the same profile.
