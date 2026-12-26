@@ -280,20 +280,24 @@ test "journal keeps targets without form values, prompt responses or quoted jour
         let dir = t.path()
         let values = r#"{"tab_id":"si_agent","handle":"eh_1","text":"draft-one","value":"draft-two","characters":"draft-three","label":"draft-four","key":"draft-five","prompt_text":"draft-six","checked":true,"extra":{"token":"draft-seven"},"note":"draft-eight"}"#
         let echoed = r#"{"result":{"value":"draft-two"},"diff":{"after":"draft-one"},"characters":"draft-three"}"#
-        for tool in ["type_text","set_field","fill","get_field","check","select_option","press_key","handle_dialog"] {
+        let fields = ["type_text","set_field","fill","get_field","check","select_option","press_key","handle_dialog","get_dialog"]
+        let metadata = ["get_journal","fill_secret","ask_user","answer_turn","get_person_turns","select_page_session",
+                        "report_activity","send_feedback","request_permission","submit_work","list_work"]
+        for tool in fields {
             append_entry(dir,"s",tool,tool,values,"allowed",1.0,echoed)
         }
-        for tool in ["get_journal","fill_secret","ask_user","answer_turn","get_person_turns","select_page_session"] {
-            append_entry(dir,"s",tool,tool,"{}","failed",1.0,echoed)
+        for tool in metadata {
+            append_entry(dir,"s",tool,tool,values,"failed",1.0,echoed)
         }
         let file = std.sys.Fs.read_text(journal_path(dir,"s"))?
         assert !file.contains("draft-")
         let entries = read_entries(dir,"s",50)
-        assert entries.len() == 14
+        assert entries.len() == fields.len() + metadata.len()
         for i in 0..entries.len() {
             let e = entries[i]
             assert e.result_preview.is_empty() && !e.arguments.contains("true")
-            if i < 8 { assert e.arguments.contains("eh_1") && e.arguments.contains("si_agent") }
+            if i < fields.len() { assert e.arguments.contains("eh_1") && e.arguments.contains("si_agent") }
+            else { assert e.arguments == "{}" }
         }
         let steps = redact_steps("run", [
             JournalStep { tool: "handle_dialog", arguments: r#"{"prompt_text":"draft-a"}"# },

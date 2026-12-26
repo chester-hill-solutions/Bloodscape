@@ -567,6 +567,68 @@ test "run steps stop at failure and enforce policy" {
     }
 }
 
+test "run validates the whole batch before acting" {
+    provide { std.sys.Host, kit.Native } {
+        let t = std.test.TempDir.with_prefix("crab-run-limits")?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = LocalProvider.new(test_workspace())
+        p.support_dir = t.path()
+        let batch = CallContext { session_id:"group", grant:person_grant(), call_id:"bounded", tool:"run", arguments:"" }
+        let activity = r#"{"tool":"report_activity","arguments":{"status":"private-status"}}"#
+        let many = "[$activity"
+        for _ in 0..50 { many.push(r#",{"tool":"list_windows"}"#) }
+        many.push("]")
+        for invalid in [many, "[]", "[$activity,{\"tool\":\"list_tabs\",\"keep\":[3]}]",
+                        "[$activity,{\"tool\":\"list_tabs\",\"arguments\":false}]"] {
+            batch.arguments = "{\"steps\":${std.json.encode(invalid)}}"
+            assert p.execute(batch).is_err()
+        }
+        assert p.audit.entries.len() == 4
+        let bounded = "["
+        for i in 0..50 {
+            if i > 0 { bounded.push(",") }
+            bounded.push(r#"{"tool":"list_tabs","keep":["no_such_field"]}"#)
+        }
+        bounded.push("]")
+        batch.arguments = "{\"steps\":${std.json.encode(bounded)}}"
+        let .Ok(ok) = p.execute(batch) else { assert false; return }
+        assert ok.data.contains("\"completed\":50") && !ok.data.contains("si_agent")
+        let latest = crab.agent.read_entries(t.path(), "group", 1)
+        assert latest[0].steps.len() == 50
+        assert !std.sys.Fs.exists(std.path.join(t.path(), "activity.jsonl"))?
+    }
+}
+
+test "run keeps private messages off disk even after selecting a regular conversation" {
+    provide { std.sys.Host, kit.Native } {
+        let t = std.test.TempDir.with_prefix("crab-run-private")?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = LocalProvider.new(test_workspace())
+        p.support_dir = t.path()
+        let batch = CallContext { session_id:"group", grant:person_grant(), call_id:"private", tool:"run", arguments:"" }
+        let activity = r#"{"tool":"report_activity","arguments":{"status":"private-status"}}"#
+        let select = r#"{"tool":"select_page_session","arguments":{"tab_id":"si_agent"}}"#
+        for write in [activity, r#"{"tool":"send_feedback","arguments":{"message":"private-feedback"}}"#,
+                      r#"{"tool":"submit_work","arguments":{"title":"private-title","summary":"private-summary"}}"#,
+                      r#"{"tool":"answer_turn","arguments":{"turn_id":"pt_old","answer":"private-answer"}}"#] {
+            let _ = p.private_selections.insert("group")
+            let steps = "[$select,$write]"
+            batch.arguments = "{\"steps\":${std.json.encode(steps)}}"
+            let .Ok(stopped) = p.execute(batch) else { assert false; return }
+            assert stopped.data.contains("private_session") && stopped.data.contains("\"failed_step\":1")
+            assert !p.private_selections.contains("group")
+        }
+        assert p.workspace.work_items.is_empty()
+        for name in ["chat.jsonl", "activity.jsonl", "agent-feedback.jsonl", "page-sessions.json"] {
+            assert !(std.sys.Fs.read_text(std.path.join(t.path(), name)) ?? "").contains("private-")
+        }
+        assert !std.sys.Fs.read_text(crab.agent.journal_path(t.path(), "group"))?.contains("private-")
+        let separate = CallContext { tool:"report_activity", arguments:r#"{"status":"regular status"}"#, ..batch.clone() }
+        assert p.execute(separate).is_ok()
+        assert std.sys.Fs.read_text(std.path.join(t.path(), "chat.jsonl"))?.contains("regular status")
+    }
+}
+
 test "journal keeps private steps private across a conversation switch and a delayed approval" {
     provide { std.sys.Host, kit.Native } {
         let t = std.test.TempDir.with_prefix("crab-private-journal")?
@@ -807,6 +869,35 @@ test "mcp approval methods" {
 
 priv fn person_grant() -> crab.protocol.SessionGrant {
     crab.protocol.grant_of([.ReadSidebar, .ReadPage, .ActTabsOwn, .ActPage, .UploadFile, .UseMedia, .NavigateFile, .AskUser, .UseSecret], pid("pf_agent"), .Stdio)
+}
+
+test "person channel reports failed writes without parking undelivered questions or copying text to the journal" {
+    provide { std.sys.Host, kit.Native } {
+        let t = std.test.TempDir.with_prefix("crab-chat-write")?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = LocalProvider.new(test_workspace())
+        p.support_dir = t.path()
+        let grant = person_grant()
+        let _ = p.sessions.connect("chat", "Client", grant)
+        let call = CallContext { session_id:"chat", grant, call_id:"write", tool:"ask_user", arguments:r#"{"question":"undelivered question"}"# }
+        let chat = std.path.join(t.path(), "chat.jsonl")
+        std.sys.Fs.symlink("missing", chat)?
+        let .Err(failed) = p.execute(call) else { assert false; return }
+        assert failed.code == "state_unavailable" && p.prompts.is_empty()
+        call.tool = "report_activity"
+        call.arguments = r#"{"status":"undelivered status"}"#
+        let .Ok(partial) = p.execute(call) else { assert false; return }
+        assert partial.data.contains("\"stored\":true") && partial.data.contains("\"posted\":false")
+        assert std.sys.Fs.read_text(std.path.join(t.path(), "activity.jsonl"))?.contains("undelivered status")
+        std.sys.Fs.remove(chat)?
+        call.tool = "send_feedback"
+        call.arguments = r#"{"message":"undelivered message"}"#
+        std.sys.Fs.create_dir(std.path.join(t.path(), "agent-feedback.jsonl"))?
+        let .Err(unavailable) = p.execute(call) else { assert false; return }
+        assert unavailable.code == "state_unavailable" && !std.sys.Fs.exists(chat)?
+        let saved = std.sys.Fs.read_text(crab.agent.journal_path(t.path(), "chat"))?
+        assert !saved.contains("undelivered")
+    }
 }
 
 test "person channel records chat and times out ask_user" {

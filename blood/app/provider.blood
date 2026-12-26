@@ -1197,7 +1197,7 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext, args: Map<str, std.jso
         let note = "Native media via Blood Native Kit."
         return .Ok(crab.protocol.ToolResult { tool: call.tool.clone(), provenance: .AppState, data: resp, note: .Some(note), call_id: .None })
     }
-    match extra_tool(mut p, call.clone(), frame_id, share_key.is_some()) {
+    match extra_tool(mut p, call, args, frame_id, share_key.is_some()) {
         .Ok(.Some(tr)) => return .Ok(tr)
         .Ok(.None) => {}
         .Err(e) => return .Err(e)
@@ -1246,7 +1246,7 @@ priv fn execute_checked(mut p: LocalProvider, call: CallContext, confirmed: Opti
 priv fn record_failure(mut p: LocalProvider, call: CallContext, e: ProviderError, started_ms: f64) needs { std.sys.Fs, std.sys.Clock } {
     let denied = match e.code {
         "denied" | "foreign_item" | "foreign_space" | "paused" | "fresh_read_required" |
-        "stale_approval" | "stale_authority" | "origin_changed" | "forbidden_field" => true
+        "stale_approval" | "stale_authority" | "origin_changed" | "forbidden_field" | "private_session" => true
         _ => false
     }
     record_audit(mut p, call, if denied { .Denied } else { .Failed })
@@ -1260,6 +1260,14 @@ priv fn authorize_and_dispatch(mut p: LocalProvider, call: CallContext, capabili
     let tool = call.tool.clone()
     if coop.agents_paused && tool != "get_cooperation" && tool != "capabilities" {
         return .Err(provider_error("paused", "The person paused agents in the browser."))
+    }
+    if call.private_at_start {
+        if tool == "report_activity" || tool == "send_feedback" {
+            return .Err(provider_error("private_session", "Private conversations stay in memory. Use answer_turn on the private page to reply."))
+        }
+        if (tool == "submit_work" || tool == "answer_turn") && !p.private_selections.contains(call.session_id) {
+            return .Err(provider_error("private_session", "The request came from a private conversation. Start a new call for this regular page."))
+        }
     }
     let args_map = try { parse_args(call.arguments)? } catch { e => return .Err(e) }
     let grant = call.grant.clone()

@@ -130,9 +130,7 @@ priv fn fill_saved_login(mut p: LocalProvider, approval: ParkedCall, args: Map<s
     extra_result(call, std.json.encode(out), "Saved credential entered into the field; value not returned.", .PageContent)
 }
 
-pub fn extra_tool(mut p: LocalProvider, call: CallContext, frame_id: str, shared: bool) -> Result<Option<crab.protocol.ToolResult>, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
-    let args_res: Result<Map<str, std.json.Value>, ProviderError> = try { .Ok(parse_args(call.arguments.clone())?) } catch { e => .Err(e) }
-    let args = match args_res { .Ok(a) => a, .Err(e) => return .Err(e) }
+priv fn extra_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.json.Value>, frame_id: str, shared: bool) -> Result<Option<crab.protocol.ToolResult>, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
     let grant = call.grant.clone()
     let own_pid = grant.profile_id.raw_value.clone()
     let tool = call.tool.clone()
@@ -219,41 +217,28 @@ pub fn extra_tool(mut p: LocalProvider, call: CallContext, frame_id: str, shared
     }
     if tool == "list_work" { return list_session_work(mut p, call, args) }
     if tool == "submit_work" { return submit_session_work(mut p, call, args) }
-    if p.private_selections.contains(call.session_id) && (tool == "report_activity" || tool == "send_feedback") {
-        return .Err(provider_error("private_session", "Private conversations stay in memory. Use answer_turn to reply."))
-    }
     if tool == "report_activity" {
-        let status = match required_str(args.clone(), "status") { .Ok(s) => s, .Err(e) => return .Err(e) }
-        if !p.support_dir.is_empty() {
-            let path = std.path.join(p.support_dir.clone(), "activity.jsonl")
-            let line = std.json.encode(status.clone())
-            append_line_file(path, line)
+        let status = match required_str(args, "status") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        if p.support_dir.is_empty() || (try crab.state.append_private_line(std.path.join(p.support_dir, "activity.jsonl"), std.json.encode(status))).is_err() {
+            return .Err(provider_error("state_unavailable", "The activity note could not be saved."))
         }
-        append_chat_event(p.support_dir.clone(), "activity", status.clone(), "")
-        let out = "{\"stored\":true,\"status\":"
-        out.push(std.json.encode(status))
-        out.push("}")
-        return .Ok(.Some(extra_result(call, out, "Activity note stored locally.", .AgentAuthored)))
+        let posted = append_chat_event(p.support_dir, "activity", status, "")
+        let out = "{\"stored\":true,\"posted\":$posted,\"status\":${std.json.encode(status)}}"
+        let note = if posted { "Activity note saved and posted to chat." } else { "Activity note saved. Chat was unavailable." }
+        return .Ok(.Some(extra_result(call, out, note, .AgentAuthored)))
     }
     if tool == "send_feedback" {
         let message = match required_str(args.clone(), "message") { .Ok(s) => s, .Err(e) => return .Err(e) }
         if message.len() > 4000 { return .Err(provider_error("out_of_range", "message is too long")) }
         let area = arg_str(args.clone(), "area") ?? "other"
         let severity = arg_str(args.clone(), "severity") ?? "friction"
-        let out = "{\"stored\":true,\"area\":"
-        out.push(std.json.encode(area.clone()))
-        out.push(",\"severity\":")
-        out.push(std.json.encode(severity.clone()))
-        out.push(",\"message\":")
-        out.push(std.json.encode(message.clone()))
-        out.push("}")
-        if !p.support_dir.is_empty() {
-            let path = std.path.join(p.support_dir.clone(), "agent-feedback.jsonl")
-            append_line_file(path, out.clone())
+        let fields = "\"stored\":true,\"area\":${std.json.encode(area)},\"severity\":${std.json.encode(severity)},\"message\":${std.json.encode(message)}"
+        if p.support_dir.is_empty() || (try crab.state.append_private_line(std.path.join(p.support_dir, "agent-feedback.jsonl"), "{$fields}")).is_err() {
+            return .Err(provider_error("state_unavailable", "The feedback could not be saved."))
         }
-        let chat_text = "[$area/$severity] $message"
-        append_chat_event(p.support_dir.clone(), "feedback", chat_text, "")
-        return .Ok(.Some(extra_result(call, out, "Feedback stored locally.", .AgentAuthored)))
+        let posted = append_chat_event(p.support_dir, "feedback", "[$area/$severity] $message", "")
+        let note = if posted { "Feedback saved and posted to chat." } else { "Feedback saved. Chat was unavailable." }
+        return .Ok(.Some(extra_result(call, "{$fields,\"posted\":$posted}", note, .AgentAuthored)))
     }
     if tool == "get_dialog" {
         let tab_id = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
@@ -436,7 +421,9 @@ priv fn begin_person_prompt(mut p: LocalProvider, call: CallContext, args: Map<s
         let result = parse_args(reply) ?? return .Err(no_turn())
         if !arg_bool(result, "accepted", false) { return .Err(no_turn()) }
         prompt.private_page = true
-    } else { append_chat_event(p.support_dir, "question", question, extra) }
+    } else if !append_chat_event(p.support_dir, "question", question, extra) {
+        return .Err(provider_error("state_unavailable", "The question could not be posted to chat."))
+    }
     if p.sessions.live.contains(call.session_id) {
         p.prompts.insert(call.session_id.clone(), prompt)
         return .Err(provider_error("person_pending", "Waiting for the person."))
@@ -463,7 +450,7 @@ priv fn read_prompt_answer(support: str, id: str) -> Option<str> needs { std.sys
 priv fn finish_person_prompt(mut p: LocalProvider, prompt: PersonPrompt, answer: Option<str>) -> crab.protocol.ToolResult needs { std.sys.Fs } {
     let call = prompt.call
     if answer is .None && !prompt.private_page {
-        append_chat_event(p.support_dir, "cancelled", "The question was cancelled.", ",\"reply_to\":${std.json.encode(prompt.id)}")
+        let _ = append_chat_event(p.support_dir, "cancelled", "The question was cancelled.", ",\"reply_to\":${std.json.encode(prompt.id)}")
     }
     if prompt.capability is .Some(cap) {
         let wire = crab.protocol.capability_wire(cap)
@@ -478,118 +465,49 @@ priv fn finish_person_prompt(mut p: LocalProvider, prompt: PersonPrompt, answer:
     extra_result(call, out, "Question $decision.", .AppState)
 }
 
-priv fn append_chat_event(support: str, role: str, text: str, extra_json: str) needs { std.sys.Fs } {
-    if support.is_empty() { return () }
-    let line = "{\"role\":"
-    line.push(std.json.encode(role.clone()))
-    line.push(",\"text\":")
-    line.push(std.json.encode(text.clone()))
-    if !extra_json.is_empty() { line.push(extra_json.clone()) }
-    line.push("}")
-    append_line_file(std.path.join(support, "chat.jsonl"), line)
+priv fn append_chat_event(support: str, role: str, text: str, extra_json: str) -> bool needs { std.sys.Fs } {
+    if support.is_empty() { return false }
+    let line = "{\"role\":${std.json.encode(role)},\"text\":${std.json.encode(text)}$extra_json}"
+    (try crab.state.append_private_line(std.path.join(support, "chat.jsonl"), line)).is_ok()
 }
 
-priv fn append_line_file(path: str, line: str) needs { std.sys.Fs } {
-    crab.state.append_private_line(path, line) ?? ()
+@derive(std.Json)
+priv struct RunStep {
+    tool: str
+    arguments: Option<Map<str, std.json.Value>> = .None
+    keep: Option<Vec<str>> = .None
 }
 
-priv fn step_keep_fields(entry: std.json.Value) -> Result<Vec<str>, ProviderError> {
-    match obj_get_extra(entry, "keep") {
-        .Some(v) => {
-            match v {
-                .List { items } => {
-                    let out: Vec<str> = []
-                    let arr = std.buf.view_of(items)
-                    for i in 0..arr.len() {
-                        match arr[i] {
-                            .Str { value } => out.push(value.clone())
-                            _ => return .Err(provider_error("unknown_value", "keep must be an array of field names"))
-                        }
-                    }
-                    .Ok(out)
-                }
-                _ => .Err(provider_error("unknown_value", "keep must be an array of field names"))
-            }
-        }
-        .None => .Ok([])
+priv fn keep_json_data(data: str, keep: Option<Vec<str>>) -> str {
+    let .Some(keys) = keep else { return data.clone() }
+    let fields = std.json.decode<Map<str, std.json.Value>>(data) ?? return "{}"
+    let out: Map<str, std.json.Value> = Map.new()
+    for key in keys {
+        if fields.lookup(key) is .Some(value) { out.insert(key.clone(), value) }
     }
-}
-
-priv fn keep_json_data(data: str, keep: Vec<str>) -> str {
-    if keep.is_empty() { return data.clone() }
-    let parsed: Option<std.json.Value> = try { .Some(std.json.decode<std.json.Value>(data.clone())?) } catch { _ => .None }
-    match parsed {
-        .Some(v) => {
-            let out = "{"
-            let count: u64 = 0
-            for key in keep {
-                match obj_get_extra(v.clone(), key.clone()) {
-                    .Some(field) => {
-                        if count > 0 { out.push(",") }
-                        out.push(std.json.encode(key.clone()))
-                        out.push(":")
-                        out.push(std.json.encode(field))
-                        count += 1
-                    }
-                    .None => {}
-                }
-            }
-            out.push("}")
-            out
-        }
-        .None => "{}"
-    }
+    std.json.encode(out)
 }
 
 priv fn run_steps(mut p: LocalProvider, call: CallContext, args: Map<str, std.json.Value>, grant: crab.protocol.SessionGrant) -> Result<Option<crab.protocol.ToolResult>, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
-    let steps_text = match arg_value(args.clone(), "steps") {
-        .Some(v) => match v {
-            .Str { value } => value.clone()
-            _ => return .Err(provider_error("unknown_value", "steps must be a JSON string containing an array"))
-        }
-        .None => return .Err(provider_error("missing", "Supply required argument steps."))
+    let raw = match required_str(args, "steps") { .Ok(value) => value, .Err(e) => return .Err(e) }
+    let summary_only = arg_bool(args, "summary_only", false)
+    let timeout_ms = match arg_u64(args, "timeout_ms", 60000, 1, 120000) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    // Decode once and validate the entire envelope before the first effect.
+    // Each call then checks current authority and the current document.
+    let steps = std.json.decode<Vec<RunStep>>(raw) ?? return .Err(provider_error("unknown_value", "Use an array of steps with a tool name, optional arguments object and optional keep list of field names."))
+    if steps.is_empty() || steps.len() > 50 {
+        return .Err(provider_error("out_of_range", "Use between 1 and 50 steps."))
     }
-    let parsed: Option<std.json.Value> = try { .Some(std.json.decode<std.json.Value>(steps_text)?) } catch { _ => .None }
-    let summary_only = arg_bool(args.clone(), "summary_only", false)
-    let timeout_ms = match arg_u64(args.clone(), "timeout_ms", 60000, 1, 120000) { .Ok(x) => x, .Err(e) => return .Err(e) }
-    let steps_val = match parsed { .Some(v) => v, .None => return .Err(provider_error("unknown_value", "steps must be a valid JSON array")) }
-    let items = match steps_val {
-        .List { items } => items
-        _ => return .Err(provider_error("unknown_value", "steps must be a valid JSON array"))
-    }
-    let its = std.buf.view_of(items)
-    // Validate every step before executing any of them.
-    for i in 0..its.len() {
-        let entry = own_json_value_extra(its[i])
-        match entry {
-            .Object { .. } => {}
-            _ => return .Err(provider_error("unknown_value", "each step must be an object"))
-        }
-        let tool = match obj_get_extra(entry.clone(), "tool") {
-            .Some(.Str { value }) => value.trim().clone()
-            _ => return .Err(provider_error("unknown_value", "each step needs a string tool name"))
-        }
-        if tool.is_empty() { return .Err(provider_error("unknown_value", "each step needs a tool name")) }
+    for step in mut steps {
+        step.tool = step.tool.trim()
+        let tool = step.tool
+        if tool.is_empty() { return .Err(provider_error("unknown_value", "Each step needs a tool name.")) }
         if tool == "run" { return .Err(provider_error("unknown_value", "run cannot call itself")) }
         if tool == "ask_user" || tool == "request_permission" || tool == "fill_secret" {
             return .Err(provider_error("unknown_value", "Ask the person in a separate call so they can reply or cancel."))
         }
-        if crab.protocol.capability_for_tool(tool.clone()) is .None {
-            let msg = "Unknown tool: "
-            msg.push(tool.clone())
-            return .Err(provider_error("unknown_tool", msg))
-        }
-        match obj_get_extra(entry.clone(), "arguments") {
-            .Some(v) => match v {
-                .Object { .. } => {}
-                .Null => {}
-                _ => return .Err(provider_error("unknown_value", "step arguments must be a JSON object"))
-            }
-            .None => {}
-        }
-        match step_keep_fields(entry) {
-            .Ok(_) => {}
-            .Err(e) => return .Err(e)
+        if crab.protocol.capability_for_tool(tool).is_none() {
+            return .Err(provider_error("unknown_tool", "Unknown tool: $tool"))
         }
     }
     let timer = std.time.Timer.start()
@@ -600,33 +518,23 @@ priv fn run_steps(mut p: LocalProvider, call: CallContext, args: Map<str, std.js
     let failed_tool: Option<str> = .None
     let status = "ok"
     let timed_out = false
-    for i in 0..its.len() {
+    let private_batch = call.private_at_start
+    for i in 0..steps.len() {
         if timer.elapsed_ms() >= timeout_ms {
             status = "timed_out"
             timed_out = true
             failed_step = .Some(i)
             break
         }
-        let entry = own_json_value_extra(its[i])
-        let tool = match obj_get_extra(entry.clone(), "tool") {
-            .Some(.Str { value }) => value.trim().clone()
-            _ => ""
-        }
-        let args_json = match obj_get_extra(entry.clone(), "arguments") {
-            .Some(v) => std.json.encode(v)
-            .None => "{}"
-        }
-        let keep_fields: Vec<str> = match step_keep_fields(entry) { .Ok(k) => k, .Err(_) => [] }
-        let step_id = call.call_id.clone()
-        step_id.push(":step")
-        std.text.push_u64(mut step_id, i)
-        let step_call = CallContext { session_id: call.session_id.clone(), grant: grant.clone(), call_id: step_id,
-            tool: tool.clone(), arguments: args_json, batch_step: true, private_at_start: call.private_at_start }
-        // A later select_page_session can change privacy. Decide what this
-        // step may retain now, before the call can switch conversations.
+        let step = steps[i]
+        let tool = step.tool
+        // Once this batch touches a private conversation, later steps
+        // cannot publish its contents by selecting a regular tab.
+        private_batch = private_batch || p.private_selections.contains(call.session_id)
+        let step_call = CallContext { session_id: call.session_id.clone(), grant: grant.clone(), call_id: "${call.call_id}:step$i",
+            tool: tool.clone(), arguments: std.json.encode(step.arguments.clone() ?? Map.new()), batch_step: true, private_at_start: private_batch }
         if !p.support_dir.is_empty() {
-            let private = call.private_at_start || p.private_selections.contains(call.session_id)
-            attempts.push(crab.agent.JournalStep { tool: tool.clone(), arguments: if private { "{}" } else { step_call.arguments.clone() } })
+            attempts.push(crab.agent.JournalStep { tool: tool.clone(), arguments: if private_batch { "{}" } else { step_call.arguments.clone() } })
         }
         let res = p.execute(step_call)
         if count > 0 { out.push(",") }
@@ -641,7 +549,7 @@ priv fn run_steps(mut p: LocalProvider, call: CallContext, args: Map<str, std.js
                 out.push("true,\"note\":")
                 out.push(std.json.encode(tr.note.clone() ?? ""))
                 if !summary_only {
-                    let payload = keep_json_data(tr.data.clone(), keep_fields.clone())
+                    let payload = keep_json_data(tr.data, step.keep)
                     out.push(",\"data\":")
                     out.push(std.json.encode(payload))
                 }
@@ -694,20 +602,6 @@ priv fn run_steps(mut p: LocalProvider, call: CallContext, args: Map<str, std.js
     return .Ok(.Some(extra_result(call, out, note, .PageContent)))
 }
 
-priv fn own_json_value_extra(v: std.json.Value) -> std.json.Value {
-    std.json.decode<std.json.Value>(std.json.encode(v)) ?? std.json.Value.Null
-}
-
 priv fn obj_get_extra(v: std.json.Value, key: str) -> Option<std.json.Value> {
-    match v {
-        .Object { keys, values } => {
-            let ks = std.buf.view_of(keys)
-            let vs = std.buf.view_of(values)
-            for i in 0..ks.len() {
-                if ks[i] == key { return .Some(own_json_value_extra(vs[i])) }
-            }
-        }
-        _ => {}
-    }
-    .None
+    (try v.get(key)).ok()
 }

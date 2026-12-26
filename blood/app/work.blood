@@ -199,7 +199,7 @@ priv fn review_work(support: str, review: ReviewWork) -> Result<crab.state.WorkI
         w.work_items[idx] = item.clone()
         if item.state == "done" { w.trim_completed() }
         if !(crab.state.save_workspace(path, w) ?? false) { return .Err(unavailable) }
-        append_chat_event(support, "work", "Work review: ${item.id} is now ${item.state}", ",\"work_id\":${std.json.encode(item.id)}")
+        let _ = append_chat_event(support, "work", "Work review: ${item.id} is now ${item.state}", ",\"work_id\":${std.json.encode(item.id)}")
         .Ok(item)
     }) ?? .Err(unavailable)
 }

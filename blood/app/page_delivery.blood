@@ -376,7 +376,7 @@ priv fn page_requests(p: LocalProvider, call: CallContext, args: Map<str, std.js
                 let id = (arg_str(args, "turn_id") ?? "").trim()
                 if crab.state.find_turn_site(snap, id) is .Some(site) {
                     let extra = ",\"turn_id\":${std.json.encode(id)},\"page_session_id\":${std.json.encode(selected)}"
-                    append_chat_event(p.support_dir, "agent", site.1.answer, extra)
+                    let _ = append_chat_event(p.support_dir, "agent", site.1.answer, extra)
                 }
             }
         }

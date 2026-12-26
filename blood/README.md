@@ -496,15 +496,24 @@ live tab origin/title in approval requests. `get_journal` reads a separate
 `journal/<session>.jsonl` (0600 in 0700, 512 KiB per session, pruned on
 startup after seven days or beyond 50 sessions). Field edits keep their
 target and input byte count. The journal omits form results, dialog contents,
-individual keys and selections. `run` records one row with the steps it
-attempted, including the step that stopped it. The audit keeps a separate
-digest for each step. A stopped run records a failed outcome. Refusals
-include decisions made when rechecking a shared page or a pending approval.
+individual keys, selections, conversations, activity notes, feedback and
+work submissions. Reading an older journal hides sensitive previews without
+rewriting the file. Other tools can record up to 2 KiB of page content per preview.
+
+`run` accepts 1–50 steps. It checks the structure and tool names up front,
+then checks permissions and live targets at each step. A failure stops the
+batch. The journal records one row with only the attempted steps, including
+the one that stopped it. The audit keeps a separate digest for each step
+and marks a stopped run as failed. Both include refusals when rechecking
+a shared page or a pending approval.
 `crab audit` shows the latest 20 decisions, newest first, reading up to
-512 KiB from the end of the append-only log. Changing conversations while a
-decision is pending keeps the original request’s privacy restrictions. Reading an
-older journal hides sensitive previews without rewriting the file.
-Other tools can still record up to 2 KiB of page content per preview.
+512 KiB from the end of the append-only log.
+
+Pending decisions and batches keep their original privacy restrictions.
+After switching from a private conversation to a regular one, start a new
+call to post a message or submit work there. Activity and feedback receipts
+distinguish saving the record (`stored`) from posting it to chat (`posted`).
+A question that cannot reach chat fails immediately.
 
 Page-content results carry
 `injection_signal` and envelopes carry `provenanceClasses`. File output from
