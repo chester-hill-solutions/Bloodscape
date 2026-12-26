@@ -498,29 +498,46 @@ priv fn run_steps(mut p: LocalProvider, call: CallContext, args: Map<str, std.js
     if steps.is_empty() || steps.len() > 50 {
         return .Err(provider_error("out_of_range", "Use between 1 and 50 steps."))
     }
-    for step in mut steps {
-        step.tool = step.tool.trim()
-        let tool = step.tool
+    let preflight: Option<ProviderError> = .None
+    let first: u64 = 0
+    for i in 0..steps.len() {
+        let tool = steps[i].tool.trim()
+        steps[i].tool = tool.clone()
         if tool.is_empty() { return .Err(provider_error("unknown_value", "Each step needs a tool name.")) }
         if tool == "run" { return .Err(provider_error("unknown_value", "run cannot call itself")) }
         if tool == "ask_user" || tool == "request_permission" || tool == "fill_secret" {
             return .Err(provider_error("unknown_value", "Ask the person in a separate call so they can reply or cancel."))
         }
-        if crab.protocol.capability_for_tool(tool).is_none() {
+        let .Some(capability) = crab.protocol.capability_for_tool(tool) else {
             return .Err(provider_error("unknown_tool", "Unknown tool: $tool"))
         }
+        if preflight.is_some() { continue }
+        let params = steps[i].arguments.clone() ?? Map.new()
+        let policy = tool_policy(p, grant, tool, capability, params)
+        match tool_decision(policy, grant, params) {
+            .Allow => {}
+            .Deny { reason, .. } => { preflight = .Some(provider_error("denied", "Denied: $reason")) }
+            .RequireConfirmation { .. } => {
+                let origin = crab.agent.origin_of(policy.target_url.clone() ?? "")
+                let key = session_approval_key(call.session_id, policy.capability, origin, "")
+                if !(key is .Some(k) && p.session_allowed.contains(k)) { preflight = .Some(separate_approval(tool)) }
+            }
+        }
+        if preflight.is_some() { first = i }
     }
     let timer = std.time.Timer.start()
     let out = "{\"steps\":["
     let attempts: Vec<crab.agent.JournalStep> = []
+    let sources: Vec<crab.protocol.ToolProvenance> = []
+    let patterns: Vec<str> = []
     let count: u64 = 0
     let failed_step: Option<u64> = .None
     let failed_tool: Option<str> = .None
     let status = "ok"
     let timed_out = false
     let private_batch = call.private_at_start
-    for i in 0..steps.len() {
-        if timer.elapsed_ms() >= timeout_ms {
+    for i in first..steps.len() {
+        if preflight.is_none() && timer.elapsed_ms() >= timeout_ms {
             status = "timed_out"
             timed_out = true
             failed_step = .Some(i)
@@ -534,11 +551,16 @@ priv fn run_steps(mut p: LocalProvider, call: CallContext, args: Map<str, std.js
         let step_call = CallContext { session_id: call.session_id.clone(), grant: grant.clone(), call_id: "${call.call_id}:step$i",
             tool: tool.clone(), arguments: std.json.encode(step.arguments.clone() ?? Map.new()), batch_step: true, private_at_start: private_batch }
         if !p.support_dir.is_empty() {
-            attempts.push(crab.agent.JournalStep { tool: tool.clone(), arguments: if private_batch { "{}" } else { step_call.arguments.clone() } })
+            attempts.push(crab.agent.JournalStep { tool: tool.clone(), arguments: if private_batch || preflight.is_some() { "{}" } else { step_call.arguments.clone() } })
         }
-        let res = p.execute(step_call)
+        // Report a rejected step in the usual envelope. No earlier step
+        // was dispatched, and only the refusal has an audit receipt.
+        let res: Result<crab.protocol.ToolResult, ProviderError> = if preflight is .Some(err) {
+            record_failure(mut p, step_call, err, now_ms())
+            .Err(err.clone())
+        } else { p.execute(step_call) }
         if count > 0 { out.push(",") }
-        count += 1
+        if preflight.is_none() { count += 1 }
         out.push("{\"index\":")
         std.text.push_u64(mut out, i)
         out.push(",\"tool\":")
@@ -546,6 +568,14 @@ priv fn run_steps(mut p: LocalProvider, call: CallContext, args: Map<str, std.js
         out.push(",\"ok\":")
         match res {
             .Ok(tr) => {
+                // Projection is only a presentation choice. Preserve what
+                // the browser saw even when every payload is omitted.
+                if !sources.contains(tr.provenance) { sources.push(tr.provenance) }
+                if tr.injection_signal is .Some(signal) {
+                    for id in signal.pattern_ids {
+                        if !patterns.contains(id) { patterns.push(id.clone()) }
+                    }
+                }
                 out.push("true,\"note\":")
                 out.push(std.json.encode(tr.note.clone() ?? ""))
                 if !summary_only {
@@ -555,6 +585,9 @@ priv fn run_steps(mut p: LocalProvider, call: CallContext, args: Map<str, std.js
                 }
             }
             .Err(e) => {
+                // A native failure can include a page-provided message.
+                let source: crab.protocol.ToolProvenance = if preflight.is_some() { .AppState } else { .PageContent }
+                if !sources.contains(source) { sources.push(source) }
                 out.push("false,\"error\":{\"code\":")
                 out.push(std.json.encode(e.code.clone()))
                 out.push(",\"message\":")
@@ -594,12 +627,25 @@ priv fn run_steps(mut p: LocalProvider, call: CallContext, args: Map<str, std.js
         .None => {}
     }
     if timed_out { out.push(",\"timed_out\":true") }
+    if preflight.is_some() { out.push(",\"preflight\":true") }
     out.push("}")
     let outcome = if status == "ok" { "allowed" } else { status.clone() }
     record_audit(mut p, call, if status == "ok" { .Allowed } else { .Failed })
     crab.agent.append_entry(p.support_dir, call.session_id, call.tool, call.call_id, "{}", outcome, timer.elapsed_ms().to_f64(), "", attempts)
-    let note = if status == "ok" { "Steps executed in order." } else if status == "timed_out" { "Run stopped when its time budget ran out." } else { "Run stopped at the first failed step." }
-    return .Ok(.Some(extra_result(call, out, note, .PageContent)))
+    let note = if preflight.is_some() { "No steps ran. Check the refused step before retrying." }
+        else if status == "ok" { "Steps executed in order." }
+        else if status == "timed_out" { "Run stopped when its time budget ran out." }
+        else { "Run stopped at the first failed step." }
+    if sources.is_empty() { sources.push(.AppState) }
+    let provenance: crab.protocol.ToolProvenance = if sources.contains(.PageContent) { .PageContent }
+        else if sources.contains(.AgentAuthored) { .AgentAuthored }
+        else { .AppState }
+    let result = extra_result(call, out, note, provenance)
+    result.provenance_classes = .Some(sources)
+    if !patterns.is_empty() {
+        result.injection_signal = .Some(crab.protocol.InjectionSignal { level: "signal", pattern_ids: patterns })
+    }
+    .Ok(.Some(result))
 }
 
 priv fn obj_get_extra(v: std.json.Value, key: str) -> Option<std.json.Value> {

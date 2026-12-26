@@ -84,9 +84,9 @@ pub fn grant_session_capability(mut p: LocalProvider, session_id: str, capabilit
 priv fn owned_tab_context(provider: LocalProvider, own_pid: str, tab_id: str) -> (Option<str>, Option<str>) {
     let url: Option<str> = .None
     let title: Option<str> = .None
-    match crab.browser.tab_by_id(provider.engine.clone(), tab_id.clone()) {
+    match crab.browser.tab_by_id(provider.engine, tab_id) {
         .Some(t) => {
-            if item_owned_by_profile(provider.workspace.clone(), own_pid.clone(), t.item_id.clone()) {
+            if item_owned_by_profile(provider.workspace, own_pid, t.item_id) {
                 if !t.url.is_empty() { url = .Some(t.url.clone()) }
                 if !t.title.is_empty() { title = .Some(t.title.clone()) }
             }
@@ -94,7 +94,7 @@ priv fn owned_tab_context(provider: LocalProvider, own_pid: str, tab_id: str) ->
         .None => {}
     }
     if url is .None {
-        match crab.state.item_location(provider.workspace.clone(), tab_id.clone()) {
+        match crab.state.item_location(provider.workspace, tab_id) {
             .Some(loc) => {
                 let sp = provider.workspace.windows[loc.0].spaces[loc.1].clone()
                 if sp.profile_id.raw_value == own_pid {
@@ -116,7 +116,7 @@ priv fn owned_tab_context(provider: LocalProvider, own_pid: str, tab_id: str) ->
 
 priv fn journal_call(p: LocalProvider, call: CallContext, outcome: str, started_ms: f64, preview: str) needs { std.sys.Fs, std.sys.Clock } {
     // run_steps writes one entry for the attempted steps. Each still has
-    // its own audit digest, including any later approval decision.
+    // its own audit digest.
     if p.support_dir.is_empty() || call.batch_step { return }
     let duration = now_ms() - started_ms
     if call.private_at_start || p.private_selections.contains(call.session_id) {
@@ -767,7 +767,6 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext, args: Map<str, std.jso
         // Validate the observation before delivering navigation. Its budget
         // starts after WebKit loads the new document.
         let quiet: Option<PageWait> = if mode == "content_quiet" {
-            if !crab.protocol.grant_permits(grant, .ReadPage) { return .Err(provider_error("denied", "Observing page changes requires read:page.")) }
             try { .Some(new_wait(call, args, item_id, "", share_key)?) } catch { e => return .Err(e) }
         } else { .None }
         ensure_engine_tab(mut p, item_id)
@@ -1255,6 +1254,43 @@ priv fn record_failure(mut p: LocalProvider, call: CallContext, e: ProviderError
     journal_call(p, call, if denied { "denied" } else { "failed" }, started_ms, e.code)
 }
 
+// Batch preflight and live dispatch must classify the same destinations.
+// The document can change between steps, so only dispatch supplies tab_url.
+priv fn tool_policy(p: LocalProvider, grant: crab.protocol.SessionGrant, tool: str, capability: crab.protocol.Capability, args: Map<str, std.json.Value>) -> crab.agent.PolicyRequest {
+    let req = crab.agent.PolicyRequest { tool: tool.clone(), capability }
+    if arg_str(args, "profile_id") is .Some(id) { req.target_profile_id = .Some(crab.protocol.id(id)) }
+    if tool == "navigate" || tool == "open_tab" || tool == "open_split" {
+        req.target_url = arg_str(args, "url")
+    }
+    // A split with no explicit URL opens another copy of the source.
+    // Resolve it before policy, then pass exactly that address to WebKit.
+    if tool == "open_split" && (req.target_url.clone() ?? "").is_empty() {
+        let source = canonical_tab_id(p, arg_str(args, "tab_id") ?? "")
+        req.target_url = .Some(owned_tab_context(p, grant.profile_id.raw_value, source).0 ?? "about:blank")
+    }
+    req.capability = crab.agent.required_capability(req) ?? capability
+    req
+}
+
+priv fn tool_decision(req: crab.agent.PolicyRequest, grant: crab.protocol.SessionGrant, args: Map<str, std.json.Value>) -> crab.agent.PolicyDecision {
+    let decision = crab.agent.evaluate(req, grant)
+    if decision is .Deny { .. } { return decision }
+    if req.tool == "navigate" && arg_str(args, "wait_for") == .Some("content_quiet") && !crab.protocol.grant_permits(grant, .ReadPage) {
+        return .Deny { missing: .ReadPage, reason: "Observing page changes requires read:page." }
+    }
+    decision
+}
+
+priv fn session_approval_key(session: str, capability: crab.protocol.Capability, origin: Option<str>, frame_id: str) -> Option<str> {
+    if !frame_id.is_empty() || (capability != .NavigateFile && capability != .ExecuteScript) { return .None }
+    let .Some(site) = origin else { return .None }
+    .Some("$session|$site")
+}
+
+priv fn separate_approval(tool: str) -> ProviderError {
+    provider_error("confirmation_required", "Request $tool separately so the person can review it. No approval is pending for this step.")
+}
+
 priv fn authorize_and_dispatch(mut p: LocalProvider, call: CallContext, capability: crab.protocol.Capability, coop: crab.state.CooperationFile,
         confirmed: Option<ParkedCall>, deferred: bool) -> Result<crab.protocol.ToolResult, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
     let tool = call.tool.clone()
@@ -1271,13 +1307,12 @@ priv fn authorize_and_dispatch(mut p: LocalProvider, call: CallContext, capabili
     }
     let args_map = try { parse_args(call.arguments)? } catch { e => return .Err(e) }
     let grant = call.grant.clone()
-    let target_profile: Option<crab.protocol.StableId> = match arg_str(args_map.clone(), "profile_id") {
-        .Some(s) => .Some(crab.protocol.id(s))
-        .None => .None
+    let req = tool_policy(p, grant, tool, capability, args_map)
+    if tool == "open_split" && req.target_url is .Some(url) {
+        args_map.insert("url", .Str { value: url.clone() })
     }
-    let target_url: Option<str> = if call.tool == "navigate" || call.tool == "open_tab" || call.tool == "open_split" { arg_str(args_map, "url") } else { .None }
     let tab_ctx: (Option<str>, Option<str>) = match arg_str(args_map.clone(), "tab_id") {
-        .Some(tid) => owned_tab_context(p.clone(), grant.profile_id.raw_value.clone(), tid.trim())
+        .Some(tid) => owned_tab_context(p, grant.profile_id.raw_value, tid.trim())
         .None => (Option.None, Option.None)
     }
     let raw_id = arg_str(args_map, "tab_id") ?? ""
@@ -1301,7 +1336,7 @@ priv fn authorize_and_dispatch(mut p: LocalProvider, call: CallContext, capabili
         if write && !auth.can_write || !write && !auth.can_read {
             return .Err(tab_refusal(tab_id, "denied", "The session grant does not permit this page operation."))
         }
-        if tool == "navigate" && crab.agent.origin_of(target_url.clone() ?? "") != .Some(s.origin.clone()) {
+        if tool == "navigate" && crab.agent.origin_of(req.target_url.clone() ?? "") != .Some(s.origin.clone()) {
             return .Err(tab_refusal(tab_id, "origin_changed", "Sharing is limited to the approved web origin."))
         }
         share_key = .Some(s.read_key())
@@ -1320,10 +1355,9 @@ priv fn authorize_and_dispatch(mut p: LocalProvider, call: CallContext, capabili
             return .Err(tab_refusal(tab_id, "stale_approval", "The page or its authority changed. Request approval again."))
         }
     }
-    let prelim = crab.agent.PolicyRequest { tool: call.tool.clone(), capability, target_profile_id: target_profile.clone(), target_url: target_url.clone(), tab_url: tab_url.clone(), opens_multiple_tabs: false }
-    let capability = crab.agent.required_capability(prelim) ?? capability
-    let req = crab.agent.PolicyRequest { tool: call.tool.clone(), capability, target_profile_id: target_profile, target_url: target_url.clone(), tab_url: tab_url.clone(), opens_multiple_tabs: false }
-    let decision = crab.agent.evaluate(req, grant.clone())
+    req.tab_url = tab_url.clone()
+    let capability = req.capability
+    let decision = tool_decision(req, grant, args_map)
     if tool == "fill_secret" && decision is .RequireConfirmation { .. } {
         // Avoid interrupting the person for malformed requests. This check
         // is purely syntactic; WebKit lookup still waits for approval.
@@ -1338,7 +1372,7 @@ priv fn authorize_and_dispatch(mut p: LocalProvider, call: CallContext, capabili
         try { requested_frame(tool, args_map)? } catch { e => return .Err(e) }
     } else { "" }
     let frame_url = ""
-    let approval_url = target_url.clone()
+    let approval_url = req.target_url.clone()
     if !frame_id.is_empty() && !(decision is .Deny { .. }) {
         let resolved = try { resolve_tab(p, grant, raw_id)? } catch { e => return .Err(e) }
         let frame = try { verify_frame(p, share, resolved, frame_id)? } catch { e => return .Err(e) }
@@ -1356,14 +1390,11 @@ priv fn authorize_and_dispatch(mut p: LocalProvider, call: CallContext, capabili
     }
     match decision {
         .Allow => {}
-        .Deny { missing, reason } => {
+        .Deny { reason, .. } => {
             if own && share is .None && tool == "navigate" {
                 queue_notice(mut p, "load_failed", EventData { profile_id: grant.profile_id.raw_value.clone(), tab_id: .Some(tab_id.clone()), blocked: .Some(true) })
             }
-            let missing_name = crab.protocol.capability_wire(missing)
-            let msg = "Denied: $reason This session does not hold '$missing_name'. It has to be on the grant before the call is made (AGENT-SURFACE.md §6) — an approval granted after the fact is not an authorization."
-            let err = ProviderError { code: "denied", message: msg.clone(), retryable: false, target: .None }
-            return .Err(err)
+            return .Err(provider_error("denied", "Denied: $reason"))
         }
         .RequireConfirmation { reason } => {
             let page_url: Option<str> = match approval_url.clone() {
@@ -1376,13 +1407,12 @@ priv fn authorize_and_dispatch(mut p: LocalProvider, call: CallContext, capabili
             }
             // Only these origin-level decisions may be remembered. The same
             // rule drives the sheet, prior grants and the eventual response.
-            let can_allow_session = origin.is_some() && frame_id.is_empty() &&
-                (capability == .NavigateFile || capability == .ExecuteScript)
-            let allowed = match origin {
-                .Some(o) => can_allow_session && p.session_allowed.contains("${call.session_id}|$o")
-                .None => false
-            }
+            let session_key = session_approval_key(call.session_id, capability, origin, frame_id)
+            let allowed = session_key is .Some(key) && p.session_allowed.contains(key)
             if !allowed && confirmed is .None {
+                // A failed run must never leave behind a step that could
+                // execute later, after its caller has retried or moved on.
+                if call.batch_step { return .Err(separate_approval(tool)) }
                 let now = now_seconds()
                 p.parked = p.parked.filter { prior => prior.request.expires_at > now || prior.call.session_id != call.session_id }
                 if p.parked.len() >= 64 { return .Err(provider_error("busy", "The approval queue is full.")) }
@@ -1398,7 +1428,7 @@ priv fn authorize_and_dispatch(mut p: LocalProvider, call: CallContext, capabili
                     title: if crab.state.is_sign_in_address(tab_url.clone() ?? "") || crab.state.is_sign_in_title(tab_title.clone() ?? "") { .None } else { tab_title },
                     reason: reason.clone(),
                     call_id: call.call_id.clone(),
-                    can_allow_session,
+                    can_allow_session: session_key.is_some(),
                     expires_at: now_seconds() + 120.0,
                 }
                 let target = "approval:"
@@ -1493,19 +1523,13 @@ priv fn authorize_and_dispatch(mut p: LocalProvider, call: CallContext, capabili
 priv fn finish_tool(mut p: LocalProvider, ecall: CallContext, tr: crab.protocol.ToolResult, started_ms: f64) -> crab.protocol.ToolResult needs { std.sys.Fs, std.sys.Clock } {
     let out = tr.clone()
     out.call_id = .Some(ecall.call_id.clone())
+    // run_steps combines the original results' sources and warnings and
+    // records receipts with the actual status, even for an in-band failure.
+    if ecall.tool == "run" { return out }
     out.provenance_classes = .Some([out.provenance])
-    if out.provenance is .PageContent {
-        match crab.agent.detect_injection(out.data) {
-            .Some(sig) => { out.injection_signal = .Some(sig) }
-            .None => {}
-        }
-    }
-    // A run can return a valid response containing a failed step. It
-    // records both receipts with the actual status in run_steps.
-    if ecall.tool != "run" {
-        record_audit(mut p, ecall, .Allowed)
-        journal_call(p, ecall, "allowed", started_ms, out.data)
-    }
+    if out.provenance is .PageContent { out.injection_signal = crab.agent.detect_injection(out.data) }
+    record_audit(mut p, ecall, .Allowed)
+    journal_call(p, ecall, "allowed", started_ms, out.data)
     out
 }
 
@@ -1542,8 +1566,6 @@ pub fn approval_id_from_target(target: Option<str>) -> Option<u64> {
 pub fn LocalProvider.resolve_approval(mut p: LocalProvider, id: u64, decision: ApprovalDecision) -> Result<Option<crab.protocol.ToolResult>, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
     let idx: u64 = match find_parked(p.parked.clone(), id) { .Some(i) => i, .None => return .Err(provider_error("unknown_approval", "No pending approval with that id.")) }
     let parked = p.parked[idx].clone()
-    // The original batch has already returned. This is a separate decision.
-    parked.call.batch_step = false
     let _ = p.parked.try_remove(idx)
     if parked.request.expires_at > 0.0 && now_seconds() >= parked.request.expires_at {
         record_audit(mut p, parked.call.clone(), .Failed)

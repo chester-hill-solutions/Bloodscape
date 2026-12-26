@@ -662,21 +662,7 @@ pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.
         let source_pane = space.content[pane_idx].id.raw_value.clone()
         let wid = p.workspace.windows[loc.0].id.raw_value.clone()
         let sid = space.id.raw_value.clone()
-        let url = arg_str(args.clone(), "url") ?? ""
-        if url.is_empty() {
-            match p.engine.tabs.clone() {
-                tabs => {
-                    for t in tabs { if t.item_id == item { url = t.url.clone() } }
-                }
-            }
-            if url.is_empty() {
-                match crab.state.space_item(space.clone(), loc.2, loc.3) {
-                    .Some(it) => match it.url() { .Some(u) => { url = u }, .None => {} }
-                    .None => {}
-                }
-            }
-        }
-        if url.is_empty() { url = "about:blank" }
+        let .Some(url) = arg_str(args, "url") else { return .Err(provider_error("missing", "The split has no approved address.")) }
         let new_item = try { next_workspace_id(p.workspace, "si_split")? } catch { e => return .Err(e) }
         let new_pane = try { next_workspace_id(p.workspace, "pn_split")? } catch { e => return .Err(e) }
         let open_res: Result<crab.browser.TabState, ProviderError> = try { .Ok(p.engine.open_tab(new_item.clone(), url.clone(), .None)?) } catch { e => .Err(map_engine_error(e)) }

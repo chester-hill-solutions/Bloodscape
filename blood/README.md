@@ -500,12 +500,19 @@ individual keys, selections, conversations, activity notes, feedback and
 work submissions. Reading an older journal hides sensitive previews without
 rewriting the file. Other tools can record up to 2 KiB of page content per preview.
 
-`run` accepts 1–50 steps. It checks the structure and tool names up front,
-then checks permissions and live targets at each step. A failure stops the
-batch. The journal records one row with only the attempted steps, including
-the one that stopped it. The audit keeps a separate digest for each step
-and marks a stopped run as failed. Both include refusals when rechecking
-a shared page or a pending approval.
+`run` accepts 1–50 steps. Before the first action it checks the structure,
+tool names, profile and grant for every step, including file destinations
+and page reads after navigation. A refusal here reports `preflight: true`,
+`completed: 0` and the failed step's index. Each step checks its arguments,
+live document and authority again when reached. A failure stops the batch.
+If a step needs a person’s approval, request it separately. A stopped run
+leaves no action queued for later approval. `keep` and `summary_only`
+preserve the original results’ provenance and page warnings.
+
+The journal records one row per run with the attempted steps, including
+the refusal that stopped it. The audit keeps a separate digest for each
+decision and marks a stopped run as failed. Both include refusals when
+rechecking a shared page or a pending approval.
 `crab audit` shows the latest 20 decisions, newest first, reading up to
 512 KiB from the end of the append-only log.
 
