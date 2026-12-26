@@ -4,7 +4,6 @@
 
 static int gAccessFD = -1;
 static NSString *gAccessPath;
-static NSArray<NSWindow *> *gHiddenWindows;
 static NSSet<NSWindow *> *gLockSheets;
 static NSMenu *gUnlockedMenu;
 static BOOL gRestoreShell;
@@ -131,12 +130,14 @@ static NSStackView *SecurityStack(NSView *content, NSArray<NSView *> *views, CGF
 - (void)performClose:(id)sender { [self quit:sender]; }
 - (void)quit:(id)sender {
     CancelOwnerCheck();
-    if (ActiveDownloads(nil,nil).count) {
-        _note.stringValue = @"Wait for downloads to finish or unlock to manage them in Library.";
+    NSDictionary *work = ClosingWork(nil,nil);
+    if (work) {
+        _note.stringValue = [work[@"downloads"] count] ? @"Wait for downloads to finish or unlock to manage them in Library." :
+            @"Unlock to review unfinished work before quitting.";
         _unlock.enabled = YES;
         return;
     }
-    if (!gWindows.count || RequestQuit()) _finished = YES;
+    if (!gWindows.count || FinishQuit()) _finished = YES;
     else {
         _note.stringValue = @"Couldn’t save your windows. Check free space, then try quitting again.";
         _unlock.enabled = YES;

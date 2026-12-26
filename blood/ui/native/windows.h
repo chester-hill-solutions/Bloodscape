@@ -112,6 +112,127 @@ static void RefreshProfileMenus(void) {
     }
 }
 
+// Build this only for a close attempt. The sheet names categories, never
+// the address, message, selection or any private page content. Keep the
+// exact in-memory values for comparison when the sheet returns.
+static NSDictionary *ClosingWork(CrabWindowController *window, NSString *tab) {
+    NSArray *downloads = ActiveDownloads(window ? window->_windowId : nil,tab);
+    NSMutableArray *scope = [NSMutableArray array];
+    NSMutableDictionary<NSString *, NSMutableDictionary *> *edits = [NSMutableDictionary dictionary];
+    void (^protect)(NSString *,NSString *,id) = ^(NSString *kind, NSString *key, id value) {
+        if (!value) return;
+        if (!edits[kind]) edits[kind] = [NSMutableDictionary dictionary];
+        edits[kind][key] = value;
+    };
+    NSArray *archive = nil;
+    for (CrabWindowController *ui in window ? @[window] : gWindows) {
+        if (!tab) protect(@"Settings changes",ui->_windowId,SettingsEdits(ui));
+        CrabAgentSetup *setup = ui->_setupPanel;
+        if (setup.question.stringValue.length && (!tab || [setup.sourceTab isEqual:tab]))
+            protect(@"unsent questions",ui->_windowId,@[setup.sourceTab ?: @"",setup.question.stringValue]);
+        for (NSDictionary *space in ui->_spaceChoices) {
+            if (tab && space != ui->_space) continue;
+            NSString *profile = space[@"profileId"];
+            NSArray *ids = tab ? @[tab] : [space[@"tabs"] valueForKey:@"id"];
+            [scope addObject:@[ui,space[@"id"],profile,ids]];
+            for (NSString *tid in ids) {
+                BOOL active = [ui->_activeTab isEqual:tid];
+                CrabWebView *web = (id)gViews[tid];
+                NSString *address = web.addressDraft;
+                if (active && ui->_addressEdited)
+                    address = [ui->_address.stringValue isEqual:CurrentTabAddress(ui)] ? nil : ui->_address.stringValue;
+                if (address.length) protect(@"unfinished addresses",tid,address);
+                NSString *message = active ? ui->_chatInput.stringValue : gChatDrafts[tid];
+                if (message.length) {
+                    // A draft counts as saved only if that exact edit is
+                    // already in the archive, including after a CLI change.
+                    NSString *thread = [@"ps_" stringByAppendingString:tid];
+                    if (!archive && FindSavedThreadInArchive(gSavedConversations,thread,profile)) {
+                        NSMutableDictionary *root;
+                        archive = ReadConversationsRoot(&root,NO) ? @[] : root[@"threads"];
+                    }
+                    NSDictionary *saved = FindSavedThreadInArchive(archive,thread,profile);
+                    if (![saved[@"tabId"] isEqual:tid] || ![saved[@"draft"] isEqual:message])
+                        protect(@"unsent messages",tid,message);
+                }
+                CrabClipDraft *clip = gClipDrafts[tid];
+                if (!EmptyClip(clip)) protect(@"attachment drafts",tid,@[clip,clip.note,clip.items.copy,clip.snip ?: NSNull.null]);
+                for (NSDictionary *request in BNKPageRequests(tid))
+                    if ([request[@"kind"] isEqual:@"beforeunload"]) protect(@"pending Leave Page decisions",tid,request[@"id"]);
+            }
+        }
+    }
+    if (!edits.count && !downloads.count) return nil;
+    return @{@"scope":scope, @"edits":edits, @"downloads":downloads};
+}
+
+// The shell cannot approve a discard.
+static BOOL RequestQuit(void) {
+    return !ClosingWork(nil,nil) && FinishQuit();
+}
+
+// A quit also affects windows behind this one. Don't orphan their sheets
+// or commit marked text by starting a second decision over them.
+static BOOL CloseBlocked(CrabWindowController *window, NSString *tab) {
+    for (CrabWindowController *ui in window ? @[window] : gWindows) {
+        if (ui->_window.attachedSheet || ui->_pageConsent || ui->_markup || ui->_handoff ||
+            ComposingText(ui->_window)) return YES;
+        if (!tab && (ui->_settingsPanel.attachedSheet || ui->_setupPanel.attachedSheet ||
+            ui->_libraryPanel.attachedSheet || ui->_agentPanel.attachedSheet ||
+            ComposingText(ui->_settingsPanel) || ComposingText(ui->_setupPanel))) return YES;
+    }
+    return NO;
+}
+
+// A single explicit decision covers every affected tab and transfer. A
+// progress update is harmless; new work requires another deliberate close.
+static BOOL ReviewClosingWork(CrabWindowController *ui, NSString *tab, BOOL quit, void (^proceed)(void)) {
+    CrabWindowController *target = quit ? nil : ui;
+    if (!ui || ui->_retired || gClosed || gLocked || CloseBlocked(target,tab)) return YES;
+    NSDictionary *review = ClosingWork(target,tab);
+    if (!review) return NO;
+    NSWindow *host = ui->_window;
+    if (!CanUseTabCommands(ui)) {
+        PanelNotice(NSApp.keyWindow, @"Return to the browser window to review unfinished work before closing.");
+        return YES;
+    }
+    DismissChooser(ui,NO);
+    InteractionCheck same = TrackTab(ui);
+    NSArray *downloads = review[@"downloads"];
+    NSArray *changes = [[review[@"edits"] allKeys] sortedArrayUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = changes.count ? (downloads.count ? @"Stop downloads and discard changes?" : @"Discard unsaved changes?") :
+        downloads.count == 1 ? @"Stop the active download?" :
+        [NSString stringWithFormat:@"Stop %lu active downloads?", (unsigned long)downloads.count];
+    NSMutableArray *effects = [NSMutableArray array];
+    if (changes.count) [effects addObject:[NSString stringWithFormat:@"You’ll lose %@.",[NSListFormatter localizedStringByJoiningStrings:changes]]];
+    if (downloads.count) [effects addObject:@"Unfinished files will be discarded. Choose Cancel to keep downloading."];
+    alert.informativeText = [effects componentsJoinedByString:@"\n\n"];
+    [alert addButtonWithTitle:@"Cancel"];
+    NSString *action = quit ? @"Quit" : tab ? @"Close Tab" : @"Close Window";
+    NSButton *stop = [alert addButtonWithTitle:[(changes.count ? @"Discard and " : @"Stop and ") stringByAppendingString:action]];
+    stop.hasDestructiveAction = YES;
+    stop.keyEquivalent = @"";
+    [alert beginSheetModalForWindow:host completionHandler:^(NSModalResponse response) {
+        if (response != NSAlertSecondButtonReturn) return;
+        AfterSheet(ui,host,alert.window,^{
+            if (!same() || !BrowserWindowReady(ui) || CloseBlocked(target,tab)) return;
+            if (![review isEqual:ClosingWork(target,tab)]) {
+                PanelNotice(host,@"Tabs, edits or downloads changed. Review them before closing.");
+                return;
+            }
+            for (NSDictionary *item in downloads) {
+                if (!CancelDownloadRow(LiveDownload(item[@"_tabId"],item))) {
+                    PanelNotice(host,@"Couldn’t stop a download. Check Library → Downloads.");
+                    return;
+                }
+            }
+            proceed();
+        });
+    }];
+    return YES;
+}
+
 static void RetireWindow(CrabWindowController *ui) {
     if (ui->_retired || gWindows.count < 2) return;
     EndHandoff(ui);
@@ -217,7 +338,7 @@ static CrabApplicationDelegate *gApplicationDelegate;
     // Let Blood commit the workspace and shut down the two local IPC listeners
     // before the process exits. NSTerminateNow would skip that handoff.
     if (gLocked && gLockWindow) [gLockWindow performClose:nil];
-    else if (!ReviewClosingDownloads(FrontWindow(),nil,YES,^{ RequestQuit(); })) RequestQuit();
+    else if (!ReviewClosingWork(FrontWindow(),nil,YES,^{ FinishQuit(); })) FinishQuit();
     return NSTerminateCancel;
 }
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)visible {
@@ -382,19 +503,9 @@ static void RemoveTabRow(CrabWindowController *ui, NSString *tid) {
     [ui->_window performClose:nil];
 }
 
-static BOOL CloseBrowserTab(CrabWindowController *ui, NSString *tid) {
-    if (ui->_retired || !tid.length || ui->_window.attachedSheet) return NO;
-    NSMutableDictionary *tab = (id)TabForId(ui, tid);
-    if (!tab || ReviewClosingDownloads(ui,tid,NO,^{ CloseBrowserTab(ui,tid); })) return NO;
-    // A final selected tab closes its window. Keep it in the window undo
-    // stack, without ever putting private browsing into that stack.
-    if (gWindows.count > 1 && ui->_tabs.count == 1 && [tid isEqual:ui->_activeTab]) {
-        BOOL otherTabs = NO;
-        for (NSDictionary *space in ui->_spaceChoices) {
-            if (space != ui->_space && [space[@"tabs"] count]) { otherTabs = YES; break; }
-        }
-        if (!otherTabs) { [ui closeWindow:nil]; return ui->_retired || gClosed; }
-    }
+static BOOL FinishTabClose(CrabWindowController *ui, NSMutableDictionary *tab) {
+    NSString *tid = tab[@"id"];
+    if (TabForId(ui,tid) != tab) return NO;
     SaveActiveSpaceState(ui);
     if (!ActiveProfileIncognito(ui)) {
         tab[@"closedAt"] = @(NSDate.date.timeIntervalSince1970);
@@ -408,6 +519,23 @@ static BOOL CloseBrowserTab(CrabWindowController *ui, NSString *tid) {
     RemoveTabRow(ui, tid);
     if (selected && ui->_window.firstResponder == ui->_window) FocusSelectedPage(ui);
     return YES;
+}
+
+static BOOL CloseBrowserTab(CrabWindowController *ui, NSString *tid) {
+    if (ui->_retired || !tid.length || ui->_window.attachedSheet) return NO;
+    NSMutableDictionary *tab = (id)TabForId(ui,tid);
+    if (!tab) return NO;
+    // Closing the last selected tab is a window close. Leave the view and
+    // its drafts intact until the review and the last window's save succeed.
+    if (ui->_tabs.count == 1 && [tid isEqual:ui->_activeTab]) {
+        BOOL otherTabs = NO;
+        for (NSDictionary *space in ui->_spaceChoices) {
+            if (space != ui->_space && [space[@"tabs"] count]) { otherTabs = YES; break; }
+        }
+        if (!otherTabs) { [ui closeWindow:nil]; return ui->_retired || gClosed; }
+    }
+    if (ReviewClosingWork(ui,tid,NO,^{ FinishTabClose(ui,tab); })) return NO;
+    return FinishTabClose(ui,tab);
 }
 
 static BOOL MoveBrowserTab(CrabWindowController *from, NSString *tid, CrabWindowController *to, NSString *pane, NSInteger position) {

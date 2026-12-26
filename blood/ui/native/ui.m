@@ -74,7 +74,7 @@ static NSString *gPageHook, *gFrameHook, *gSharePoint, *gFindCount;
 static NSMutableDictionary<NSString *, NSDictionary *> *gWindowPlacements;
 static BOOL gSaving;
 static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace);
-static BOOL RequestQuit(void);
+static NSDictionary *SettingsEdits(CrabWindowController *ui);
 static BOOL ShellMayEdit(void);
 static BOOL ResolveNavigation(CrabWindowController *ui, NSString *input, BOOL typed);
 static BOOL MoveBrowserTab(CrabWindowController *from, NSString *tab, CrabWindowController *to, NSString *pane, NSInteger position);
@@ -103,6 +103,7 @@ static BOOL gClosed = NO;
 static BOOL gLaunched = NO;
 static BOOL gLocked;
 static NSWindow *gLockWindow;
+static NSArray<NSWindow *> *gHiddenWindows;
 static void PresentBrowserLock(void);
 static void ShowWithoutActivation(NSWindow *window);
 typedef BOOL (^InteractionCheck)(void);
@@ -1487,7 +1488,7 @@ static NSMutableArray<NSMutableDictionary *> *NormalizeSavedThreads(NSArray *raw
 
 static NSString *ValidateConversationsRoot(NSDictionary *root);
 
-static NSString *ReadConversationsRoot(NSMutableDictionary **outRoot) {
+static NSString *ReadConversationsRoot(NSMutableDictionary **outRoot, BOOL preserveDamage) {
     *outRoot = nil;
     NSString *path = ConversationsPath();
     NSData *data;
@@ -1506,6 +1507,7 @@ static NSString *ReadConversationsRoot(NSMutableDictionary **outRoot) {
         reason = @"The saved conversation archive is damaged.";
     else reason = ValidateConversationsRoot(obj);
     if (reason.length) {
+        if (!preserveDamage) return reason;
         if (!BNKPreserveStore(path, data)) return @"Couldn’t back up conversations.json. The original is untouched. Check permissions and free space.";
         return [reason stringByAppendingString:@" A recovery copy is in the support folder. Saving is paused."];
     }
@@ -1519,7 +1521,7 @@ static NSString *ReadConversationsRoot(NSMutableDictionary **outRoot) {
 
 static void LoadSavedConversationsFromDisk(void) {
     NSMutableDictionary *root = nil;
-    NSString *err = ReadConversationsRoot(&root);
+    NSString *err = ReadConversationsRoot(&root, YES);
     gConversationsArchiveError = err;
     if (err.length) {
         gSavedConversations = [NSMutableArray array];
@@ -1722,7 +1724,7 @@ static NSString *EditConversation(NSDictionary *prior, NSDictionary *thread) {
     __block NSString *error;
     BOOL acquired = BNKWithStoreLock(ConversationsPath(), ^BOOL{
         NSMutableDictionary *root;
-        error = ReadConversationsRoot(&root);
+        error = ReadConversationsRoot(&root, YES);
         if (error) return YES;
         NSMutableArray *threads = [root[@"threads"] mutableCopy];
         NSUInteger i = [threads indexOfObjectPassingTest:^BOOL(NSDictionary *row, __unused NSUInteger idx, __unused BOOL *stop) {
@@ -2796,47 +2798,6 @@ static NSArray *ActiveDownloads(NSString *window, NSString *tab) {
     return active;
 }
 
-// Guard the original close request. A progress update can pass; a different
-// transfer, tab, window or profile requires another deliberate action.
-static BOOL ReviewClosingDownloads(CrabWindowController *ui, NSString *tab, BOOL quit, void (^proceed)(void)) {
-    NSString *window = quit ? nil : ui->_windowId;
-    NSArray *reviewed = ActiveDownloads(window,tab);
-    if (!reviewed.count) return NO;
-    if (!BrowserWindowReady(ui)) {
-        PanelNotice(NSApp.keyWindow, @"Finish or cancel active downloads in Library before closing.");
-        return YES;
-    }
-    NSWindow *host = ui->_window;
-    if (ComposingText(host)) return YES;
-    InteractionCheck same = TrackTab(ui);
-    NSAlert *alert = [NSAlert new];
-    alert.messageText = reviewed.count == 1 ? @"Stop the active download?" :
-        [NSString stringWithFormat:@"Stop %lu active downloads?", (unsigned long)reviewed.count];
-    alert.informativeText = @"Unfinished files will be discarded. Choose Cancel to keep downloading.";
-    [alert addButtonWithTitle:@"Cancel"];
-    NSButton *stop = [alert addButtonWithTitle:quit ? @"Stop and Quit" : tab ? @"Stop and Close Tab" : @"Stop and Close Window"];
-    stop.hasDestructiveAction = YES;
-    stop.keyEquivalent = @"";
-    [alert beginSheetModalForWindow:host completionHandler:^(NSModalResponse response) {
-        if (response != NSAlertSecondButtonReturn) return;
-        AfterSheet(ui,host,alert.window,^{
-            if (!same() || !BrowserWindowReady(ui)) return;
-            if (![reviewed isEqual:ActiveDownloads(window,tab)]) {
-                PanelNotice(host,@"Downloads changed. Review them before closing.");
-                return;
-            }
-            for (NSDictionary *item in reviewed) {
-                if (!CancelDownloadRow(LiveDownload(item[@"_tabId"],item))) {
-                    PanelNotice(host,@"Couldn’t stop a download. Check Library → Downloads.");
-                    return;
-                }
-            }
-            proceed();
-        });
-    }];
-    return YES;
-}
-
 // Events arrive on the originating view, even after switching spaces or
 // moving the tab. A destination is never an identifier: names can be reused.
 @implementation CrabWebView (Downloads)
@@ -3078,7 +3039,7 @@ static BOOL SavePatch(void) {
     return saved;
 }
 
-static BOOL RequestQuit(void) {
+static BOOL FinishQuit(void) {
     if (gClosed) return YES;
     if (gSaving || ActiveDownloads(nil,nil).count) return NO;
     gSaving = YES;
@@ -5364,8 +5325,10 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
 - (BOOL)windowShouldClose:(NSWindow *)sender {
     if (sender != self->_window) return YES;
     if (sender.attachedSheet) return NO;
-    if (ReviewClosingDownloads(self,nil,NO,^{ [self closeWindow:nil]; })) return NO;
-    return gWindows.count > 1 || RequestQuit();
+    if (ReviewClosingWork(self,nil,NO,^{
+        if (gWindows.count > 1 || FinishQuit()) [sender close];
+    })) return NO;
+    return gWindows.count > 1 || FinishQuit();
 }
 - (void)windowWillClose:(NSNotification *)note {
     if (note.object == self->_window && !self->_retired && !gClosed) RetireWindow(self);
@@ -6187,6 +6150,15 @@ static NSDictionary *SettingsFields(CrabWindowController *ui) {
              @"downloadDir":ui->_settingsDownloadField.stringValue ?: @"",
              @"defaultZoom":ui->_settingsZoomField.stringValue ?: @"",
              @"restoreSessionOnLaunch":@(ui->_settingsRestoreCheckbox.state == NSControlStateValueOn)};
+}
+
+// A checkbox or parked field may no longer have a field editor.
+static NSDictionary *SettingsEdits(CrabWindowController *ui) {
+    if (!ui->_settingsSnapshot || (!ui->_settingsPanel.visible && ![gHiddenWindows containsObject:ui->_settingsPanel])) return nil;
+    NSMutableDictionary *shown = ui->_settingsSnapshot.mutableCopy;
+    shown[@"defaultZoom"] = [shown[@"defaultZoom"] stringValue];
+    NSDictionary *fields = SettingsFields(ui);
+    return [shown isEqual:fields] ? nil : fields;
 }
 
 static void DisplayPreferences(CrabWindowController *ui) {
@@ -7867,13 +7839,7 @@ static BOOL ShellMayEdit(void) {
     for (CrabWindowController *ui in gWindows) {
         if (ui->_handoff || ui->_window.attachedSheet || ui->_settingsPanel.attachedSheet || ui->_setupPanel.question.stringValue.length ||
             ui->_chooser || ui->_markup || ui->_pageConsent || ui->_reviewSheet || ui->_approvalSheet || EditingText(ui->_window)) return NO;
-        // A checkbox or parked field may no longer have a field editor.
-        // Closing or moving the last tab can close its whole window.
-        if (ui->_settingsPanel.visible && ui->_settingsSnapshot) {
-            NSMutableDictionary *shown = ui->_settingsSnapshot.mutableCopy;
-            shown[@"defaultZoom"] = [shown[@"defaultZoom"] stringValue];
-            if (![shown isEqual:SettingsFields(ui)]) return NO;
-        }
+        if (SettingsEdits(ui)) return NO;
     }
     for (NSWindow *window in NSApp.windows) {
         if (window.visible && (window.attachedSheet || EditingText(window))) return NO;

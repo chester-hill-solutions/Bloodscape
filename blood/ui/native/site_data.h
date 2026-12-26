@@ -362,10 +362,6 @@ static void ForgetPrivateStore(WKWebView *web) {
 // writes. A subsequent link/unlink invalidates that check, even on failure.
 - (BOOL)validateMigration {
     if (!self.current || !gLegacyProfiles.count || _incognito) return NO;
-    if (ActiveDownloads(nil,nil).count) {
-        _legacyNote.stringValue = @"Finish or cancel downloads before separating storage.";
-        return NO;
-    }
     if (_checked && _linkRevision != gLinkRevision) {
         _checked = NO;
         _legacyNote.stringValue = @"Account settings changed. Check Google links again.";
@@ -400,6 +396,12 @@ static void ForgetPrivateStore(WKWebView *web) {
     }
     if (LiveAgentSessions(YES).count) {
         _legacyNote.stringValue = @"Disconnect all agents before separating storage.";
+        return NO;
+    }
+    NSDictionary *work = ClosingWork(nil,nil);
+    if (work) {
+        _legacyNote.stringValue = [work[@"downloads"] count] ? @"Finish or cancel downloads before separating storage." :
+            @"Review unfinished work in your browser windows before separating storage.";
         return NO;
     }
     return YES;
@@ -453,7 +455,7 @@ static void ForgetPrivateStore(WKWebView *web) {
     [alert beginSheetModalForWindow:self completionHandler:^(NSModalResponse response) {
         if (response != NSAlertSecondButtonReturn) return;
         AfterSheet(self.owner, self, alert.window, ^{
-            if ([self validateMigration] && RequestQuit()) gSeparateStorage = gAccessFD >= 0 ? 2 : 1;
+            if ([self validateMigration] && FinishQuit()) gSeparateStorage = gAccessFD >= 0 ? 2 : 1;
         });
     }];
 }

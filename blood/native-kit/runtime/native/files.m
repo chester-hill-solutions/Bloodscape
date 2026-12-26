@@ -351,12 +351,14 @@ static BOOL PageReviewChosen(NSWindow *host, NSWindow *sheet) {
 - (void)presentDialog:(NSWindow *)host {
     NSString *kind = self.dialogKind;
     NSAlert *alert = [[NSAlert alloc] init];
-    if ([kind isEqualToString:@"beforeunload"]) alert.messageText = @"Leave page?";
+    BOOL leaving = [kind isEqualToString:@"beforeunload"];
+    if (leaving) alert.messageText = @"Leave page?";
     else if ([kind isEqualToString:@"prompt"]) alert.messageText = @"Page prompt";
     else if ([kind isEqualToString:@"confirm"]) alert.messageText = @"Page confirmation";
     else alert.messageText = @"Page alert";
     NSString *site = self.dialogOrigin.length ? self.dialogOrigin : @"Unverified origin";
-    alert.informativeText = [NSString stringWithFormat:@"%@\n\n%@", site, self.dialogMessage];
+    alert.informativeText = [NSString stringWithFormat:@"%@\n\n%@", site,
+        leaving ? @"Changes you made on this page may be lost." : self.dialogMessage];
     NSTextField *field = nil;
     if ([kind isEqualToString:@"prompt"]) {
         field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 280, 24)];
@@ -365,9 +367,11 @@ static BOOL PageReviewChosen(NSWindow *host, NSWindow *sheet) {
     }
     if ([kind isEqualToString:@"alert"]) {
         [alert addButtonWithTitle:@"OK"];
-    } else if ([kind isEqualToString:@"beforeunload"]) {
-        [alert addButtonWithTitle:@"Leave"];
-        [alert addButtonWithTitle:@"Stay"];
+    } else if (leaving) {
+        [alert addButtonWithTitle:@"Stay"].keyEquivalent = @"\e";
+        NSButton *leave = [alert addButtonWithTitle:@"Leave"];
+        leave.hasDestructiveAction = YES;
+        leave.keyEquivalent = @"";
     } else {
         [alert addButtonWithTitle:@"OK"];
         [alert addButtonWithTitle:@"Cancel"];
@@ -376,7 +380,8 @@ static BOOL PageReviewChosen(NSWindow *host, NSWindow *sheet) {
     NSString *dialogId = self.dialogId;
     [alert beginSheetModalForWindow:host completionHandler:^(NSModalResponse response) {
         if (![self.dialogId isEqualToString:dialogId]) return;
-        BOOL accepted = response == NSAlertFirstButtonReturn && PageReviewChosen(host, self.dialogAlert.window);
+        BOOL accepted = response == (leaving ? NSAlertSecondButtonReturn : NSAlertFirstButtonReturn) &&
+            PageReviewChosen(host, self.dialogAlert.window);
         NSString *text = accepted && field ? field.stringValue : @"";
         [self resolveDialog:dialogId accept:accepted text:text];
     }];

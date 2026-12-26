@@ -871,6 +871,10 @@ static void TestRelaunch(NSString *support) {
 
 static void TestSeparation(void) {
     CrabWindowController *ui = WindowWithID(@"one");
+    CHECK(ClosingWork(nil,nil)[@"edits"][@"unsent messages"][@"one"]);
+    CrabLockPanel *lock = [CrabLockPanel new];
+    [lock quit:nil];
+    CHECK(!lock.finished && [lock.note.stringValue containsString:@"Unlock"] && !gClosed && !confirmation);
     NSMutableDictionary *profile = ProfileForId(@"sample");
     NSString *legacy = UniqueUIId(@"legacy");
     profile[@"storageID"] = legacy;
@@ -889,6 +893,10 @@ static void TestSeparation(void) {
     [panel checkLinks];
     CHECK(!panel.checking && !linkLookups && [panel.legacyNote.stringValue containsString:@"Disconnect"]);
     CHECK(BNKWritePrivateData([gSupportPath stringByAppendingPathComponent:@"agent-sessions.json"], Encoded(@{@"sessions":@[]})));
+    Choose(panel, ^{ [panel separate:nil]; });
+    CHECK([panel.legacyNote.stringValue containsString:@"unfinished work"] && !panel.checking && !linkLookups);
+    ClearSentDraft(ui, @"one");
+    CHECK(!ClosingWork(nil,nil));
     CHECK(BNKWritePrivateData(gAccessPath, [NSData data]));
     Choose(panel, ^{ [panel separate:nil]; });
     CHECK(!panel.checking && !linkLookups && [panel.legacyNote.stringValue containsString:@"protection changed"]);
@@ -1122,8 +1130,10 @@ static void TestInterruptedLaunch(NSString *support, BOOL recovered) {
     TestTabMenu(FrontWindow());
     TestTabKeys(FrontWindow());
     TestChooserFocus(FrontWindow());
+    TestClosingWork(FrontWindow());
     TestUnsupportedTab(first);
     TestBrowserTabCapacity(first);
+    TestReviewedQuit();
     RegisterAgentWindow(NO);
     crab_ui_stop();
     puts("Interrupted launch: Blood restored both windows, a new profile, its Library, panes, focus, pins, lazy tabs and undo without private or sign-in data.");

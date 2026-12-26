@@ -208,6 +208,12 @@ static void TestPreferences(CrabWindowController *ui, TestWorkPanel *panel, NSWi
     ui->_settingsSearchField.stringValue = search;
     ui->_settingsRestoreCheckbox.state = NSControlStateValueOff;
     ui->_settingsDownloadField.stringValue = folder;
+    CHECK(ClosingWork(ui,nil)[@"edits"][@"Settings changes"] && !ClosingWork(ui,ui->_activeTab)[@"edits"][@"Settings changes"]);
+    gHiddenWindows = @[panel];
+    panel.dismissed = YES;
+    CHECK(ClosingWork(nil,nil)[@"edits"][@"Settings changes"]);
+    panel.dismissed = NO;
+    gHiddenWindows = nil;
     RefuseEdits(ui->_windowId);
     CHECK(![Shell(@"close_window",ui->_windowId)[@"ok"] boolValue] && !ui->_retired);
     CHECK(![Shell(@"quit",ui->_windowId)[@"ok"] boolValue] && !gClosed);
@@ -823,6 +829,7 @@ static void TestPageActions(void) {
     ui->_setupPanel = setup;
     setup.chosen = @"reader";
     setup.question.stringValue = @"My question";
+    CHECK(ClosingWork(ui,tid)[@"edits"][@"unsent questions"]);
     CHECK(UnsentWork(ui,tid));
     RefuseEdits(ui->_windowId);
     CHECK([setup.question.stringValue isEqual:@"My question"] && !setup.dismissed);

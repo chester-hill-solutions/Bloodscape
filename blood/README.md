@@ -505,6 +505,18 @@ Each window has its own tabs, active space, address field, sidebar and panes.
 Switching to another profile opens a space in that window. A private space is
 session-only. New Window from a private space opens a blank regular window.
 
+Closing a tab, closing a window or quitting asks before discarding an
+unfinished address, unsaved message, attachment draft or setup question.
+The same sheet covers affected downloads, pending leave-page decisions and
+unsaved Settings changes. **Cancel** keeps the work open. The sheet names
+what could be lost without showing private text. If the work changes,
+close again to review it. A saved conversation needs no warning when its
+exact draft is already on disk.
+
+When a website asks whether to leave, **Stay** is the safe choice.
+WebKit doesn’t guarantee a leave-page question when a tab closes. Save
+important work on the website before leaving it.
+
 - **⌘T** opens a tab. **⌘W** closes the selected tab; closing a window’s
   last tab closes the window. **⌘⇧T** reopens a tab in the current regular
   space. Up to 25 recently closed tabs per space survive a restart.

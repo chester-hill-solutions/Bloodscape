@@ -97,8 +97,10 @@ static void TestDownloads(void) {
     CHECK(!first.cancelReply && tab.downloads.count == 1);
     __block BOOL proceeded = NO;
     void (^review)(void) = ^{
-        CHECK(ReviewClosingDownloads(owner,nil,YES,^{ proceeded = YES; }));
+        CHECK(ReviewClosingWork(owner,nil,YES,^{ proceeded = YES; }));
         CHECK(confirmation && !confirmation.buttons.lastObject.keyEquivalent.length);
+        CHECK([confirmation.messageText isEqual:@"Stop downloads and discard changes?"]);
+        CHECK([confirmation.informativeText containsString:@"unsent messages"] && ![confirmation.informativeText containsString:@"Unsent reply"]);
     };
     Choose(owner->_window,review);
     FinishPicker(owner->_window,list->_window);

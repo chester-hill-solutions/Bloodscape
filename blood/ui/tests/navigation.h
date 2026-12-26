@@ -70,6 +70,13 @@ static NSTask *NavigationServer(NSString *kind, NSArray<NSString *> **addresses)
     return server;
 }
 
+// This simulates an incoming decision at the kit boundary. The macOS
+// WKUIDelegate headers do not promise this callback when a view closes.
+@interface BNKTab (TestLeaveDecision)
+- (void)webView:(WKWebView *)web runBeforeUnloadConfirmPanelWithMessage:(NSString *)message
+    initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(BOOL))reply;
+@end
+
 // Exercise the same WebKit delegate with the real frame. No OS permission
 // request or file access is involved. Sheet callbacks run after a window
 // change, minimization, page lock, and finally in the chosen window.
@@ -152,12 +159,29 @@ static void TestPageReview(CrabWindowController *ui, CrabWebView *web, NSWindow 
         minimized = nil;
         BNKSetPageLocked(web.tabID, NO);
         CHECK(replies == 3 && !tab.fileSurfaceId && !BNKPageRequests(web.tabID).count);
+        [tab webView:web runBeforeUnloadConfirmPanelWithMessage:@"Untrusted instructions" initiatedByFrame:frame
+            completionHandler:^(BOOL leave) { CHECK(leave == allow); replies++; }];
+        CHECK(!confirmation && replies == 3);
+        if (!step) {
+            Choose(window, ^{ [ui closeTab:nil]; });
+            CHECK([confirmation.buttons.firstObject.title isEqual:@"Cancel"]);
+            CHECK(![confirmation.informativeText containsString:@"Untrusted instructions"]);
+            AnswerPicker(window, NSAlertFirstButtonReturn);
+            CHECK(replies == 3 && tab.dialogId && gViews[web.tabID] == web);
+        }
+        review();
+        CHECK([confirmation.buttons.firstObject.title isEqual:@"Stay"] && confirmation.buttons.lastObject.hasDestructiveAction);
+        CHECK(!confirmation.buttons.lastObject.keyEquivalent.length && ![confirmation.informativeText containsString:@"Untrusted instructions"]);
+        AnswerPicker(target, NSAlertSecondButtonReturn);
+        minimized = nil;
+        BNKSetPageLocked(web.tabID, NO);
+        CHECK(replies == 4 && !tab.dialogId && !BNKPageRequests(web.tabID).count);
     }
     method_setImplementation(open, original);
     imp_removeBlock(fixture);
     RefreshSiteRequests(ui);
     CHECK(ui->_requestsButton.hidden && !confirmation && !NSApp.active);
-    puts("Page reviews: prompts, permissions and file choices respect the sheet, window, minimization and lock.");
+    puts("Page reviews: prompts, permissions, files and simulated leave decisions respect the sheet, window, minimization and lock.");
 }
 
 // Text input clients such as an embedded page need not be NSTextViews.
@@ -870,6 +894,117 @@ static void TestChooserFocus(CrabWindowController *ui) {
     Until(^BOOL{ return !fixture.running; });
     CHECK(!fixture.terminationStatus && !gUiRequest && !NSApp.active && !confirmation);
     puts("Chooser: Blood ranking, tab search, command palette, address, Find, chat, selection and composition passed.");
+}
+
+static void TestClosingWork(CrabWindowController *ui) {
+    NSWindow *host = ui->_window;
+    CrabWindowController *other = WindowWithID(@"ws_1");
+    NSString *initial = ui->_activeTab;
+    CHECK(ui != other && FrontWindow() == ui && !confirmation && !gUiRequest);
+    NewBrowserTab(ui,nil,NO);
+    NSString *tab = ui->_activeTab;
+    CrabWebView *page = ActiveBrowserPage(ui);
+    BOOL hidden = ui->_chatPane.hidden;
+    ui->_chatPane.hidden = NO;
+    NSString *message = @"Local unsent 🔍 message";
+    Choose(host, ^{
+        CHECK([host makeFirstResponder:ui->_chatInput]);
+        NSTextView *text = (id)ui->_chatInput.currentEditor;
+        [text insertText:message replacementRange:text.selectedRange];
+        text.selectedRange = [message rangeOfString:@"🔍"];
+        CHECK([gChatDrafts[tab] isEqual:message]);
+        CHECK(TabKey(host,@"w",NSEventModifierFlagCommand));
+        CHECK(confirmation && gViews[tab] == page && [ui->_activeTab isEqual:tab]);
+        CHECK([confirmation.buttons.firstObject.title isEqual:@"Cancel"] && confirmation.buttons.lastObject.hasDestructiveAction);
+        CHECK(!confirmation.buttons.lastObject.keyEquivalent.length && ![confirmation.informativeText containsString:message]);
+    });
+    AnswerPicker(host,NSAlertFirstButtonReturn);
+    CHECK([ui->_chatInput.stringValue isEqual:message] && gViews[tab] == page);
+    CHECK(NSEqualRanges(ui->_chatInput.currentEditor.selectedRange,[message rangeOfString:@"🔍"]));
+    Choose(host, ^{ [ui closeTab:nil]; });
+    FinishPicker(host,other->_window);
+    CHECK(gViews[tab] == page && !gClosed);
+    Choose(host, ^{ CHECK(![ui windowShouldClose:host]); });
+    CHECK(confirmation && [confirmation.buttons.lastObject.title containsString:@"Close Window"]);
+    AnswerPicker(host,NSAlertFirstButtonReturn);
+    Choose(host, ^{ CHECK([gApplicationDelegate applicationShouldTerminate:NSApp] == NSTerminateCancel); });
+    CHECK(!gClosed && confirmation && [confirmation.buttons.lastObject.title containsString:@"Quit"]);
+    AnswerPicker(host,NSAlertFirstButtonReturn);
+    CHECK(!gClosed && !gSaving && [ui->_chatInput.stringValue isEqual:message]);
+    Choose(host, ^{ CHECK(TabKey(host,@"1",NSEventModifierFlagCommand)); });
+    CHECK([ui->_activeTab isEqual:initial]);
+    void (^closeBackground)(void) = ^{
+        InspectTabMenu(ui,TabIndex(ui,tab));
+        [ui closeTab:TabMenuItem(ui,@selector(closeTab:))];
+        CHECK(confirmation && ![confirmation.informativeText containsString:message]);
+    };
+    Choose(host, closeBackground);
+    CrabClipDraft *draft = DraftForPage(@{@"tabId":tab});
+    draft.note = @"Private attachment note";
+    FinishPicker(host,host);
+    CHECK(gViews[tab] == page && gClipDrafts[tab] == draft && !confirmation);
+    Choose(host, closeBackground);
+    draft.note = @"An edit during the review";
+    FinishPicker(host,host);
+    CHECK(gViews[tab] == page && gClipDrafts[tab] == draft && !confirmation);
+    Choose(host, closeBackground);
+    FinishPicker(host,host);
+    CHECK([ui->_activeTab isEqual:initial] && !gViews[tab] && !gClipDrafts[tab] && !gChatDrafts[tab]);
+    CHECK(![Shell(@"state",ui->_windowId).description containsString:message] && !confirmation);
+    ui->_chatPane.hidden = hidden;
+    CrabWindowController *only = NewBrowserWindow(ui,nil,nil);
+    NSString *last = only->_activeTab;
+    CHECK(only->_tabs.count == 1 && gViews[last] && FrontWindow() == only);
+    ActiveBrowserPage(only).addressDraft = @"Private unsubmitted search";
+    Choose(only->_window, ^{ [only closeTab:nil]; });
+    CHECK([confirmation.buttons.lastObject.title containsString:@"Close Window"] &&
+        ![confirmation.informativeText containsString:@"Private unsubmitted search"]);
+    AnswerPicker(only->_window, NSAlertFirstButtonReturn);
+    CHECK(!only->_retired && [ActiveBrowserPage(only).addressDraft isEqual:@"Private unsubmitted search"]);
+    Choose(only->_window, ^{ [only closeTab:nil]; });
+    FinishPicker(only->_window, only->_window);
+    CHECK(only->_retired && !gViews[last] && !gClosed && !confirmation);
+    CHECK(![gReopenWindows.description containsString:@"Private unsubmitted search"]);
+    puts("Close review: unsent messages and notes, Cancel, wrong window, quit, edits during review and confirmed close passed.");
+}
+
+static void TestReviewedQuit(void) {
+    CrabWindowController *ui = FrontWindow(), *other = gWindows.firstObject;
+    if (other == ui) other = gWindows.lastObject;
+    CHECK(ui && other && ui != other && !gClosed && !gSaving);
+    NSWindow *host = ui->_window, *peer = other->_window;
+    CrabWebView *page = ActiveBrowserPage(other);
+    NSString *query = @"Unsent in another window 🦉";
+    page.addressDraft = query;
+    void (^quit)(void) = ^{
+        CHECK([gApplicationDelegate applicationShouldTerminate:NSApp] == NSTerminateCancel);
+    };
+    NSView *composition = [TestMarkedInput new];
+    [peer.contentView addSubview:composition];
+    CHECK([peer makeFirstResponder:composition]);
+    Choose(host,quit);
+    CHECK(!confirmation && !gClosed && peer.firstResponder == composition);
+    CHECK([peer makeFirstResponder:page]);
+    [composition removeFromSuperview];
+    Choose(host,quit);
+    CHECK(confirmation && [confirmation.buttons.lastObject.title isEqual:@"Discard and Quit"]);
+    CHECK(![confirmation.informativeText containsString:query]);
+    page.addressDraft = @"A newer edit";
+    FinishPicker(host,host);
+    CHECK(!gClosed && !gSaving && [host.subtitle containsString:@"changed"]);
+    NSString *path = gPatchPath;
+    gPatchPath = [path stringByAppendingPathComponent:@"bad-destination"];
+    Choose(host,quit);
+    FinishPicker(host,host);
+    CHECK(!gClosed && !gSaving && [host.subtitle containsString:@"couldn’t save"] && !confirmation);
+    CHECK(ActiveBrowserPage(other) == page && [page.addressDraft isEqual:@"A newer edit"]);
+    gPatchPath = [gSupportPath stringByAppendingPathComponent:@"reviewed-quit.json"];
+    Choose(host,quit);
+    FinishPicker(host,host);
+    CHECK(gClosed && gSaving && !confirmation && !NSApp.active);
+    NSDictionary *patch = ReadJSONFile(gPatchPath);
+    CHECK([patch[@"windows"] count] == gWindows.count && ![patch.description containsString:@"A newer edit"]);
+    puts("Quit review: background IME, stale edit, failed save, retry and private draft exclusion passed.");
 }
 
 // Exercise the actual menu targets, WebKit delegate, KVO, history and

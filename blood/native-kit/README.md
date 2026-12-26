@@ -86,8 +86,10 @@ Fork improvements carried here:
   cleanup to that transfer, and `renameatx_np` with `RENAME_EXCL` publishes
   a complete file without replacing an existing destination.
 - Native surfaces: `preview_dialog` / `preview_dialog_resolve` / `preview_surfaces` /
-  `preview_cancel_surface` expose tab-bound JS dialogs (alert/confirm/prompt/
-  before-unload), a person-owned file chooser and HTTP password challenges.
+  `preview_cancel_surface` expose tab-bound JS dialogs, a person-owned
+  file chooser and HTTP password challenges. For pending leave decisions,
+  Stay comes first and only an explicit Leave approves. The public macOS
+  WebKit API does not guarantee a before-unload callback on view disposal.
   Proxy authentication and client certificates cannot open a password sheet. Requests
   stay pending until deliberate review. `BNKPageRequests` exposes only an ID,
   type and origin to browser chrome. `BNKReviewPageRequest` requires a visible

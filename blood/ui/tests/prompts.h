@@ -525,12 +525,17 @@ static void TestSavedConversations(NSString *executable) {
     Until(^BOOL{ return !ui->_savedSyncs.count; });
     LoadSavedConversationsFromDisk();
     CHECK([gSavedConversations[0][@"draft"] isEqual:draft] && [gSavedConversations[1][@"draft"] isEqual:@"Newer draft"]);
+    CHECK(!ClosingWork(ui,active) && !ClosingWork(ui,tab));
     CHECK([gSavedConversations[1][@"requests"] isEqual:target[@"requests"]]);
     CHECK(EditConversation(target, nil).length && gSavedConversations.count == 3);
     NSDictionary *fresh = gSavedConversations[1];
     gChatDrafts[tab] = @"Last edit just before Stop Saving";
+    CHECK(ClosingWork(ui,tab)[@"edits"][@"unsent messages"][tab] && !ClosingWork(ui,active));
     ScheduleSavedConversationSync(ui, tab);
     CHECK([RunCLI(executable, (@[@"conversations", @"stop", fresh[@"id"]]))[@"removed"] boolValue]);
+    gChatDrafts[tab] = fresh[@"draft"];
+    CHECK(ClosingWork(ui,tab)[@"edits"][@"unsent messages"][tab]);
+    gChatDrafts[tab] = @"Last edit just before Stop Saving";
     Until(^BOOL{ return !ui->_savedSyncs.count; });
     LoadSavedConversationsFromDisk();
     CHECK(gSavedConversations.count == 2 && !FindSavedThreadInArchive(gSavedConversations, fresh[@"id"], @"sample"));
