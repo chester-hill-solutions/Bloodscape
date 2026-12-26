@@ -144,7 +144,7 @@ static __weak CrabAccount *gAccount;
 
 // The delete confirmation authorizes checking the presence of this one
 // item. Only Account & Security can read its value or remove the link.
-static void CheckProfileLinkBeforeDeletion(CrabWindowController *ui) {
+static void CheckProfileLinkBeforeDeletion(CrabWindowController *ui, InteractionCheck unchanged) {
     NSString *scope = AccountScope(ui);
     if (!scope || !BrowserWindowReady(ui)) return;
     NSUInteger input = gInputRevision, intent = ui->_captureIntent, links = gLinkRevision;
@@ -160,7 +160,7 @@ static void CheckProfileLinkBeforeDeletion(CrabWindowController *ui) {
             PanelNotice(ui->_window, @"Unlink this profile’s Google account in Account & Security before deleting the profile.");
             return;
         }
-        [ui deleteConfirmedProfile];
+        if (unchanged()) [ui deleteConfirmedProfile];
     });
 }
 

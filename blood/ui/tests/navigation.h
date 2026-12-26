@@ -942,7 +942,7 @@ static void TestWebsiteEdits(CrabWindowController *ui) {
     PageString(page,@"memo.focus();memo.setSelectionRange(9,9);'ready'");
     TypeOnPage(page);
     Until(^BOOL{ return [PageString(page,@"memo.value") isEqual:@"Site texta"]; });
-    CHECK(!confirmation && ClosingWork(ui,tid) && !ShellMayReplaceTab(ui,tid) && LibraryOpensInBackground(ui));
+    CHECK(!confirmation && ClosingWork(ui,tid) && !CanReplaceTabWithoutReview(ui,tid) && LibraryOpensInBackground(ui));
     CHECK([PageString(page,@"notes.onsubmit=e=>e.preventDefault();notes.requestSubmit();"
         "notes.dispatchEvent(new Event('reset',{bubbles:true}));notes.onreset=e=>e.preventDefault();notes.reset();memo.value")
         isEqual:@"Site texta"]);
@@ -992,7 +992,7 @@ static void TestWebsiteEdits(CrabWindowController *ui) {
     SelectTab(ui,tid);
     PageString(page,@"notes.onreset=null;notes.reset();'ok'");
     Until(^BOOL{ return !BNKEditedDocuments(tid); });
-    CHECK(!ClosingWork(ui,tid) && ShellMayReplaceTab(ui,tid));
+    CHECK(!ClosingWork(ui,tid) && CanReplaceTabWithoutReview(ui,tid));
     PageString(page,@"memo.focus();'ready'");
     TypeOnPage(page);
     Until(^BOOL{ return BNKEditedDocuments(tid) != nil; });
@@ -1025,6 +1025,87 @@ static void TestWebsiteEdits(CrabWindowController *ui) {
     FinishPicker(window,window);
     CHECK(!gViews[tid] && [initial isEqual:ui->_activeTab] && !confirmation && !NSApp.active);
     puts("Website edits: native typing, synthetic input, search, password, cancelled submit, reset, detached tab, frames and stale reviews passed.");
+}
+
+static void TestSetupQuestions(CrabWindowController *ui) {
+    NSWindow *window = ui->_window;
+    NSString *initial = ui->_activeTab;
+    NewBrowserTab(ui,nil,NO);
+    NSString *tid = ui->_activeTab;
+    TestAgentSetup *setup = [[TestAgentSetup alloc] initForWindow:ui];
+    CHECK(!ui->_setupPanel && [setup.sourceTab isEqual:tid]);
+    ui->_setupPanel = setup;
+    setup.chosen = @"reader-from-this-tab";
+    NSString *question = @"Summarize 🦉 this";
+    Choose(setup,^{
+        CHECK([setup makeFirstResponder:setup.question]);
+        NSTextView *text = (id)setup.question.currentEditor;
+        CHECK(text && text == setup.firstResponder);
+        [text insertText:question replacementRange:NSMakeRange(NSNotFound,0)];
+        text.selectedRange = [question rangeOfString:@"🦉"];
+        [setup refresh];
+        CHECK(NSEqualRanges(text.selectedRange,[question rangeOfString:@"🦉"]));
+    });
+    CHECK(UnsentWork(ui,tid));
+    SelectTab(ui,initial);
+    [setup refresh];
+    CHECK([setup.sourceTab isEqual:initial] && !setup.question.stringValue.length && !setup.chosen);
+    CHECK(ClosingWork(ui,tid)[@"edits"][@"unsent questions"] && UnsentWork(ui,tid));
+    CHECK(![ShellTab(@"close_tab",ui->_windowId,tid)[@"ok"] boolValue] && !confirmation);
+    NSString *next = @"A different question";
+    setup.question.stringValue = next;
+    setup.chosen = @"second-reader";
+    SelectTab(ui,tid);
+    [setup refresh];
+    CHECK([setup.question.stringValue isEqual:question] && [setup.sourceTab isEqual:tid]);
+    CHECK([setup.chosen isEqual:@"reader-from-this-tab"]);
+    CHECK(NSEqualRanges(setup.question.currentEditor.selectedRange,[question rangeOfString:@"🦉"]));
+    NSTextView *text = (id)setup.question.currentEditor;
+    [text setMarkedText:@"かな" selectedRange:NSMakeRange(1,0) replacementRange:text.selectedRange];
+    NSRange marked = text.markedRange;
+    CHECK(text.hasMarkedText && !CanMoveBrowserTab(ui,tid,nil));
+    Choose(setup, ^{ [setup close]; });
+    CHECK(text.hasMarkedText && setup.visible && !setup.dismissed);
+    Choose(window,^{ [ui closeTab:nil]; });
+    CHECK(text.hasMarkedText && NSEqualRanges(marked,text.markedRange) && !confirmation && gViews[tid]);
+    [text insertText:@"🦉" replacementRange:marked];
+    CHECK(!text.hasMarkedText && [text.string isEqual:question]);
+    // Moving a tab must not transfer unrelated setup or access state.
+    CrabWindowController *destination = WindowWithID(@"ws_1");
+    CHECK(MoveBrowserTab(ui,tid,destination,nil,-1));
+    CHECK([setup.question.stringValue isEqual:next] && [SetupQuestion(destination,tid) isEqual:question]);
+    CHECK([setup.chosen isEqual:@"second-reader"]);
+    CHECK(ClosingWork(destination,tid)[@"edits"][@"unsent questions"] && !ClosingWork(ui,nil)[@"edits"][@"unsent questions"][tid]);
+    setup.question.stringValue = @"";
+    CHECK(MoveBrowserTab(destination,tid,ui,nil,-1));
+    CHECK([setup.question.stringValue isEqual:question]);
+    SelectTab(ui,initial);
+    setup.question.stringValue = next;
+    SelectTab(ui,tid);
+    [setup close];
+    CHECK(UnsentWork(ui,tid) && UnsentWork(ui,initial));
+    setup.dismissed = NO;
+    [setup refresh];
+    CHECK([setup.question.stringValue isEqual:question]);
+    CHECK([setup.chosen isEqual:@"reader-from-this-tab"]);
+    NSString *wire = [[NSString alloc] initWithData:WorkspacePatch() encoding:NSUTF8StringEncoding];
+    CHECK(wire.length && ![wire containsString:question] && ![wire containsString:next] && ![wire containsString:setup.chosen]);
+    Choose(window,^{ [ui closeTab:nil]; });
+    CHECK([confirmation.informativeText containsString:@"unsent questions"] && ![confirmation.informativeText containsString:question]);
+    FinishPicker(window,window);
+    [setup refresh];
+    CHECK(!gViews[tid] && [initial isEqual:ui->_activeTab] && [setup.question.stringValue isEqual:next]);
+    Choose(window, ^{ [ui reopenTab:nil]; });
+    [setup refresh];
+    CHECK([tid isEqual:ui->_activeTab] && !setup.question.stringValue.length && !UnsentWork(ui,tid) && !setup.chosen);
+    Choose(window, ^{ [ui closeTab:nil]; });
+    [setup refresh];
+    CHECK([setup.question.stringValue isEqual:next]);
+    setup.question.stringValue = @"";
+    [setup close];
+    ui->_setupPanel = nil;
+    CHECK(!UnsentWork(ui,initial) && !confirmation && !NSApp.active);
+    puts("Setup drafts: separate tabs, emoji selection, Close, confirmed discard, reopen and persistence exclusion passed.");
 }
 
 static void TestClosingWork(CrabWindowController *ui) {
@@ -1130,8 +1211,11 @@ static void TestReviewedQuit(void) {
     CHECK(!gClosed && !gSaving && [host.subtitle containsString:@"couldn’t save"] && !confirmation);
     CHECK(ActiveBrowserPage(other) == page && [page.addressDraft isEqual:@"A newer edit"]);
     gPatchPath = [gSupportPath stringByAppendingPathComponent:@"reviewed-quit.json"];
+    host.subtitle = @"";
     Choose(host,quit);
     FinishPicker(host,host);
+    CHECK(![host.subtitle containsString:@"changed"]);
+    CHECK(![host.subtitle containsString:@"couldn’t save"]);
     CHECK(gClosed && gSaving && !confirmation && !NSApp.active);
     NSDictionary *patch = ReadJSONFile(gPatchPath);
     CHECK([patch[@"windows"] count] == gWindows.count && ![patch.description containsString:@"A newer edit"]);

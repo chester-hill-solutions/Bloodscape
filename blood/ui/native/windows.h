@@ -127,9 +127,6 @@ static NSDictionary *ClosingWork(CrabWindowController *window, NSString *tab) {
     NSArray *archive = nil;
     for (CrabWindowController *ui in window ? @[window] : gWindows) {
         if (!tab) protect(@"Settings changes",ui->_windowId,SettingsEdits(ui));
-        CrabAgentSetup *setup = ui->_setupPanel;
-        if (setup.question.stringValue.length && (!tab || [setup.sourceTab isEqual:tab]))
-            protect(@"unsent questions",ui->_windowId,@[setup.sourceTab ?: @"",setup.question.stringValue]);
         for (NSDictionary *space in ui->_spaceChoices) {
             if (tab && space != ui->_space) continue;
             NSString *profile = space[@"profileId"];
@@ -137,6 +134,7 @@ static NSDictionary *ClosingWork(CrabWindowController *window, NSString *tab) {
             [scope addObject:@[ui,space[@"id"],profile,ids]];
             for (NSString *tid in ids) {
                 BOOL active = [ui->_activeTab isEqual:tid];
+                protect(@"unsent questions",tid,SetupQuestion(ui,tid));
                 protect(@"website edits",tid,BNKEditedDocuments(tid));
                 protect(@"unfinished addresses",tid,UnfinishedAddress(ui,tid));
                 NSString *message = active ? ui->_chatInput.stringValue : gChatDrafts[tid];
@@ -174,9 +172,10 @@ static BOOL CloseBlocked(CrabWindowController *window, NSString *tab) {
     for (CrabWindowController *ui in window ? @[window] : gWindows) {
         if (ui->_window.attachedSheet || ui->_pageConsent || ui->_markup || ui->_handoff ||
             ComposingText(ui->_window)) return YES;
-        if (!tab && (ui->_settingsPanel.attachedSheet || ui->_setupPanel.attachedSheet ||
-            ui->_libraryPanel.attachedSheet || ui->_agentPanel.attachedSheet ||
-            ComposingText(ui->_settingsPanel) || ComposingText(ui->_setupPanel))) return YES;
+        if ((!tab || [tab isEqual:ui->_setupPanel.sourceTab]) &&
+            (ui->_setupPanel.attachedSheet || ComposingText(ui->_setupPanel))) return YES;
+        if (!tab && (ui->_settingsPanel.attachedSheet || ui->_libraryPanel.attachedSheet ||
+            ui->_agentPanel.attachedSheet || ComposingText(ui->_settingsPanel))) return YES;
     }
     return NO;
 }
@@ -349,6 +348,7 @@ static CrabApplicationDelegate *gApplicationDelegate;
 
 static BOOL CanMoveBrowserTab(CrabWindowController *from, NSString *tid, CrabWindowController *to) {
     if (!from || from->_retired || from->_handoff || from->_window.attachedSheet || ActiveProfileIncognito(from)) return NO;
+    if ([tid isEqual:from->_setupPanel.sourceTab] && ComposingText(from->_setupPanel)) return NO;
     NSDictionary *tab = TabForId(from, tid);
     if (!tab || (tab[@"movable"] && ![tab[@"movable"] boolValue])) return NO;
     if (!to) return YES;
@@ -539,6 +539,7 @@ static BOOL MoveBrowserTab(CrabWindowController *from, NSString *tid, CrabWindow
     if (!to || !CanMoveBrowserTab(from, tid, to) || (pane.length && !to->_paneViews[pane])) return NO;
     NSMutableDictionary *tab = (id)TabForId(from, tid);
     if ([from->_activeTab isEqual:tid]) gChatDrafts[tid] = from->_chatInput.stringValue ?: @"";
+    [from->_setupPanel parkQuestionForTab:tid];
     [gViews[tid] removeFromSuperview];
     NSUInteger idx = position < 0 ? to->_tabs.count : MIN((NSUInteger)position, to->_tabs.count);
     [to->_tabs insertObject:tab atIndex:idx];

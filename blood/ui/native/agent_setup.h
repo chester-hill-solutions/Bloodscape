@@ -9,8 +9,18 @@
 @property(nonatomic,strong) NSArray *rows;
 @property(nonatomic,copy) NSString *chosen, *sourceTab;
 @property(nonatomic) NSUInteger reading;
+- (void)parkQuestionForTab:(NSString *)tab;
 - (void)refresh;
 @end
+
+// The panel edits one tab at a time. Other first questions live only
+// on their WebKit views, including through moves between windows.
+static NSString *SetupQuestion(CrabWindowController *ui, NSString *tab) {
+    if (!tab.length) return nil;
+    NSString *text = [ui->_setupPanel.sourceTab isEqual:tab] ? ui->_setupPanel.question.stringValue :
+        ((CrabWebView *)gViews[tab]).setupQuestion;
+    return text.length ? text : nil;
+}
 
 static NSDictionary *gSetupGuide;
 static NSMutableSet<NSString *> *gAcceptedReplies;
@@ -131,9 +141,21 @@ static NSStackView *SetupRow(NSArray *views) {
     if (_reading && _reading == ui->_captureIntent) ++ui->_captureIntent;
     _reading = 0;
 }
-- (void)close {
+- (void)parkQuestionForTab:(NSString *)tab {
+    if (!tab.length || ![_sourceTab isEqual:tab]) return;
     [self cancelRead];
+    CrabWebView *page = (id)gViews[tab];
+    page.setupQuestion = _question.stringValue.length ? _question.stringValue : nil;
+    page.setupRecipient = _chosen;
+    if (_question.currentEditor) page.setupSelection = _question.currentEditor.selectedRange;
+    _sourceTab = nil;
+    _chosen = nil;
     _question.stringValue = @"";
+}
+- (void)close {
+    CrabWindowController *ui = _owner;
+    if (ui && !ui->_retired && ComposingText(self)) return;
+    [self parkQuestionForTab:_sourceTab];
     [super close];
 }
 - (void)controlTextDidChange:(NSNotification *)note {
@@ -203,10 +225,22 @@ static NSStackView *SetupRow(NSArray *views) {
 - (void)refresh {
     CrabWindowController *ui = _owner;
     if (!ui) return;
-    if (![_sourceTab isEqual:ui->_activeTab]) {
-        [self cancelRead];
+    if (_sourceTab != ui->_activeTab && ![_sourceTab isEqual:ui->_activeTab]) {
+        if (ComposingText(self)) {
+            [self cancelRead];
+            _hint.stringValue = @"Finish typing before reviewing a question on another tab.";
+            _review.enabled = NO;
+            return;
+        }
+        [self parkQuestionForTab:_sourceTab];
         _sourceTab = ui->_activeTab;
-        _question.stringValue = @"";
+        CrabWebView *page = ActiveBrowserPage(ui);
+        _chosen = page.setupRecipient;
+        _question.stringValue = page.setupQuestion ?: @"";
+        if (page.setupQuestion && _question.currentEditor && NSMaxRange(page.setupSelection) <= page.setupQuestion.length)
+            _question.currentEditor.selectedRange = page.setupSelection;
+        page.setupQuestion = nil;
+        page.setupRecipient = nil;
     }
     BOOL bridge = [self bridgeReady];
     _configButton.enabled = bridge && ConversationString(_client.selectedItem.representedObject, @"config").length;
@@ -253,7 +287,7 @@ static NSStackView *SetupRow(NSArray *views) {
     if (_reading && (_reading != ui->_captureIntent || !delivery || resume)) [self cancelRead];
     _review.enabled = !_reading && !ui->_window.attachedSheet && (resume || (page && delivery));
     _review.title = resume ? @"Continue Conversation…" : _reading ? @"Reading Page…" : @"Review Excerpt…";
-    _question.enabled = !resume;
+    _question.enabled = web && (!resume || _question.stringValue.length || _question.currentEditor);
     _hint.stringValue = paused ? @"Resume agents in Agent Sessions to receive questions." :
         _chosen && !match ? @"That connection ended. Select the new session, even if its name is the same." :
         !rows.count ? @"Waiting for a client. Check its server settings, restart it and allow local MCP access." :
@@ -270,8 +304,9 @@ static NSStackView *SetupRow(NSArray *views) {
     if (!ui || ui->_retired || ui->_setupPanel != self || !ChosenWindow(self) ||
         ui->_window.miniaturized || [(NSTextView *)_question.currentEditor hasMarkedText]) return;
     (void)sender;
+    BOOL same = [_sourceTab isEqual:ui->_activeTab];
     [self refresh];
-    if (!_review.enabled) return;
+    if (!same || !_review.enabled) return;
     if (ExistingConversation(ui)) {
         [self orderOut:nil];
         ShowWithoutActivation(ui->_window);

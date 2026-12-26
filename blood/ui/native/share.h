@@ -242,12 +242,23 @@ static NSScrollView *ReadOnlyPreview(NSString *text, NSString *label, NSRect fra
         _popover && ui->_pageConsent == _popover && _popover.contentViewController == self &&
         panel.visible && (ChosenWindow(panel) || ChosenWindow(_host));
 }
+// Only the original first-question editor can receive a review edit.
+// Follow-ups and staged attachments have their own draft lifecycles.
+- (NSTextField *)questionSource {
+    CrabWindowController *ui = _owner;
+    if (!ui || _reviewedAnswer || _clip) return nil;
+    if (!_clearChat && (![ui->_setupPanel.sourceTab isEqual:ui->_activeTab] ||
+        ![ui->_setupPanel.chosen isEqual:_fixedRecipient[@"id"]])) return nil;
+    NSTextField *field = _clearChat ? ui->_chatInput : ui->_setupPanel.question;
+    return [_draft.composerNote isEqual:field.stringValue] &&
+        ![(NSTextView *)field.currentEditor hasMarkedText] ? field : nil;
+}
 - (BOOL)current {
     CrabWindowController *ui = _owner;
     if (!ui || (_sameTab && !_sameTab()) || !CaptureCurrent(ui, _draft.source, _page, _intent)) return NO;
     if (_reviewedAnswer && ![_reviewedAnswer isEqual:LatestAnswer(PageSessionRecordForTab(ui->_activeTab)[@"turns"])]) return NO;
     if (_clip) return !_draft.stale && gClipDrafts[ui->_activeTab] == _draft;
-    return YES;
+    return _reviewedAnswer || [self questionSource];
 }
 - (void)showStatus:(NSString *)message {
     _status.stringValue = message;
@@ -286,7 +297,7 @@ static NSScrollView *ReadOnlyPreview(NSString *text, NSString *label, NSRect fra
     BOOL tooLong = [_note.stringValue lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 8000;
     BOOL allowed = valid && content && !tooLong && [_recipientMenu.selectedItem.representedObject isEqual:_fixedRecipient ?: _draft.recipient];
     _send.enabled = allowed;
-    NSString *stale = _reviewedAnswer ? @"Page or reply changed" : @"Page changed";
+    NSString *stale = _reviewedAnswer ? @"Page or reply changed" : _clip ? @"Page changed" : @"Page or question changed";
     if (!valid && ![_status.stringValue isEqual:stale]) [self showStatus:stale];
     else if (valid && tooLong && ![_status.stringValue isEqual:@"Note is too long"]) [self showStatus:@"Note is too long"];
     else if (valid && !tooLong && [_status.stringValue isEqual:@"Note is too long"]) {
@@ -328,6 +339,17 @@ static NSScrollView *ReadOnlyPreview(NSString *text, NSString *label, NSRect fra
     CrabWindowController *ui = _owner;
     if (notification.object != _note || !ui || !_popover || ui->_pageConsent != _popover) return;
     _draft.note = _note.stringValue;
+    // A first question has one composer. Keep committed edits there if
+    // the transient review closes, without replacing a newer draft or
+    // turning this question into a reply to a newly arrived prompt.
+    if (!_sending && _sameTab && _sameTab() && [self chosen] &&
+        ![(NSTextView *)_note.currentEditor hasMarkedText]) {
+        NSTextField *source = [self questionSource];
+        if (source) {
+            source.stringValue = _draft.composerNote = _draft.note;
+            if (_clearChat) RecordChatEdit(ui,nil);
+        }
+    }
     [self refreshRecipient:NO];
 }
 - (BOOL)canEditPreview:(NSControl *)control {
@@ -437,8 +459,7 @@ static NSScrollView *ReadOnlyPreview(NSString *text, NSString *label, NSRect fra
     if (_clip) DiscardClips(tab);
     if ((_clearChat || _clip) && [_draft.composerNote isEqual:ui->_chatInput.stringValue] &&
         ![(NSTextView *)ui->_chatInput.currentEditor hasMarkedText]) ClearSentDraft(ui, tab);
-    if (!_reviewedAnswer && _fixedRecipient && [_draft.composerNote isEqual:ui->_setupPanel.question.stringValue])
-        ui->_setupPanel.question.stringValue = @"";
+    if (_fixedRecipient) [self questionSource].stringValue = @"";
     [_popover close];
     PageRequestsChanged();
 }
@@ -584,7 +605,7 @@ static NSScrollView *ReadOnlyPreview(NSString *text, NSString *label, NSRect fra
     _connect = [NSButton buttonWithTitle:@"Connect an Agent…" target:self action:@selector(connectAgent:)];
     _connect.frame = _recipientMenu.frame;
     [view addSubview:_connect];
-    NSButton *cancel = [NSButton buttonWithTitle:_clip ? @"Close" : @"Cancel" target:self action:@selector(cancelOperation:)];
+    NSButton *cancel = [NSButton buttonWithTitle:_reviewedAnswer ? @"Cancel" : @"Close" target:self action:@selector(cancelOperation:)];
     cancel.bordered = NO;
     cancel.keyEquivalent = @"\e";
     cancel.frame = NSMakeRect(174,10,57,29);

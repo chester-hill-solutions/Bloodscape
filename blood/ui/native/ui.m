@@ -31,6 +31,9 @@ static NSString * const CrabTabType = @"com.crabscape.tab";
 @property (nonatomic, copy) NSString *findQuery;
 @property (nonatomic, copy) NSString *addressDraft;
 @property (nonatomic) NSRange addressSelection;
+@property (nonatomic, copy) NSString *setupQuestion;
+@property (nonatomic, copy) NSString *setupRecipient;
+@property (nonatomic) NSRange setupSelection;
 @property (nonatomic, strong) NSEvent *linkEvent;
 @property (nonatomic, copy) NSString *activatedLink;
 @property (nonatomic, copy) NSDictionary *blockedLink;
@@ -120,7 +123,7 @@ static NSURL *SiteHome(CrabWindowController *ui);
 static void CloseSecurityFor(CrabWindowController *ui);
 static void CloseSiteDataFor(CrabWindowController *ui);
 static void ForgetPrivateStore(WKWebView *web);
-static void CheckProfileLinkBeforeDeletion(CrabWindowController *ui);
+static void CheckProfileLinkBeforeDeletion(CrabWindowController *ui, InteractionCheck unchanged);
 static BOOL gDraggingTab = NO;
 static NSMutableArray<NSMutableDictionary *> *gProfiles = nil;
 static NSString *gAgentProfileName;
@@ -860,6 +863,19 @@ static void RecordPersonAudit(NSString *tool, NSArray<NSString *> *targetIds, NS
     AppendPrivateLine([gSupportPath stringByAppendingPathComponent:@"audit.jsonl"], entry);
 }
 
+
+static void RecordChatEdit(CrabWindowController *ui, NSString *target) {
+    NSString *tab = ui->_activeTab;
+    if (!tab.length || !ui->_chatInput) return;
+    FitChatDraft(ui);
+    if (!gChatDrafts) gChatDrafts = [NSMutableDictionary dictionary];
+    if (!gChatDraftEdited) gChatDraftEdited = [NSMutableSet set];
+    gChatDrafts[tab] = ui->_chatInput.stringValue ?: @"";
+    if (!ui->_chatInput.stringValue.length) [gDraftQuestions removeObjectForKey:tab];
+    else if (!gDraftQuestions[tab]) gDraftQuestions[tab] = target ?: @"";
+    [gChatDraftEdited addObject:tab];
+    ScheduleSavedConversationSync(ui,tab);
+}
 
 static void ClearSentDraft(CrabWindowController *ui, NSString *tabId) {
     if (!tabId.length) return;
@@ -4549,6 +4565,9 @@ static void OpenAgentPanel(CrabWindowController *ui) {
 static void ReleaseBrowserTab(CrabWindowController *ui, NSString *tid) {
     if (ui->_handoff && [ui->_activeTab isEqual:tid]) EndHandoff(ui);
     if ([ui->_activeTab isEqual:tid]) StopMarkup(ui);
+    [ui->_setupPanel parkQuestionForTab:tid];
+    ((CrabWebView *)gViews[tid]).setupQuestion = nil;
+    ((CrabWebView *)gViews[tid]).setupRecipient = nil;
     DiscardClips(tid);
     MarkObservationsForTabChanged(tid, @"Tab was closed after the check.");
     MarkSharedContextsStaleForTab(ui, tid, @"tab_closed");
@@ -4686,12 +4705,40 @@ static BOOL DraftInUse(CrabWindowController *ui, NSString *tab) {
 // A cleared draft can still count as an edit when restoring a conversation.
 // Protect only actual unsent work when a background action could discard it.
 static BOOL UnsentWork(CrabWindowController *ui, NSString *tab) {
-    return HasChatDraft(ui,tab) || gClipDrafts[tab] || BNKEditedDocuments(tab) ||
-        ([ui->_setupPanel.sourceTab isEqual:tab] && ui->_setupPanel.question.stringValue.length);
+    return HasChatDraft(ui,tab) || !EmptyClip(gClipDrafts[tab]) || BNKEditedDocuments(tab) || SetupQuestion(ui,tab);
 }
 
-static BOOL ShellMayReplaceTab(CrabWindowController *ui, NSString *tab) {
-    return tab.length && !UnsentWork(ui,tab) && !BNKPageRequests(tab).count;
+static BOOL CanReplaceTabWithoutReview(CrabWindowController *ui, NSString *tab) {
+    return tab.length && !UnfinishedAddress(ui,tab) && !UnsentWork(ui,tab) && !BNKPageRequests(tab).count;
+}
+
+// A profile confirmation covers removing the profile. Review unfinished
+// work in its own tab before asking for deletion or consulting Keychain.
+static NSArray *ProfileDeletionScope(CrabWindowController *ui, NSDictionary *profile) {
+    if (!profile || [profile[@"isAgent"] boolValue] || !BrowserWindowReady(ui) ||
+        ComposingText(ui->_window) || ComposingText(ui->_setupPanel)) return nil;
+    NSMutableArray *scope = [NSMutableArray arrayWithObject:profile[@"name"] ?: @""];
+    for (NSDictionary *space in profile[@"spaces"]) {
+        if (![space[@"windowId"] isEqual:ui->_windowId]) {
+            PanelNotice(ui->_window,@"Close other windows using this profile before deleting it.");
+            return nil;
+        }
+        [scope addObject:@[space[@"id"],[space[@"tabs"] valueForKey:@"id"]]];
+        for (NSDictionary *tab in space[@"tabs"]) {
+            NSString *tid = tab[@"id"];
+            if (!CanReplaceTabWithoutReview(ui,tid)) {
+                PanelNotice(ui->_window,@"This profile has unfinished work. Finish editing or close the affected tabs before deleting it.");
+                return nil;
+            }
+        }
+    }
+    for (NSDictionary *transfer in ActiveDownloads(nil,nil)) {
+        if ([RowProfileId(transfer) isEqual:profile[@"id"]]) {
+            PanelNotice(ui->_window,@"Finish or cancel this profile’s downloads before deleting it.");
+            return nil;
+        }
+    }
+    return scope;
 }
 
 // Only input submitted from the address field can become a search. Resolve
@@ -4711,7 +4758,7 @@ static BOOL ResolveNavigation(CrabWindowController *ui, NSString *input, BOOL ty
             if (!BrowserWindowReady(ui) || ![input isEqual:ui->_address.stringValue] ||
                 [(NSTextView *)ui->_address.currentEditor hasMarkedText]) return;
         } else {
-            if (!ShellMayEdit() || ui->_window.miniaturized || !ShellMayReplaceTab(ui,ui->_activeTab)) return;
+            if (!ShellMayEdit() || ui->_window.miniaturized || !CanReplaceTabWithoutReview(ui,ui->_activeTab)) return;
             if (address && (![address isEqual:CommittedAddress(web)] ||
                 ![version isEqual:gTabDocumentVersions[ui->_activeTab] ?: @0])) return;
         }
@@ -5891,15 +5938,8 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
         return;
     }
     if (notification.object != self->_chatInput || !self->_activeTab.length || !self->_chatInput) return;
-    FitChatDraft(self);
     if (!self->_markup) self->_captureIntent++;
-    if (!gChatDrafts) gChatDrafts = [NSMutableDictionary dictionary];
-    if (!gChatDraftEdited) gChatDraftEdited = [NSMutableSet set];
-    gChatDrafts[self->_activeTab] = self->_chatInput.stringValue ?: @"";
-    if (!self->_chatInput.stringValue.length) [gDraftQuestions removeObjectForKey:self->_activeTab];
-    else if (!gDraftQuestions[self->_activeTab]) gDraftQuestions[self->_activeTab] = self->_chatPendingPrompt ?: @"";
-    [gChatDraftEdited addObject:self->_activeTab];
-    ScheduleSavedConversationSync(self, self->_activeTab);
+    RecordChatEdit(self,self->_chatPendingPrompt);
 }
 - (void)toggleSaveConversation:(id)sender {
     if (!BrowserWindowReady(self) || [(NSTextView *)_chatInput.currentEditor hasMarkedText]) return;
@@ -6140,11 +6180,20 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
         });
     } else if (tag == 1006) {
         NSDictionary *profile = ProfileForId(_space[@"profileId"]);
-        if (!profile || [profile[@"isAgent"] boolValue]) return;
-        NSString *uuid = profile[@"uuid"], *name = profile[@"name"];
+        NSArray *review = ProfileDeletionScope(self,profile);
+        if (!review) return;
+        InteractionCheck same = TrackTab(self);
+        InteractionCheck unchanged = ^BOOL{
+            if (!same()) return NO;
+            NSArray *scope = ProfileDeletionScope(self,profile);
+            if (!scope) return NO;
+            if ([review isEqual:scope]) return YES;
+            PanelNotice(self->_window,@"The profile or its tabs changed. Review them before deleting the profile.");
+            return NO;
+        };
         BOOL private = ActiveProfileIncognito(self);
         NSAlert *alert = [NSAlert new];
-        alert.messageText = [NSString stringWithFormat:@"Delete %@?", name ?: @"Profile"];
+        alert.messageText = [NSString stringWithFormat:@"Delete %@?", profile[@"name"] ?: @"Profile"];
         alert.informativeText = private
             ? @"Its private spaces and tabs will be closed."
             : @"Its spaces and tabs will be removed from this workspace. CrabScape will check Keychain for a Google link first. Unlink a connected account in Account & Security before deleting the profile.";
@@ -6153,10 +6202,9 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
         [alert beginSheetModalForWindow:_window completionHandler:^(NSModalResponse response) {
             if (response != NSAlertSecondButtonReturn) return;
             AfterSheet(self, self->_window, alert.window, ^{
-                if (profile != ProfileForId(self->_space[@"profileId"]) || ![uuid isEqual:profile[@"uuid"]] ||
-                    ![name isEqual:profile[@"name"]] || private != ActiveProfileIncognito(self)) return;
+                if (!unchanged()) return;
                 if (private) [self deleteConfirmedProfile];
-                else CheckProfileLinkBeforeDeletion(self);
+                else CheckProfileLinkBeforeDeletion(self,unchanged);
             });
         }];
     }
@@ -6165,23 +6213,11 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     NSString *pid = self->_space[@"profileId"] ?: @"";
     NSMutableDictionary *profile = ProfileForId(pid);
     if (!profile) return;
-    for (NSDictionary *transfer in ActiveDownloads(nil,nil)) {
-        if ([RowProfileId(transfer) isEqual:pid]) {
-            PanelNotice(_window,@"Finish or cancel this profile’s downloads before deleting it.");
-            return;
-        }
-    }
     BOOL isPrivate = [profile[@"isIncognito"] boolValue];
     for (NSDictionary *window in gReopenWindows) {
         if ([gClosedWindows containsObject:window[@"id"]]) continue;
         if ([[window[@"spaces"] valueForKey:@"profileId"] containsObject:pid]) {
             PanelNotice(_window, @"A saved window uses this profile. Reopen that window and close it before deleting the profile.");
-            return;
-        }
-    }
-    for (NSDictionary *s in profile[@"spaces"]) {
-        if (![s[@"windowId"] isEqual:self->_windowId]) {
-            PanelNotice(_window, @"Close other windows using this profile before deleting it.");
             return;
         }
     }
@@ -7134,6 +7170,7 @@ static void SelectTab(CrabWindowController *ui, NSString *tabId) {
     if (ui->_activePane.length && tab) ui->_paneItems[ui->_activePane] = tabId;
     SyncTabSelection(ui,NO);
     AttachPaneItems(ui);
+    if (ui->_setupPanel.visible) [ui->_setupPanel refresh];
     if (!ui->_address.currentEditor) UpdateAddress(ui);
     UpdateWindowTitle(ui);
     UpdateNavigationBanner(ui);
@@ -7199,6 +7236,7 @@ static void BuildAndSelectForSpace(CrabWindowController *ui) {
         ui->_activeTab = nil;
         [ui->_table deselectAll:nil];
         AttachPaneItems(ui);
+        if (ui->_setupPanel.visible) [ui->_setupPanel refresh];
         UpdateAddress(ui);
         UpdateWindowTitle(ui);
         UpdateNavigationBanner(ui);
@@ -7886,7 +7924,7 @@ static NSString *ShellSnapshotJSON(CrabWindowController *ui, NSString *op, BOOL 
 static BOOL ShellMayCloseWindow(CrabWindowController *ui) {
     for (NSDictionary *space in ui->_spaceChoices)
         for (NSDictionary *row in space[@"tabs"])
-            if (!ShellMayReplaceTab(ui,row[@"id"])) return NO;
+            if (!CanReplaceTabWithoutReview(ui,row[@"id"])) return NO;
     return YES;
 }
 
@@ -7964,7 +8002,7 @@ static NSString *HandleShellControlRequest(CrabWindowController *ui, NSString *l
         if (!url.length) return ShellSnapshotJSON(ui, op, NO, @"navigate needs url");
         if (!ui->_activeTab.length) return ShellSnapshotJSON(ui, op, NO, @"No active tab");
         if (tid.length && ![tid isEqual:ui->_activeTab]) return ShellSnapshotJSON(ui, op, NO, @"The selected tab changed.");
-        if (!ShellMayReplaceTab(ui,ui->_activeTab)) return ShellSnapshotJSON(ui, op, NO, busy);
+        if (!CanReplaceTabWithoutReview(ui,ui->_activeTab)) return ShellSnapshotJSON(ui, op, NO, busy);
         BOOL queued = ResolveNavigation(ui,url,NO);
         return ShellSnapshotJSON(ui, op, queued, queued ? @"navigation requested" : @"Couldn’t request navigation.");
     }
@@ -7989,7 +8027,7 @@ static NSString *HandleShellControlRequest(CrabWindowController *ui, NSString *l
         if (!tid.length) tid = ui->_activeTab;
         if (!tid.length) return ShellSnapshotJSON(ui, op, NO, @"No active tab");
         if (!TabForId(ui, tid)) return ShellSnapshotJSON(ui, op, NO, @"Unknown tab");
-        if (!ShellMayReplaceTab(ui,tid)) return ShellSnapshotJSON(ui, op, NO, busy);
+        if (!CanReplaceTabWithoutReview(ui,tid)) return ShellSnapshotJSON(ui, op, NO, busy);
         if (ActiveDownloads(ui->_windowId,tid).count)
             return ShellSnapshotJSON(ui, op, NO, @"This tab has an active download.");
         BOOL closed = CloseBrowserTab(ui,tid);

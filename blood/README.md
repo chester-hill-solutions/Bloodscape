@@ -431,9 +431,11 @@ session during the current browser run. Reconnecting requires a new choice.
 
 Open a page and choose **Review Excerpt…**. Review the question, actual
 selection or excerpt, attachments and recipient before **Send Request**
-(`⌘Return`). Cancel sends nothing. Existing conversations and drafts take
-precedence. Connecting, copying or receiving a reply never opens setup or
-shares a tab.
+(`⌘Return`). **Close** sends nothing. Edits to a first question stay in
+the field you started from. The setup question and chosen connection stay
+with their tab in memory, even when you close the panel or move the tab to
+another window. Existing conversations and drafts take precedence.
+Connecting, copying or receiving a reply never opens setup or shares a tab.
 
 ## Person channel and chat pane
 
@@ -513,6 +515,10 @@ unsaved Settings changes. **Cancel** keeps the work open. The sheet names
 what could be lost without showing private text. If the work changes,
 close again to review it. A saved conversation needs no warning when its
 exact draft is already on disk.
+
+Before deleting a profile, finish editing or close its affected tabs,
+including tabs in other spaces. If the tabs or edits change during
+confirmation or the Google account lookup, review the profile again.
 
 After typing in a website’s text field, text area or editable document,
 CrabScape can also warn before Back, Forward, Reload, opening an address,

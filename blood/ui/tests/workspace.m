@@ -1131,6 +1131,7 @@ static void TestInterruptedLaunch(NSString *support, BOOL recovered) {
     TestTabKeys(FrontWindow());
     TestChooserFocus(FrontWindow());
     TestWebsiteEdits(FrontWindow());
+    TestSetupQuestions(FrontWindow());
     TestClosingWork(FrontWindow());
     TestUnsupportedTab(first);
     TestBrowserTabCapacity(first);

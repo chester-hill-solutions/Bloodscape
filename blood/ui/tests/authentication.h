@@ -273,6 +273,30 @@ static void TestProfileDeletion(CrabWindowController *ui) {
         CHECK([confirmation.messageText containsString:@"Temporary"] && confirmation.buttons[1].hasDestructiveAction);
         CHECK([confirmation.buttons[0].title isEqual:@"Cancel"]);
     };
+    // Even a hidden space in the profile can own something unsaved.
+    NSMutableDictionary *other = [ui makeEmptySpaceForProfile:profile title:@"Writing"];
+    RefreshProfileMenus();
+    SwitchToSpace(ui,other);
+    NewBrowserTab(ui,nil,NO);
+    NSString *tab = ui->_activeTab;
+    CrabWebView *page = ActiveBrowserPage(ui);
+    page.addressDraft = @"an unfinished search";
+    SwitchToSpace(ui,space);
+    Choose(ui->_window, ^{ [ui handleProfileMenuTag:1006]; });
+    CHECK(!confirmation && !linkLookups && [ui->_window.subtitle containsString:@"unfinished"]);
+    CHECK(![ui->_window.subtitle containsString:@"search"] && !page.window);
+    page.addressDraft = nil;
+    review();
+    gChatDrafts[tab] = @"a new unsent question";
+    FinishPicker(ui->_window,ui->_window);
+    CHECK(!linkLookups && ProfileForId(@"removable") == profile && gViews[tab] == page);
+    CHECK([gChatDrafts[tab] isEqual:@"a new unsent question"]);
+    [gChatDrafts removeObjectForKey:tab];
+    review();
+    [other[@"tabs"] addObject:BlankTab(@"about:blank")];
+    FinishPicker(ui->_window,ui->_window);
+    CHECK(!linkLookups && ProfileForId(@"removable") == profile && [ui->_window.subtitle containsString:@"changed"]);
+    [other[@"tabs"] removeLastObject];
     review();
     AnswerPicker(WindowWithID(@"two")->_window, NSAlertSecondButtonReturn);
     CHECK(!linkLookups && ProfileForId(@"removable") == profile);
@@ -281,20 +305,55 @@ static void TestProfileDeletion(CrabWindowController *ui) {
     ResignApplication();
     // A second read on the same serial queue completes after the first
     // callback has run. Refocusing must not replay the old deletion.
-    __block BOOL returned = NO;
-    ProfileKeychain(expectedAccount, @"preview_secret_get", nil, ^(NSDictionary *result) {
-        CHECK([result[@"code"] isEqual:@"not_found"]);
-        returned = YES;
-    });
-    Choose(ui->_window, ^{ Until(^BOOL{ return returned; }); });
+    void (^finishLookup)(void) = ^{
+        __block BOOL returned = NO;
+        ProfileKeychain(expectedAccount, @"preview_secret_get", nil, ^(NSDictionary *result) {
+            CHECK([result[@"code"] isEqual:@"not_found"]);
+            returned = YES;
+        });
+        Choose(ui->_window, ^{ Until(^BOOL{ return returned; }); });
+    };
+    finishLookup();
     CHECK(linkLookups == 1 && ProfileForId(@"removable") == profile && ui->_space == space);
     review();
     AnswerPicker(ui->_window, NSAlertSecondButtonReturn);
+    // A parked draft can appear while the Keychain lookup is in flight,
+    // without a foreground interaction or a change of application.
+    page.setupQuestion = @"question while checking";
+    finishLookup();
+    CHECK(linkLookups == 2 && ProfileForId(@"removable") == profile && [ui->_window.subtitle containsString:@"unfinished"]);
+    CHECK([SetupQuestion(ui,tab) isEqual:page.setupQuestion]);
+    page.setupQuestion = nil;
+    review();
+    AnswerPicker(ui->_window, NSAlertSecondButtonReturn);
+    profile[@"name"] = @"Renamed during lookup";
+    finishLookup();
+    CHECK(linkLookups == 3 && ProfileForId(@"removable") == profile && [ui->_window.subtitle containsString:@"changed"]);
+    profile[@"name"] = @"Temporary";
+    review();
+    AnswerPicker(ui->_window, NSAlertSecondButtonReturn);
     Choose(ui->_window, ^{ Until(^BOOL{ return !ProfileForId(@"removable"); }); });
-    CHECK(linkLookups == 2 && ui->_space == initial);
+    CHECK(linkLookups == 4 && ui->_space == initial && !gViews[tab]);
+    // Private profiles have no account lookup, but still require the
+    // exact same work check at confirmation.
+    Choose(ui->_window, ^{ [ui handleProfileMenuTag:1003]; });
+    NSString *privateID = ui->_space[@"profileId"];
+    CHECK(ActiveProfileIncognito(ui) && !ui->_tabs.count);
+    NewBrowserTab(ui,nil,NO);
+    CrabWebView *privatePage = ActiveBrowserPage(ui);
+    Choose(ui->_window, ^{ [ui handleProfileMenuTag:1006]; });
+    CHECK(confirmation && ![confirmation.informativeText containsString:@"Keychain"]);
+    privatePage.setupQuestion = @"private review";
+    FinishPicker(ui->_window,ui->_window);
+    CHECK(ActiveProfileIncognito(ui) && ActiveBrowserPage(ui) == privatePage && linkLookups == 4);
+    CHECK([ui->_window.subtitle containsString:@"unfinished"] && ![ui->_window.subtitle containsString:@"private review"]);
+    privatePage.setupQuestion = nil;
+    Choose(ui->_window, ^{ [ui handleProfileMenuTag:1006]; });
+    FinishPicker(ui->_window,ui->_window);
+    CHECK(!ProfileForId(privateID) && linkLookups == 4 && ui->_space == initial);
     linkLookups = 0;
     linkReply = nil;
-    puts("Profile deletion: wrong window, late Keychain reply and explicit confirmation passed.");
+    puts("Profile deletion: private and hidden drafts, changed tabs, wrong window, late Keychain reply and explicit confirmation passed.");
 }
 
 static void ReviewGoogle(CrabAccount *account, NSTask *fixture, BOOL verified) {

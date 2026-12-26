@@ -855,7 +855,27 @@ static void TestPageActions(void) {
     CrabShareEditor *fixed = (id)ui->_pageConsent.contentViewController;
     CHECK([fixed.fixedRecipient isEqual:agent] && !fixed.recipientMenu.enabled && fixed.send.enabled);
     CHECK([fixed.note.stringValue isEqual:@"My question"]);
+    NSString *revision = @"My revised question 🦀";
+    Choose(review,^{
+        CHECK([review makeFirstResponder:fixed.note]);
+        NSTextView *field = (id)fixed.note.currentEditor;
+        [field setMarkedText:@"かな" selectedRange:NSMakeRange(1,0) replacementRange:NSMakeRange(0,field.string.length)];
+        CHECK(field.hasMarkedText && [setup.question.stringValue isEqual:@"My question"]);
+        [field insertText:revision replacementRange:NSMakeRange(0,field.string.length)];
+        CHECK(!field.hasMarkedText && [fixed.draft.note isEqual:revision] && fixed.send.enabled);
+        setup.chosen = @"another-reader";
+        [fixed refreshRecipient:NO];
+        CHECK(!fixed.send.enabled);
+        [fixed submit:fixed.send];
+        CHECK(!fixed.sending && [setup.question.stringValue isEqual:revision]);
+        setup.chosen = @"reader";
+    });
     dismiss();
+    CHECK([setup.question.stringValue isEqual:revision] && ![PageSessionRecordForTab(tid)[@"turns"] count]);
+    fixed.note.stringValue = @"Detached edit";
+    Choose(review, ^{ [fixed controlTextDidChange:[NSNotification notificationWithName:NSControlTextDidChangeNotification object:fixed.note]]; });
+    CHECK([setup.question.stringValue isEqual:revision]);
+    setup.question.stringValue = @"";
     ui->_setupPanel = nil;
     [setup close];
 
@@ -873,10 +893,23 @@ static void TestPageActions(void) {
     DeliverRead(page, window);
     CrabShareEditor *typed = (id)ui->_pageConsent.contentViewController;
     CHECK([typed.note.stringValue isEqual:@"Preserve this question"]);
+    Choose(review,^{
+        CHECK([review makeFirstResponder:typed.note]);
+        NSTextView *field = (id)typed.note.currentEditor;
+        ui->_chatPendingPrompt = @"new question";
+        [field insertText:revision replacementRange:NSMakeRange(0,field.string.length)];
+        CHECK([typed.draft.note isEqual:revision] && [gDraftQuestions[tid] isEqual:@""]);
+        ui->_chatPendingPrompt = nil;
+        ui->_chatInput.stringValue = @"A newer message";
+        [field insertText:@"!" replacementRange:field.selectedRange];
+        CHECK([ui->_chatInput.stringValue isEqual:@"A newer message"]);
+        ui->_chatInput.stringValue = revision;
+    });
     dismiss();
-    CHECK([ui->_chatInput.stringValue isEqual:@"Preserve this question"]);
+    CHECK([ui->_chatInput.stringValue isEqual:revision] && [gChatDrafts[tid] isEqual:revision]);
+    CHECK(![PageSessionRecordForTab(tid)[@"turns"] count]);
     CHECK([window makeFirstResponder:page]);
-    ui->_chatInput.stringValue = @"";
+    ClearSentDraft(ui,tid);
     ui->_chatPane.hidden = hidden;
 
     Choose(window, ^{ [ui shareActivePageWithChat:nil]; });
