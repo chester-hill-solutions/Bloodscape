@@ -970,6 +970,7 @@ static void TestInterruptedLaunch(NSString *support, BOOL recovered) {
     CHECK([first->_tabs[3][@"url"] isEqual:@"about:blank"] && !gViews[first->_tabs[3][@"id"]]);
     CHECK(!gUiRequest && !confirmation && !NSApp.active);
     TestNavigation(FrontWindow());
+    TestFind(FrontWindow());
     TestUnsupportedTab(first);
     TestBrowserTabCapacity(first);
     RegisterAgentWindow(NO);

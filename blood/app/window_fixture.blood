@@ -24,6 +24,6 @@ pub fn window_fixture(arg: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sy
         profile.uuid = ""
         for space in mut profile.spaces { space.profile_uuid = "" }
     }
-    std.sys.Stdio.write_out("{\"scene\":${std.json.encode(scene)},\"settings\":${std.json.encode(settings)}}") ?? return 1
+    std.sys.Stdio.write_out("{\"scene\":${std.json.encode(scene)},\"settings\":${std.json.encode(settings)},\"findCount\":${std.json.encode(crab.browser.find_count_script())}}") ?? return 1
     0
 }

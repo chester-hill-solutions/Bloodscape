@@ -616,6 +616,9 @@ names, counts and timestamps. Private spaces skip that file and offer only
 open tabs as address suggestions.
 
 - **⌘F** searches as you type. Return and ⇧Return move forward and back.
+  Escape closes Find. Each open tab keeps its own query in memory. If the
+  page changes while you type, Find keeps your edit and clears the old
+  result. Press Return to search the new page.
   WebKit confirms a match. The count estimates non-overlapping occurrences in
   rendered body text, capped at 999+. For framed or very large pages, or when
   a match cannot be counted reliably, the bar reports **Found**.

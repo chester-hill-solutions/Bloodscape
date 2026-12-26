@@ -142,7 +142,7 @@ static void NameSheet(CrabWindowController *ui, CrabNameKind kind, NSString *ini
     BOOL bookmark = kind == BookmarkName;
     if (!(bookmark ? LibraryReady(ui) : BrowserWindowReady(ui))) return;
     NSWindow *host = bookmark ? ui->_libraryPanel : ui->_window;
-    if ([host.firstResponder isKindOfClass:NSTextView.class] && [(NSTextView *)host.firstResponder hasMarkedText]) return;
+    if (ComposingText(host)) return;
     BOOL create = initial == nil;
     NSDictionary *profile = ProfileForId(ui->_space[@"profileId"]);
     NSString *oldProfile = profile[@"name"], *oldSpace = ui->_space[@"title"];

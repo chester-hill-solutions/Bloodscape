@@ -28,6 +28,7 @@ static NSString * const CrabTabType = @"com.crabscape.tab";
 @property (nonatomic, copy) NSString *failedAddress;
 @property (nonatomic) BNKNavigationResult loadResult;
 @property (nonatomic, copy) NSString *pageError;
+@property (nonatomic, copy) NSString *findQuery;
 @property (nonatomic, strong) NSEvent *linkEvent;
 @property (nonatomic, copy) NSString *activatedLink;
 @property (nonatomic, copy) NSDictionary *blockedLink;
@@ -163,6 +164,11 @@ static BOOL QueueUIRequest(NSData *data, void (^reply)(NSDictionary *)) {
 static BOOL ChosenWindow(NSWindow *window) {
     return !gLocked && !gClosed && NSApp.active && window && window == NSApp.keyWindow &&
         window.visible && !window.miniaturized && !window.attachedSheet;
+}
+
+static BOOL ComposingText(NSWindow *window) {
+    NSResponder *responder = window.firstResponder;
+    return [responder isKindOfClass:NSTextView.class] && [(NSTextView *)responder hasMarkedText];
 }
 
 static NSDictionary *gWorkStamp;
@@ -594,7 +600,28 @@ static void FitChatDraft(CrabWindowController *ui) {
     ui->_draftHeight.constant = MIN(112, MAX(30, ceil(size.height) + 6));
 }
 
+static CrabWebView *FindPage(CrabWindowController *ui) {
+    if (!BrowserWindowReady(ui) || !ui->_activeTab.length || !ui->_findBar || ComposingText(ui->_window)) return nil;
+    CrabWebView *web = (id)gViews[ui->_activeTab];
+    return web.window == ui->_window ? web : nil;
+}
+
+// Keep the last query on this live view. Never copy it into a tab row,
+// undo history or a profile.
+static void DismissFind(CrabWindowController *ui) {
+    if (!ui->_findBar || ui->_findBar.hidden) return;
+    CrabWebView *web = ui->_activeTab ? (id)gViews[ui->_activeTab] : nil;
+    ++ui->_findGeneration;
+    web.findQuery = ui->_findField.stringValue;
+    [ui->_findField abortEditing];
+    ui->_findBar.hidden = YES;
+    ui->_findField.stringValue = ui->_findStatus.stringValue = @"";
+    if (web && web.window == ui->_window && !web.loading)
+        [web findString:@"" withConfiguration:nil completionHandler:^(WKFindResult *result) { (void)result; }];
+}
+
 static void ClearPagePresentation(CrabWindowController *ui) {
+    DismissFind(ui);
     StopMarkup(ui);
     ui->_chatRaw = nil;
     ui->_chatPendingPrompt = nil;
@@ -2753,7 +2780,7 @@ static BOOL ReviewClosingDownloads(CrabWindowController *ui, NSString *tab, BOOL
         return YES;
     }
     NSWindow *host = ui->_window;
-    if ([host.firstResponder isKindOfClass:NSTextView.class] && [(NSTextView *)host.firstResponder hasMarkedText]) return YES;
+    if (ComposingText(host)) return YES;
     InteractionCheck same = TrackTab(ui);
     NSAlert *alert = [NSAlert new];
     alert.messageText = reviewed.count == 1 ? @"Stop the active download?" :
@@ -3312,6 +3339,12 @@ static NSArray<NSString *> *WebProperties(void) {
 }
 
 static void DocumentChanged(CrabWindowController *ui, NSString *tab) {
+    // Retire results from the old page without ending an edit or running
+    // the previous query against the new document.
+    if ([ui->_activeTab isEqual:tab]) {
+        ++ui->_findGeneration;
+        ui->_findStatus.stringValue = @"";
+    }
     PageClipsChanged(tab);
     if (!gTabDocumentVersions) gTabDocumentVersions = [NSMutableDictionary dictionary];
     gTabDocumentVersions[tab] = @([gTabDocumentVersions[tab] integerValue] + 1);
@@ -3347,7 +3380,6 @@ static void DocumentChanged(CrabWindowController *ui, NSString *tab) {
         }
         if ([key isEqualToString:@"loading"] && nowLoading) {
             DocumentChanged(ui,tab);
-            if ([ui->_activeTab isEqual:tab] && !ui->_findBar.hidden) [ui closeFind:nil];
         } else if ([key isEqualToString:@"URL"]) {
             PageClipsChanged(tab);
             MarkObservationsForTabChanged(tab, @"Page address changed after the check.");
@@ -3498,9 +3530,7 @@ static BOOL NavigationAvailable(CrabWindowController *ui, SEL action) {
 }
 
 static void NavigatePage(CrabWindowController *ui, SEL action) {
-    if (!BrowserWindowReady(ui) || !NavigationAvailable(ui,action)) return;
-    NSResponder *responder = ui->_window.firstResponder;
-    if ([responder isKindOfClass:NSTextView.class] && [(NSTextView *)responder hasMarkedText]) return;
+    if (!BrowserWindowReady(ui) || ComposingText(ui->_window) || !NavigationAvailable(ui,action)) return;
     WKWebView *web = gViews[ui->_activeTab];
     BNKCancelPageRequests(ui->_activeTab);
     if (action == @selector(back:)) [web goBack];
@@ -4838,6 +4868,7 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
         }
     }
     if (control == self->_findField) {
+        if (editor.hasMarkedText || editor != control.currentEditor || _findBar.hidden || !BrowserWindowReady(self)) return NO;
         if (command == @selector(cancelOperation:)) { [self closeFind:control]; return YES; }
         if (command == @selector(insertNewline:) || command == @selector(insertLineBreak:)) {
             [self performFind:(NSApp.currentEvent.modifierFlags & NSEventModifierFlagShift) != 0];
@@ -5229,8 +5260,9 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     if (action == @selector(showPageRequests:)) return self->_pageRequests.count && !self->_window.attachedSheet;
     if (action == @selector(zoomIn:)) return self->_zoomInButton.enabled;
     if (action == @selector(zoomOut:)) return self->_zoomOutButton.enabled;
-    if (action == @selector(showFind:) || action == @selector(findNext:) || action == @selector(findPrevious:) ||
-        action == @selector(actualSize:) || action == @selector(renameTab:)) return web != nil;
+    if (action == @selector(showFind:) || action == @selector(findNext:) || action == @selector(findPrevious:))
+        return web && web.window == _window && ChosenWindow(_window) && !ComposingText(_window);
+    if (action == @selector(actualSize:) || action == @selector(renameTab:)) return web != nil;
     if (item.action == @selector(reviewClips:)) return self->_activeTab && gClipDrafts[self->_activeTab] && !self->_markup && !self->_window.attachedSheet;
     if (item.action == @selector(snip:)) return self->_snipButton.enabled && !self->_window.attachedSheet;
     if (item.action == @selector(shareSelection:)) return self->_activeTab.length && !self->_markup && !self->_window.attachedSheet;
@@ -5510,7 +5542,7 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
 }
 - (void)openLibraryKind:(NSString *)kind {
     if (_retired || _libraryPanel.attachedSheet) return;
-    if ([_window.firstResponder isKindOfClass:NSTextView.class] && [(NSTextView *)_window.firstResponder hasMarkedText]) return;
+    if (ComposingText(_window)) return;
     if (ChosenWindow(_window) && _chooser && _chooser.mode == ChoiceAddress) DismissChooser(self, NO);
     if (!BrowserWindowReady(self) && !LibraryReady(self)) return;
     [self buildLibraryPanel];
@@ -5621,13 +5653,14 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
 // reports only a boolean. Count rendered text in an isolated world and omit
 // the number when WebKit matched something outside that text (e.g. a frame).
 - (void)performFind:(BOOL)backwards {
-    WKWebView *web = self->_activeTab.length ? gViews[self->_activeTab] : nil;
-    if (!web || !self->_findField) return;
+    CrabWebView *web = FindPage(self);
+    if (!web) return;
     if (self->_findBar.hidden) [self showFind:nil];
+    if (web.loading) return;
     NSString *query = self->_findField.stringValue ?: @"";
     NSString *tid = self->_activeTab;
     NSUInteger token = ++self->_findGeneration;
-    NSUInteger input = gInputRevision;
+    InteractionCheck interaction = TrackInteraction(self, _window, nil);
     WKFindConfiguration *config = [WKFindConfiguration new];
     config.backwards = backwards;
     config.caseSensitive = NO;
@@ -5640,18 +5673,20 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     self->_findStatus.stringValue = @"Searching…";
     BOOL (^current)(void) = ^BOOL{
         return !gLocked && !gClosed && !self->_retired && token==self->_findGeneration && !self->_findBar.hidden &&
-            [tid isEqual:self->_activeTab] && web==gViews[tid] && [query isEqual:self->_findField.stringValue];
+            [tid isEqual:self->_activeTab] && web==gViews[tid] && web.window == self->_window && !web.loading &&
+            [query isEqual:self->_findField.stringValue];
     };
     void (^report)(NSString *) = ^(NSString *text) {
         if (!current()) return;
         self->_findStatus.stringValue = text;
-        if (input != gInputRevision || !BrowserWindowReady(self)) return;
+        if (!interaction() || !BrowserWindowReady(self)) return;
         NSAccessibilityPostNotificationWithUserInfo(self->_findStatus,NSAccessibilityAnnouncementRequestedNotification,
             @{NSAccessibilityAnnouncementKey:text,NSAccessibilityPriorityKey:@(NSAccessibilityPriorityLow)});
     };
     [web findString:query withConfiguration:config completionHandler:^(WKFindResult *result) {
         if (!current()) return;
         if (!result.matchFound) { report(@"No matches"); return; }
+        if (!gFindCount.length) { report(@"Found"); return; }
         [web callAsyncJavaScript:gFindCount arguments:@{@"query":query} inFrame:nil
             inContentWorld:WKContentWorld.defaultClientWorld completionHandler:^(id value,NSError *error) {
             NSInteger count = [value isKindOfClass:NSNumber.class] && !error ? [value integerValue] : 0;
@@ -5662,11 +5697,12 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
 }
 - (void)findAfterTyping {
     NSUInteger token = ++self->_findGeneration;
-    NSUInteger input = gInputRevision;
     self->_findStatus.stringValue = @"";
+    if (_findBar.hidden || !FindPage(self) || _findField.currentEditor != _window.firstResponder) return;
+    InteractionCheck current = TrackInteraction(self, _window, nil);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_MSEC),dispatch_get_main_queue(), ^{
-        if (token==self->_findGeneration && input==gInputRevision && BrowserWindowReady(self) &&
-            !self->_findBar.hidden && ![(NSTextView *)self->_findField.currentEditor hasMarkedText])
+        if (token==self->_findGeneration && current() && !self->_findBar.hidden &&
+            self->_findField.currentEditor == self->_window.firstResponder)
             [self performFind:NO];
     });
 }
@@ -5786,7 +5822,9 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     RefreshChatContextStrip(self);
 }
 - (void)showFind:(id)sender {
-    if (!self->_activeTab.length || !self->_findBar) return;
+    CrabWebView *web = FindPage(self);
+    if (!web) return;
+    if (_findBar.hidden) _findField.stringValue = web.findQuery ?: @"";
     self->_findBar.hidden = NO;
     [self->_window makeFirstResponder:self->_findField];
     [self->_findField selectText:nil];
@@ -5794,14 +5832,11 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
 - (void)findNext:(id)sender { [self performFind:NO]; }
 - (void)findPrevious:(id)sender { [self performFind:YES]; }
 - (void)closeFind:(id)sender {
-    self->_findGeneration++;
-    if (self->_findBar) self->_findBar.hidden = YES;
-    if (self->_findStatus) self->_findStatus.stringValue = @"";
-    WKWebView *web = self->_activeTab ? gViews[self->_activeTab] : nil;
-    if (web) {
-        [web findString:@"" withConfiguration:nil completionHandler:^(WKFindResult *result) { (void)result; }];
-        if (sender) [self->_window makeFirstResponder:web];
-    }
+    CrabWebView *web = FindPage(self);
+    if (!web || _findBar.hidden) return;
+    BOOL editing = _findField.currentEditor == _window.firstResponder;
+    DismissFind(self);
+    if (editing && web.window == _window) [_window makeFirstResponder:web];
 }
 - (void)splitRight:(id)sender { SplitActive(self, YES); }
 - (void)splitDown:(id)sender { SplitActive(self, NO); }
@@ -5995,8 +6030,7 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
 }
 static BOOL SettingsReady(CrabWindowController *ui) {
     NSPanel *panel = ui->_settingsPanel;
-    return PanelReady(ui, panel) && !([panel.firstResponder isKindOfClass:NSTextView.class] &&
-        [(NSTextView *)panel.firstResponder hasMarkedText]);
+    return PanelReady(ui, panel) && !ComposingText(panel);
 }
 
 static NSDictionary *SettingsFields(CrabWindowController *ui) {
@@ -6888,7 +6922,7 @@ static void SelectTab(CrabWindowController *ui, NSString *tabId) {
     if (!tabId.length || ui->_retired || !TabForId(ui, tabId)) return;
     if (!ActiveProfileIncognito(ui)) WorkspaceChanged();
     DismissChooser(ui,NO);
-    if (!ui->_findBar.hidden && ![ui->_activeTab isEqual:tabId]) [ui closeFind:nil];
+    if (![ui->_activeTab isEqual:tabId]) DismissFind(ui);
     if (![ui->_activeTab isEqual:tabId]) EndHandoff(ui);
     if (ui->_chatInput && ![ui->_activeTab isEqual:tabId]) {
         if (ui->_activeTab.length) {

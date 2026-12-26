@@ -169,3 +169,94 @@ static void TestNavigation(CrabWindowController *ui) {
     CHECK([ui->_activeTab isEqual:initial] && !gViews[tid]);
     puts("Navigation: redirects, Back, Forward, IME, Stop, both reloads, failure recovery and process termination passed.");
 }
+
+static void TestFind(CrabWindowController *ui) {
+    NSWindow *window = ui->_window, *other = gWindows.firstObject->_window;
+    NSString *initial = ui->_activeTab;
+    CHECK(window != other && gFindCount.length && ui->_findBar.hidden);
+    Choose(window, ^{ [ui newTab:nil]; });
+    NSString *tid = ui->_activeTab;
+    CrabWebView *web = (id)gViews[tid];
+    NSURL *url = [NSURL URLWithString:@"https://report.example.test/"];
+    [web loadHTMLString:@"<title>Draft</title><p>Report</p>" baseURL:url];
+    Until(^BOOL{ return !web.loading && [web.title isEqual:@"Draft"] && [web.URL isEqual:url]; });
+    Choose(window, ^{ [ui showFind:nil]; });
+    NSTextView *editor = (id)ui->_findField.currentEditor;
+    CHECK(editor && editor == window.firstResponder && !ui->_findBar.hidden);
+    editor.string = @"search in progress";
+    [editor setMarkedText:@"編集中" selectedRange:NSMakeRange(1,0) replacementRange:NSMakeRange(7,11)];
+    NSRange marked = editor.markedRange, selection = editor.selectedRange;
+    CHECK(editor.hasMarkedText && [editor.string isEqual:@"search 編集中"]);
+    // A page can replace itself after the person moves to another window.
+    NSNumber *version = gTabDocumentVersions[tid];
+    [web loadHTMLString:@"<title>Final</title><p>Report on reports</p>" baseURL:url];
+    Until(^BOOL{ return !web.loading && [web.title isEqual:@"Final"] && ![version isEqual:gTabDocumentVersions[tid]]; });
+    CHECK(!ui->_findBar.hidden && window.firstResponder == editor && editor.hasMarkedText);
+    CHECK(NSEqualRanges(editor.markedRange,marked) && NSEqualRanges(editor.selectedRange,selection));
+    CHECK([editor.string isEqual:@"search 編集中"] && !ui->_findStatus.stringValue.length);
+    Choose(other, ^{ [ui showFind:nil]; [ui findNext:nil]; [ui closeFind:ui->_findField]; });
+    CHECK(!ui->_findBar.hidden && window.firstResponder == editor && editor.hasMarkedText);
+    Choose(window, ^{
+        CHECK(![ui control:ui->_findField textView:editor doCommandBySelector:@selector(insertNewline:)]);
+        CHECK(![ui control:ui->_findField textView:editor doCommandBySelector:@selector(cancelOperation:)]);
+        [ui findPrevious:nil];
+        [ui showFind:nil];
+    });
+    CHECK(!ui->_findStatus.stringValue.length && editor.hasMarkedText && NSEqualRanges(editor.markedRange,marked));
+    CHECK(NSEqualRanges(editor.selectedRange,selection));
+    [editor unmarkText];
+    ui->_findField.stringValue = @"report";
+    Choose(window, ^{
+        [ui findNext:nil];
+        Until(^BOOL{ return ![ui->_findStatus.stringValue isEqual:@"Searching…"]; });
+        CHECK([ui->_findStatus.stringValue isEqual:@"2 matches"]);
+        CHECK([ui control:ui->_findField textView:editor doCommandBySelector:@selector(cancelOperation:)]);
+    });
+    CHECK(ui->_findBar.hidden && !ui->_findStatus.stringValue.length && window.firstResponder != editor);
+    Choose(other, ^{ [ui showFind:nil]; [ui findNext:nil]; });
+    CHECK(ui->_findBar.hidden && !ui->_findField.currentEditor);
+    Choose(window, ^{
+        [ui showFind:nil];
+        CHECK([ui->_findField.stringValue isEqual:@"report"]);
+        NSNotification *change = [NSNotification notificationWithName:NSControlTextDidChangeNotification object:ui->_findField];
+        ui->_findField.stringValue = @"missing phrase";
+        [ui controlTextDidChange:change];
+        Until(^BOOL{ return [ui->_findStatus.stringValue isEqual:@"No matches"]; });
+        // AppKit may reuse one field editor. Changing fields alone must
+        // cancel the debounced search, even with no intervening keystroke.
+        ui->_findField.stringValue = @"regular query";
+        [ui controlTextDidChange:change];
+        CHECK([window makeFirstResponder:ui->_address]);
+        NSTextView *address = (id)ui->_address.currentEditor;
+        address.string = @"my next destination";
+        address.selectedRange = NSMakeRange(2,4);
+        __block BOOL elapsed = NO;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 200*NSEC_PER_MSEC),dispatch_get_main_queue(), ^{ elapsed = YES; });
+        Until(^BOOL{ return elapsed; });
+        CHECK(!ui->_findStatus.stringValue.length && address == window.firstResponder);
+        [ui closeFind:nil];
+        CHECK(ui->_findBar.hidden && window.firstResponder == address && [address.string isEqual:@"my next destination"]);
+        CHECK(NSEqualRanges(address.selectedRange,NSMakeRange(2,4)));
+        [ui showFind:nil];
+        CHECK([ui->_findField.stringValue isEqual:@"regular query"]);
+        [ui handleProfileMenuTag:1003];
+        CHECK(ActiveProfileIncognito(ui) && ui->_findBar.hidden && !ui->_findField.stringValue.length);
+        [ui newTab:nil];
+        [ui showFind:nil];
+        CHECK(!ui->_findBar.hidden && !ui->_findField.stringValue.length);
+        ui->_findField.stringValue = @"private query";
+        [ui handleProfileMenuTag:1006];
+    });
+    AnswerPicker(window,NSAlertSecondButtonReturn);
+    CHECK(!ActiveProfileIncognito(ui) && [ui->_activeTab isEqual:tid] && ui->_findBar.hidden);
+    Choose(window, ^{ [ui showFind:nil]; });
+    CHECK([ui->_findField.stringValue isEqual:@"regular query"]);
+    NSString *wire = [[NSString alloc] initWithData:WorkspacePatch(YES) encoding:NSUTF8StringEncoding];
+    CHECK(wire.length && ![wire containsString:@"regular query"] && ![wire containsString:@"private query"]);
+    Choose(window, ^{ [ui closeTab:nil]; });
+    CHECK([ui->_activeTab isEqual:initial] && !gViews[tid] && ui->_findBar.hidden && !NSApp.active);
+    Choose(window, ^{ [ui showFind:nil]; });
+    CHECK(!ui->_findField.stringValue.length);
+    Choose(window, ^{ [ui closeFind:nil]; });
+    puts("Find: page replacement, composition, focus, delayed typing, WebKit matches, private isolation and Escape passed.");
+}
