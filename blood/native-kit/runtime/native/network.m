@@ -50,6 +50,9 @@ BOOL Permitted(NSURL *url, NSURL *origin, BOOL local) {
         done(result);
     });
 }
+- (void)webView:(WKWebView *)view didStartProvisionalNavigation:(WKNavigation *)nav {
+    [self resetPermissionRequest];
+}
 - (void)webView:(WKWebView *)view didFinishNavigation:(WKNavigation *)nav {
     [self event:@"navigation.finished" data:self.status];
     if (!self.pending || self.pending != nav) return;
@@ -65,6 +68,7 @@ BOOL Permitted(NSURL *url, NSURL *origin, BOOL local) {
     [self webView:view didFailNavigation:nav withError:error];
 }
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)view {
+    [self resetPermissionRequest];
     [self event:@"process.terminated" data:@{}];
     if (self.navigation) self.navigation(Failure(@"Web content process terminated"));
 }

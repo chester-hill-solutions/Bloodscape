@@ -32,6 +32,10 @@ Fork improvements carried here:
   `preview_cancel_surface` expose tab-bound JS dialogs (alert/confirm/prompt/
   before-unload), a person-owned file chooser and HTTP Basic auth; visible tabs
   present AppKit sheets while offscreen tabs stay pending.
+- WebKit camera, microphone and location (macOS 27+) share a person-owned
+  decision sheet. The private in-memory scope and persistent profile UUIDs
+  are separate. The native host can inspect and forget saved decisions.
+  The agent surface can report or dismiss a request, never grant one.
 - `select_option` matches exact labels or values and supports `accumulate` on
   multi-selects.
 - The media deprecation warning is localized with a clang diagnostic push/pop

@@ -1766,3 +1766,19 @@ test "work kept replies are idempotent and private source ids cannot be downgrad
         assert w.work_items[0].author_session_id == "peer" && w.work_items[0].tab_ids[0] == "si_x"
     }
 }
+
+test "native site permissions isolate location, media, profiles, private memory and stale clears" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("crab-sites")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let exe = std.path.join(temp.path(), "permissions")
+        let src = "blood/native-kit/runtime"
+        let build = std.sys.command("xcrun")
+        for arg in ["clang", "-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-framework", "AppKit", "-framework", "WebKit",
+                    "$src/tests/permissions.m", "$src/native/files.m", "-o", exe.clone()] { std.sys.arg(mut build, arg) }
+        let _ = std.sys.Process.run(build)?
+        let run = std.sys.command(exe)
+        std.sys.arg(mut run, temp.path())
+        let _ = std.sys.Process.run(run)?
+    }
+}

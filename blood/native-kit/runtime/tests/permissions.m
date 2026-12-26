@@ -1,0 +1,134 @@
+// Drive the real delegate without asking macOS for location or recording.
+// No test hooks are linked into the browser or exposed to a page or agent.
+#import "../native/tab.h"
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <assert.h>
+
+@implementation BNKTab
+- (Object)status { return @{}; }
+- (void)dispose { [self cancelTransfers]; }
+- (void)event:(NSString *)type data:(Object)data { [self.events addObject:type]; }
+- (void)userContentController:(WKUserContentController *)controller didReceiveScriptMessage:(WKScriptMessage *)message {}
+@end
+BOOL Permitted(NSURL *url, NSURL *origin, BOOL local) {
+    (void)url; (void)origin; (void)local;
+    return NO;
+}
+
+@interface TestOrigin : NSObject
+@property(copy) NSString *host, *protocol;
+@property NSInteger port;
+@property(strong) TestOrigin *securityOrigin;
+@end
+@implementation TestOrigin
+@end
+
+static NSInteger answers, outcome;
+static void request(BNKTab *tab, TestOrigin *origin, BOOL camera) {
+    answers = 0;
+    void (^decide)(WKPermissionDecision) = ^(WKPermissionDecision result) { answers++; outcome = result; };
+    if (camera) {
+        [tab webView:tab.web requestMediaCapturePermissionForOrigin:(id)origin initiatedByFrame:(id)origin
+            type:WKMediaCaptureTypeCamera decisionHandler:decide];
+    } else {
+        [tab webView:tab.web requestGeolocationPermissionForOrigin:(id)origin initiatedByFrame:(id)origin decisionHandler:decide];
+    }
+}
+
+int main(int argc, char **argv) {
+    @autoreleasepool {
+        assert(argc == 2);
+        NSString *dir = [NSString stringWithUTF8String:argv[1]];
+        NSString *path = [dir stringByAppendingPathComponent:@"web-permissions.json"];
+        BNKTab *tab = [BNKTab new];
+        tab.key = @"sample";
+        tab.events = [NSMutableArray array];
+        tab.permissionStore = path;
+        tab.permissionScope = NSUUID.UUID.UUIDString;
+        NSString *profile = tab.permissionScope;
+        TestOrigin *origin = [TestOrigin new];
+        origin.protocol = @"https";
+        origin.host = @"BIRDS.example";
+        origin.port = 443;
+        origin.securityOrigin = origin;
+        request(tab,origin,NO);
+        NSDictionary *pending = tab.pendingSurfaces.firstObject;
+        assert(!answers && [pending[@"kind"] isEqual:@"permission"] && [pending[@"blocking"] boolValue]);
+        assert([pending[@"owner"] isEqual:@"person"] && [pending[@"origin"] isEqual:@"https://birds.example"]);
+        assert([pending[@"permission_kind"] isEqual:@"geolocation"]);
+        assert(![tab cancelSurface:@"wrong"] && [tab cancelSurface:pending[@"id"]]);
+        assert(answers == 1 && outcome == WKPermissionDecisionDeny);
+        assert(![tab cancelSurface:pending[@"id"]] && ![NSFileManager.defaultManager fileExistsAtPath:path]);
+        assert([tab.pendingSurfaces.firstObject[@"kind"] isEqual:@"permission_notice"]);
+        assert(![tab.pendingSurfaces.firstObject[@"blocking"] boolValue]);
+        [tab resetPermissionRequest];
+        assert(!tab.pendingSurfaces.count && answers == 1);
+        request(tab,origin,NO);
+        [tab finishPermission:YES remember:NO];
+        assert(answers == 1 && outcome == WKPermissionDecisionGrant && !BNKSitePermissions(path,profile).count);
+        request(tab,origin,NO);
+        assert(!answers);
+        [tab finishPermission:NO remember:YES];
+        assert(answers == 1 && outcome == WKPermissionDecisionDeny);
+        struct stat attrs;
+        assert(!stat(path.fileSystemRepresentation,&attrs) && (attrs.st_mode & 0777) == 0600);
+        NSArray *old = BNKSitePermissions(path,profile);
+        assert(old.count == 1 && [old[0][@"decision"] isEqual:@"denied"]);
+        request(tab,origin,NO);
+        assert(answers == 1 && outcome == WKPermissionDecisionDeny);
+        request(tab,origin,YES);
+        assert(!answers);
+        [tab finishPermission:YES remember:YES];
+        assert(BNKSitePermissions(path,profile).count == 2);
+        tab.permissionScope = NSUUID.UUID.UUIDString;
+        request(tab,origin,NO);
+        assert(!answers);
+        [tab finishPermission:YES remember:YES];
+        request(tab,origin,NO);
+        assert(answers == 1 && outcome == WKPermissionDecisionGrant);
+        assert(!BNKForgetSitePermissions(path,tab.permissionScope,old));
+        assert(BNKForgetSitePermissions(path,profile,old));
+        assert(BNKSitePermissions(path,profile).count == 1 && BNKSitePermissions(path,tab.permissionScope).count == 1);
+        assert(!BNKForgetSitePermissions(path,profile,old));
+        origin.port = 8443;
+        request(tab,origin,NO);
+        assert(!answers);
+        [tab resetPermissionRequest];
+        assert(answers == 1 && outcome == WKPermissionDecisionDeny && !tab.pendingSurfaces.count);
+        origin.port = 443;
+        NSArray *rows = BNKSitePermissions(path,tab.permissionScope);
+        int fd = open([path stringByAppendingString:@".lock"].fileSystemRepresentation,O_RDWR);
+        assert(fd >= 0 && !flock(fd, LOCK_EX | LOCK_NB));
+        assert(!BNKForgetSitePermissions(path,tab.permissionScope,rows));
+        close(fd);
+        assert(BNKForgetSitePermissions(path,tab.permissionScope,rows));
+        NSData *disk = [NSData dataWithContentsOfFile:path];
+        tab.permissionScope = @"private";
+        request(tab,origin,NO);
+        assert(!answers);
+        [tab finishPermission:YES remember:YES];
+        request(tab,origin,NO);
+        assert(answers == 1 && outcome == WKPermissionDecisionGrant);
+        assert(BNKForgetSitePermissions(path,@"private",BNKSitePermissions(path,@"private")));
+        assert(!BNKSitePermissions(path,@"private").count && [disk isEqual:[NSData dataWithContentsOfFile:path]]);
+        tab.permissionScope = profile;
+        NSData *corrupt = [@"{" dataUsingEncoding:NSUTF8StringEncoding];
+        assert([corrupt writeToFile:path atomically:YES] && !BNKSitePermissions(path,profile));
+        request(tab,origin,NO);
+        [tab finishPermission:NO remember:YES];
+        NSString *backup = [dir stringByAppendingPathComponent:@"web-permissions.recovery-1.json"];
+        assert([corrupt isEqual:[NSData dataWithContentsOfFile:backup]]);
+        NSData *future = [@"{\"schemaVersion\":2,\"scopes\":{}}" dataUsingEncoding:NSUTF8StringEncoding];
+        assert([future writeToFile:path atomically:YES]);
+        request(tab,origin,NO);
+        [tab finishPermission:NO remember:YES];
+        assert([future isEqual:[NSData dataWithContentsOfFile:path]]);
+        origin.securityOrigin = nil;
+        request(tab,origin,NO);
+        assert(answers == 1 && outcome == WKPermissionDecisionDeny);
+        [tab dispose];
+    }
+}

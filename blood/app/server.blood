@@ -141,6 +141,7 @@ pub fn serve_poll(mut provider: LocalProvider, move listener: std.os.Fd, support
     let suspended = false
     let discovery = std.sys.Fs.read_text(disc_path) ?? ""
     while running {
+        if !provider.engine.tabs.is_empty() { kit.Native.pump() }
         let coop = load_provider_cooperation(provider)
         let ended = coop.agent_epoch != provider.agent_epoch
         let stopped = ended || coop.agents_paused || coop.schema_version != 1

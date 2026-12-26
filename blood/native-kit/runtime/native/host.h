@@ -27,3 +27,14 @@ Object SecretCall(NSString *name, Object args);
 NSData *BNKSnapshotPNG(CGImageRef image);
 Object Snapshot(CGImageRef image, NSString *path, NSString *caption);
 Object PNG(CGImageRef image, NSString *path, NSString *caption);
+
+BOOL BNKWithStoreLock(NSString *path, BOOL (^body)(void));
+BOOL BNKWritePrivateData(NSString *path, NSData *data);
+
+// Host-only access. Never register these as agent or page tools.
+extern NSString *const BNKSitePermissionChanged;
+NSString *BNKPermissionLabel(NSString *kind);
+NSArray *BNKSitePermissions(NSString *path, NSString *scope);
+NSDictionary *BNKRecentPermission(NSString *tab);
+BOOL BNKForgetSitePermissions(NSString *path, NSString *scope, NSArray *displayed);
+void BNKEndPrivateSession(void);

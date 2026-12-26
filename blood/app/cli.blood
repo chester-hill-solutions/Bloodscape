@@ -188,17 +188,20 @@ pub fn active_personal_space(w: crab.state.Workspace) -> Option<(u64, u64)> {
     .Some((0, si))
 }
 
+priv fn agent_permission_scope(w: crab.state.Workspace) -> str {
+    for profile in w.profiles {
+        if profile.is_agent_profile { return crab.browser.native_profile_uuid(profile.storage_id) }
+    }
+    crab.browser.native_profile_uuid("agent")
+}
+
 pub fn make_provider(support: str) -> LocalProvider needs { std.sys.Fs, std.sys.Env, std.sys.Clock, kit.Native } fails { std.sys.IoError, std.Malformed, crab.state.StateError } {
     let ws = load_or_init_workspace(support.clone())?
     let p = LocalProvider.new(ws)
     p.support_dir = support.clone()
     p.agent_epoch = load_provider_cooperation(p).agent_epoch
     p.engine.permission_store = std.path.join(support.clone(), "web-permissions.json")
-    let agent_storage = "agent"
-    for prof in p.workspace.profiles.clone() {
-        if prof.is_agent_profile { agent_storage = prof.storage_id.clone() }
-    }
-    p.engine.permission_scope = crab.browser.native_profile_uuid(agent_storage)
+    p.engine.permission_scope = agent_permission_scope(p.workspace)
     let out_root = std.path.join(support.clone(), "agent-out")
     if std.sys.Fs.exists(out_root.clone()) ?? false {
         let swept: Option<()> = try { .Some(std.sys.Fs.remove_tree(out_root.clone())?) } catch { _ => .None }
@@ -1295,6 +1298,8 @@ pub fn cmd_ui(support: str, url_override: str, shell_control: bool) -> u8 needs 
     state_json.push(std.json.encode(support.clone()))
     state_json.push(",\"profiles\":")
     state_json.push(profiles_json.clone())
+    state_json.push(",\"agentPermissionScope\":")
+    state_json.push(std.json.encode(agent_permission_scope(w)))
     state_json.push(",\"history\":")
     state_json.push(history_json)
     state_json.push(",\"bookmarks\":")

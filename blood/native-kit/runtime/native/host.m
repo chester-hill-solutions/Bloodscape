@@ -15,6 +15,12 @@ void Pump(void) {
     }
 }
 
+// Synchronous metadata reads complete before bnk_host_perform enters Pump.
+// The Blood socket loop also services deferred WebKit callbacks while idle.
+void bnk_host_pump(void) {
+    if (NSApp && NSThread.isMainThread) Pump();
+}
+
 static BOOL EncodePNG(CGImageRef image, NSMutableData *data, NSDictionary *options) {
     CGImageDestinationRef dest = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)data,
         (__bridge CFStringRef)UTTypePNG.identifier, 1, NULL);

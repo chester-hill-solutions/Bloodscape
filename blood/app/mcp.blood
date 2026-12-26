@@ -373,6 +373,7 @@ pub fn mcp_serve(support: str, rest: Vec<str>) -> u8 needs { std.sys.Random, std
     let watch = poll_watch_token(mut poll, 0, 1, std.sys.Interest.of(.Readable))
     let ready = Vec.with_capacity(std.sys.POLL_BATCH)
     loop {
+        if !provider.engine.tabs.is_empty() { kit.Native.pump() }
         let coop = load_provider_cooperation(provider)
         for line in mcp_background(mut provider, mut state, coop) {
             std.sys.Stdio.write_out("$line\n") ?? break

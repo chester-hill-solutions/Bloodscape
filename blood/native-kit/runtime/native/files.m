@@ -1,112 +1,205 @@
 #import "tab.h"
+#include <errno.h>
+#include <sys/file.h>
+#include <unistd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 
 // Referenced from the lifecycle unit so static consumers pull in the delegate category.
 void BNKCancelTransfers(BNKTab *tab) { [tab cancelTransfers]; }
 
-static NSMutableDictionary<NSString *, NSNumber *> *MediaPermissionMemory;
+BOOL BNKWithStoreLock(NSString *path, BOOL (^body)(void)) {
+    if (!path.length) return NO;
+    NSString *lock = [path stringByAppendingString:@".lock"];
+    int fd = open(lock.fileSystemRepresentation, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return NO;
+    BOOL ok = NO;
+    if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+        ok = body();
+        flock(fd, LOCK_UN);
+    }
+    close(fd);
+    return ok;
+}
+
+BOOL BNKWritePrivateData(NSString *path, NSData *data) {
+    if (!path.length || !data) return NO;
+    NSString *tmp = [path stringByAppendingFormat:@".%@", NSUUID.UUID.UUIDString];
+    int fd = open(tmp.fileSystemRepresentation, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return NO;
+    const uint8_t *bytes = data.bytes;
+    size_t left = data.length;
+    while (left) {
+        ssize_t n = write(fd, bytes, left);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        bytes += n;
+        left -= n;
+    }
+    BOOL ok = close(fd) == 0 && !left && rename(tmp.fileSystemRepresentation, path.fileSystemRepresentation) == 0;
+    if (!ok) unlink(tmp.fileSystemRepresentation);
+    return ok;
+}
+
+// Settings and WebKit use one permission store. Hold the same per-file lock
+// across read, compare and replace, including when another process is active.
+static NSMutableDictionary *PrivateDecisions;
+
+static BOOL KnownPermission(NSString *kind) {
+    return [@[@"camera", @"microphone", @"cameraAndMicrophone", @"geolocation"] containsObject:kind];
+}
 
 static NSString *PermissionKindName(WKMediaCaptureType type) {
     switch (type) {
         case WKMediaCaptureTypeCamera: return @"camera";
         case WKMediaCaptureTypeMicrophone: return @"microphone";
         case WKMediaCaptureTypeCameraAndMicrophone: return @"cameraAndMicrophone";
-        default: return @"media";
+        default: return @"";
     }
 }
 
-static NSString *PermissionKindLabel(NSString *kind) {
-    if ([kind isEqualToString:@"camera"]) return @"camera";
-    if ([kind isEqualToString:@"microphone"]) return @"microphone";
-    if ([kind isEqualToString:@"cameraAndMicrophone"]) return @"camera and microphone";
-    return @"media capture";
+NSString *BNKPermissionLabel(NSString *kind) {
+    if ([kind isEqual:@"camera"]) return @"Camera";
+    if ([kind isEqual:@"microphone"]) return @"Microphone";
+    if ([kind isEqual:@"cameraAndMicrophone"]) return @"Camera and microphone";
+    if ([kind isEqual:@"geolocation"]) return @"Location";
+    return @"Site permission";
 }
 
 static NSString *PermissionOriginString(WKSecurityOrigin *origin) {
-    NSString *scheme = origin.protocol ?: @"";
-    NSString *host = origin.host ?: @"";
-    if (!scheme.length || !host.length) return @"";
-    NSString *out = [NSString stringWithFormat:@"%@://%@", scheme, host];
-    NSInteger port = origin.port;
-    BOOL defaultPort = ([scheme isEqualToString:@"https"] && port == 443) || ([scheme isEqualToString:@"http"] && port == 80);
-    if (port > 0 && !defaultPort) out = [out stringByAppendingFormat:@":%ld", (long)port];
+    NSString *scheme = origin.protocol.lowercaseString;
+    NSString *host = origin.host.lowercaseString;
+    if (![@[@"https", @"http"] containsObject:scheme] || !host.length || origin.port < 0 || origin.port > 65535) return @"";
+    if ([host containsString:@":"] && ![host hasPrefix:@"["]) host = [NSString stringWithFormat:@"[%@]",host];
+    NSString *out = [NSString stringWithFormat:@"%@://%@",scheme,host];
+    if (origin.port && origin.port != ([scheme isEqual:@"https"] ? 443 : 80))
+        out = [out stringByAppendingFormat:@":%ld",(long)origin.port];
     return out;
 }
 
-static void PreservePermissionStore(NSString *path, NSData *data) {
-    if (!path.length || !data.length) return;
-    NSString *dir = path.stringByDeletingLastPathComponent;
-    NSString *name = path.lastPathComponent;
-    NSString *stem = name.stringByDeletingPathExtension;
-    NSString *ext = name.pathExtension.length ? name.pathExtension : @"json";
-    NSUInteger n = 1;
-    while (n < 1000) {
-        NSString *leaf = [NSString stringWithFormat:@"%@.recovery-%lu.%@", stem, (unsigned long)n, ext];
-        NSString *candidate = [dir stringByAppendingPathComponent:leaf];
-        if (![NSFileManager.defaultManager fileExistsAtPath:candidate]) {
-            if ([data writeToFile:candidate atomically:YES]) {
-                [NSFileManager.defaultManager setAttributes:@{NSFilePosixPermissions: @0600} ofItemAtPath:candidate error:nil];
-            }
-            return;
+static BOOL PreservePermissionStore(NSString *path, NSData *data) {
+    NSString *stem = path.stringByDeletingPathExtension;
+    for (NSUInteger n = 1; n <= 1000; n++) {
+        NSString *candidate = [NSString stringWithFormat:@"%@.recovery-%lu.json",stem,(unsigned long)n];
+        if ([NSFileManager.defaultManager fileExistsAtPath:candidate]) {
+            if ([[NSData dataWithContentsOfFile:candidate] isEqual:data]) return YES;
+            continue;
         }
-        n++;
+        return BNKWritePrivateData(candidate, data);
     }
+    return NO;
 }
 
-static NSMutableDictionary *ReadPermissionStore(NSString *path) {
-    NSMutableDictionary *fresh = [NSMutableDictionary dictionaryWithDictionary:@{@"schemaVersion": @1, @"scopes": [NSMutableDictionary dictionary]}];
-    if (!path.length) return fresh;
-    if (![NSFileManager.defaultManager fileExistsAtPath:path]) return fresh;
+static NSMutableDictionary *PermissionStore(NSString *path, BOOL recovering) {
+    NSMutableDictionary *fresh = [@{@"schemaVersion": @1, @"scopes": @{}} mutableCopy];
+    struct stat attrs;
+    if (lstat(path.fileSystemRepresentation, &attrs) != 0) return errno == ENOENT ? fresh : nil;
+    if (!S_ISREG(attrs.st_mode) || attrs.st_size > 16 * 1024 * 1024) return nil;
     NSData *data = [NSData dataWithContentsOfFile:path];
-    if (!data) return fresh;
+    if (!data) return nil;
     id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-    if (![obj isKindOfClass:NSDictionary.class] || ![obj[@"scopes"] isKindOfClass:NSDictionary.class] || ![obj[@"schemaVersion"] isKindOfClass:NSNumber.class] || [obj[@"schemaVersion"] integerValue] != 1) {
-        PreservePermissionStore(path, data);
-        return fresh;
+    // A newer application may own this version, including its shape.
+    if ([obj isKindOfClass:NSDictionary.class] && [obj[@"schemaVersion"] isKindOfClass:NSNumber.class] &&
+        ![obj[@"schemaVersion"] isEqual:@1]) return nil;
+    if ([obj isKindOfClass:NSDictionary.class] && [obj[@"scopes"] isKindOfClass:NSDictionary.class] &&
+        [obj[@"schemaVersion"] isEqual:@1] && CFGetTypeID((__bridge CFTypeRef)obj[@"schemaVersion"]) != CFBooleanGetTypeID()) {
+        BOOL valid = YES;
+        for (NSString *scope in obj[@"scopes"]) {
+            NSDictionary *origins = obj[@"scopes"][scope];
+            if (![origins isKindOfClass:NSDictionary.class]) { valid = NO; break; }
+            for (NSString *origin in origins) {
+                NSDictionary *kinds = origins[origin];
+                if (![kinds isKindOfClass:NSDictionary.class]) { valid = NO; break; }
+                for (NSString *kind in kinds) {
+                    if (KnownPermission(kind) && ![@[@"allowed", @"denied"] containsObject:kinds[kind]]) { valid = NO; break; }
+                }
+            }
+        }
+        if (valid) return [obj mutableCopy];
     }
-    return [obj mutableCopy];
-}
-
-static NSNumber *PermissionLookup(BNKTab *tab, NSString *origin, NSString *kind) {
-    NSString *scope = tab.permissionScope.length ? tab.permissionScope : @"private";
-    if (!tab.permissionStore.length || [scope isEqualToString:@"private"]) {
-        NSString *key = [NSString stringWithFormat:@"%@|%@|%@", scope, origin, kind];
-        return MediaPermissionMemory[key];
-    }
-    NSDictionary *root = ReadPermissionStore(tab.permissionStore);
-    NSDictionary *scopes = root[@"scopes"];
-    NSDictionary *origins = [scopes[scope] isKindOfClass:NSDictionary.class] ? scopes[scope] : nil;
-    NSDictionary *kinds = [origins[origin] isKindOfClass:NSDictionary.class] ? origins[origin] : nil;
-    NSString *decision = [kinds[kind] isKindOfClass:NSString.class] ? kinds[kind] : @"";
-    if ([decision isEqualToString:@"allowed"]) return @YES;
-    if ([decision isEqualToString:@"denied"]) return @NO;
+    if (recovering && PreservePermissionStore(path, data)) return fresh;
     return nil;
 }
 
-static void PermissionRemember(BNKTab *tab, NSString *origin, NSString *kind, BOOL allowed) {
-    if (!origin.length || !kind.length) return;
-    NSString *scope = tab.permissionScope.length ? tab.permissionScope : @"private";
-    if (!tab.permissionStore.length || [scope isEqualToString:@"private"]) {
-        if (!MediaPermissionMemory) MediaPermissionMemory = [NSMutableDictionary dictionary];
-        NSString *key = [NSString stringWithFormat:@"%@|%@|%@", scope, origin, kind];
-        MediaPermissionMemory[key] = @(allowed);
-        return;
+static NSDictionary *PermissionOrigins(NSString *path, NSString *scope) {
+    if ([scope isEqual:@"private"]) return PrivateDecisions ?: @{};
+    if (!path.isAbsolutePath || !scope.length) return nil;
+    NSDictionary *store = PermissionStore(path, NO);
+    return store ? store[@"scopes"][scope] ?: @{} : nil;
+}
+
+NSArray *BNKSitePermissions(NSString *path, NSString *scope) {
+    NSDictionary *origins = PermissionOrigins(path, scope);
+    if (!origins) return nil;
+    NSMutableArray *rows = [NSMutableArray array];
+    for (NSString *origin in [origins.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+        NSDictionary *kinds = origins[origin];
+        for (NSString *kind in [kinds.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+            if (!KnownPermission(kind)) continue;
+            [rows addObject:@{@"origin":origin, @"kind":kind, @"decision":kinds[kind]}];
+        }
     }
-    NSMutableDictionary *root = ReadPermissionStore(tab.permissionStore);
-    NSMutableDictionary *scopes = [root[@"scopes"] isKindOfClass:NSDictionary.class] ? [root[@"scopes"] mutableCopy] : [NSMutableDictionary dictionary];
-    NSMutableDictionary *origins = [scopes[scope] isKindOfClass:NSDictionary.class] ? [scopes[scope] mutableCopy] : [NSMutableDictionary dictionary];
-    NSMutableDictionary *kinds = [origins[origin] isKindOfClass:NSDictionary.class] ? [origins[origin] mutableCopy] : [NSMutableDictionary dictionary];
-    kinds[kind] = allowed ? @"allowed" : @"denied";
-    origins[origin] = kinds;
-    scopes[scope] = origins;
-    root[@"scopes"] = scopes;
-    root[@"schemaVersion"] = @1;
-    NSData *data = [NSJSONSerialization dataWithJSONObject:root options:0 error:nil];
-    if (!data) return;
-    if ([data writeToFile:tab.permissionStore options:NSDataWritingAtomic error:nil]) {
-        [NSFileManager.defaultManager setAttributes:@{NSFilePosixPermissions: @0600} ofItemAtPath:tab.permissionStore error:nil];
-    }
+    return rows;
+}
+
+NSString *const BNKSitePermissionChanged = @"BNKSitePermissionChanged";
+
+static BOOL ChangePermissions(NSString *path, NSString *scope, NSArray *changes, BOOL clearing) {
+    BOOL private = [scope isEqual:@"private"];
+    if ((!private && (!path.isAbsolutePath || !scope.length)) || !changes.count) return NO;
+    BOOL (^apply)(void) = ^BOOL{
+        NSMutableDictionary *root = private ? nil : PermissionStore(path, !clearing);
+        if (!private && !root) return NO;
+        NSMutableDictionary *scopes = [root[@"scopes"] mutableCopy];
+        NSMutableDictionary *origins = [(private ? PrivateDecisions : scopes[scope]) mutableCopy] ?: [NSMutableDictionary dictionary];
+        for (NSDictionary *row in changes) {
+            NSString *origin = row[@"origin"], *kind = row[@"kind"];
+            if (!origin.length || !KnownPermission(kind)) return NO;
+            NSMutableDictionary *kinds = [origins[origin] mutableCopy] ?: [NSMutableDictionary dictionary];
+            if (clearing) {
+                if (![kinds[kind] isEqual:row[@"decision"]]) return NO;
+                [kinds removeObjectForKey:kind];
+            } else {
+                if (kinds[kind] && ![kinds[kind] isEqual:row[@"decision"]]) return NO;
+                kinds[kind] = row[@"decision"];
+            }
+            if (kinds.count) origins[origin] = kinds; else [origins removeObjectForKey:origin];
+        }
+        if (private) { PrivateDecisions = origins; return YES; }
+        if (origins.count) scopes[scope] = origins; else [scopes removeObjectForKey:scope];
+        root[@"scopes"] = scopes;
+        NSData *data = [NSJSONSerialization dataWithJSONObject:root options:0 error:nil];
+        return data.length <= 16 * 1024 * 1024 && BNKWritePrivateData(path, data);
+    };
+    BOOL ok = private ? apply() : BNKWithStoreLock(path, apply);
+    if (ok) [NSNotificationCenter.defaultCenter postNotificationName:BNKSitePermissionChanged object:scope];
+    return ok;
+}
+
+BOOL BNKForgetSitePermissions(NSString *path, NSString *scope, NSArray *displayed) {
+    return ChangePermissions(path, scope, displayed, YES);
+}
+
+void BNKEndPrivateSession(void) {
+    PrivateDecisions = nil;
+    [NSNotificationCenter.defaultCenter postNotificationName:BNKSitePermissionChanged object:@"private"];
+}
+
+static NSString *PermissionScope(BNKTab *tab) {
+    if (tab.permissionScope.length) return tab.permissionScope;
+    return tab.persistent ? @"" : @"private";
+}
+
+static NSNumber *PermissionLookup(BNKTab *tab, NSString *origin, NSString *kind) {
+    NSString *value = PermissionOrigins(tab.permissionStore, PermissionScope(tab))[origin][kind];
+    if ([value isEqual:@"allowed"]) return @YES;
+    if ([value isEqual:@"denied"]) return @NO;
+    return nil;
+}
+
+static BOOL PermissionRemember(BNKTab *tab, NSString *origin, NSString *kind, BOOL allowed) {
+    return ChangePermissions(tab.permissionStore, PermissionScope(tab),
+        @[@{@"origin":origin, @"kind":kind, @"decision":allowed ? @"allowed" : @"denied"}], NO);
 }
 
 @implementation BNKTab (Files)
@@ -241,7 +334,13 @@ static void PermissionRemember(BNKTab *tab, NSString *origin, NSString *kind, BO
     if (dialog) [out addObject:@{@"id": dialog[@"id"], @"kind": @"dialog", @"dialog_kind": dialog[@"kind"], @"owner": @"agent", @"blocking": @YES, @"detail": dialog[@"kind"]}];
     if (self.fileSurfaceId.length) [out addObject:@{@"id": self.fileSurfaceId, @"kind": @"file_chooser", @"owner": @"person", @"blocking": @YES, @"detail": @"Choose a file"}];
     if (self.authSurfaceId.length) [out addObject:@{@"id": self.authSurfaceId, @"kind": @"http_auth", @"owner": @"person", @"blocking": @YES, @"detail": self.authChallenge.protectionSpace.realm ?: @"Sign in"}];
-    if (self.mediaSurfaceId.length) [out addObject:@{@"id": self.mediaSurfaceId, @"kind": @"permission", @"owner": @"person", @"blocking": @YES, @"detail": [NSString stringWithFormat:@"Allow %@ for %@", PermissionKindLabel(self.mediaKind), self.mediaOrigin ?: @""], @"permission_kind": self.mediaKind ?: @"media", @"origin": self.mediaOrigin ?: @""}];
+    if (self.permissionSurfaceID.length) {
+        [out addObject:@{@"id":self.permissionSurfaceID, @"kind":@"permission", @"owner":@"person", @"blocking":@YES,
+            @"detail":[NSString stringWithFormat:@"Allow %@ for %@",BNKPermissionLabel(self.permissionKind),self.permissionOrigin],
+            @"permission_kind":self.permissionKind, @"origin":self.permissionOrigin}];
+    } else if (self.recentPermission) {
+        [out addObject:self.permissionNotice];
+    }
     return out;
 }
 
@@ -255,8 +354,8 @@ static void PermissionRemember(BNKTab *tab, NSString *origin, NSString *kind, BO
         [self finishAuth:NSURLSessionAuthChallengeCancelAuthenticationChallenge credential:nil];
         return YES;
     }
-    if (self.mediaSurfaceId.length && [self.mediaSurfaceId isEqualToString:surfaceId]) {
-        [self finishMedia:NO remember:NO];
+    if (self.permissionSurfaceID.length && [self.permissionSurfaceID isEqualToString:surfaceId]) {
+        [self finishPermission:NO remember:NO];
         return YES;
     }
     return NO;
@@ -264,72 +363,119 @@ static void PermissionRemember(BNKTab *tab, NSString *origin, NSString *kind, BO
 
 - (void)webView:(WKWebView *)view requestMediaCapturePermissionForOrigin:(WKSecurityOrigin *)origin
         initiatedByFrame:(WKFrameInfo *)frame type:(WKMediaCaptureType)type decisionHandler:(void (^)(WKPermissionDecision))decide {
-    (void)view; (void)frame;
-    NSString *originString = PermissionOriginString(origin);
-    NSString *kind = PermissionKindName(type);
-    if (!originString.length || !kind.length) {
+    [self requestPermission:PermissionKindName(type) origin:origin frame:frame webView:view decide:decide];
+}
+
+- (void)webView:(WKWebView *)view requestGeolocationPermissionForOrigin:(WKSecurityOrigin *)origin
+        initiatedByFrame:(WKFrameInfo *)frame decisionHandler:(void (^)(WKPermissionDecision))decide API_AVAILABLE(macos(27.0)) {
+    [self requestPermission:@"geolocation" origin:origin frame:frame webView:view decide:decide];
+}
+
+- (void)permissionNotice:(NSString *)kind origin:(NSString *)origin allowed:(BOOL)allowed remembered:(BOOL)remembered {
+    self.permissionNotice = @{@"id":[@"notice_" stringByAppendingString:NSUUID.UUID.UUIDString],
+        @"kind":@"permission_notice", @"owner":@"person", @"blocking":@NO, @"permission_kind":kind,
+        @"origin":origin, @"decision":allowed ? @"allowed" : @"denied", @"remembered":@(remembered),
+        @"detail":[NSString stringWithFormat:@"%@ %@ for %@",BNKPermissionLabel(kind),allowed ? @"allowed" : @"denied",origin]};
+    self.permissionNoticeUntil = NSProcessInfo.processInfo.systemUptime + 30;
+    [self event:@"permission.changed" data:self.permissionNotice];
+}
+
+- (void)requestPermission:(NSString *)kind origin:(WKSecurityOrigin *)origin frame:(WKFrameInfo *)frame
+        webView:(WKWebView *)view decide:(void (^)(WKPermissionDecision))decide {
+    NSString *site = PermissionOriginString(origin);
+    if (view != self.web || !site.length || !KnownPermission(kind) ||
+        ![PermissionOriginString(frame.securityOrigin) isEqual:site]) {
         decide(WKPermissionDecisionDeny);
         return;
     }
-    NSNumber *known = PermissionLookup(self, originString, kind);
+    NSNumber *known = PermissionLookup(self, site, kind);
     if (known) {
+        [self permissionNotice:kind origin:site allowed:known.boolValue remembered:YES];
         decide(known.boolValue ? WKPermissionDecisionGrant : WKPermissionDecisionDeny);
         return;
     }
-    if (self.mediaSurfaceId.length) [self finishMedia:NO remember:NO];
-    self.mediaSurfaceId = [NSString stringWithFormat:@"ns_%@", NSUUID.UUID.UUIDString];
-    self.mediaOrigin = originString;
-    self.mediaKind = kind;
-    self.mediaCompletion = ^(BOOL allowed) {
+    if (self.permissionSurfaceID.length) {
+        // Another frame cannot replace a decision already under review.
+        decide(WKPermissionDecisionDeny);
+        return;
+    }
+    self.permissionNotice = nil;
+    self.permissionSurfaceID = [@"ns_" stringByAppendingString:NSUUID.UUID.UUIDString];
+    self.permissionOrigin = site;
+    self.permissionKind = kind;
+    self.permissionCompletion = ^(BOOL allowed) {
         decide(allowed ? WKPermissionDecisionGrant : WKPermissionDecisionDeny);
     };
-    NSString *detail = [NSString stringWithFormat:@"Allow %@ for %@", PermissionKindLabel(kind), originString];
-    [self event:@"surface.opened" data:@{@"id": self.mediaSurfaceId, @"kind": @"permission", @"owner": @"person", @"blocking": @YES, @"detail": detail, @"permission_kind": kind, @"origin": originString}];
-    [self presentMediaAlert];
+    [self event:@"surface.opened" data:self.pendingSurfaces.lastObject];
+    [self presentPermissionAlert];
 }
 
-- (void)presentMediaAlert {
-    if (!self.mediaSurfaceId.length || self.mediaAlert) return;
+- (void)presentPermissionAlert {
+    if (!self.permissionSurfaceID.length || self.permissionAlert) return;
     NSWindow *host = self.web.window;
-    if (!host || !host.isVisible || host.attachedSheet) {
+    if (!host || !host.isVisible || (host == self.window && self.offscreen) || host.attachedSheet || self.web.hiddenOrHasHiddenAncestor) {
         __weak BNKTab *weakSelf = self;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            BNKTab *strongSelf = weakSelf;
-            if (strongSelf && strongSelf.mediaSurfaceId.length && !strongSelf.mediaAlert) [strongSelf presentMediaAlert];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), dispatch_get_main_queue(), ^{
+            [weakSelf presentPermissionAlert];
         });
         return;
     }
-    NSString *kind = self.mediaKind ?: @"media";
-    NSString *origin = self.mediaOrigin ?: @"";
-    NSAlert *alert = [[NSAlert alloc] init];
-    alert.messageText = [NSString stringWithFormat:@"Allow %@?", PermissionKindLabel(kind)];
-    alert.informativeText = [NSString stringWithFormat:@"%@ requests access to the %@. Your choice is remembered for this %@.", origin, PermissionKindLabel(kind), (self.permissionScope.length && ![self.permissionScope isEqualToString:@"private"]) ? @"profile" : @"private session"];
+    NSString *kind = self.permissionKind;
+    BOOL private = [PermissionScope(self) isEqual:@"private"];
+    NSAlert *alert = [NSAlert new];
+    NSString *subject = [kind isEqual:@"geolocation"] ? @"your location" : [@"your " stringByAppendingString:BNKPermissionLabel(kind).lowercaseString];
+    alert.messageText = [NSString stringWithFormat:@"Allow access to %@?",subject];
+    alert.informativeText = [NSString stringWithFormat:@"%@ is asking for access. You can change saved decisions in Settings → Site Permissions.",self.permissionOrigin];
+    NSButton *remember = [NSButton checkboxWithTitle:private ? @"Remember for this private session" : @"Remember for this profile" target:nil action:nil];
+    remember.state = NSControlStateValueOn;
+    remember.enabled = private || (self.permissionStore.length && self.permissionScope.length);
+    if (!remember.enabled) remember.state = NSControlStateValueOff;
+    alert.accessoryView = remember;
     [alert addButtonWithTitle:@"Deny"];
     [alert addButtonWithTitle:@"Allow"];
-    self.mediaAlert = alert;
-    NSString *sid = self.mediaSurfaceId;
+    [alert addButtonWithTitle:@"Cancel"].keyEquivalent = @"\033";
+    self.permissionAlert = alert;
+    NSString *sid = self.permissionSurfaceID;
     [alert beginSheetModalForWindow:host completionHandler:^(NSModalResponse response) {
-        if (![self.mediaSurfaceId isEqualToString:sid]) return;
-        [self finishMedia:response == NSAlertSecondButtonReturn remember:YES];
+        if (![self.permissionSurfaceID isEqual:sid]) return;
+        BOOL chosen = response == NSAlertFirstButtonReturn || response == NSAlertSecondButtonReturn;
+        [self finishPermission:response == NSAlertSecondButtonReturn remember:chosen && remember.state == NSControlStateValueOn];
     }];
 }
 
-- (void)finishMedia:(BOOL)allowed remember:(BOOL)remember {
-    void (^completion)(BOOL) = self.mediaCompletion;
-    NSString *sid = self.mediaSurfaceId;
-    NSAlert *alert = self.mediaAlert;
-    NSString *origin = self.mediaOrigin;
-    NSString *kind = self.mediaKind;
-    self.mediaCompletion = nil;
-    self.mediaSurfaceId = nil;
-    self.mediaOrigin = nil;
-    self.mediaKind = nil;
-    self.mediaAlert = nil;
-    if (remember && origin.length && kind.length) PermissionRemember(self, origin, kind, allowed);
-    if (alert && alert.window.sheetParent) [alert.window.sheetParent endSheet:alert.window returnCode:NSModalResponseCancel];
+- (void)finishPermission:(BOOL)allowed remember:(BOOL)remember {
+    void (^completion)(BOOL) = self.permissionCompletion;
+    NSString *sid = self.permissionSurfaceID, *origin = self.permissionOrigin, *kind = self.permissionKind;
+    NSAlert *alert = self.permissionAlert;
+    self.permissionCompletion = nil;
+    self.permissionSurfaceID = nil;
+    self.permissionOrigin = nil;
+    self.permissionKind = nil;
+    self.permissionAlert = nil;
+    BOOL saved = remember && origin.length && kind.length && PermissionRemember(self,origin,kind,allowed);
+    if (alert.window.sheetParent) [alert.window.sheetParent endSheet:alert.window returnCode:NSModalResponseCancel];
+    if (remember && !saved && self.web.window.visible) {
+        NSAlert *warning = [NSAlert new];
+        warning.messageText = @"This site decision applies once";
+        warning.informativeText = @"The browser couldn’t save this permission. Check Site Permissions before trying again.";
+        [warning beginSheetModalForWindow:self.web.window completionHandler:nil];
+    }
+    if (sid.length) {
+        [self event:@"surface.closed" data:@{@"id":sid, @"kind":@"permission", @"allowed":@(allowed), @"remembered":@(saved)}];
+        [self permissionNotice:kind origin:origin allowed:allowed remembered:saved];
+    }
     if (completion) completion(allowed);
-    if (sid.length) [self event:@"surface.closed" data:@{@"id": sid, @"kind": @"permission", @"allowed": @(allowed)}];
 }
+
+- (void)resetPermissionRequest {
+    [self finishPermission:NO remember:NO];
+    self.permissionNotice = nil;
+}
+
+- (NSDictionary *)recentPermission {
+    return NSProcessInfo.processInfo.systemUptime < self.permissionNoticeUntil ? self.permissionNotice : nil;
+}
+
 - (void)acceptDownload:(WKDownload *)download {
     download.delegate = self;
 }
@@ -517,7 +663,7 @@ static void PermissionRemember(BNKTab *tab, NSString *origin, NSString *kind, BO
         if (handler) handler(NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil);
         if (alert && alert.window.sheetParent) [alert.window.sheetParent endSheet:alert.window returnCode:NSModalResponseCancel];
     }
-    if (self.mediaCompletion) [self finishMedia:NO remember:NO];
+    [self resetPermissionRequest];
     for (NSString *path in self.downloads.allKeys) {
         WKDownload *download = self.downloads[path];
         download.delegate = nil;

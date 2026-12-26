@@ -14,7 +14,7 @@ its README).
 | `crab-state` | `blood/state` | Workspace v7 model, pane layout tree, profiles/spaces/tabs/folders transitions, history, bookmarks, downloads, settings, omnibox, atomic JSON stores. |
 | `crab-agent` | `blood/agent` | Policy engine, grant/session registry, MCP wire serialisation, digest-only audit, reading projections and validation. |
 | `crab-browser` | `blood/browser` | Native WebKit adapter over `kit.call` (`preview_*`): background tabs, navigation/stop, zoom, enriched snapshots/locators, actions, evaluate, capture, bounded page text and history metadata. |
-| `crab-ui` | `blood/ui` | AppKit workspace window host: dark sidebar with drag-reorder tabs, inset selection pill, ellipsis cells, profile/space management menu with session-only private space, tab rename/pin/close context menu, SF-Symbol toolbar with reserved availability, loading/error status pills, bookmark star, Find bar, interactive profile-scoped Library (History/Bookmarks/Downloads/Work/Saved with search/open/restore/remove/clear, live download progress/Cancel/Reveal, work review and session-only Check Result observations), page-chat context strip with Share Page chooser/stale/remove, page-thread panel with unread tab badge and cancel controls, chat Save/Stop Saving with autosaved drafts, camera/microphone permission sheets and per-profile site memory, shell-control socket with `--agent-ui`, rounded split panes with active-pane outline, Split Right/Down in File menu/context menu, Handoff/Cookies, responsive Agent chat pane, and modal approval prompt. |
+| `crab-ui` | `blood/ui` | AppKit workspace window host: dark sidebar with drag-reorder tabs, inset selection pill, ellipsis cells, profile/space management menu with session-only private space, tab rename/pin/close context menu, SF-Symbol toolbar with reserved availability, loading/error status pills, bookmark star, Find bar, interactive profile-scoped Library (History/Bookmarks/Downloads/Work/Saved with search/open/restore/remove/clear, live download progress/Cancel/Reveal, work review and session-only Check Result observations), page-chat context strip with Share Page chooser/stale/remove, page-thread panel with unread tab badge and cancel controls, chat Save/Stop Saving with autosaved drafts, site permission sheets and per-profile site memory, shell-control socket with `--agent-ui`, rounded split panes with active-pane outline, Split Right/Down in File menu/context menu, Handoff/Cookies, responsive Agent chat pane, and modal approval prompt. |
 | `crab-app` | `blood/app` | Own-tab provider with all catalogue tools, policy/audit/approval parking, CLI (`crab`), workspace persistence, stdio MCP, Unix/TCP MCP server and discovery files. |
 | native-kit | `blood/native-kit` | Vendored CrabScape fork of `contract`, `web`, `media`, `registry` and `kit` runtime packages (Objective-C/WebKit host behind Blood FFI). |
 
@@ -145,14 +145,22 @@ Call `ask_user` and `request_permission` individually, outside `run`.
   never saved. Corrupt or newer-schema archives are preserved byte-for-byte as
   `conversations.recovery-<n>.json` (0600) and never overwritten.
   `crab conversations [list|show ID|stop ID]` inspects or stops saving entries.
-- **Permissions & site memory**: camera/microphone requests from pages now become
-  person-owned `permission` surfaces (`get_surfaces`/`cancel_surface`; cancelling
-  denies without remembering). The person's Allow/Deny is remembered per
-  profile UUID + origin + permission kind in `web-permissions.json` (0600,
-  atomic, corrupt files preserved as recovery copies) for persistent profiles
-  and only in process memory for private profiles; offscreen/unavailable hosts
-  keep the surface pending and block page work until resolved or cancelled.
-  Geolocation and a clear-permissions settings UI remain open.
+- **Site permissions**: WebKit asks you before granting a site camera,
+  microphone or location access (location requires macOS 27 or later).
+  Allow or Deny applies to this origin and permission. Uncheck **Remember**
+  to decide once. Cancel denies this request and saves nothing. The toolbar
+  shows the last browser decision for 30 seconds; macOS can still refuse
+  device access. Choose that control or **Settings → Site Permissions…** to
+  inspect one profile, forget a decision or clear the displayed decisions.
+  Reload the page to ask again. Clearing leaves macOS privacy settings alone.
+- Saved decisions use a profile UUID, origin (including non-default port)
+  and permission kind. The browser locks and atomically replaces
+  `web-permissions.json` (0600), preserves corrupt data before recovery and
+  leaves future versions alone. Private decisions live only in memory.
+  `get_surfaces` reports a blocking, person-owned `permission` while the
+  request is pending, including in offscreen tabs. An agent can cancel it
+  without remembering a choice. A `permission_notice` reports the recent
+  decision without blocking or disclosing coordinates or device input.
 - **Shell control without focus**: `crab ui --agent-ui` (or `CRAB_AGENT_UI=1` /
   `CRAB_RUST_AGENT_UI=1`) opens `<support>/shell-control.sock` (mode 0600).
   Newline-delimited JSON ops are applied on the UI loop and answered with the
@@ -268,7 +276,7 @@ written to the shared stores, and private profiles/spaces are stripped from
 
 - **Documented parity gaps**: [RECONCILIATION.md](RECONCILIATION.md) is the
   authoritative matrix. Major open areas:
-  geolocation and clear-permission settings UI, MCP notifications/SSE,
+  MCP notifications/SSE,
   multi-window support, and settings, omnibox and command-palette parity.
   Agent event delivery stays local to this Mac.
 - **Download resume**: transfers can be canceled and revealed, but pause/resume

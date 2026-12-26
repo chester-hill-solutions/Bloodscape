@@ -244,7 +244,7 @@ pub fn extra_tool(mut p: LocalProvider, call: CallContext) -> Result<Option<crab
         out.push(std.json.encode(surfaces.clone()))
         out.push("}")
         let note = match surfaces {
-            .List { items } => if items.len() == 0 { "No blocking surfaces measured." } else { "Surfaces blocking or waiting on this tab." }
+            .List { items } => if items.len() == 0 { "No blocking surfaces measured." } else { "Check blocking on each surface. Permission notices only report a recent decision." }
             _ => "Surfaces measured; none blocking."
         }
         return .Ok(.Some(extra_result(call, out, note, .PageContent)))

@@ -13,6 +13,7 @@ static NSMutableDictionary<NSString *,BNKTab *> *tabs;
 static NSString *ProxySocketPath;
 static NSDictionary *ProxyScope;
 NSView *BNKView(NSString *tab) { return tabs[tab ?: @"default"].web; }
+NSDictionary *BNKRecentPermission(NSString *tab) { return [tabs[tab ?: @"default"] recentPermission]; }
 
 static Object ProxyForward(NSString *name, Object args, NSString *script, Object scope) {
     NSString *socketPath = scope[@"socket"];
@@ -140,6 +141,8 @@ void Popup(BNKTab *parent, NSURL *url) {
     BNKTab *child = NewTab(NSUUID.UUID.UUIDString);
     child.origin = parent.origin;
     child.persistent = parent.persistent;
+    child.permissionScope = parent.permissionScope;
+    child.permissionStore = parent.permissionStore;
     WKWebViewConfiguration *config = parent.web.configuration;
     NSString *hook = config.userContentController.userScripts.firstObject.source;
     config.userContentController = [WKUserContentController new];

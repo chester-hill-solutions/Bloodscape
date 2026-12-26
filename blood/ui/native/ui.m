@@ -10,10 +10,7 @@
 #import <poll.h>
 #import <errno.h>
 
-extern NSView *BNKView(NSString *tab);
-typedef NSDictionary *Object;
-typedef void (^Reply)(Object);
-extern void WebCall(NSString *name, Object args, NSString *script, Reply done);
+#import "../../native-kit/runtime/native/host.h"
 
 static NSString * const CrabTabType = @"com.crabscape.tab";
 
@@ -156,6 +153,14 @@ static NSMutableDictionary<NSString *, NSNumber *> *gWorkObservationTokens = nil
 static NSString *gLibraryKind = nil;
 static NSArray *gLibraryRows = nil;
 static NSString *gLibraryQuery = @"";
+static NSPanel *gPermissionPanel;
+static NSButton *gSiteButton;
+static NSDictionary *gRecentPermission;
+static NSArray *gPermissionRows;
+static NSString *gAgentPermissionScope;
+static NSPopUpButton *gPermissionProfile, *gPermissionSite;
+static NSButton *gPermissionForget, *gPermissionClear;
+static NSTextField *gPermissionStatus;
 static NSPanel *gSettingsPanel = nil;
 static NSTextField *gSettingsSearchField = nil;
 static NSTextField *gSettingsZoomField = nil;
@@ -181,7 +186,6 @@ static NSDictionary *PageSessionRecordForTab(NSString *tabId);
 static NSString *ConversationString(NSDictionary *dict, NSString *key);
 static NSTimeInterval gChatPromptExpiry;
 static BOOL gChatPermission;
-static BOOL WritePrivateData(NSString *path, NSData *data);
 static NSStackView *gChatContextStack = nil;
 static NSButton *gSharePageButton = nil;
 static NSArray *gChatContextRows = nil;
@@ -227,10 +231,6 @@ static NSProgressIndicator *gStatusSpinner = nil;
 static NSImageView *gStatusIcon = nil;
 static NSTextField *gStatusLabel = nil;
 static char CrabWebKVO;
-
-static NSString *Text(const void *bytes, size_t length) {
-    return [[NSString alloc] initWithBytes:bytes length:length encoding:NSUTF8StringEncoding] ?: @"";
-}
 
 static NSImage *SymbolImage(NSString *symbol, NSString *label, CGFloat pointSize, NSFontWeight weight, NSColor *color) {
     NSImage *image = [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:label];
@@ -854,7 +854,7 @@ static void SendChatMessage(NSString *raw) {
         return;
     }
     NSString *apath = [gSupportPath stringByAppendingPathComponent:[NSString stringWithFormat:@"prompt-%@.answer", pending]];
-    if (!WritePrivateData(apath, [text dataUsingEncoding:NSUTF8StringEncoding])) {
+    if (!BNKWritePrivateData(apath, [text dataUsingEncoding:NSUTF8StringEncoding])) {
         ShowError(@"Could not send the reply. Your draft is still here.");
         return;
     }
@@ -905,7 +905,6 @@ static NSString *PageSessionsPath(void) {
 static NSDictionary *gPageSnapshot, *gPageStamp;
 static NSDate *gNextPageExpiry;
 static NSMutableDictionary *gPrivatePageSessions;
-static BOOL WithStoreLock(NSString *path, BOOL (^body)(void));
 static BOOL WritePrivateJSON(NSString *path, id root);
 
 static NSMutableDictionary *LoadPageSessionsRoot(void) {
@@ -930,12 +929,12 @@ static NSMutableDictionary *LoadPageSessionsRoot(void) {
 static BOOL SavePageSessionsRoot(NSDictionary *root) {
     NSString *path = PageSessionsPath();
     if (!path.length || !root[@"base"]) return NO;
-    BOOL saved = WithStoreLock(path, ^BOOL{
+    BOOL saved = BNKWithStoreLock(path, ^BOOL{
         NSData *now = [NSData dataWithContentsOfFile:path];
         if (![(now ?: NSNull.null) isEqual:root[@"base"]]) return NO;
         if ([root[@"sessions"] count] > 100) return NO;
         NSData *encoded = [NSJSONSerialization dataWithJSONObject:@{@"sessions":root[@"sessions"]} options:0 error:nil];
-        return encoded.length && encoded.length <= 16 * 1024 * 1024 && WritePrivateData(path, encoded);
+        return encoded.length && encoded.length <= 16 * 1024 * 1024 && BNKWritePrivateData(path, encoded);
     });
     gPageStamp = nil;
     return saved;
@@ -1834,31 +1833,9 @@ static NSString *CooperationFilePath(void) {
 }
 
 // Cooperating processes lock the stable sibling, never the inode being replaced.
-static BOOL WithStoreLock(NSString *path, BOOL (^body)(void)) {
-    if (!path.length) return NO;
-    NSString *lock = [path stringByAppendingString:@".lock"];
-    int fd = open(lock.fileSystemRepresentation, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (fd < 0) return NO;
-    BOOL ok = NO;
-    if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
-        ok = body();
-        flock(fd, LOCK_UN);
-    }
-    close(fd);
-    return ok;
-}
-
 static BOOL WritePrivateJSON(NSString *path, id root) {
     if (!path.length || ![NSJSONSerialization isValidJSONObject:root]) return NO;
-    return WritePrivateData(path, [NSJSONSerialization dataWithJSONObject:root options:0 error:nil]);
-}
-
-static BOOL WritePrivateData(NSString *path, NSData *data) {
-    NSString *tmp = [path stringByAppendingFormat:@".%@", NSUUID.UUID.UUIDString];
-    if (!data || ![NSFileManager.defaultManager createFileAtPath:tmp contents:data attributes:@{NSFilePosixPermissions:@0600}]) return NO;
-    if (rename(tmp.fileSystemRepresentation, path.fileSystemRepresentation) == 0) return YES;
-    unlink(tmp.fileSystemRepresentation);
-    return NO;
+    return BNKWritePrivateData(path, [NSJSONSerialization dataWithJSONObject:root options:0 error:nil]);
 }
 
 static NSString *WebOrigin(NSURL *url) {
@@ -1900,7 +1877,7 @@ static void RefreshCooperation(void) {
 
 static BOOL UpdateCooperation(BOOL (^change)(NSMutableDictionary *, NSMutableArray *)) {
     NSString *path = CooperationFilePath();
-    BOOL ok = WithStoreLock(path, ^BOOL{
+    BOOL ok = BNKWithStoreLock(path, ^BOOL{
         NSMutableDictionary *root = [LoadCooperationRoot() mutableCopy];
         if (!root) return NO;
         NSMutableArray *shares = [root[@"shares"] mutableCopy];
@@ -2934,7 +2911,7 @@ static void SavePatch(void) {
         @"ops": gOps ? [gOps copy] : @[],
     };
     NSData *data = [NSJSONSerialization dataWithJSONObject:patch options:0 error:nil];
-    if (data && !WritePrivateData(gPatchPath, data)) NSLog(@"Could not save browser changes.");
+    if (data && !BNKWritePrivateData(gPatchPath, data)) NSLog(@"Could not save browser changes.");
 }
 
 @interface CrabDropOverlay : NSView
@@ -3247,7 +3224,22 @@ static void UpdateNavigationBanner(void) {
     gStatusBanner.accessibilityLabel = gStatusLabel.stringValue;
 }
 
+static void UpdateSiteButton(void) {
+    NSDictionary *notice = BNKRecentPermission(gActiveTab);
+    if (notice == gRecentPermission) return;
+    gRecentPermission = notice;
+    BOOL allowed = [notice[@"decision"] isEqual:@"allowed"];
+    NSString *kind = notice[@"permission_kind"];
+    NSString *icon = [kind isEqual:@"geolocation"] ? @"location" : [kind isEqual:@"microphone"] ? @"mic" : @"camera";
+    NSString *label = notice ? [NSString stringWithFormat:@"Site Permissions: %@ · %@", notice[@"detail"],
+        [notice[@"remembered"] boolValue] ? @"Saved decision" : @"Once"] : @"Site Permissions";
+    gSiteButton.image = SymbolImage(notice ? [icon stringByAppendingString:allowed ? @".fill" : @".slash"] : @"slider.horizontal.3",
+        label, 13, NSFontWeightMedium, !notice ? NSColor.controlTextColor : allowed ? NSColor.systemGreenColor : NSColor.systemOrangeColor);
+    gSiteButton.accessibilityLabel = gSiteButton.toolTip = label;
+}
+
 static void UpdateControlAvailability(void) {
+    UpdateSiteButton();
     WKWebView *web = gActiveTab ? gViews[gActiveTab] : nil;
     BOOL hasTab = (gActiveTab.length > 0 && web != nil);
     if (gCloseButton) gCloseButton.enabled = hasTab;
@@ -3561,7 +3553,7 @@ static NSArray *LiveApprovalRows(NSArray *sessions) {
 
 static BOOL DecideApproval(NSString *key, NSString *decision) {
     NSString *path = AgentApprovalPath();
-    return WithStoreLock(path, ^BOOL{
+    return BNKWithStoreLock(path, ^BOOL{
         NSDictionary *queue = ReadJSONFile(path);
         if (![queue[@"requests"] isKindOfClass:NSArray.class]) return NO;
         NSMutableArray *rows = [queue[@"requests"] mutableCopy];
@@ -5124,7 +5116,9 @@ static void OpenAgentPanel(void) {
             }
         }
         NSString *removedSpaceId = gSpace[@"id"];
+        if ([profile[@"isIncognito"] boolValue]) BNKEndPrivateSession();
         [gProfiles removeObject:profile];
+        if (gPermissionPanel.visible) [self closePermissions:nil];
         AppendOp(@{@"kind": @"delete_profile", @"profile_id": pid});
         RebuildSpaceChoices();
         BOOL stillPresent = NO;
@@ -5193,6 +5187,141 @@ static void OpenAgentPanel(void) {
     AppendOp(op);
     if (gSettingsPanel) [gSettingsPanel orderOut:nil];
 }
+static NSString *SitePermissionPath(void) {
+    return [gSupportPath stringByAppendingPathComponent:@"web-permissions.json"];
+}
+
+static void RefreshSitePermissions(NSString *result) {
+    NSString *scope = gPermissionProfile.selectedItem.representedObject;
+    NSDictionary *selected = gPermissionSite.selectedItem.representedObject;
+    [gPermissionSite removeAllItems];
+    gPermissionRows = BNKSitePermissions(SitePermissionPath(), scope);
+    for (NSDictionary *row in gPermissionRows) {
+        NSString *title = [NSString stringWithFormat:@"%@  ·  %@  ·  %@", row[@"origin"],
+            BNKPermissionLabel(row[@"kind"]), [row[@"decision"] isEqual:@"allowed"] ? @"Allowed" : @"Denied"];
+        NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title action:nil keyEquivalent:@""];
+        item.representedObject = row;
+        [gPermissionSite.menu addItem:item];
+        if ([selected isEqual:row]) [gPermissionSite selectItem:item];
+    }
+    if (!gPermissionRows.count) [gPermissionSite addItemWithTitle:gPermissionRows ? @"No saved site decisions" : @"Permissions unavailable"];
+    gPermissionSite.enabled = gPermissionForget.enabled = gPermissionClear.enabled = gPermissionRows.count > 0;
+    if (!gPermissionRows) result = @"Couldn’t read this profile’s site permissions. No changes were made.";
+    else if (!result.length) result = [scope isEqual:@"private"] ?
+        @"Only in memory for this private session. Forgetting a decision lets the site ask again." :
+        @"Sites can ask again after you forget a decision. Reload an open page to apply changes.";
+    gPermissionStatus.stringValue = result;
+}
+
+static void LoadPermissionProfiles(void) {
+    [gPermissionProfile removeAllItems];
+    for (NSDictionary *profile in gProfiles) {
+        NSString *scope = [profile[@"isIncognito"] boolValue] ? @"private" : ConversationString(profile, @"uuid");
+        if (!scope.length) continue;
+        NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:ProfileDisplayName(profile) action:nil keyEquivalent:@""];
+        item.representedObject = scope;
+        [gPermissionProfile.menu addItem:item];
+        if ([profile[@"id"] isEqual:gSpace[@"profileId"]]) [gPermissionProfile selectItem:item];
+    }
+    if (gAgentPermissionScope.length) {
+        NSMenuItem *agent = [[NSMenuItem alloc] initWithTitle:@"Agent" action:nil keyEquivalent:@""];
+        agent.representedObject = gAgentPermissionScope;
+        [gPermissionProfile.menu addItem:agent];
+    }
+    RefreshSitePermissions(nil);
+}
+
+- (void)permissionChange:(NSNotification *)notice {
+    if (gPermissionPanel.visible && [gPermissionProfile.selectedItem.representedObject isEqual:notice.object])
+        RefreshSitePermissions(@"Site permissions changed. Reload an open page to apply changes.");
+}
+- (void)permissionProfileChanged:(id)sender { RefreshSitePermissions(nil); }
+- (void)forgetSitePermission:(id)sender {
+    NSString *scope = gPermissionProfile.selectedItem.representedObject;
+    NSDictionary *item = gPermissionSite.selectedItem.representedObject;
+    if (!scope.length || !item) return;
+    BOOL all = sender == gPermissionClear;
+    NSArray *rows = all ? gPermissionRows : @[item];
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = all ? [NSString stringWithFormat:@"Forget all site decisions for %@?", gPermissionProfile.titleOfSelectedItem] :
+        [NSString stringWithFormat:@"Forget the %@ decision for %@?", BNKPermissionLabel(item[@"kind"]).lowercaseString, item[@"origin"]];
+    alert.informativeText = @"Sites will be able to ask for access again. This leaves other profiles and macOS privacy settings unchanged.";
+    [alert addButtonWithTitle:all ? @"Forget All" : @"Forget"].hasDestructiveAction = YES;
+    [alert addButtonWithTitle:@"Cancel"];
+    [alert beginSheetModalForWindow:gPermissionPanel completionHandler:^(NSModalResponse response) {
+        if (response != NSAlertFirstButtonReturn || ![scope isEqual:gPermissionProfile.selectedItem.representedObject]) return;
+        BOOL changed = BNKForgetSitePermissions(SitePermissionPath(),scope,rows);
+        RefreshSitePermissions(changed ? @"Decision removed. Reload the page to let the site ask again." :
+            @"The decisions changed or couldn’t be saved. Check the current list and try again.");
+    }];
+}
+- (void)closePermissions:(id)sender {
+    [gPermissionPanel orderOut:nil];
+    [gPermissionSite removeAllItems];
+    gPermissionRows = nil;
+}
+- (void)showPermissions:(id)sender {
+    if (!gPermissionPanel) {
+        gPermissionPanel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 545, 240)
+            styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable
+            backing:NSBackingStoreBuffered defer:NO];
+        gPermissionPanel.minSize = NSMakeSize(490, 265);
+        gPermissionPanel.title = @"Site Permissions";
+        gPermissionPanel.releasedWhenClosed = NO;
+        NSView *root = gPermissionPanel.contentView;
+        NSTextField *profile = [NSTextField labelWithString:@"Profile"];
+        NSTextField *site = [NSTextField labelWithString:@"Saved decisions"];
+        gPermissionProfile = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+        gPermissionSite = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+        gPermissionProfile.accessibilityLabel = @"Permission profile";
+        gPermissionSite.accessibilityLabel = @"Saved site permission";
+        gPermissionProfile.target = self;
+        gPermissionProfile.action = @selector(permissionProfileChanged:);
+        gPermissionStatus = [NSTextField wrappingLabelWithString:@""];
+        gPermissionStatus.textColor = NSColor.secondaryLabelColor;
+        gPermissionStatus.font = [NSFont systemFontOfSize:12];
+        gPermissionForget = [NSButton buttonWithTitle:@"Forget Decision…" target:self action:@selector(forgetSitePermission:)];
+        gPermissionClear = [NSButton buttonWithTitle:@"Clear All…" target:self action:@selector(forgetSitePermission:)];
+        NSButton *done = [NSButton buttonWithTitle:@"Done" target:self action:@selector(closePermissions:)];
+        done.keyEquivalent = @"\033";
+        for (NSView *view in @[profile, site, gPermissionProfile, gPermissionSite, gPermissionStatus, gPermissionForget, gPermissionClear, done]) {
+            view.translatesAutoresizingMaskIntoConstraints = NO;
+            [root addSubview:view];
+        }
+        for (NSView *view in @[profile,site,gPermissionProfile,gPermissionSite,gPermissionStatus]) {
+            [view.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:20].active = YES;
+            [view.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-20].active = YES;
+            [view setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+        }
+        [NSLayoutConstraint activateConstraints:@[
+            [profile.topAnchor constraintEqualToAnchor:root.topAnchor constant:16],
+            [gPermissionProfile.topAnchor constraintEqualToAnchor:profile.bottomAnchor constant:4],
+            [site.topAnchor constraintEqualToAnchor:gPermissionProfile.bottomAnchor constant:14],
+            [gPermissionSite.topAnchor constraintEqualToAnchor:site.bottomAnchor constant:4],
+            [gPermissionStatus.topAnchor constraintEqualToAnchor:gPermissionSite.bottomAnchor constant:8],
+            [gPermissionForget.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:18],
+            [gPermissionForget.bottomAnchor constraintEqualToAnchor:root.bottomAnchor constant:-16],
+            [gPermissionClear.leadingAnchor constraintEqualToAnchor:gPermissionForget.trailingAnchor constant:6],
+            [gPermissionClear.centerYAnchor constraintEqualToAnchor:gPermissionForget.centerYAnchor],
+            [done.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-18],
+            [done.centerYAnchor constraintEqualToAnchor:gPermissionForget.centerYAnchor],
+        ]];
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(permissionChange:) name:BNKSitePermissionChanged object:nil];
+    }
+    LoadPermissionProfiles();
+    if (sender == gSiteButton) {
+        NSString *origin = gRecentPermission[@"origin"] ?: WebOrigin(gViews[gActiveTab].URL);
+        for (NSMenuItem *entry in gPermissionSite.itemArray) {
+            NSDictionary *row = entry.representedObject;
+            if (![row[@"origin"] isEqual:origin]) continue;
+            [gPermissionSite selectItem:entry];
+            if ([row[@"kind"] isEqual:gRecentPermission[@"permission_kind"]]) break;
+        }
+    }
+    [gPermissionPanel center];
+    [gPermissionPanel makeKeyAndOrderFront:nil];
+}
+
 - (void)showSettings:(id)sender {
     if (!gSettingsPanel) {
         gSettingsPanel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 560, 290)
@@ -5228,6 +5357,11 @@ static void OpenAgentPanel(void) {
         gSettingsRestoreCheckbox = [NSButton checkboxWithTitle:@"Restore previous session on launch" target:nil action:nil];
         gSettingsRestoreCheckbox.translatesAutoresizingMaskIntoConstraints = NO;
         [root addSubview:gSettingsRestoreCheckbox];
+        NSButton *sites = [NSButton buttonWithTitle:@"Site Permissions…" target:self action:@selector(showPermissions:)];
+        sites.translatesAutoresizingMaskIntoConstraints = NO;
+        [root addSubview:sites];
+        [sites.leadingAnchor constraintEqualToAnchor:gSettingsRestoreCheckbox.leadingAnchor].active = YES;
+        [sites.topAnchor constraintEqualToAnchor:gSettingsRestoreCheckbox.bottomAnchor constant:18].active = YES;
         NSButton *saveButton = [NSButton buttonWithTitle:@"Save" target:self action:@selector(settingsSave:)];
         saveButton.bezelStyle = NSBezelStyleTexturedRounded;
         saveButton.keyEquivalent = @"\r";
@@ -6839,6 +6973,7 @@ uint64_t crab_ui_open_workspace(const void *stateBytes, size_t stateLen) {
         gPrivateWork = [NSMutableDictionary dictionary];
         gWorkItems = [NSMutableArray array];
         for (NSDictionary *row in state[@"workItems"] ?: @[]) [gWorkItems addObject:[row mutableCopy]];
+        gAgentPermissionScope = state[@"agentPermissionScope"];
         gSettings = [state[@"settings"] isKindOfClass:NSDictionary.class] ? state[@"settings"] : @{};
         gDownloadsDirectory = nil;
         if (!gSuppressedDownloadIds) gSuppressedDownloadIds = [NSMutableSet set];
@@ -7236,6 +7371,7 @@ uint64_t crab_ui_open_workspace(const void *stateBytes, size_t stateLen) {
         NSButton *forward = ToolbarIconButton(@"chevron.right", @"Forward", gDelegate, @selector(forward:));
         NSButton *reload = ToolbarIconButton(@"arrow.clockwise", @"Reload", gDelegate, @selector(reload:));
         NSButton *stop = ToolbarIconButton(@"stop.fill", @"Stop", gDelegate, @selector(stop:));
+        gSiteButton = ToolbarIconButton(@"slider.horizontal.3", @"Site Permissions", gDelegate, @selector(showPermissions:));
         gBookmarkButton = ToolbarIconButton(@"star", @"Bookmark", gDelegate, @selector(toggleBookmark:));
         NSButton *zoomOut = ToolbarIconButton(@"minus.magnifyingglass", @"Zoom Out", gDelegate, @selector(zoomOut:));
         NSButton *zoomIn = ToolbarIconButton(@"plus.magnifyingglass", @"Zoom In", gDelegate, @selector(zoomIn:));
@@ -7262,7 +7398,7 @@ uint64_t crab_ui_open_workspace(const void *stateBytes, size_t stateLen) {
             [b.heightAnchor constraintEqualToConstant:28].active = YES;
         }
         [gAddress.heightAnchor constraintEqualToConstant:28].active = YES;
-        NSStackView *stack = [NSStackView stackViewWithViews:@[back, forward, reload, stop, gAddress, gBookmarkButton, zoomOut, zoomIn, gHandoffButton, cookies, library]];
+        NSStackView *stack = [NSStackView stackViewWithViews:@[back, forward, reload, stop, gSiteButton, gAddress, gBookmarkButton, zoomOut, zoomIn, gHandoffButton, cookies, library]];
         stack.orientation = NSUserInterfaceLayoutOrientationHorizontal;
         stack.alignment = NSLayoutAttributeCenterY;
         stack.distribution = NSStackViewDistributionFill;
@@ -7476,6 +7612,7 @@ uint64_t crab_ui_run(void) {
                 NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
                 if (now - lastDownloadPoll >= 0.35) {
                     lastDownloadPoll = now;
+                    UpdateSiteButton();
                     RefreshChatPane();
                     RefreshCooperation();
                     RefreshAgentMode();
@@ -7504,8 +7641,8 @@ uint64_t crab_ui_confirm(const void *title, size_t titleLen, const void *message
     @autoreleasepool {
         [NSApplication sharedApplication];
         NSAlert *alert = [[NSAlert alloc] init];
-        alert.messageText = Text(title, titleLen);
-        alert.informativeText = Text(message, messageLen);
+        alert.messageText = Text(title, titleLen) ?: @"";
+        alert.informativeText = Text(message, messageLen) ?: @"";
         [alert addButtonWithTitle:@"Deny"];
         [alert addButtonWithTitle:@"Allow Once"];
         [alert addButtonWithTitle:@"Allow Session"];
