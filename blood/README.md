@@ -832,8 +832,11 @@ profile isolation, transient URL handling and credential consent. A loopback
 server delays its 303 response beyond the click wait, then verifies that
 WebKit follows the redirect, keeps the HttpOnly cookie in one store and
 clears it on logout. The native runner also connects a real stdio writer
-to check CLI sharing, handback and disconnect. It uses simulated Mac
-owner decisions and an in-memory Keychain for Google account review. It
-also checks Website Data with disposable WebKit profiles and verifies the
-surviving cookie and local preference in a new process.
+to check CLI sharing, handback and disconnect. It simulates Mac owner
+decisions. The Google test connects the account panel to Blood, supplies
+the system callback and intercepts the two HTTPS requests in memory. It
+checks cancellation, unverified email, expiry, confirmation and removal
+with a test Keychain. The runner also checks Website Data with disposable
+WebKit profiles and verifies the surviving cookie and local preference in
+a new process.
 See [Sign-in](SIGN-IN.md) for local build requirements.

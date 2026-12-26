@@ -1,6 +1,8 @@
 // Standalone test only: run the production window, delegate and shell paths.
 // No test switches in the app, IPC protocol or web content.
 #import <LocalAuthentication/LocalAuthentication.h>
+#import <AuthenticationServices/AuthenticationServices.h>
+#import <WebKit/WebKit.h>
 
 // The app compiled into this fixture can never present a real Mac login.
 @interface TestOwnerContext : NSObject
@@ -10,12 +12,29 @@
 - (void)invalidate;
 @end
 
+// Keep authorization off the desktop and route the two HTTPS requests
+// through an in-memory URL protocol in this executable only.
+@interface TestGoogleBrowser : ASWebAuthenticationSession
+@property(nonatomic, strong) NSURL *authorizationURL;
+@property(nonatomic, strong) ASWebAuthenticationSessionCallback *expectedCallback;
+@property(nonatomic, copy) ASWebAuthenticationSessionCompletionHandler finishLogin;
+@property(nonatomic) BOOL started;
+@end
+@interface NSURLSession (TestGoogle)
++ (NSURLSession *)fixtureSessionWithConfiguration:(NSURLSessionConfiguration *)config
+        delegate:(id<NSURLSessionDelegate>)delegate delegateQueue:(NSOperationQueue *)queue;
+@end
+
 // Including a .m as a header otherwise enables header-only nullability warnings.
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wnullability-completeness"
 #define LAContext TestOwnerContext
 #define SecretCall FixtureSecretCall
+#define ASWebAuthenticationSession TestGoogleBrowser
+#define sessionWithConfiguration fixtureSessionWithConfiguration
 #import "../native/ui.m"
+#undef sessionWithConfiguration
+#undef ASWebAuthenticationSession
 #undef SecretCall
 #undef LAContext
 #pragma clang diagnostic pop

@@ -1,5 +1,25 @@
 namespace crab.app
 
+// The offscreen account panel and the production UI dispatcher run in
+// separate processes. Only Google events from the fixture cross this pipe.
+pub fn google_fixture() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, kit.Native, crab.ui.Ui } {
+    let google = google_link()
+    let inbox = WorkInbox {}
+    let buf = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut buf) ?? return 1) != 0 {
+        if buf.len() > 131072 { return 1 }
+        while find_newline(buf.view_of()) is .Some(pos) {
+            let line = buf.view_range(0, pos).to_str() ?? return 1
+            let _ = buf.consume(pos + 1)
+            let kind = std.json.Cursor.new(std.bytes.of_str(line)).opt_str("kind") ?? return 1
+            if kind != .Some("google") { return 1 }
+            let reply = ui_response(mut inbox, mut google, "", line)
+            std.sys.Stdio.write_out("$reply\n") ?? return 1
+        }
+    }
+    if buf.is_empty() { 0 } else { 1 }
+}
+
 // The offscreen harness starts and recovers the same disposable workspace.
 // The second process sees only the checkpoint written by the first.
 pub fn window_fixture(arg: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {

@@ -232,6 +232,33 @@ static void TestSharedPage(CrabWindowController *ui, NSDictionary *writer,
     puts("Shared page: real writer, navigation, same-URL replacement, fresh reads, protected input and detached tabs passed.");
 }
 
+// Both the agent bridge and the account panel exchange newline-delimited
+// JSON with Blood. A pipe read may contain a fragment or several replies.
+static void SendLine(NSPipe *input, NSDictionary *request) {
+    NSMutableData *line = [Encoded(request) mutableCopy];
+    [line appendBytes:"\n" length:1];
+    CHECK([input.fileHandleForWriting writeData:line error:nil]);
+}
+
+static NSDictionary *ReceiveLine(NSPipe *output, NSMutableData *buffer, void (*pump)(void)) {
+    Until(^BOOL{
+        if (buffer.length && memchr(buffer.bytes, '\n', buffer.length)) return YES;
+        if (pump) pump();
+        struct pollfd fd = {.fd = output.fileHandleForReading.fileDescriptor, .events = POLLIN};
+        if (poll(&fd, 1, 0) <= 0) return NO;
+        NSData *data = output.fileHandleForReading.availableData;
+        CHECK(data.length && buffer.length + data.length < 65536);
+        [buffer appendData:data];
+        return memchr(buffer.bytes, '\n', buffer.length) != NULL;
+    });
+    const char *start = buffer.bytes, *end = memchr(start, '\n', buffer.length);
+    NSRange line = NSMakeRange(0, end-start);
+    NSDictionary *reply = [NSJSONSerialization JSONObjectWithData:[buffer subdataWithRange:line] options:0 error:nil];
+    [buffer replaceBytesInRange:NSMakeRange(0, line.length+1) withBytes:NULL length:0];
+    CHECK([reply isKindOfClass:NSDictionary.class] && !reply[@"error"]);
+    return reply;
+}
+
 // Cross the real process boundary: Blood parks a call, AppKit reads and
 // decides it, and the same stdio client receives the original RPC id.
 static void TestApprovalBridge(NSString *executable) {
@@ -244,37 +271,16 @@ static void TestApprovalBridge(NSString *executable) {
     agent.standardOutput = output;
     CHECK([agent launchAndReturnError:nil]);
     void (^send)(NSNumber *, NSString *, NSDictionary *) = ^(NSNumber *rid, NSString *method, NSDictionary *params) {
-        NSMutableData *line = [Encoded(@{@"jsonrpc":@"2.0", @"id":rid, @"method":method, @"params":params}) mutableCopy];
-        [line appendBytes:"\n" length:1];
-        CHECK([input.fileHandleForWriting writeData:line error:nil]);
+        SendLine(input, @{@"jsonrpc":@"2.0", @"id":rid, @"method":method, @"params":params});
     };
     NSMutableData *buffer = [NSMutableData data];
     NSDictionary *(^receive)(NSNumber *) = ^NSDictionary *(NSNumber *rid) {
-        __block NSDictionary *result = nil;
-        Until(^BOOL{
-            if (result) return YES;
-            ProcessAgentProxy();
-            struct pollfd fd = {.fd = output.fileHandleForReading.fileDescriptor, .events = POLLIN};
-            if (poll(&fd, 1, 0) > 0) {
-                NSData *data = output.fileHandleForReading.availableData;
-                CHECK(data.length && buffer.length + data.length < 65536);
-                [buffer appendData:data];
-            }
-            while (buffer.length) {
-                const char *start = buffer.bytes, *end = memchr(start, '\n', buffer.length);
-                if (!end) break;
-                NSRange line = NSMakeRange(0, end-start);
-                NSDictionary *reply = [NSJSONSerialization JSONObjectWithData:[buffer subdataWithRange:line] options:0 error:nil];
-                [buffer replaceBytesInRange:NSMakeRange(0, line.length+1) withBytes:NULL length:0];
-                CHECK(reply && !reply[@"error"]);
-                if (!reply[@"id"]) continue; // browser event
-                CHECK([rid isEqual:reply[@"id"]] && reply[@"result"]);
-                result = reply[@"result"];
-                return YES;
-            }
-            return NO;
-        });
-        return result;
+        for (;;) {
+            NSDictionary *reply = ReceiveLine(output, buffer, ProcessAgentProxy);
+            if (!reply[@"id"]) continue; // browser event
+            CHECK([rid isEqual:reply[@"id"]] && reply[@"result"]);
+            return reply[@"result"];
+        }
     };
     send(@1, @"initialize", @{@"protocolVersion":@"2025-11-25"});
     CHECK(receive(@1)[@"serverInfo"]);
