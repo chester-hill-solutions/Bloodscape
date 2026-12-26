@@ -391,12 +391,16 @@ pub fn close_tab(mut doc: Workspace, window_id: crab.protocol.StableId, space_id
         .None => fail .UnknownItem
     }
     if !(item.content.kind is .Tab) { fail .ItemIsNotTab }
-    let pane_idx = match pane_index_for_item(space.clone(), item_id.raw_value.clone()) {
-        .Some(i) => i
-        .None => fail .ItemIsNotOpen
+    // Sidebar tabs need not occupy a pane. Closing a background tab must
+    // remove it without changing the selected pane or a sibling's layout.
+    let pane_id = match pane_index_for_item(space, item_id.raw_value) {
+        .Some(i) => {
+            let id = space.content[i].id.clone()
+            let _ = doc.windows[wi].spaces[si].content.try_remove(i)
+            id
+        }
+        .None => crab.protocol.id("pn_closed_${item_id.raw_value}")
     }
-    let pane_id = doc.windows[wi].spaces[si].content[pane_idx].id.clone()
-    let _ = doc.windows[wi].spaces[si].content.try_remove(pane_idx)
     let last_pane = true
     for pane in doc.windows[wi].spaces[si].content {
         if pane.item_id.raw_value == item_id.raw_value { last_pane = false }
@@ -425,6 +429,7 @@ pub fn close_tab(mut doc: Workspace, window_id: crab.protocol.StableId, space_id
                 pane_id: pane_id.clone(),
                 item: closed,
                 archived_at,
+                was_pinned: tier == 1,
             }
             doc.archive.push(entry)
         }
@@ -475,20 +480,42 @@ pub fn restore_last_closed_tab(mut doc: Workspace, window_id: crab.protocol.Stab
     let loc = space_for_edit(doc, window_id, space_id.clone())?
     let wi = loc.0
     let si = loc.1
-    if doc.archive.is_empty() { fail .EmptyArchive }
-    let last_idx = doc.archive.len() - 1
-    let entry = doc.archive[last_idx].clone()
+    if stable_id_is_in_use(doc, pane_id) { fail .DuplicateID }
+    let profile = doc.windows[wi].spaces[si].profile_id.clone()
+    let last: Option<u64> = .None
+    for i in 0..doc.archive.len() {
+        let a = doc.archive[i]
+        if a.profile_id == profile && a.window_id == window_id && a.space_id == space_id { last = .Some(i) }
+    }
+    let index = last ?? fail .EmptyArchive
+    let id = doc.archive[index].id.clone()
+    let _ = restore_archived_item(mut doc, window_id, space_id, id)?
+    doc.windows[wi].spaces[si].content.push(ContentPane { id: pane_id.clone(), item_id: id.clone() })
+    doc.windows[wi].spaces[si].active_pane_id = .Some(pane_id.clone())
+    id
+}
+
+// Restore just the original sidebar item. The UI supplies the final pane
+// placement after any subsequent moves, splits and navigation.
+pub fn restore_archived_item(mut doc: Workspace, window_id: crab.protocol.StableId, space_id: crab.protocol.StableId, id: crab.protocol.StableId) -> bool fails { StateError } {
+    let (wi, si) = space_for_edit(doc, window_id, space_id)?
+    let index: Option<u64> = .None
+    for i in 0..doc.archive.len() {
+        if doc.archive[i].id == id { index = .Some(i); break }
+    }
+    let idx = index ?? fail .EmptyArchive
+    let entry = doc.archive[idx].clone()
+    if entry.profile_id != doc.windows[wi].spaces[si].profile_id { fail .ItemIsNotInCurrentSpace }
     if entry.id.raw_value.is_empty() { fail .InvalidDocument { message: "archive entry has no id" } }
     if entry.item.id.raw_value != entry.id.raw_value { fail .InvalidDocument { message: "archive item id does not match" } }
     if !(entry.item.content.kind is .Tab) { fail .InvalidDocument { message: "archive item is not a tab" } }
-    if item_in_workspace(doc, entry.item.id.clone()) || stable_id_is_in_use(doc, pane_id.clone()) { fail .DuplicateID }
+    if item_in_workspace(doc, entry.item.id) { fail .DuplicateID }
     let item = entry.item.clone()
     item.is_archived = false
-    doc.windows[wi].spaces[si].unpinned.push(item)
-    doc.windows[wi].spaces[si].content.push(ContentPane { id: pane_id.clone(), item_id: entry.id.clone(), width_mode: .Contain, custom_width: .None, share: .None })
-    doc.windows[wi].spaces[si].active_pane_id = .Some(pane_id.clone())
-    let _ = doc.archive.try_pop()
-    entry.id
+    if entry.was_pinned { doc.windows[wi].spaces[si].pinned.push(item) }
+    else { doc.windows[wi].spaces[si].unpinned.push(item) }
+    let _ = doc.archive.try_remove(idx)
+    true
 }
 
 pub fn update_tab_url(mut doc: Workspace, item_id: crab.protocol.StableId, url: Option<str>) -> bool fails { StateError } {
@@ -946,13 +973,24 @@ pub fn move_tab_to(mut doc: Workspace, window_id: crab.protocol.StableId, space_
 
 pub fn move_tab_to_space(mut doc: Workspace, window_id: crab.protocol.StableId, from_space: crab.protocol.StableId, item_id: crab.protocol.StableId, to_space: crab.protocol.StableId) -> bool fails { StateError } {
     if from_space.raw_value == to_space.raw_value { return false }
-    let loc = space_for_active(doc, window_id.clone(), from_space.clone())?
+    let loc = space_for_active(doc, window_id, from_space)?
+    let source = doc.windows[loc.0].spaces[loc.1].clone()
+    if source.top_apps.len() + source.pinned.len() + source.unpinned.len() <= 1 { fail .SpaceWouldBeEmpty }
+    transfer_tab(mut doc, window_id, from_space, item_id, window_id, to_space)?
+}
+
+// Transfer the original record, including its custom title and icon. A
+// window transaction can move the final tab and then retire its empty host.
+pub fn transfer_tab(mut doc: Workspace, from_window: crab.protocol.StableId, from_space: crab.protocol.StableId, item_id: crab.protocol.StableId, to_window: crab.protocol.StableId, to_space: crab.protocol.StableId) -> bool fails { StateError } {
+    let loc = space_for_edit(doc, from_window, from_space)?
     let wi = loc.0
     let si = loc.1
-    let dloc = space_for_edit(doc, window_id, to_space.clone())?
+    let dloc = space_for_edit(doc, to_window, to_space)?
+    let dw = dloc.0
     let di = dloc.1
+    if wi == dw && si == di { return false }
     let source = doc.windows[wi].spaces[si].clone()
-    let dest = doc.windows[wi].spaces[di].clone()
+    let dest = doc.windows[dw].spaces[di].clone()
     if source.profile_id.raw_value != dest.profile_id.raw_value { fail .TabBelongsToAnotherProfile }
     let item_loc = match find_item_in_space(source.clone(), item_id.raw_value.clone()) {
         .Some(x) => x
@@ -965,17 +1003,16 @@ pub fn move_tab_to_space(mut doc: Workspace, window_id: crab.protocol.StableId, 
         .None => fail .UnknownItem
     }
     if !(item.content.kind is .Tab) { fail .ItemIsNotTab }
-    if source.top_apps.len() + source.pinned.len() + source.unpinned.len() <= 1 { fail .SpaceWouldBeEmpty }
     if item_loc.0 == 1 {
         let _ = doc.windows[wi].spaces[si].pinned.try_remove(item_loc.1)
         let next: Vec<SidebarItem> = [item.clone()]
-        for x in doc.windows[wi].spaces[di].pinned.clone() { next.push(x.clone()) }
-        doc.windows[wi].spaces[di].pinned = next
+        for x in dest.pinned { next.push(x.clone()) }
+        doc.windows[dw].spaces[di].pinned = next
     } else {
         let _ = doc.windows[wi].spaces[si].unpinned.try_remove(item_loc.1)
         let next: Vec<SidebarItem> = [item.clone()]
-        for x in doc.windows[wi].spaces[di].unpinned.clone() { next.push(x.clone()) }
-        doc.windows[wi].spaces[di].unpinned = next
+        for x in dest.unpinned { next.push(x.clone()) }
+        doc.windows[dw].spaces[di].unpinned = next
     }
     let shown = pane_index_for_item(doc.windows[wi].spaces[si].clone(), item_id.raw_value.clone())
     match shown {
@@ -995,6 +1032,12 @@ pub fn move_tab_to_space(mut doc: Workspace, window_id: crab.protocol.StableId, 
                 .Some(rid) => { doc.windows[wi].spaces[si].content[pi].item_id = rid }
                 .None => {
                     let _ = doc.windows[wi].spaces[si].content.try_remove(pi)
+                    if source.pane_layout is .Some(_) {
+                        doc.windows[wi].spaces[si].pane_layout = match doc.windows[wi].spaces[si].effective_pane_layout() {
+                            .Some(layout) => .Some(PaneLayout.to_value(layout))
+                            .None => .None
+                        }
+                    }
                     let n = doc.windows[wi].spaces[si].content.len()
                     if n == 0 { doc.windows[wi].spaces[si].active_pane_id = .None }
                     else {

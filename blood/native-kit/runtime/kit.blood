@@ -27,6 +27,14 @@ pub fn catalog() -> str {
     "[${std.text.join(entries, ",")}]"
 }
 
+// The AppKit embedding path uses the same page diagnostics as preview_open.
+pub fn embedded_page_hook() -> str {
+    for item in registry.entries() {
+        if item.tool.name == "preview_open" { return registry.script(item) }
+    }
+    ""
+}
+
 pub fn error(message: str) -> str {
     "{\"error\":${std.json.encode(message)},\"code\":\"invalid_arguments\"}"
 }

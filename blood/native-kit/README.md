@@ -12,6 +12,10 @@ native link step can see their C/Objective-C sources.
 
 Fork improvements carried here:
 
+- The host can create a tab with the same WebKit configuration, profile and
+  script as `preview_open`, attach its view to a browser pane and then start
+  navigation. Restoring windows never waits for a remote page to finish.
+
 - Host-only helpers report Unix peer identity and process start times, and
   pump offscreen WebKit between requests. Main-frame navigation events
   distinguish a policy block from a load error; title changes are observed

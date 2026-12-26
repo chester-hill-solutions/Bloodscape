@@ -1,0 +1,334 @@
+namespace crab.app
+
+// The app delegate owns one scene. Profile storage and tab IDs are global;
+// presentation, active space and the pane tree belong to a specific window.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct UiWindow {
+    id: str
+    active_space: str
+}
+
+@derive(std.Json)
+priv struct UiTab {
+    id: str
+    title: str
+    url: str
+    pinned: bool = false
+    renamed: bool = false
+    existing: bool = false
+    movable: bool = true
+    archived: bool = false
+    @std.Json(rename: "closedAt")
+    closed_at: f64 = 0.0
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct UiSpace {
+    id: str
+    window_id: str
+    title: str
+    profile_id: str
+    @std.Json(rename: "profileUUID")
+    profile_uuid: str = ""
+    active: str = ""
+    active_pane: str = ""
+    tabs: Vec<UiTab> = []
+    panes: Map<str, str> = Map.new()
+    layout: std.json.Value = .Null
+    recently_closed: Vec<UiTab> = []
+}
+
+@derive(std.Json)
+priv struct UiProfile {
+    id: str
+    name: str
+    @std.Json(rename: "storageID")
+    storage_id: str
+    uuid: str
+    spaces: Vec<UiSpace> = []
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct UiScene {
+    windows: Vec<UiWindow> = []
+    agent_profile_name: str = ""
+    profiles: Vec<UiProfile> = []
+    closed_windows: Vec<str> = []
+    discarded_tabs: Vec<str> = []
+    window_placements: Vec<crab.state.WindowPlacement> = []
+    focused_window: str = ""
+}
+
+priv fn project_space(space: crab.state.Space, wid: str, uuid: str) -> UiSpace {
+    let row = UiSpace { id: space.id.raw_value.clone(), window_id: wid.clone(), title: space.title.clone(),
+        profile_id: space.profile_id.raw_value.clone(), profile_uuid: uuid.clone() }
+    for tier in 0..3 {
+        let items = match tier { 0 => space.top_apps.clone(), 1 => space.pinned.clone(), _ => space.unpinned.clone() }
+        for it in items {
+            if !(it.content.kind is .Tab) { continue }
+            let title = it.custom_title ?? ""
+            row.tabs.push(UiTab { id: it.id.raw_value.clone(), title: it.title(), url: it.url() ?? "about:blank",
+                pinned: tier == 1, renamed: !title.is_empty() && title != "New Tab", existing: true,
+                movable: tier != 0 && !crab.state.item_in_any_folder(space, it.id.raw_value) })
+        }
+    }
+    if crab.state.active_pane_index(space) is .Some(pi) {
+        row.active = space.content[pi].item_id.raw_value.clone()
+        row.active_pane = space.content[pi].id.raw_value.clone()
+    } else {
+        row.active_pane = "pn_empty_${row.id}"
+        if !row.tabs.is_empty() { row.active = row.tabs[0].id.clone() }
+    }
+    for pane in space.content { row.panes.insert(pane.id.raw_value.clone(), pane.item_id.raw_value.clone()) }
+    if row.panes.is_empty() { row.panes.insert(row.active_pane.clone(), row.active.clone()) }
+    let layout = space.effective_pane_layout() ?? crab.state.PaneLayout.Pane { pane_id: row.active_pane.clone() }
+    row.layout = crab.state.PaneLayout.to_value(layout)
+    row
+}
+
+priv fn project_scene(w: crab.state.Workspace, override_url: str) -> UiScene {
+    let scene = UiScene {}
+    let profiles: Map<str, u64> = Map.new()
+    for p in w.profiles {
+        if p.is_agent_profile { scene.agent_profile_name = p.name.clone(); continue }
+        if p.is_incognito { continue }
+        profiles.insert(p.id.raw_value.clone(), scene.profiles.len())
+        scene.profiles.push(UiProfile { id: p.id.raw_value.clone(), name: p.name.clone(), storage_id: p.storage_id.clone(),
+            uuid: crab.browser.native_profile_uuid(p.storage_id) })
+    }
+    for win in w.windows {
+        if win.mode != .Normal { continue }
+        let active = ""
+        for space in win.spaces {
+            let pi = profiles.get(space.profile_id.raw_value) ?? continue
+            if active.is_empty() || win.active_space_id == .Some(space.id.clone()) { active = space.id.raw_value.clone() }
+            let row = project_space(space, win.id.raw_value, scene.profiles[pi].uuid)
+            for a in w.archive {
+                if a.window_id != win.id || a.space_id != space.id || a.profile_id != space.profile_id { continue }
+                if !(a.item.content.kind is .Tab) { continue }
+                let title = a.item.custom_title ?? ""
+                row.recently_closed.push(UiTab { id: a.id.raw_value.clone(), title: a.item.title(),
+                    url: a.item.url() ?? "about:blank", pinned: a.was_pinned, archived: true,
+                    existing: true, renamed: !title.is_empty() && title != "New Tab", closed_at: a.archived_at })
+            }
+            scene.profiles[pi].spaces.push(row)
+        }
+        if !active.is_empty() { scene.windows.push(UiWindow { id: win.id.raw_value.clone(), active_space: active }) }
+    }
+    if !override_url.is_empty() && override_url != "about:blank" && !scene.windows.is_empty() {
+        let active = scene.windows[0].active_space.clone()
+        for p in mut scene.profiles {
+            for s in mut p.spaces {
+                if s.id != active { continue }
+                let target = s.active.clone()
+                for t in mut s.tabs { if t.id == target { t.url = override_url.clone() } }
+            }
+        }
+    }
+    scene
+}
+
+// The restore preference controls loading, not retention. On a fresh launch
+// show one blank pane, keep previous tabs in the sidebar, and leave the other
+// windows unopened until the person chooses Reopen Window.
+priv fn configure_launch(mut scene: UiScene, w: crab.state.Workspace, settings: crab.state.Settings, url: str) {
+    if scene.windows.is_empty() { return }
+    let explicit = !url.is_empty() && url != "about:blank"
+    let chosen: u64 = 0
+    for i in 0..scene.windows.len() {
+        if !explicit && scene.windows[i].id == settings.focused_window { chosen = i }
+    }
+    scene.focused_window = scene.windows[chosen].id.clone()
+    let active = scene.windows[chosen].active_space.clone()
+    for profile in mut scene.profiles {
+        for row in mut profile.spaces {
+            if row.id != active || (settings.restore_session_on_launch && !row.tabs.is_empty()) { continue }
+            let target = if explicit { url.clone() } else { "about:blank" }
+            let id = ""
+            for ti in 0..row.tabs.len() {
+                if row.tabs[ti].url == target { id = row.tabs[ti].id.clone(); break }
+            }
+            if id.is_empty() {
+                id = next_ws_id(w, "start")
+                row.tabs.push(UiTab { id: id.clone(), title: "New Tab", url: target })
+            }
+            row.active = id.clone()
+            row.panes = Map.new()
+            row.panes.insert(row.active_pane.clone(), id)
+            row.layout = crab.state.PaneLayout.to_value(.Pane { pane_id: row.active_pane.clone() })
+            return
+        }
+    }
+}
+
+// Only the final owner of a tab contributes its URL and position. Resolve all
+// transfers before updating layouts or removing windows, so patch order cannot
+// drop a tab, turn it into a new one or copy it across profile boundaries.
+priv fn reconcile_tabs(mut w: crab.state.Workspace, row: UiSpace, mut seen: Set<str>) -> bool {
+    let wid = pf_id(row.window_id)
+    let sid = pf_id(row.id)
+    let loc = crab.state.space_for_edit(w, wid, sid) ?? return false
+    if w.windows[loc.0].spaces[loc.1].profile_id.raw_value != row.profile_id { return false }
+    let all = row.tabs.clone()
+    for tab in row.recently_closed {
+        if tab.archived && !tab.existing { return false }
+        if tab.archived {
+            let unchanged = false
+            for a in w.archive {
+                if a.id.raw_value == tab.id && a.space_id == sid && a.profile_id.raw_value == row.profile_id && a.archived_at == tab.closed_at { unchanged = true; break }
+            }
+            if unchanged { continue }
+        }
+        all.push(tab.clone())
+    }
+    for tab in all {
+        if tab.id.is_empty() || !seen.insert(tab.id.clone()) { return false }
+        let tid = pf_id(tab.id)
+        if tab.existing {
+            if tab.archived {
+                let _ = crab.state.restore_archived_item(mut w, wid, sid, tid) ?? return false
+                let previous = w.windows[loc.0].active_space_id.clone()
+                w.windows[loc.0].active_space_id = .Some(sid.clone())
+                if tab.renamed { let _ = crab.state.rename_tab(mut w, wid, sid, tid, .Some(tab.title.clone())) ?? return false }
+                let _ = crab.state.set_tab_pinned(mut w, wid, sid, tid, tab.pinned) ?? return false
+                w.windows[loc.0].active_space_id = previous
+            }
+            let prev = crab.state.item_location(w, tab.id) ?? return false
+            if prev.0 != loc.0 || prev.1 != loc.1 {
+                let origin = w.windows[prev.0].id.clone()
+                let source = w.windows[prev.0].spaces[prev.1].id.clone()
+                let _ = crab.state.transfer_tab(mut w, origin, source, tid, wid, sid) ?? return false
+            }
+            if !tab.url.is_empty() { let _ = crab.state.update_tab_url(mut w, tid, .Some(tab.url.clone())) ?? return false }
+        } else {
+            if crab.state.stable_id_is_in_use(w, tid) { return false }
+            let title: Option<str> = if tab.renamed { .Some(tab.title.clone()) } else { Option.None }
+            let item = crab.state.make_tab_item(tid, title, .Some(tab.url.clone()))
+            if tab.pinned { w.windows[loc.0].spaces[loc.1].pinned.push(item) }
+            else { w.windows[loc.0].spaces[loc.1].unpinned.push(item) }
+        }
+    }
+    true
+}
+
+priv fn reconcile_space(mut space: crab.state.Space, row: UiSpace) -> bool {
+    let order: Vec<str> = []
+    for t in row.tabs { order.push(t.id.clone()) }
+    space.top_apps = ui_reorder_items(space.top_apps, order)
+    space.pinned = ui_reorder_items(space.pinned, order)
+    space.unpinned = ui_reorder_items(space.unpinned, order)
+    let layout = crab.state.layout_from_value(row.layout) ?? return false
+    if !crab.state.PaneLayout.is_valid(layout) { return false }
+    let panes: Vec<crab.state.ContentPane> = []
+    let shown: Set<str> = Set.new()
+    let active: Option<crab.protocol.StableId> = .None
+    for pid in crab.state.PaneLayout.pane_ids(layout) {
+        let tid = row.panes.get(pid) ?? return false
+        if tid.is_empty() { continue }
+        if !order.contains(tid) || !shown.insert(tid.clone()) { return false }
+        let pane = crab.state.ContentPane { id: pf_id(pid), item_id: pf_id(tid) }
+        for old in space.content {
+            if old.id.raw_value == pid { pane = old.clone(); pane.item_id = pf_id(tid); break }
+        }
+        if tid == row.active { active = .Some(pane.id.clone()) }
+        panes.push(pane)
+    }
+    if !order.is_empty() && active.is_none() { return false }
+    space.content = panes
+    space.active_pane_id = active
+    space.pane_layout = .Some(row.layout.clone())
+    space.pane_layout = match space.effective_pane_layout() {
+        .Some(l) => .Some(crab.state.PaneLayout.to_value(l))
+        .None => .None
+    }
+    true
+}
+
+priv fn reconcile_windows(mut w: crab.state.Workspace, scene: UiScene) -> bool {
+    if scene.windows.is_empty() { return false }
+    let live: Set<str> = Set.new()
+    for win in scene.windows {
+        if !live.insert(win.id.clone()) || scene.closed_windows.contains(win.id) { return false }
+        let _ = crab.state.select_space(mut w, pf_id(win.id), pf_id(win.active_space)) ?? return false
+    }
+    let tabs: Set<str> = Set.new()
+    let spaces: Set<str> = Set.new()
+    for profile in scene.profiles {
+        let pi = crab.state.profile_index(w, profile.id) ?? return false
+        if w.profiles[pi].is_incognito || w.profiles[pi].is_agent_profile { return false }
+        for row in profile.spaces {
+            if row.profile_id != profile.id || !live.contains(row.window_id) || !spaces.insert(row.id.clone()) { return false }
+            if !reconcile_tabs(mut w, row, mut tabs) { return false }
+        }
+    }
+    for win in scene.windows { if !spaces.contains(win.active_space) { return false } }
+    for profile in scene.profiles {
+        for row in profile.spaces {
+            for tab in row.recently_closed {
+                if crab.state.item_location(w, tab.id) is .None { continue }
+                let _ = crab.state.close_tab(mut w, pf_id(row.window_id), pf_id(row.id), pf_id(tab.id), true, tab.closed_at) ?? return false
+            }
+        }
+    }
+    // A tab may have moved from a surviving window into a subsequently
+    // closed window. It must not reappear in the original space at relaunch.
+    for tid in scene.discarded_tabs {
+        if tabs.contains(tid) { return false }
+        let src = crab.state.item_location(w, tid) ?? continue
+        let sid = w.windows[src.0].spaces[src.1].id.clone()
+        let wid = w.windows[src.0].id.clone()
+        if !spaces.contains(sid.raw_value) { continue }
+        let _ = crab.state.close_tab(mut w, wid, sid, pf_id(tid), false, 0.0) ?? return false
+    }
+    for profile in scene.profiles {
+        for row in profile.spaces {
+            let loc = crab.state.window_id_for_space(w, row.id) ?? return false
+            if !reconcile_space(mut w.windows[loc.0].spaces[loc.1], row) { return false }
+        }
+    }
+    // Agent spaces are app-owned and invisible to AppKit. They survive even
+    // when the original personal window closes while a bridge is live.
+    for closed in scene.closed_windows {
+        let wi = crab.state.window_index(w, pf_id(closed)) ?? continue
+        let dest = crab.state.window_index(w, pf_id(scene.windows[0].id)) ?? return false
+        let previous = w.windows[wi].spaces.clone()
+        for space in previous {
+            let pi = crab.state.profile_index(w, space.profile_id.raw_value) ?? return false
+            if w.profiles[pi].is_agent_profile { w.windows[dest].spaces.push(space.clone()) }
+        }
+        let result = crab.state.close_window(mut w, pf_id(closed)) ?? return false
+        if result != .Closed { return false }
+    }
+    let counts: Map<str, u64> = Map.new()
+    let i = w.archive.len()
+    while i > 0 {
+        i -= 1
+        let space = w.archive[i].space_id.raw_value.clone()
+        let n = counts.get(space) ?? 0
+        if scene.closed_windows.contains(w.archive[i].window_id.raw_value) || (spaces.contains(space) && n >= 25) {
+            let _ = w.archive.try_remove(i)
+        } else { counts.insert(space, n + 1) }
+    }
+    true
+}
+
+priv fn apply_ui_patch(mut w: crab.state.Workspace, text: str, support: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let scene = std.json.decode<UiScene>(text) ?? return false
+    let root = std.json.decode<std.json.Value>(text) ?? return false
+    let next = w.clone()
+    apply_ui_ops(mut next, root, support)
+    if !reconcile_windows(mut next, scene) { return false }
+    strip_incognito_profiles(mut next)
+    if !scene.window_placements.is_empty() && !support.is_empty() {
+        let settings_path = std.path.join(support, "settings.json")
+        let settings = crab.state.load_settings(settings_path) ?? return false
+        settings.window_placements = scene.window_placements.clone()
+        settings.focused_window = scene.focused_window.clone()
+        if !(crab.state.save_settings(settings_path, settings) ?? false) { return false }
+    }
+    w = next
+    true
+}

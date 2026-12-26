@@ -1,6 +1,7 @@
 // Person-opened setup. These controls only display configuration produced by
 // Blood. Connections can update the status but never choose a recipient.
 @interface CrabAgentSetup : NSPanel <NSTextFieldDelegate>
+@property(nonatomic,weak) CrabWindowController *owner;
 @property(nonatomic,strong) NSPopUpButton *client, *recipient;
 @property(nonatomic,strong) NSTextField *destination, *restart, *feedback, *question, *hint;
 @property(nonatomic,strong) NSButton *configButton, *linkButton, *review;
@@ -11,7 +12,6 @@
 - (void)refresh;
 @end
 
-static CrabAgentSetup *gSetupPanel;
 static NSDictionary *gSetupGuide;
 static NSMutableSet<NSString *> *gAcceptedReplies;
 static NSTimeInterval gSetupStarted;
@@ -30,9 +30,9 @@ static void ObserveSetupReply(NSDictionary *turn) {
     }
 }
 
-static BOOL ExistingConversation(void) {
-    return gChatPendingPrompt.length || gChatInput.stringValue.length ||
-        [PageSessionRecordForTab(gActiveTab)[@"turns"] count] || gPageThreadPanel.attachedSheet || gPageConsent;
+static BOOL ExistingConversation(CrabWindowController *ui) {
+    return ui->_chatPendingPrompt.length || ui->_chatInput.stringValue.length ||
+        [PageSessionRecordForTab(ui->_activeTab)[@"turns"] count] || ui->_pageThreadPanel.attachedSheet || ui->_pageConsent;
 }
 
 static NSTextField *SetupLabel(NSString *text, BOOL headline) {
@@ -51,9 +51,10 @@ static NSStackView *SetupRow(NSArray *views) {
 }
 
 @implementation CrabAgentSetup
-- (instancetype)init {
+- (instancetype)initForWindow:(CrabWindowController *)controller {
     self = [super initWithContentRect:NSMakeRect(0,0,560,508) styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable backing:NSBackingStoreBuffered defer:NO];
     if (!self) return nil;
+    _owner = controller;
     self.title = @"Connect an Agent";
     self.releasedWhenClosed = NO;
     self.backgroundColor = NSColor.windowBackgroundColor;
@@ -125,7 +126,9 @@ static NSStackView *SetupRow(NSArray *views) {
     return self;
 }
 - (void)cancelRead {
-    if (_reading && _reading == gCaptureIntent) ++gCaptureIntent;
+    CrabWindowController *ui = _owner;
+    if (!ui) return;
+    if (_reading && _reading == ui->_captureIntent) ++ui->_captureIntent;
     _reading = 0;
 }
 - (void)close {
@@ -181,14 +184,16 @@ static NSStackView *SetupRow(NSArray *views) {
     NSAccessibilityPostNotification(_feedback, NSAccessibilityValueChangedNotification);
 }
 - (void)openGuide:(id)sender {
+    CrabWindowController *ui = _owner;
+    if (!ui) return;
     (void)sender;
     NSString *guide = ConversationString(_client.selectedItem.representedObject, @"guide");
     if (![guide hasPrefix:@"https://"]) return;
     [self cancelRead];
     [self orderOut:nil];
-    gNewTabPendingURL = guide;
-    [gDelegate newTab:nil];
-    [gWindow makeKeyAndOrderFront:nil];
+    ui->_newTabPendingURL = guide;
+    [ui newTab:nil];
+    [ui->_window makeKeyAndOrderFront:nil];
 }
 - (void)changeRecipient:(id)sender {
     (void)sender;
@@ -197,9 +202,11 @@ static NSStackView *SetupRow(NSArray *views) {
     [self refresh];
 }
 - (void)refresh {
-    if (![_sourceTab isEqual:gActiveTab]) {
+    CrabWindowController *ui = _owner;
+    if (!ui) return;
+    if (![_sourceTab isEqual:ui->_activeTab]) {
         [self cancelRead];
-        _sourceTab = gActiveTab;
+        _sourceTab = ui->_activeTab;
         _question.stringValue = @"";
     }
     BOOL bridge = [self bridgeReady];
@@ -241,11 +248,11 @@ static NSStackView *SetupRow(NSArray *views) {
         _steps[i].textColor = complete ? NSColor.labelColor : NSColor.secondaryLabelColor;
         _steps[i].accessibilityLabel = [NSString stringWithFormat:@"%@, %@", labels[i], complete ? @"complete" : @"pending"];
     }
-    BOOL resume = ExistingConversation();
-    WKWebView *web = gActiveTab ? gViews[gActiveTab] : nil;
+    BOOL resume = ExistingConversation(ui);
+    WKWebView *web = ui->_activeTab ? gViews[ui->_activeTab] : nil;
     BOOL page = web && !web.loading && web.URL && ![web.URL.absoluteString isEqual:@"about:blank"];
-    if (_reading && (_reading != gCaptureIntent || !delivery || resume)) [self cancelRead];
-    _review.enabled = !_reading && !gWindow.attachedSheet && (resume || (page && delivery));
+    if (_reading && (_reading != ui->_captureIntent || !delivery || resume)) [self cancelRead];
+    _review.enabled = !_reading && !ui->_window.attachedSheet && (resume || (page && delivery));
     _review.title = resume ? @"Continue Conversation…" : _reading ? @"Reading Page…" : @"Review Excerpt…";
     _question.enabled = !resume;
     _hint.stringValue = paused ? @"Resume agents in Agent Sessions to receive questions." :
@@ -260,21 +267,23 @@ static NSStackView *SetupRow(NSArray *views) {
         @"Delivery is available. Review the exact excerpt and recipient before choosing Send Request.";
 }
 - (void)prepareQuestion:(id)sender {
+    CrabWindowController *ui = _owner;
+    if (!ui) return;
     (void)sender;
     [self refresh];
     if (!_review.enabled) return;
-    if (ExistingConversation()) {
+    if (ExistingConversation(ui)) {
         [self orderOut:nil];
-        [gWindow makeKeyAndOrderFront:nil];
-        if (gChatInput.stringValue.length || gChatPendingPrompt.length) {
-            if (!gChatPane.hidden) [gWindow makeFirstResponder:gChatInput];
-            else OpenPageThreadPanel();
-        } else OpenPageThreadPanel();
+        [ui->_window makeKeyAndOrderFront:nil];
+        if (ui->_chatInput.stringValue.length || ui->_chatPendingPrompt.length) {
+            if (!ui->_chatPane.hidden) [ui->_window makeFirstResponder:ui->_chatInput];
+            else OpenPageThreadPanel(ui);
+        } else OpenPageThreadPanel(ui);
         return;
     }
     if (!PersonRecipient(_chosen)) return;
     NSString *q = [_question.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if (!q.length) q = _question.placeholderString;
-    PreparePageRequest(q, _chosen, nil);
+    PreparePageRequest(ui, q, _chosen, nil);
 }
 @end

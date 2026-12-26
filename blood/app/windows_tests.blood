@@ -1,0 +1,148 @@
+namespace crab.app
+
+test "windows project distinct active spaces, omit Agent data and target one launch URL" {
+    let w = default_workspace()
+    let _ = crab.state.open_window(mut w, pf_id("second"), pf_id("s2"), pf_id("pf_personal"), pf_id("p2"), pf_id("t2"), .Some("Two"), .Some("https://two.test"))?
+    let _ = crab.state.push_space(mut w, pf_id("second"), pf_id("pf_personal"), pf_id("s3"), pf_id("p3"), pf_id("t3"), "Notes", .Some("Three"), .Some("https://three.test"), true)?
+    let s = project_scene(w, "https://first.test")
+    assert s.windows.len() == 2 && s.profiles.len() == 1 && s.profiles[0].spaces.len() == 3
+    assert s.windows[1].active_space == "s3"
+    assert s.profiles[0].spaces[0].tabs[0].url == "https://first.test"
+    assert s.profiles[0].spaces[1].tabs[0].url == "https://two.test"
+    let json = std.json.encode(s)
+    assert !json.contains("pf_agent") && json.contains("\"windowId\"") && json.contains("\"profileUUID\"")
+    let loaded = std.json.decode<UiScene>(json)?
+    assert reconcile_windows(mut w, loaded)
+    let doc = crab.state.parse_workspace(w.to_envelope_json())?
+    assert crab.state.current_url(doc, pf_id("second")) == .Some("https://three.test")
+    assert crab.state.current_url(doc, pf_id("ws_1")) == .Some("https://first.test")
+    assert crab.state.item_location(doc, "si_agent") is .Some(_)
+}
+
+test "windows tear out a live tab and preserve the app agent space when the first window closes" {
+    provide { std.sys.Host } {
+        let w = default_workspace()
+        let scene = project_scene(w, "")
+        let row = scene.profiles[0].spaces[0].clone()
+        row.window_id = "new"
+        row.id = "newspace"
+        row.active_pane = "pane2"
+        row.layout = crab.state.PaneLayout.to_value(.Pane { pane_id: "pane2" })
+        row.panes = Map.new()
+        row.panes.insert("pane2", "si_personal")
+        row.tabs[0].url = "https://moved.test"
+        scene.profiles[0].spaces[0] = row
+        scene.windows = [UiWindow { id: "new", active_space: "newspace" }]
+        scene.closed_windows = ["ws_1"]
+        let wire = std.json.encode(scene)
+        let ops = r#","ops":[{"kind":"new_window","window_id":"new"},{"kind":"new_space","window_id":"new","space_id":"newspace","profile_id":"pf_personal","title":"Moved"}]}"#
+        let request = wire[0..wire.len() - 1].clone()
+        request.push(ops)
+        assert apply_ui_patch(mut w, request, "")
+        assert w.windows.len() == 1 && w.windows[0].spaces.len() == 2
+        assert w.windows[0].id.raw_value == "new" && w.windows[0].spaces[1].id.raw_value == "sp_agent"
+        assert crab.state.current_url(w, pf_id("new")) == .Some("https://moved.test")
+        assert w.windows[0].spaces[0].content[0].id.raw_value == "pane2"
+        let loaded = crab.state.parse_workspace(w.to_envelope_json())?
+        assert project_scene(loaded, "").windows[0].active_space == "newspace"
+    }
+}
+
+test "windows reject cross-profile grafts, duplicate ids and stale panes without partial mutation" {
+    provide { std.sys.Host } {
+        let w = default_workspace()
+        let _ = crab.state.open_window(mut w, pf_id("second"), pf_id("s2"), pf_id("pf_personal"), pf_id("p2"), pf_id("t2"), .None, .None)?
+        let before = w.to_envelope_json()
+        let s = project_scene(w, "")
+        s.profiles[0].spaces[1].panes.insert("p2", "si_agent")
+        assert !apply_ui_patch(mut w, std.json.encode(s), "")
+        s = project_scene(w, "")
+        s.profiles[0].spaces[1].tabs[0].id = "si_personal"
+        assert !apply_ui_patch(mut w, std.json.encode(s), "")
+        s = project_scene(w, "")
+        s.profiles[0].spaces[1].tabs[0].id = "si_agent"
+        assert !apply_ui_patch(mut w, std.json.encode(s), "")
+        s = project_scene(w, "")
+        s.windows[0].active_space = "s2"
+        assert !apply_ui_patch(mut w, std.json.encode(s), "")
+        assert !apply_ui_patch(mut w, "{}", "")
+        assert before == w.to_envelope_json()
+    }
+}
+
+test "windows reopen a closed tab in its own space with pinned state and metadata intact" {
+    provide { std.sys.Host } {
+        let w = default_workspace()
+        let wid = pf_id("ws_1")
+        let sid = pf_id("sp_personal")
+        let tid = pf_id("si_personal")
+        let _ = crab.state.rename_tab(mut w, wid, sid, tid, .Some("Reference"))?
+        let _ = crab.state.set_tab_pinned(mut w, wid, sid, tid, true)?
+        w.windows[0].spaces[0].pinned[0].custom_icon_name = .Some("flag")
+        let _ = crab.state.open_window(mut w, pf_id("second"), pf_id("s2"), pf_id("pf_personal"), pf_id("p2"), pf_id("t2"), .None, .None)?
+        let s = project_scene(w, "")
+        let tab = s.profiles[0].spaces[0].tabs.pop()?
+        tab.url = "https://example.org/notes"
+        tab.closed_at = 43.0
+        s.profiles[0].spaces[0].recently_closed.push(tab)
+        s.profiles[0].spaces[0].panes.insert("pn_personal", "")
+        s.profiles[0].spaces[0].active = ""
+        assert apply_ui_patch(mut w, std.json.encode(s), "")
+        assert w.archive.len() == 1 && w.archive[0].was_pinned
+        let parsed = crab.state.parse_workspace(w.to_envelope_json())?
+        assert (try crab.state.restore_last_closed_tab(mut parsed, pf_id("second"), pf_id("s2"), pf_id("new"))).is_err()
+        let s2 = project_scene(parsed, "")
+        assert s2.profiles[0].spaces[1].recently_closed.is_empty()
+        assert apply_ui_patch(mut parsed, std.json.encode(s2), "")
+        assert parsed.archive.len() == 1
+        let row = s2.profiles[0].spaces[0].clone()
+        let back = row.recently_closed.pop()?
+        assert back.title == "Reference" && back.url == "https://example.org/notes"
+        row.active = back.id.clone()
+        row.panes.insert(row.active_pane.clone(), back.id.clone())
+        row.tabs.push(back)
+        s2.profiles[0].spaces[0] = row
+        assert apply_ui_patch(mut parsed, std.json.encode(s2), "")
+        assert parsed.archive.is_empty()
+        assert parsed.windows[0].spaces[0].pinned[0].custom_icon_name == .Some("flag")
+        assert crab.state.current_url(parsed, wid) == .Some("https://example.org/notes")
+    }
+}
+
+test "windows avoid resurrecting a transferred tab after closing its destination, keeping externally added tabs" {
+    let w = default_workspace()
+    let _ = crab.state.open_window(mut w, pf_id("second"), pf_id("s2"), pf_id("pf_personal"), pf_id("p2"), pf_id("t2"), .None, .None)?
+    let _ = crab.state.open_tab(mut w, pf_id("ws_1"), pf_id("sp_personal"), pf_id("p3"), pf_id("t3"), .None, .None, true)?
+    let s = project_scene(w, "")
+    s.discarded_tabs = ["t2", "t3"]
+    s.closed_windows = ["second"]
+    let _ = s.windows.pop()?
+    let _ = s.profiles[0].spaces.pop()?
+    let _ = s.profiles[0].spaces[0].tabs.pop()?
+    s.profiles[0].spaces[0].active = "si_personal"
+    s.profiles[0].spaces[0].layout = crab.state.PaneLayout.to_value(.Pane { pane_id: "pn_personal" })
+    let _ = crab.state.open_tab(mut w, pf_id("ws_1"), pf_id("sp_personal"), pf_id("p4"), pf_id("t4"), .None, .None, false)?
+    assert reconcile_windows(mut w, s)
+    assert w.windows.len() == 1 && crab.state.item_location(w, "t3").is_none()
+    assert crab.state.item_location(w, "t4").is_some()
+    assert crab.state.item_location(w, "si_agent").is_some()
+}
+
+test "windows start without loading prior pages when restore is off, preserving saved tabs and focus" {
+    let w = default_workspace()
+    let _ = crab.state.open_window(mut w, pf_id("second"), pf_id("s2"), pf_id("pf_personal"), pf_id("p2"), pf_id("t2"), .None, .Some("https://two.test"))?
+    let settings = crab.state.Settings { restore_session_on_launch: false, focused_window: "second" }
+    let s = project_scene(w, "")
+    configure_launch(mut s, w, settings, "")
+    assert s.focused_window == "second"
+    assert s.profiles[0].spaces[1].tabs.len() == 2
+    assert s.profiles[0].spaces[1].tabs[0].url == "https://two.test"
+    assert s.profiles[0].spaces[1].tabs[1].url == "about:blank"
+    assert reconcile_windows(mut w, s)
+    assert crab.state.current_url(w, pf_id("second")) == .Some("about:blank")
+    s = project_scene(w, "")
+    configure_launch(mut s, w, settings, "")
+    assert s.profiles[0].spaces[1].tabs.len() == 2
+    configure_launch(mut s, w, settings, "https://start.test")
+    assert s.focused_window == "ws_1"
+}

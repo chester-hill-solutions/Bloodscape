@@ -110,8 +110,8 @@ blood build crab.app.main -o ./crab
 
 ## Scope and remaining work
 
-The Blood rewrite covers the product layers, native WebKit pages, a multi-tab/
-split-pane AppKit window with handoff/cookie controls, chat pane and person
+The Blood rewrite covers the product layers, native WebKit pages, multiple
+AppKit windows, tabs and split panes, handoff and cookie controls, a chat pane and person
 prompt channel, profile/space management with session-only private space, live
 download progress/cancel/reveal, interactive Library/bookmarks/Find, all 74
 catalogue tool descriptors, approval parking/UI, and local MCP endpoints
@@ -119,5 +119,5 @@ including the `--person` opt-in, sensitive-site approvals, session grants,
 redacted journal and prompt-injection signals. Remaining gaps reconciled against
 the original ADRs/docs/plans are tracked in
 [blood/RECONCILIATION.md](blood/RECONCILIATION.md):
-Multi-window and settings/chrome parity, download pause/resume,
+settings and browser chrome parity, download pause/resume,
 full-page screenshot stitching, and distribution signing/notarization/real-profile acceptance.

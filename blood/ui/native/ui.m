@@ -14,43 +14,40 @@
 
 static NSString * const CrabTabType = @"com.crabscape.tab";
 
-@class CrabUiDelegate;
-static CrabUiDelegate *gDelegate = nil;
-static NSWindow *gWindow = nil;
-static NSView *gPaneHost = nil;
-static NSTableView *gTable = nil;
-static NSTextField *gAddress = nil;
-static NSMutableArray<NSMutableDictionary *> *gTabs = nil;
+#import "window_controller.h"
+
+static NSMutableArray<CrabWindowController *> *gWindows;
+static __weak CrabWindowController *gFocusedWindow;
+static CrabWindowController *gRequestWindow;
+static NSMutableOrderedSet<NSString *> *gClosedWindows;
+static NSMutableArray<NSDictionary *> *gReopenWindows;
+static NSMutableDictionary<NSString *, NSArray *> *gDiscardedTabs;
+static NSString *gPageHook;
+static NSMutableDictionary<NSString *, NSDictionary *> *gWindowPlacements;
+static BOOL gSaving;
+static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace);
+static BOOL RequestQuit(void);
+static BOOL MoveBrowserTab(CrabWindowController *from, NSString *tab, CrabWindowController *to, NSString *pane, NSInteger position);
+static BOOL CanMoveBrowserTab(CrabWindowController *from, NSString *tid, CrabWindowController *to);
+static CrabWindowController *NewBrowserWindow(CrabWindowController *from, NSString *tab, NSString *url);
+static CrabWindowController *ReopenBrowserWindow(void);
+
+static CrabWindowController *WindowWithID(NSString *wid) {
+    for (CrabWindowController *win in gWindows) if ([win->_windowId isEqual:wid]) return win;
+    return nil;
+}
+
+static CrabWindowController *FrontWindow(void) {
+    return gFocusedWindow ?: gWindows.lastObject;
+}
+
 static NSMutableDictionary<NSString *, WKWebView *> *gViews = nil;
-static NSMutableDictionary<NSString *, NSString *> *gPaneItems = nil;
-static NSMutableDictionary<NSString *, NSView *> *gPaneViews = nil;
-static NSDictionary *gLayout = nil;
-static NSString *gActiveTab = nil;
-static NSString *gActivePane = nil;
-static NSString *gProfileUUID = nil;
 static NSString *gPatchPath = nil;
-static NSMutableArray<NSString *> *gNewIds = nil;
-static NSMutableArray<NSString *> *gClosedIds = nil;
-static NSButton *gHandoffButton = nil;
-static NSButton *gCloseButton = nil;
-static NSButton *gBackButton = nil;
-static NSButton *gForwardButton = nil;
-static NSButton *gReloadButton = nil;
-static NSButton *gStopButton = nil;
-static NSButton *gZoomOutButton = nil;
-static NSButton *gZoomInButton = nil;
-static NSButton *gCookiesButton = nil;
-static NSButton *gLibraryButton = nil;
-static BOOL gHandoffActive = NO;
 static BOOL gClosed = NO;
-static BOOL gUpdating = NO;
 static BOOL gLaunched = NO;
-static BOOL gSwitching = NO;
 static BOOL gDraggingTab = NO;
 static NSMutableArray<NSMutableDictionary *> *gProfiles = nil;
-static NSMutableDictionary *gSpace = nil;
-static NSMutableArray<NSMutableDictionary *> *gSpaceChoices = nil;
-static NSPopUpButton *gProfilePopup = nil;
+static NSString *gAgentProfileName;
 static NSMutableArray *gHistory = nil;
 static NSMutableArray *gBookmarks = nil;
 static NSMutableArray *gDownloads = nil;
@@ -60,10 +57,6 @@ static NSString *gDownloadsDirectory = nil;
 static NSMutableSet<NSString *> *gSuppressedDownloadIds = nil;
 static NSString *gSupportPath = nil;
 static NSMutableArray<NSDictionary *> *gOps = nil;
-static NSButton *gBookmarkButton = nil;
-static NSString *gNewTabPendingURL = nil;
-static NSInteger gLocalCounter = 0;
-static NSInteger gEntityCounter = 0;
 static NSString *NativeProfileUUID(NSString *storageId) {
     NSString *input = [@"crab-native-profile-v1|" stringByAppendingString:storageId ?: @""];
     NSData *data = [input dataUsingEncoding:NSUTF8StringEncoding];
@@ -80,143 +73,34 @@ static NSString *NativeProfileUUID(NSString *storageId) {
     raw[32] = 0;
     return [NSString stringWithFormat:@"%.8s-%.4s-%.4s-%.4s-%.12s", raw, raw + 8, raw + 12, raw + 16, raw + 20];
 }
-static BOOL UIIdInUse(NSString *uid) {
-    if (!uid.length || !gProfiles) return NO;
-    for (NSDictionary *p in gProfiles) {
-        if ([p[@"id"] isEqual:uid]) return YES;
-        for (NSDictionary *s in p[@"spaces"]) {
-            if ([s[@"id"] isEqual:uid]) return YES;
-            for (NSDictionary *t in s[@"tabs"]) if ([t[@"id"] isEqual:uid]) return YES;
-            for (NSString *pn in (NSDictionary *)s[@"panes"]) if ([pn isEqual:uid]) return YES;
-        }
-    }
-    return NO;
-}
 static NSString *UniqueUIId(NSString *prefix) {
-    NSString *out = @"";
-    do {
-        gEntityCounter++;
-        out = [NSString stringWithFormat:@"%@_ui_%d_%ld", prefix, (int)getpid(), (long)gEntityCounter];
-    } while (UIIdInUse(out));
-    return out;
+    return [NSString stringWithFormat:@"%@_ui_%@", prefix, NSUUID.UUID.UUIDString.lowercaseString];
 }
-static NSString *UniqueStorageId(void) {
-    NSInteger n = 1;
-    while (YES) {
-        NSString *candidate = [NSString stringWithFormat:@"profile_%ld", (long)n];
-        BOOL used = NO;
-        for (NSDictionary *p in gProfiles) if ([p[@"storageID"] isEqual:candidate]) { used = YES; break; }
-        if (!used) return candidate;
-        n++;
-    }
-}
-static NSPanel *gLibraryPanel = nil;
-static NSTableView *gLibraryTable = nil;
-static NSSearchField *gLibrarySearch = nil;
-static NSSegmentedControl *gLibraryTabs = nil;
-static NSButton *gLibraryOpenButton = nil;
-static NSButton *gLibraryRemoveButton = nil;
-static NSButton *gLibraryClearButton = nil;
-static NSButton *gLibraryCancelButton = nil;
-static NSButton *gWorkApproveButton = nil;
-static NSButton *gWorkChangesButton = nil;
-static NSButton *gWorkDiscardButton = nil;
-static NSButton *gWorkDoneButton = nil;
-static NSButton *gWorkCheckButton = nil;
+
 static NSMutableDictionary<NSString *, NSMutableArray *> *gPrivateWork;
 static NSData *gUiRequest;
 static NSDictionary *gWorkStamp, *gPendingReview;
-static NSButton *gKeepReply, *gSideReview;
-static NSSegmentedControl *gWorkSwitcher;
-static NSView *gSideWork;
-static NSScrollView *gChatScroll;
-static NSTextView *gSideWorkText;
-static NSPopUpButton *gSideWorkPicker;
-static NSString *gSelectedWorkId;
-static NSAlert *gReviewSheet;
-static NSButton *gShowCompleted;
-static NSTextField *gWorkAttention;
 static NSMenuItem *gDismissWork;
-static NSLayoutConstraint *gWorkDetailHeight, *gWorkAttentionHeight, *gWorkListBottom;
-static NSScrollView *gWorkDetails;
-static NSTextView *gWorkDetailText;
 static NSString *gWorkLoadError;
 static NSTimeInterval gWorkNextUpdate;
-static NSPanel *gObservationPanel = nil;
-static NSTextField *gObservationClaim = nil;
-static NSTextField *gObservationPhrase = nil;
-static NSTextField *gObservationStatus = nil;
-static NSTextView *gObservationText = nil;
-static NSString *gObservationWorkId = nil;
 static NSMutableDictionary<NSString *, NSMutableDictionary *> *gWorkObservations = nil;
 static NSMutableDictionary<NSString *, NSNumber *> *gWorkObservationTokens = nil;
-static NSString *gLibraryKind = nil;
-static NSArray *gLibraryRows = nil;
-static NSString *gLibraryQuery = @"";
-static NSPanel *gPermissionPanel;
-static NSButton *gSiteButton;
-static NSDictionary *gRecentPermission;
-static NSArray *gPermissionRows;
 static NSString *gAgentPermissionScope;
-static NSPopUpButton *gPermissionProfile, *gPermissionSite;
-static NSButton *gPermissionForget, *gPermissionClear;
-static NSTextField *gPermissionStatus;
-static NSPanel *gSettingsPanel = nil;
-static NSTextField *gSettingsSearchField = nil;
-static NSTextField *gSettingsZoomField = nil;
-static NSTextField *gSettingsDownloadField = nil;
-static NSButton *gSettingsRestoreCheckbox = nil;
-static NSVisualEffectView *gFindBar = nil;
-static NSSearchField *gFindField = nil;
-static NSTextField *gFindStatus = nil;
-static NSView *gChatPane = nil;
-static NSView *gChatDivider = nil;
-static NSLayoutConstraint *gChatWidthConstraint = nil;
-static NSTextView *gChatText = nil;
-static NSTextField *gChatInput = nil;
-static NSTextField *gChatStatus = nil;
-static NSString *gChatRaw = nil;
-static NSString *gChatPendingPrompt = nil;
-static NSString *gChatPromptPage;
 static NSMutableDictionary *gPrivateQuestions;
 static BOOL WakePrivateRecipients(void);
 static BOOL WaitingTurn(NSDictionary *turn);
-static NSUInteger gCaptureIntent;
 static NSDictionary *PageSessionRecordForTab(NSString *tabId);
 static NSString *ConversationString(NSDictionary *dict, NSString *key);
-static NSTimeInterval gChatPromptExpiry;
-static BOOL gChatPermission;
-static NSStackView *gChatContextStack = nil;
-static NSButton *gSharePageButton = nil;
-static NSArray *gChatContextRows = nil;
-static NSString *gChatContextSignature = nil;
 static NSMutableDictionary<NSString *, NSNumber *> *gTabDocumentVersions = nil;
 static NSMutableDictionary<NSString *, NSMutableArray *> *gPrivateSharedContexts = nil;
 static NSMutableArray<NSMutableDictionary *> *gSavedConversations = nil;
 static NSMutableDictionary<NSString *, NSString *> *gChatDrafts = nil;
 static NSMutableSet<NSString *> *gChatDraftEdited = nil;
-static BOOL gChatRawInitialized = NO;
-static NSButton *gChatSaveButton = nil;
-static NSButton *gPageThreadButton = nil;
-static NSPanel *gPageThreadPanel = nil;
-static NSTextField *gPageThreadHeader = nil;
-static NSTextField *gPageThreadStatus = nil;
-static NSTextView *gPageThreadText = nil;
-static NSButton *gPageThreadCancelButton = nil;
-static NSButton *gFollowUpButton, *gReviseButton;
-static NSRange gLatestAnswerRange;
-static NSString *gLatestAnswerId;
-static NSString *gPageThreadTabId = nil;
 static NSMutableSet<NSString *> *gSeenTurnIds = nil;
 static NSString *gConversationsArchiveError = nil;
-static NSInteger gSavedSyncSequence = 0;
 static int gShellListenFd = -1;
 static NSString *gShellSocketPath = nil;
 static NSMutableDictionary<NSNumber *, NSMutableData *> *gShellClients = nil;
-static NSView *gSidebarView = nil;
-static NSView *gSidebarDividerView = nil;
-static NSLayoutConstraint *gSidebarWidthConstraint = nil;
-static BOOL gSidebarCollapsed = NO;
 static int gAgentProxyListenFd = -1;
 static NSString *gAgentProxySocketPath = nil;
 static NSString *gAgentProxyTokenPath = nil;
@@ -225,11 +109,6 @@ static NSMutableDictionary<NSNumber *, NSMutableData *> *gAgentProxyClients = ni
 static NSMutableDictionary<NSString *, NSString *> *gPendingURLs = nil;
 static NSMutableDictionary<NSString *, NSString *> *gTabErrors = nil;
 static NSMutableDictionary<NSString *, id> *gWebObservers = nil;
-static NSVisualEffectView *gStatusBanner = nil;
-static NSMenu *gTabMenu = nil;
-static NSProgressIndicator *gStatusSpinner = nil;
-static NSImageView *gStatusIcon = nil;
-static NSTextField *gStatusLabel = nil;
 static char CrabWebKVO;
 
 static NSImage *SymbolImage(NSString *symbol, NSString *label, CGFloat pointSize, NSFontWeight weight, NSColor *color) {
@@ -287,8 +166,8 @@ static NSColor *SidebarFillColor(void) {
 }
 @end
 
-static NSDictionary *TabForId(NSString *tabId) {
-    for (NSDictionary *tab in gTabs) if ([tab[@"id"] isEqual:tabId]) return tab;
+static NSDictionary *TabForId(CrabWindowController *ui, NSString *tabId) {
+    for (NSDictionary *tab in ui->_tabs) if ([tab[@"id"] isEqual:tabId]) return tab;
     return nil;
 }
 
@@ -347,12 +226,26 @@ static NSString *ProfileDisplayName(NSDictionary *profile) {
     return name;
 }
 
-static BOOL ActiveProfileIncognito(void) {
-    NSString *pid = gSpace[@"profileId"];
+static BOOL ActiveProfileIncognito(CrabWindowController *ui) {
+    NSString *pid = ui->_space[@"profileId"];
     for (NSDictionary *profile in gProfiles) {
         if ([profile[@"id"] isEqual:pid]) return [profile[@"isIncognito"] boolValue];
     }
     return NO;
+}
+
+static BOOL CheckProfileName(NSString *name, NSDictionary *current) {
+    if ([name lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 64 ||
+        [name rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound) {
+        ShowError(@"Use a shorter profile name (up to 64 UTF-8 bytes) without control characters.");
+        return NO;
+    }
+    BOOL taken = gAgentProfileName.length && [gAgentProfileName caseInsensitiveCompare:name] == NSOrderedSame;
+    for (NSDictionary *profile in gProfiles) {
+        if (profile != current && [profile[@"name"] caseInsensitiveCompare:name] == NSOrderedSame) taken = YES;
+    }
+    if (taken) ShowError(@"That profile name is already in use. Choose a different name.");
+    return !taken;
 }
 
 static NSString *FormatWhen(id value) {
@@ -429,6 +322,7 @@ static NSDictionary *FindTabOwner(NSString *tabId) {
                     return @{
                         @"profileId": profile[@"id"] ?: @"",
                         @"spaceId": space[@"id"] ?: @"",
+                        @"windowId": space[@"windowId"] ?: @"",
                         @"profileUUID": profile[@"uuid"] ?: @"",
                         @"isIncognito": profile[@"isIncognito"] ?: @NO,
                         @"tab": tab
@@ -440,14 +334,18 @@ static NSDictionary *FindTabOwner(NSString *tabId) {
     return nil;
 }
 
-static void RefreshObservationPanel(void);
-static void InvalidateWorkObservation(NSString *wid) {
+static CrabWindowController *ControllerForTab(NSString *tab) {
+    return WindowWithID(FindTabOwner(tab)[@"windowId"]);
+}
+
+static void RefreshObservationPanel(CrabWindowController *ui);
+static void InvalidateWorkObservation(CrabWindowController *ui, NSString *wid) {
     if (!wid.length) return;
     if (!gWorkObservationTokens) gWorkObservationTokens = [NSMutableDictionary dictionary];
     NSInteger next = [gWorkObservationTokens[wid] integerValue] + 1;
     gWorkObservationTokens[wid] = @(next);
     if (gWorkObservations) [gWorkObservations removeObjectForKey:wid];
-    if (gObservationPanel.visible && [gObservationWorkId isEqual:wid]) RefreshObservationPanel();
+    if (ui->_observationPanel.visible && [ui->_observationWorkId isEqual:wid]) RefreshObservationPanel(ui);
 }
 
 static void MarkObservationsForTabChanged(NSString *tabId, NSString *reason) {
@@ -468,7 +366,9 @@ static void MarkObservationsForTabChanged(NSString *tabId, NSString *reason) {
         }
         obs[@"pages"] = updated;
     }
-    if (changed && gObservationPanel.visible) RefreshObservationPanel();
+    if (changed) {
+        for (CrabWindowController *other in gWindows) if (other->_observationPanel.visible) RefreshObservationPanel(other);
+    }
 }
 
 static NSString *TruncateText(NSString *text, NSUInteger maxChars) {
@@ -492,13 +392,13 @@ static NSString *ObservationTime(id value) {
     return FormatWhen(value);
 }
 
-static void RefreshObservationPanel(void) {
-    if (!gObservationPanel) return;
-    NSDictionary *item = FindWorkItem(gObservationWorkId ?: @"");
+static void RefreshObservationPanel(CrabWindowController *ui) {
+    if (!ui->_observationPanel) return;
+    NSDictionary *item = FindWorkItem(ui->_observationWorkId ?: @"");
     if (!item) {
-        gObservationClaim.stringValue = @"Work item is no longer available.";
-        gObservationStatus.stringValue = @"Session-only check · nothing is saved to the workspace, agent or audit log";
-        gObservationText.string = @"Select a work item to inspect its claim.";
+        ui->_observationClaim.stringValue = @"Work item is no longer available.";
+        ui->_observationStatus.stringValue = @"Session-only check · nothing is saved to the workspace, agent or audit log";
+        ui->_observationText.string = @"Select a work item to inspect its claim.";
         return;
     }
     NSString *title = [item[@"title"] isKindOfClass:NSString.class] ? item[@"title"] : @"Work";
@@ -506,16 +406,16 @@ static void RefreshObservationPanel(void) {
     if (summary.length > 400) summary = [[summary substringToIndex:400] stringByAppendingString:@"…"];
     NSString *author = [item[@"authorSessionID"] isKindOfClass:NSString.class] && ((NSString *)item[@"authorSessionID"]).length ? item[@"authorSessionID"] : @"unknown";
     NSString *state = [item[@"state"] isKindOfClass:NSString.class] && ((NSString *)item[@"state"]).length ? item[@"state"] : @"readyForReview";
-    gObservationClaim.stringValue = [NSString stringWithFormat:@"Agent claim (not verified): %@\n%@\n%@ · revision %@ · author %@ · state %@",
+    ui->_observationClaim.stringValue = [NSString stringWithFormat:@"Agent claim (not verified): %@\n%@\n%@ · revision %@ · author %@ · state %@",
         title, summary, item[@"id"] ?: @"", item[@"revision"] ?: @0, author, state];
-    gObservationStatus.stringValue = @"Session-only check · never saved to the workspace, agent or audit log";
+    ui->_observationStatus.stringValue = @"Session-only check · never saved to the workspace, agent or audit log";
     NSMutableDictionary *obs = WorkObservationForWork(item);
     NSMutableString *out = [NSMutableString string];
     if (!obs) {
         [out appendString:@"No check has been run for this work generation in this browser session.\n\n"];
         [out appendString:@"Choose Check Result to read the referenced pages that are already open in this window. Nothing is fetched, created or shared.\n\n"];
         [out appendString:@"Only rendered page text is read. A check cannot verify form values, payments, server-side saves or submissions."];
-        gObservationText.string = out;
+        ui->_observationText.string = out;
         return;
     }
     NSArray *pages = [obs[@"pages"] isKindOfClass:NSArray.class] ? obs[@"pages"] : @[];
@@ -596,7 +496,7 @@ static void RefreshObservationPanel(void) {
         }
     }
     [out appendString:@"Scope: This reads rendered page text from existing tabs only. It does not verify form fields, payments, server-side saves or submissions. Matching a phrase means only that the capture contained that literal text at check time."];
-    gObservationText.string = out;
+    ui->_observationText.string = out;
 }
 
 static NSString *ChatLogPath(void) {
@@ -617,28 +517,37 @@ static BOOL AppendPrivateLine(NSString *path, NSDictionary *event) {
     return n == (ssize_t)line.length;
 }
 
-static void AppendChatLine(NSDictionary *event) {
-    if (AppendPrivateLine(ChatLogPath(), event)) gChatRaw = nil;
+static void AppendChatLine(CrabWindowController *ui, NSDictionary *event) {
+    if (AppendPrivateLine(ChatLogPath(), event)) ui->_chatRaw = nil;
 }
 
-static void ClearPagePresentation(void) {
-    gChatRaw = nil;
-    gChatPendingPrompt = nil;
-    gChatPromptPage = nil;
-    gChatInput.stringValue = @"";
-    gChatText.string = @"";
-    gCaptureIntent++;
-    if (gPageThreadPanel && [gPageThreadTabId isEqual:gActiveTab]) {
-        [gPageThreadPanel orderOut:nil];
-        gPageThreadTabId = nil;
-        gPageThreadText.string = @"";
-        gPageThreadHeader.stringValue = @"";
-        gPageThreadStatus.stringValue = @"";
+static void FitChatDraft(CrabWindowController *ui) {
+    NSTextField *field = ui->_chatInput;
+    if (!field || !ui->_draftHeight) return;
+    CGFloat width = field.bounds.size.width > 40 ? field.bounds.size.width : 210;
+    NSSize size = [field.cell cellSizeForBounds:NSMakeRect(0, 0, width, CGFLOAT_MAX)];
+    ui->_draftHeight.constant = MIN(112, MAX(30, ceil(size.height) + 6));
+}
+
+static void ClearPagePresentation(CrabWindowController *ui) {
+    ui->_chatRaw = nil;
+    ui->_chatPendingPrompt = nil;
+    ui->_chatPromptPage = nil;
+    ui->_chatInput.stringValue = @"";
+    FitChatDraft(ui);
+    ui->_chatText.string = @"";
+    ui->_captureIntent++;
+    if (ui->_pageThreadPanel && [ui->_pageThreadTabId isEqual:ui->_activeTab]) {
+        [ui->_pageThreadPanel orderOut:nil];
+        ui->_pageThreadTabId = nil;
+        ui->_pageThreadText.string = @"";
+        ui->_pageThreadHeader.stringValue = @"";
+        ui->_pageThreadStatus.stringValue = @"";
     }
 }
 
-static void ScheduleSavedConversationSync(NSString *tabId);
-static void RefreshPageThreadPanel(void);
+static void ScheduleSavedConversationSync(CrabWindowController *ui, NSString *tabId);
+static void RefreshPageThreadPanel(CrabWindowController *ui);
 
 static void AppendChatBlock(NSMutableAttributedString *out, NSString *label, NSString *text, NSColor *roleColor) {
     NSDictionary *roleAttrs = @{
@@ -657,15 +566,15 @@ static void AppendChatBlock(NSMutableAttributedString *out, NSString *label, NSS
     [out appendAttributedString:[[NSAttributedString alloc] initWithString:[text stringByAppendingString:@"\n\n"] attributes:textAttrs]];
 }
 
-static void RefreshChatPane(void) {
-    if (!gChatText) return;
-    BOOL private = ActiveProfileIncognito();
-    NSString *currentPage = [@"ps_" stringByAppendingString:gActiveTab ?: @""];
+static void RefreshChatPane(CrabWindowController *ui) {
+    if (!ui->_chatText) return;
+    BOOL private = ActiveProfileIncognito(ui);
+    NSString *currentPage = [@"ps_" stringByAppendingString:ui->_activeTab ?: @""];
     NSString *path = ChatLogPath();
     NSString *raw = !private && path.length ? ([NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil] ?: @"") : @"";
     NSTimeInterval now = NSDate.date.timeIntervalSince1970;
-    if (gChatRaw && [gChatRaw isEqualToString:raw] && (!gChatPendingPrompt || gChatPromptExpiry > now)) return;
-    gChatRaw = raw;
+    if (ui->_chatRaw && [ui->_chatRaw isEqualToString:raw] && (!ui->_chatPendingPrompt || ui->_chatPromptExpiry > now)) return;
+    ui->_chatRaw = raw;
     NSArray *lines = [raw componentsSeparatedByString:@"\n"];
     NSMutableArray *events = [NSMutableArray array];
     for (NSString *line in lines) {
@@ -678,7 +587,7 @@ static void RefreshChatPane(void) {
         if ([obj isKindOfClass:NSDictionary.class]) [events addObject:obj];
     }
     if (private) {
-        for (NSDictionary *turn in PageSessionRecordForTab(gActiveTab)[@"turns"]) {
+        for (NSDictionary *turn in PageSessionRecordForTab(ui->_activeTab)[@"turns"]) {
             [events addObject:@{@"role":@"person", @"text":turn[@"question"] ?: @""}];
             if ([turn[@"state"] isEqual:@"answered"]) [events addObject:@{@"role":@"agent", @"text":turn[@"answer"] ?: @""}];
         }
@@ -707,9 +616,9 @@ static void RefreshChatPane(void) {
             if (!pending && qid.length && ![replied containsObject:qid] && expires > now) {
                 pending = qid;
                 question = text;
-                gChatPromptPage = ConversationString(ev, @"page_session_id");
-                gChatPermission = [ev[@"kind"] isEqual:@"permission"];
-                gChatPromptExpiry = expires;
+                ui->_chatPromptPage = ConversationString(ev, @"page_session_id");
+                ui->_chatPermission = [ev[@"kind"] isEqual:@"permission"];
+                ui->_chatPromptExpiry = expires;
             }
             NSString *options = [ev[@"options"] isKindOfClass:NSString.class] ? ev[@"options"] : @"";
             if (options.length) {
@@ -739,15 +648,15 @@ static void RefreshChatPane(void) {
     if (pending.length) {
         AppendChatBlock(out, @"Replying to", TruncateText(question, 180), NSColor.systemOrangeColor);
     }
-    gChatPendingPrompt = pending;
-    if (gChatInput) gChatInput.placeholderString = pending.length ? (gChatPermission ? @"Approve, Decline or Cancel" : @"Answer the agent…") : @"Message the agent…";
-    if (gChatStatus) gChatStatus.stringValue = pending.length ? @"Waiting for your reply" : (events.count ? @"Agent channel" : @"Idle");
-    [gChatText.textStorage setAttributedString:out];
-    if (out.length) [gChatText scrollRangeToVisible:NSMakeRange(out.length, 0)];
-    if (gChatRawInitialized && gActiveTab.length) ScheduleSavedConversationSync(gActiveTab);
-    gChatRawInitialized = YES;
-    if (gPageThreadPanel.visible) RefreshPageThreadPanel();
-    else if (gTable) [gTable reloadData];
+    ui->_chatPendingPrompt = pending;
+    if (ui->_chatInput) ui->_chatInput.placeholderString = pending.length ? (ui->_chatPermission ? @"Approve, Decline or Cancel" : @"Answer the agent…") : @"Message the agent…";
+    if (ui->_chatStatus) ui->_chatStatus.stringValue = pending.length ? @"Waiting for your reply" : (events.count ? @"Agent channel" : @"Idle");
+    [ui->_chatText.textStorage setAttributedString:out];
+    if (out.length) [ui->_chatText scrollRangeToVisible:NSMakeRange(out.length, 0)];
+    if (ui->_chatRawInitialized && ui->_activeTab.length) ScheduleSavedConversationSync(ui, ui->_activeTab);
+    ui->_chatRawInitialized = YES;
+    if (ui->_pageThreadPanel.visible) RefreshPageThreadPanel(ui);
+    else if (ui->_table) [ui->_table reloadData];
 }
 
 static NSString *AuditHexDigest(NSData *data) {
@@ -805,38 +714,40 @@ static void RecordPersonAudit(NSString *tool, NSArray<NSString *> *targetIds, NS
     AppendPrivateLine([gSupportPath stringByAppendingPathComponent:@"audit.jsonl"], entry);
 }
 
-static NSString *NewLocalId(NSString *prefix);
 
-static void ClearSentDraft(NSString *tabId) {
+static void ClearSentDraft(CrabWindowController *ui, NSString *tabId) {
     if (!tabId.length) return;
     gChatDrafts[tabId] = @"";
     [gChatDraftEdited addObject:tabId];
-    if ([gActiveTab isEqual:tabId]) gChatInput.stringValue = @"";
-    ScheduleSavedConversationSync(tabId);
+    if ([ui->_activeTab isEqual:tabId]) {
+        ui->_chatInput.stringValue = @"";
+        FitChatDraft(ui);
+    }
+    ScheduleSavedConversationSync(ui, tabId);
 }
 
-static void PreparePageRequest(NSString *question, NSString *recipient, NSDictionary *revision);
+static void PreparePageRequest(CrabWindowController *ui, NSString *question, NSString *recipient, NSDictionary *revision);
 
-static void SendChatMessage(NSString *raw) {
+static void SendChatMessage(CrabWindowController *ui, NSString *raw) {
     NSString *text = [raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if (!text.length) return;
-    NSString *pending = gChatPendingPrompt;
+    NSString *pending = ui->_chatPendingPrompt;
     if (!pending.length) {
-        PreparePageRequest(text, nil, nil);
+        PreparePageRequest(ui, text, nil, nil);
         return;
     }
-    if (!gSupportPath.length || gChatPromptExpiry <= NSDate.date.timeIntervalSince1970 ||
+    if (!gSupportPath.length || ui->_chatPromptExpiry <= NSDate.date.timeIntervalSince1970 ||
         ![pending hasPrefix:@"q_"] || [pending rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"q_0123456789"].invertedSet].location != NSNotFound) {
         ShowError(@"This question has expired. Your draft is still here.");
         return;
     }
-    if (gChatPermission && ![@[@"approve", @"decline", @"cancel"] containsObject:text.lowercaseString]) {
+    if (ui->_chatPermission && ![@[@"approve", @"decline", @"cancel"] containsObject:text.lowercaseString]) {
         ShowError(@"Reply with Approve, Decline or Cancel to decide this permission.");
         return;
     }
-    if (ActiveProfileIncognito()) {
+    if (ActiveProfileIncognito(ui)) {
         NSDictionary *event = gPrivateQuestions[pending];
-        if (!event || event[@"reply"] || ![event[@"page_session_id"] isEqual:[@"ps_" stringByAppendingString:gActiveTab ?: @""]]) {
+        if (!event || event[@"reply"] || ![event[@"page_session_id"] isEqual:[@"ps_" stringByAppendingString:ui->_activeTab ?: @""]]) {
             ShowError(@"This question is no longer waiting. Your draft is still here.");
             return;
         }
@@ -848,9 +759,9 @@ static void SendChatMessage(NSString *raw) {
             ShowError(@"The agent could not be reached. Your draft is still here.");
             return;
         }
-        ClearSentDraft(gActiveTab);
-        gChatRaw = nil;
-        RefreshChatPane();
+        ClearSentDraft(ui, ui->_activeTab);
+        ui->_chatRaw = nil;
+        RefreshChatPane(ui);
         return;
     }
     NSString *apath = [gSupportPath stringByAppendingPathComponent:[NSString stringWithFormat:@"prompt-%@.answer", pending]];
@@ -858,19 +769,19 @@ static void SendChatMessage(NSString *raw) {
         ShowError(@"Could not send the reply. Your draft is still here.");
         return;
     }
-    AppendChatLine(@{@"role":@"person", @"text":text, @"reply_to":pending, @"page_session_id":gChatPromptPage ?: @""});
-    ClearSentDraft(gActiveTab);
-    gChatPendingPrompt = nil;
-    gChatRaw = nil;
-    RefreshChatPane();
+    AppendChatLine(ui, @{@"role":@"person", @"text":text, @"reply_to":pending, @"page_session_id":ui->_chatPromptPage ?: @""});
+    ClearSentDraft(ui, ui->_activeTab);
+    ui->_chatPendingPrompt = nil;
+    ui->_chatRaw = nil;
+    RefreshChatPane(ui);
 }
 
-static void UpdateChatVisibility(void) {
-    if (!gChatPane || !gWindow) return;
-    BOOL show = (gWindow.frame.size.width >= 1180.0);
-    gChatPane.hidden = !show;
-    gChatDivider.hidden = !show;
-    if (gChatWidthConstraint) gChatWidthConstraint.constant = show ? 300.0 : 0.0;
+static void UpdateChatVisibility(CrabWindowController *ui) {
+    if (!ui->_chatPane || !ui->_window) return;
+    BOOL show = (ui->_window.frame.size.width >= 1180.0);
+    ui->_chatPane.hidden = !show;
+    ui->_chatDivider.hidden = !show;
+    if (ui->_chatWidthConstraint) ui->_chatWidthConstraint.constant = show ? 300.0 : 0.0;
 }
 
 static void AppendOp(NSDictionary *op) {
@@ -891,10 +802,7 @@ static BOOL IsWebURL(NSString *url) {
     return [url hasPrefix:@"http://"] || [url hasPrefix:@"https://"];
 }
 
-static NSString *NewLocalId(NSString *prefix) {
-    gLocalCounter++;
-    return [NSString stringWithFormat:@"%@_ui_%d_%ld", prefix, (int)getpid(), (long)gLocalCounter];
-}
+
 static NSString *PageSessionsPath(void) {
     if (!gSupportPath.length) return @"";
     return [gSupportPath stringByAppendingPathComponent:@"page-sessions.json"];
@@ -1004,15 +912,15 @@ static BOOL SaveSharedContextsForSession(NSString *psid, NSArray *contexts, BOOL
     return SavePageSessionsRoot(root);
 }
 
-static void RefreshChatContextStrip(void);
+static void RefreshChatContextStrip(CrabWindowController *ui);
 
-static void MarkSharedContextsStaleForTab(NSString *tabId, NSString *reason) {
+static void MarkSharedContextsStaleForTab(CrabWindowController *ui, NSString *tabId, NSString *reason) {
     if (!tabId.length) return;
     NSNumber *gen = gTabDocumentVersions[tabId];
     NSString *currentURL = @"";
     WKWebView *web = gViews[tabId];
     if (web) currentURL = web.URL.absoluteString ?: @"";
-    if (!currentURL.length) currentURL = TabForId(tabId)[@"url"] ?: @"";
+    if (!currentURL.length) currentURL = TabForId(ui, tabId)[@"url"] ?: @"";
     BOOL force = [reason isEqualToString:@"tab_closed"] || [reason isEqualToString:@"profile_deleted"];
     NSMutableArray *audits = [NSMutableArray array];
     if (gSupportPath.length) {
@@ -1056,7 +964,7 @@ static void MarkSharedContextsStaleForTab(NSString *tabId, NSString *reason) {
                 [audits removeAllObjects];
                 if (![reason isEqual:@"retry"]) {
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-                        MarkSharedContextsStaleForTab(tabId, @"retry");
+                        MarkSharedContextsStaleForTab(ui, tabId, @"retry");
                     });
                 }
             }
@@ -1092,33 +1000,33 @@ static void MarkSharedContextsStaleForTab(NSString *tabId, NSString *reason) {
             @[@[@"context_id", a[@"contextId"] ?: @""], @[@"page_session_id", a[@"pageSessionId"] ?: @""], @[@"tab_id", a[@"tabId"] ?: @""]]);
     }
     if (audits.count) {
-        RefreshChatContextStrip();
-        if (gPageThreadPanel.visible) RefreshPageThreadPanel();
+        RefreshChatContextStrip(ui);
+        if (ui->_pageThreadPanel.visible) RefreshPageThreadPanel(ui);
     }
 }
 
-static void RefreshChatContextStrip(void) {
-    if (!gChatContextStack) return;
-    BOOL isPrivate = ActiveProfileIncognito();
-    NSString *tabId = gActiveTab ?: @"";
+static void RefreshChatContextStrip(CrabWindowController *ui) {
+    if (!ui->_chatContextStack) return;
+    BOOL isPrivate = ActiveProfileIncognito(ui);
+    NSString *tabId = ui->_activeTab ?: @"";
     NSString *psid = tabId.length ? [@"ps_" stringByAppendingString:tabId] : @"";
     NSArray *contexts = tabId.length ? SharedContextsForSession(psid, isPrivate) : @[];
     WKWebView *web = tabId.length ? gViews[tabId] : nil;
-    NSDictionary *tab = tabId.length ? TabForId(tabId) : nil;
+    NSDictionary *tab = tabId.length ? TabForId(ui, tabId) : nil;
     NSString *ownUrl = web.URL.absoluteString ?: (tab[@"url"] ?: @"");
     NSString *ownTitle = web.title.length ? web.title : (tab[@"title"] ?: ownUrl);
     NSData *ctxData = [NSJSONSerialization dataWithJSONObject:contexts options:0 error:nil];
     NSString *ctxJson = ctxData ? [[NSString alloc] initWithData:ctxData encoding:NSUTF8StringEncoding] : @"";
     NSString *signature = [NSString stringWithFormat:@"%@|%@|%@|%d|%@", tabId, ownTitle, ownUrl, isPrivate ? 1 : 0, ctxJson];
-    if (gChatContextSignature && [gChatContextSignature isEqualToString:signature]) return;
-    gChatContextSignature = signature;
-    gChatContextRows = [contexts copy];
-    for (NSView *v in gChatContextStack.arrangedSubviews.copy) {
-        [gChatContextStack removeArrangedSubview:v];
+    if (ui->_chatContextSignature && [ui->_chatContextSignature isEqualToString:signature]) return;
+    ui->_chatContextSignature = signature;
+    ui->_chatContextRows = [contexts copy];
+    for (NSView *v in ui->_chatContextStack.arrangedSubviews.copy) {
+        [ui->_chatContextStack removeArrangedSubview:v];
         [v removeFromSuperview];
     }
-    gSharePageButton.enabled = (tabId.length > 0);
-    gChatContextStack.hidden = (tabId.length == 0);
+    ui->_sharePageButton.enabled = (tabId.length > 0);
+    ui->_chatContextStack.hidden = (tabId.length == 0);
     if (!tabId.length) return;
     NSMutableArray<NSView *> *rows = [NSMutableArray array];
     NSView *ownRow = [[NSView alloc] initWithFrame:NSZeroRect];
@@ -1154,7 +1062,7 @@ static void RefreshChatContextStrip(void) {
         [label setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
         if ([ctx[@"url"] isKindOfClass:NSString.class]) label.toolTip = stale ? [NSString stringWithFormat:@"%@ — Excluded from new requests. Remove this excerpt and share the page again to update it.", ctx[@"url"]] : ctx[@"url"];
         [row addSubview:label];
-        NSButton *remove = [NSButton buttonWithTitle:@"×" target:gDelegate action:NSSelectorFromString(@"removeSharedContext:")];
+        NSButton *remove = [NSButton buttonWithTitle:@"×" target:ui action:NSSelectorFromString(@"removeSharedContext:")];
         remove.bezelStyle = NSBezelStyleInline;
         remove.bordered = NO;
         remove.tag = (NSInteger)i;
@@ -1175,12 +1083,12 @@ static void RefreshChatContextStrip(void) {
         [rows addObject:row];
     }
     for (NSView *row in rows) {
-        [gChatContextStack addArrangedSubview:row];
-        [row.widthAnchor constraintEqualToAnchor:gChatContextStack.widthAnchor].active = YES;
+        [ui->_chatContextStack addArrangedSubview:row];
+        [row.widthAnchor constraintEqualToAnchor:ui->_chatContextStack.widthAnchor].active = YES;
     }
 }
 
-static void ShareTabWithPageChat(NSString *sourceTabId, NSString *targetTabId) {
+static void ShareTabWithPageChat(CrabWindowController *ui, NSString *sourceTabId, NSString *targetTabId) {
     if (!sourceTabId.length || !targetTabId.length) return;
     NSDictionary *sourceOwner = FindTabOwner(sourceTabId);
     NSDictionary *targetOwner = FindTabOwner(targetTabId);
@@ -1240,7 +1148,7 @@ static void ShareTabWithPageChat(NSString *sourceTabId, NSString *targetTabId) {
             if (!nowTarget || ![nowTarget[@"profileId"] ?: @"" isEqual:profileId]) return;
             if ([nowTarget[@"isIncognito"] boolValue] != isPrivate) return;
             text = Excerpt(text, 8000);
-            NSString *cid = NewLocalId(@"sc");
+            NSString *cid = UniqueUIId(@"sc");
             NSNumber *now = @([[NSDate date] timeIntervalSince1970]);
             NSMutableDictionary *ctx = [@{
                 @"id": cid,
@@ -1255,7 +1163,7 @@ static void ShareTabWithPageChat(NSString *sourceTabId, NSString *targetTabId) {
             NSArray *existing = SharedContextsForSession(psid, isPrivate);
             NSMutableArray *updated = [NSMutableArray arrayWithArray:existing];
             [updated addObject:ctx];
-            NSDictionary *targetTab = TabForId(targetTabId);
+            NSDictionary *targetTab = TabForId(ui, targetTabId);
             WKWebView *targetWeb = gViews[targetTabId];
             NSString *targetTitle = targetWeb.title.length ? targetWeb.title : (targetTab[@"title"] ?: @"");
             NSString *targetURL = targetWeb.URL.absoluteString ?: (targetTab[@"url"] ?: @"");
@@ -1268,13 +1176,13 @@ static void ShareTabWithPageChat(NSString *sourceTabId, NSString *targetTabId) {
                 @[@"page_session_id", psid],
                 @[@"tab_id", sourceTabId]
             ]);
-            RefreshChatContextStrip();
+            RefreshChatContextStrip(ui);
         });
     }];
 }
 
 
-static void SelectTab(NSString *tabId);
+static void SelectTab(CrabWindowController *ui, NSString *tabId);
 
 static const NSUInteger kSavedMaxThreads = 100;
 static const NSUInteger kSavedMaxRequests = 100;
@@ -1463,7 +1371,7 @@ static NSDictionary *PageSessionForTab(NSString *psid) {
     return nil;
 }
 
-static NSMutableDictionary *BuildSavedConversationForTab(NSString *tabId, NSDictionary *existing) {
+static NSMutableDictionary *BuildSavedConversationForTab(CrabWindowController *ui, NSString *tabId, NSDictionary *existing) {
     if (!tabId.length) return nil;
     NSDictionary *owner = FindTabOwner(tabId);
     if (!owner || [owner[@"isIncognito"] boolValue]) return nil;
@@ -1484,7 +1392,7 @@ static NSMutableDictionary *BuildSavedConversationForTab(NSString *tabId, NSDict
         if ([item[@"context"] isKindOfClass:NSDictionary.class]) lastContext = item[@"context"];
     }
     WKWebView *web = gViews[tabId];
-    NSDictionary *tab = TabForId(tabId);
+    NSDictionary *tab = TabForId(ui, tabId);
     NSString *liveTitle = web.title.length ? web.title : (tab[@"title"] ?: @"");
     NSString *liveUrl = web.URL.absoluteString ?: (tab[@"url"] ?: @"");
     NSString *title = liveTitle.length ? liveTitle : ConversationString(existing, @"title");
@@ -1600,19 +1508,19 @@ static NSString *RemoveSavedConversationById(NSString *psid) {
     return WriteConversationsRoot(root);
 }
 
-static void SyncSavedConversationForTabIfSaved(NSString *tabId);
+static void SyncSavedConversationForTabIfSaved(CrabWindowController *ui, NSString *tabId);
 
-static void ScheduleSavedConversationSync(NSString *tabId) {
+static void ScheduleSavedConversationSync(CrabWindowController *ui, NSString *tabId) {
     if (!tabId.length || !gSupportPath.length) return;
-    gSavedSyncSequence += 1;
-    NSInteger token = gSavedSyncSequence;
+    ui->_savedSyncSequence += 1;
+    NSInteger token = ui->_savedSyncSequence;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if (token != gSavedSyncSequence) return;
-        SyncSavedConversationForTabIfSaved(tabId);
+        if (token != ui->_savedSyncSequence) return;
+        SyncSavedConversationForTabIfSaved(ui, tabId);
     });
 }
 
-static void SyncSavedConversationForTabIfSaved(NSString *tabId) {
+static void SyncSavedConversationForTabIfSaved(CrabWindowController *ui, NSString *tabId) {
     if (!tabId.length || !gSupportPath.length) return;
     NSDictionary *owner = FindTabOwner(tabId);
     if (!owner || [owner[@"isIncognito"] boolValue]) return;
@@ -1620,31 +1528,31 @@ static void SyncSavedConversationForTabIfSaved(NSString *tabId) {
     NSString *psid = [@"ps_" stringByAppendingString:tabId];
     if (!FindSavedThreadInArchive(gSavedConversations, psid, profileId)) return;
     NSDictionary *existing = FindSavedThreadInArchive(gSavedConversations, psid, profileId);
-    NSMutableDictionary *thread = BuildSavedConversationForTab(tabId, existing);
+    NSMutableDictionary *thread = BuildSavedConversationForTab(ui, tabId, existing);
     if (!thread) return;
     (void)UpsertSavedConversation(thread);
 }
 
-static void UpdateChatSaveButton(void) {
-    if (!gChatSaveButton) return;
-    NSString *tabId = gActiveTab ?: @"";
+static void UpdateChatSaveButton(CrabWindowController *ui) {
+    if (!ui->_chatSaveButton) return;
+    NSString *tabId = ui->_activeTab ?: @"";
     NSDictionary *owner = tabId.length ? FindTabOwner(tabId) : nil;
     BOOL unavailable = (!tabId.length || !owner || [owner[@"isIncognito"] boolValue]);
-    if (gPageThreadButton) gPageThreadButton.enabled = tabId.length > 0;
+    if (ui->_pageThreadButton) ui->_pageThreadButton.enabled = tabId.length > 0;
     if (unavailable) {
-        gChatSaveButton.title = @"Save";
-        gChatSaveButton.enabled = NO;
-        gChatSaveButton.toolTip = tabId.length ? @"Private conversations are not saved" : @"Open a page to save its conversation";
-        [gChatSaveButton setAccessibilityLabel:gChatSaveButton.toolTip];
+        ui->_chatSaveButton.title = @"Save";
+        ui->_chatSaveButton.enabled = NO;
+        ui->_chatSaveButton.toolTip = tabId.length ? @"Private conversations are not saved" : @"Open a page to save its conversation";
+        [ui->_chatSaveButton setAccessibilityLabel:ui->_chatSaveButton.toolTip];
         return;
     }
     NSString *profileId = owner[@"profileId"] ?: @"";
     NSString *psid = [@"ps_" stringByAppendingString:tabId];
     BOOL saved = FindSavedThreadInArchive(gSavedConversations, psid, profileId) != nil;
-    gChatSaveButton.enabled = YES;
-    gChatSaveButton.title = saved ? @"Stop Saving" : @"Save";
-    gChatSaveButton.toolTip = saved ? @"Saved on this Mac — click to stop saving" : @"Save this conversation on this Mac";
-    [gChatSaveButton setAccessibilityLabel:saved ? @"Stop saving conversation" : @"Save conversation"];
+    ui->_chatSaveButton.enabled = YES;
+    ui->_chatSaveButton.title = saved ? @"Stop Saving" : @"Save";
+    ui->_chatSaveButton.toolTip = saved ? @"Saved on this Mac — click to stop saving" : @"Save this conversation on this Mac";
+    [ui->_chatSaveButton setAccessibilityLabel:saved ? @"Stop saving conversation" : @"Save conversation"];
 }
 
 static NSDictionary *ConversationTurnFromSavedRequest(NSDictionary *req) {
@@ -1680,7 +1588,7 @@ static NSDictionary *ConversationTurnFromSavedRequest(NSDictionary *req) {
     return turn;
 }
 
-static void AppendRestoredChatEvents(NSArray *requests, NSString *psid) {
+static void AppendRestoredChatEvents(CrabWindowController *ui, NSArray *requests, NSString *psid) {
     if (!requests.count) return;
     NSMutableSet *seen = [NSMutableSet set];
     NSString *chatPath = ChatLogPath();
@@ -1702,13 +1610,13 @@ static void AppendRestoredChatEvents(NSArray *requests, NSString *psid) {
         NSString *question = ConversationString(req, @"question");
         NSString *personKey = [NSString stringWithFormat:@"person|%@", rid];
         if (![seen containsObject:personKey]) {
-            AppendChatLine(@{@"role": @"person", @"text": question, @"turn_id": rid, @"restored": @YES});
+            AppendChatLine(ui, @{@"role": @"person", @"text": question, @"turn_id": rid, @"restored": @YES});
             [seen addObject:personKey];
         }
         NSString *answer = ConversationString(req, @"answer");
         NSString *agentKey = [NSString stringWithFormat:@"agent|%@", rid];
         if (answer.length && ![seen containsObject:agentKey]) {
-            AppendChatLine(@{@"role": @"agent", @"text": answer, @"turn_id": rid, @"page_session_id": psid ?: @"", @"restored": @YES});
+            AppendChatLine(ui, @{@"role": @"agent", @"text": answer, @"turn_id": rid, @"page_session_id": psid ?: @"", @"restored": @YES});
             [seen addObject:agentKey];
         }
     }
@@ -1737,26 +1645,27 @@ static void ShowSavedConversationTranscript(NSDictionary *thread) {
     [alert runModal];
 }
 
-static void RestoreSavedConversationThread(NSDictionary *thread) {
+static void RestoreSavedConversationThread(CrabWindowController *ui, NSDictionary *thread) {
     if (!thread) return;
     NSString *tabId = ConversationString(thread, @"tabId");
     NSString *profileId = ConversationString(thread, @"profileId");
-    NSString *currentProfile = gSpace[@"profileId"] ?: @"";
+    NSString *currentProfile = ui->_space[@"profileId"] ?: @"";
     if (profileId.length && ![profileId isEqualToString:currentProfile]) {
         ShowError(@"That saved conversation belongs to another profile. Switch to that profile first.");
         return;
     }
-    if (!tabId.length || !TabForId(tabId)) {
+    if (!tabId.length || !TabForId(ui, tabId)) {
         ShowSavedConversationTranscript(thread);
         return;
     }
-    SelectTab(tabId);
+    SelectTab(ui, tabId);
     if (!gChatDrafts) gChatDrafts = [NSMutableDictionary dictionary];
     if (!gChatDraftEdited) gChatDraftEdited = [NSMutableSet set];
     NSString *draft = ConversationString(thread, @"draft");
     gChatDrafts[tabId] = draft;
     [gChatDraftEdited removeObject:tabId];
-    if (gChatInput) gChatInput.stringValue = draft;
+    if (ui->_chatInput) ui->_chatInput.stringValue = draft;
+    FitChatDraft(ui);
     NSString *psid = ConversationString(thread, @"id");
     if (!psid.length) psid = [@"ps_" stringByAppendingString:tabId];
     NSMutableDictionary *root = LoadPageSessionsRoot();
@@ -1823,9 +1732,9 @@ static void RestoreSavedConversationThread(NSDictionary *thread) {
     if (sessions.count > 100) [sessions removeObjectsInRange:NSMakeRange(0, sessions.count - 100)];
     root[@"sessions"] = sessions;
     if (!SavePageSessionsRoot(root)) { ShowError(@"The thread changed while opening the saved conversation. Try again."); return; }
-    AppendRestoredChatEvents(added, psid);
-    UpdateChatSaveButton();
-    RefreshChatContextStrip();
+    AppendRestoredChatEvents(ui, added, psid);
+    UpdateChatSaveButton(ui);
+    RefreshChatContextStrip(ui);
 }
 
 static NSString *CooperationFilePath(void) {
@@ -1872,7 +1781,7 @@ static void RefreshCooperation(void) {
     NSDictionary *latest = LoadCooperationRoot() ?: @{};
     if ([latest isEqual:gCooperation]) return;
     gCooperation = latest;
-    [gTable reloadData];
+    for (CrabWindowController *browser in gWindows) [browser->_table reloadData];
 }
 
 static BOOL UpdateCooperation(BOOL (^change)(NSMutableDictionary *, NSMutableArray *)) {
@@ -1967,8 +1876,8 @@ static NSUInteger LoopbackHTTPPort(void) {
     return 0;
 }
 
-static NSString *ShareActiveTabWithSession(NSString *sessionId) {
-    NSString *tid = gActiveTab;
+static NSString *ShareActiveTabWithSession(CrabWindowController *ui, NSString *sessionId) {
+    NSString *tid = ui->_activeTab;
     NSDictionary *owner = FindTabOwner(tid);
     if (!owner || [owner[@"isIncognito"] boolValue]) return @"Only a nonprivate web tab can be shared.";
     NSString *origin = WebOrigin(gViews[tid].URL);
@@ -2072,7 +1981,7 @@ static NSString *PageTurnStateLabel(NSString *state) {
     return state.length ? state : @"Unknown";
 }
 
-static NSString *CancelPersonTurn(NSString *turnId) {
+static NSString *CancelPersonTurn(CrabWindowController *ui, NSString *turnId) {
     if (!turnId.length) return @"No request was selected.";
     BOOL private = [turnId hasPrefix:@"pt_private_"];
     NSMutableDictionary *root = private ? [@{@"sessions":gPrivatePageSessions.allValues ?: @[]} mutableCopy] : LoadPageSessionsRoot();
@@ -2111,21 +2020,21 @@ static NSString *CancelPersonTurn(NSString *turnId) {
     if (!cancelled) return @"No waiting request matching that id was found.";
     if (private) {
         for (NSDictionary *session in sessions) if ([session[@"id"] isEqual:foundSessionId]) gPrivatePageSessions[foundSessionId] = session;
-        gChatRaw = nil;
+        ui->_chatRaw = nil;
         return nil;
     }
     root[@"sessions"] = sessions;
     if (!SavePageSessionsRoot(root)) return @"The thread changed before it could be cancelled. Review it again.";
     NSString *snippet = TruncateText(foundQuestion, 80);
     NSString *chatText = snippet.length ? [NSString stringWithFormat:@"Request cancelled: %@", snippet] : @"Request cancelled";
-    AppendChatLine(@{@"role": @"activity", @"text": chatText, @"turn_id": turnId, @"page_session_id": foundSessionId ?: @""});
+    AppendChatLine(ui, @{@"role": @"activity", @"text": chatText, @"turn_id": turnId, @"page_session_id": foundSessionId ?: @""});
     RecordPersonAudit(@"person_turn", @[foundSessionId ?: @"", foundTabId ?: @""], @[
         @[@"action", @"cancel"],
         @[@"page_session_id", foundSessionId ?: @""],
         @[@"tab_id", foundTabId ?: @""],
         @[@"turn_id", turnId]
     ]);
-    if (foundTabId.length) ScheduleSavedConversationSync(foundTabId);
+    if (foundTabId.length) ScheduleSavedConversationSync(ui, foundTabId);
     return nil;
 }
 
@@ -2138,10 +2047,10 @@ static NSDictionary *LatestAnswer(NSArray *turns) {
     return latest;
 }
 
-static void RefreshPageThreadPanel(void) {
-    if (!gPageThreadPanel) return;
-    NSString *tabId = gPageThreadTabId ?: @"";
-    NSDictionary *tab = TabForId(tabId);
+static void RefreshPageThreadPanel(CrabWindowController *ui) {
+    if (!ui->_pageThreadPanel) return;
+    NSString *tabId = ui->_pageThreadTabId ?: @"";
+    NSDictionary *tab = TabForId(ui, tabId);
     NSDictionary *session = PageSessionRecordForTab(tabId);
     NSString *psid = [@"ps_" stringByAppendingString:tabId];
     WKWebView *web = gViews[tabId];
@@ -2151,7 +2060,7 @@ static void RefreshPageThreadPanel(void) {
     NSString *sessionUrl = ConversationString(session, @"url");
     if (sessionTitle.length) title = sessionTitle;
     if (sessionUrl.length) url = sessionUrl;
-    gPageThreadHeader.stringValue = [NSString stringWithFormat:@"%@\n%@", title, url.length ? url : @"(no address)"];
+    ui->_pageThreadHeader.stringValue = [NSString stringWithFormat:@"%@\n%@", title, url.length ? url : @"(no address)"];
     NSArray *turns = [session[@"turns"] isKindOfClass:NSArray.class] ? session[@"turns"] : @[];
     NSArray *contexts = SharedContextsForSession(psid, [FindTabOwner(tabId)[@"isIncognito"] boolValue]);
     NSUInteger waiting = 0;
@@ -2161,14 +2070,14 @@ static void RefreshPageThreadPanel(void) {
         if ([state isEqualToString:@"pending"] || [state isEqualToString:@"received"]) waiting += 1;
     }
     BOOL private = [FindTabOwner(tabId)[@"isIncognito"] boolValue];
-    gPageThreadStatus.stringValue = [NSString stringWithFormat:@"%@%lu request%@ · %lu waiting · %lu attached",
+    ui->_pageThreadStatus.stringValue = [NSString stringWithFormat:@"%@%lu request%@ · %lu waiting · %lu attached",
         private ? @"Private · In memory only · " : @"", (unsigned long)turns.count, turns.count == 1 ? @"" : @"s", (unsigned long)waiting, (unsigned long)contexts.count];
-    gPageThreadCancelButton.enabled = (waiting > 0);
+    ui->_pageThreadCancelButton.enabled = (waiting > 0);
     NSDictionary *latest = LatestAnswer(turns);
-    gLatestAnswerId = latest[@"id"];
-    gKeepReply.enabled = gLatestAnswerId.length && [tabId isEqual:gActiveTab] && ConversationString(latest, @"recipientSessionID").length;
-    gLatestAnswerRange = NSMakeRange(NSNotFound, 0);
-    gFollowUpButton.enabled = gReviseButton.enabled = [tabId isEqual:gActiveTab] && ConversationString(latest, @"recipientSessionID").length;
+    ui->_latestAnswerId = latest[@"id"];
+    ui->_keepReply.enabled = ui->_latestAnswerId.length && [tabId isEqual:ui->_activeTab] && ConversationString(latest, @"recipientSessionID").length;
+    ui->_latestAnswerRange = NSMakeRange(NSNotFound, 0);
+    ui->_followUpButton.enabled = ui->_reviseButton.enabled = [tabId isEqual:ui->_activeTab] && ConversationString(latest, @"recipientSessionID").length;
     NSMutableString *out = [NSMutableString string];
     if (contexts.count) {
         [out appendString:@"Context\n"];
@@ -2209,7 +2118,7 @@ static void RefreshPageThreadPanel(void) {
         }
         if (answer.length) {
             [out appendString:@"Reply:\n"];
-            if ([turn[@"id"] isEqual:gLatestAnswerId]) gLatestAnswerRange = NSMakeRange(out.length, answer.length);
+            if ([turn[@"id"] isEqual:ui->_latestAnswerId]) ui->_latestAnswerRange = NSMakeRange(out.length, answer.length);
             [out appendFormat:@"%@\nAnswered: %@\n", answer, FormatWhen(turn[@"answeredAt"])];
             NSArray *quotes = [turn[@"sourceQuotes"] isKindOfClass:NSArray.class] ? turn[@"sourceQuotes"] : @[];
             for (NSString *quote in quotes) {
@@ -2219,117 +2128,118 @@ static void RefreshPageThreadPanel(void) {
         }
         [out appendString:@"\n"];
     }
-    if (![gPageThreadText.string isEqual:out]) gPageThreadText.string = out;
+    if (![ui->_pageThreadText.string isEqual:out]) ui->_pageThreadText.string = out;
     BOOL changed = MarkAnsweredTurnsSeenForTab(tabId);
-    if (changed && gTable) [gTable reloadData];
+    if (changed && ui->_table) [ui->_table reloadData];
 }
 
-static void OpenPageThreadPanel(void) {
-    if (!gActiveTab.length) return;
-    gPageThreadTabId = gActiveTab;
-    if (!gPageThreadPanel) {
-        gPageThreadPanel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 660, 500)
+static void OpenPageThreadPanel(CrabWindowController *ui) {
+    if (!ui->_activeTab.length) return;
+    ui->_pageThreadTabId = ui->_activeTab;
+    if (!ui->_pageThreadPanel) {
+        ui->_pageThreadPanel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 660, 500)
             styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable)
             backing:NSBackingStoreBuffered defer:NO];
-        gPageThreadPanel.title = @"Page Thread";
-        gPageThreadPanel.releasedWhenClosed = NO;
-        gPageThreadPanel.minSize = NSMakeSize(614, 340);
+        ui->_pageThreadPanel.title = @"Page Thread";
+        ui->_pageThreadPanel.releasedWhenClosed = NO;
+        ui->_pageThreadPanel.minSize = NSMakeSize(614, 340);
         NSView *root = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 560, 500)];
-        gPageThreadPanel.contentView = root;
-        gPageThreadHeader = [NSTextField labelWithString:@""];
-        gPageThreadHeader.translatesAutoresizingMaskIntoConstraints = NO;
-        gPageThreadHeader.lineBreakMode = NSLineBreakByWordWrapping;
-        gPageThreadHeader.maximumNumberOfLines = 3;
-        gPageThreadHeader.cell.wraps = YES;
-        gPageThreadHeader.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
-        gPageThreadHeader.textColor = NSColor.labelColor;
-        [gPageThreadHeader setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
-        [root addSubview:gPageThreadHeader];
-        gPageThreadStatus = [NSTextField labelWithString:@""];
-        gPageThreadStatus.translatesAutoresizingMaskIntoConstraints = NO;
-        gPageThreadStatus.font = [NSFont systemFontOfSize:11 weight:NSFontWeightRegular];
-        gPageThreadStatus.textColor = NSColor.secondaryLabelColor;
-        gPageThreadStatus.lineBreakMode = NSLineBreakByTruncatingTail;
-        [root addSubview:gPageThreadStatus];
+        ui->_pageThreadPanel.contentView = root;
+        ui->_pageThreadHeader = [NSTextField labelWithString:@""];
+        ui->_pageThreadHeader.translatesAutoresizingMaskIntoConstraints = NO;
+        ui->_pageThreadHeader.lineBreakMode = NSLineBreakByWordWrapping;
+        ui->_pageThreadHeader.maximumNumberOfLines = 3;
+        ui->_pageThreadHeader.cell.wraps = YES;
+        ui->_pageThreadHeader.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
+        ui->_pageThreadHeader.textColor = NSColor.labelColor;
+        [ui->_pageThreadHeader setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+        [root addSubview:ui->_pageThreadHeader];
+        ui->_pageThreadStatus = [NSTextField labelWithString:@""];
+        ui->_pageThreadStatus.translatesAutoresizingMaskIntoConstraints = NO;
+        ui->_pageThreadStatus.font = [NSFont systemFontOfSize:11 weight:NSFontWeightRegular];
+        ui->_pageThreadStatus.textColor = NSColor.secondaryLabelColor;
+        ui->_pageThreadStatus.lineBreakMode = NSLineBreakByTruncatingTail;
+        [root addSubview:ui->_pageThreadStatus];
         NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSZeroRect];
         scroll.translatesAutoresizingMaskIntoConstraints = NO;
         scroll.hasVerticalScroller = YES;
         scroll.autohidesScrollers = YES;
         scroll.borderType = NSBezelBorder;
-        gPageThreadText = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 528, 340)];
-        gPageThreadText.editable = NO;
-        gPageThreadText.selectable = YES;
-        gPageThreadText.richText = NO;
-        gPageThreadText.font = [NSFont systemFontOfSize:12 weight:NSFontWeightRegular];
-        gPageThreadText.textColor = NSColor.labelColor;
-        gPageThreadText.backgroundColor = NSColor.textBackgroundColor;
-        gPageThreadText.textContainerInset = NSMakeSize(8, 8);
-        gPageThreadText.autoresizingMask = NSViewWidthSizable;
-        gPageThreadText.verticallyResizable = YES;
-        gPageThreadText.horizontallyResizable = NO;
-        gPageThreadText.textContainer.widthTracksTextView = YES;
-        [gPageThreadText setAccessibilityLabel:@"Page thread conversation"];
-        scroll.documentView = gPageThreadText;
+        ui->_pageThreadText = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 528, 340)];
+        ui->_pageThreadText.editable = NO;
+        ui->_pageThreadText.selectable = YES;
+        ui->_pageThreadText.richText = NO;
+        ui->_pageThreadText.font = [NSFont systemFontOfSize:12 weight:NSFontWeightRegular];
+        ui->_pageThreadText.textColor = NSColor.labelColor;
+        ui->_pageThreadText.backgroundColor = NSColor.textBackgroundColor;
+        ui->_pageThreadText.textContainerInset = NSMakeSize(8, 8);
+        ui->_pageThreadText.autoresizingMask = NSViewWidthSizable;
+        ui->_pageThreadText.verticallyResizable = YES;
+        ui->_pageThreadText.horizontallyResizable = NO;
+        ui->_pageThreadText.textContainer.widthTracksTextView = YES;
+        [ui->_pageThreadText setAccessibilityLabel:@"Page thread conversation"];
+        scroll.documentView = ui->_pageThreadText;
         [root addSubview:scroll];
-        gPageThreadCancelButton = [NSButton buttonWithTitle:@"Cancel Request…" target:gDelegate action:@selector(showCancelTurnMenu:)];
-        gPageThreadCancelButton.bezelStyle = NSBezelStyleTexturedRounded;
-        gPageThreadCancelButton.translatesAutoresizingMaskIntoConstraints = NO;
-        [root addSubview:gPageThreadCancelButton];
-        gFollowUpButton = [NSButton buttonWithTitle:@"Follow Up…" target:gDelegate action:@selector(followUp:)];
-        gReviseButton = [NSButton buttonWithTitle:@"Revise Selection…" target:gDelegate action:@selector(followUp:)];
-        gFollowUpButton.toolTip = @"Ask the same agent about the latest answer using the original excerpt";
-        gReviseButton.toolTip = @"Select a passage in the latest answer, then request a replacement";
-        gKeepReply = [NSButton buttonWithTitle:@"Keep Reply…" target:gDelegate action:@selector(keepReply:)];
-        for (NSButton *button in @[gFollowUpButton, gReviseButton, gKeepReply]) {
+        ui->_pageThreadCancelButton = [NSButton buttonWithTitle:@"Cancel Request…" target:ui action:@selector(showCancelTurnMenu:)];
+        ui->_pageThreadCancelButton.bezelStyle = NSBezelStyleTexturedRounded;
+        ui->_pageThreadCancelButton.translatesAutoresizingMaskIntoConstraints = NO;
+        [root addSubview:ui->_pageThreadCancelButton];
+        ui->_followUpButton = [NSButton buttonWithTitle:@"Follow Up…" target:ui action:@selector(followUp:)];
+        ui->_reviseButton = [NSButton buttonWithTitle:@"Revise Selection…" target:ui action:@selector(followUp:)];
+        ui->_followUpButton.toolTip = @"Ask the same agent about the latest answer using the original excerpt";
+        ui->_reviseButton.toolTip = @"Select a passage in the latest answer, then request a replacement";
+        ui->_keepReply = [NSButton buttonWithTitle:@"Keep Reply…" target:ui action:@selector(keepReply:)];
+        for (NSButton *button in @[ui->_followUpButton, ui->_reviseButton, ui->_keepReply]) {
             button.bezelStyle = NSBezelStyleTexturedRounded;
             button.translatesAutoresizingMaskIntoConstraints = NO;
             [root addSubview:button];
-            [button.centerYAnchor constraintEqualToAnchor:gPageThreadCancelButton.centerYAnchor].active = YES;
+            [button.centerYAnchor constraintEqualToAnchor:ui->_pageThreadCancelButton.centerYAnchor].active = YES;
         }
-        [gFollowUpButton.leadingAnchor constraintEqualToAnchor:gPageThreadCancelButton.trailingAnchor constant:8].active = YES;
-        [gReviseButton.leadingAnchor constraintEqualToAnchor:gFollowUpButton.trailingAnchor constant:8].active = YES;
-        [gKeepReply.leadingAnchor constraintEqualToAnchor:gReviseButton.trailingAnchor constant:8].active = YES;
-        NSButton *closeButton = [NSButton buttonWithTitle:@"Close" target:gDelegate action:@selector(closePageThread:)];
+        [ui->_followUpButton.leadingAnchor constraintEqualToAnchor:ui->_pageThreadCancelButton.trailingAnchor constant:8].active = YES;
+        [ui->_reviseButton.leadingAnchor constraintEqualToAnchor:ui->_followUpButton.trailingAnchor constant:8].active = YES;
+        [ui->_keepReply.leadingAnchor constraintEqualToAnchor:ui->_reviseButton.trailingAnchor constant:8].active = YES;
+        NSButton *closeButton = [NSButton buttonWithTitle:@"Close" target:ui action:@selector(closePageThread:)];
         closeButton.bezelStyle = NSBezelStyleTexturedRounded;
         closeButton.translatesAutoresizingMaskIntoConstraints = NO;
         closeButton.keyEquivalent = @"\e";
         [root addSubview:closeButton];
         [NSLayoutConstraint activateConstraints:@[
-            [gPageThreadHeader.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:16],
-            [gPageThreadHeader.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-16],
-            [gPageThreadHeader.topAnchor constraintEqualToAnchor:root.topAnchor constant:14],
-            [gPageThreadStatus.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:16],
-            [gPageThreadStatus.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-16],
-            [gPageThreadStatus.topAnchor constraintEqualToAnchor:gPageThreadHeader.bottomAnchor constant:6],
+            [ui->_pageThreadHeader.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:16],
+            [ui->_pageThreadHeader.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-16],
+            [ui->_pageThreadHeader.topAnchor constraintEqualToAnchor:root.topAnchor constant:14],
+            [ui->_pageThreadStatus.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:16],
+            [ui->_pageThreadStatus.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-16],
+            [ui->_pageThreadStatus.topAnchor constraintEqualToAnchor:ui->_pageThreadHeader.bottomAnchor constant:6],
             [scroll.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:16],
             [scroll.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-16],
-            [scroll.topAnchor constraintEqualToAnchor:gPageThreadStatus.bottomAnchor constant:8],
-            [scroll.bottomAnchor constraintEqualToAnchor:gPageThreadCancelButton.topAnchor constant:-10],
-            [gPageThreadCancelButton.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:16],
-            [gPageThreadCancelButton.bottomAnchor constraintEqualToAnchor:root.bottomAnchor constant:-12],
+            [scroll.topAnchor constraintEqualToAnchor:ui->_pageThreadStatus.bottomAnchor constant:8],
+            [scroll.bottomAnchor constraintEqualToAnchor:ui->_pageThreadCancelButton.topAnchor constant:-10],
+            [ui->_pageThreadCancelButton.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:16],
+            [ui->_pageThreadCancelButton.bottomAnchor constraintEqualToAnchor:root.bottomAnchor constant:-12],
             [closeButton.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-16],
             [closeButton.bottomAnchor constraintEqualToAnchor:root.bottomAnchor constant:-12],
             [closeButton.widthAnchor constraintEqualToConstant:80],
         ]];
     }
     if (!gSeenTurnIds) gSeenTurnIds = [NSMutableSet set];
-    MarkAnsweredTurnsSeenForTab(gPageThreadTabId);
-    if (gTable) [gTable reloadData];
-    RefreshPageThreadPanel();
-    [gPageThreadPanel center];
-    [gPageThreadPanel makeKeyAndOrderFront:nil];
+    MarkAnsweredTurnsSeenForTab(ui->_pageThreadTabId);
+    if (ui->_table) [ui->_table reloadData];
+    RefreshPageThreadPanel(ui);
+    [ui->_pageThreadPanel center];
+    [ui->_pageThreadPanel makeKeyAndOrderFront:nil];
 }
 
-static void RecordHistoryVisit(NSString *url, NSString *title) {
+static void RecordHistoryVisit(NSString *tid, NSString *url, NSString *title) {
     if (!IsWebURL(url) || !gHistory) return;
-    if (ActiveProfileIncognito()) return;
-    NSString *pid = gSpace[@"profileId"] ?: @"";
+    NSDictionary *owner = FindTabOwner(tid);
+    if (!owner || [owner[@"isIncognito"] boolValue]) return;
+    NSString *pid = owner[@"profileId"];
     for (NSInteger i = (NSInteger)gHistory.count - 1; i >= 0; i--) {
         NSDictionary *row = gHistory[(NSUInteger)i];
         if ([row[@"url"] isEqual:url] && [RowProfileId(row) isEqual:pid]) [gHistory removeObjectAtIndex:(NSUInteger)i];
     }
     NSNumber *now = @([[NSDate date] timeIntervalSince1970]);
-    NSDictionary *row = @{@"id": NewLocalId(@"h"), @"url": url, @"title": title ?: @"", @"visitedAt": now, @"visitCount": @1, @"profileID": @{@"rawValue": pid}};
+    NSDictionary *row = @{@"id": UniqueUIId(@"h"), @"url": url, @"title": title ?: @"", @"visitedAt": now, @"visitCount": @1, @"profileID": @{@"rawValue": pid}};
     [gHistory insertObject:row atIndex:0];
     AppendOp(@{@"kind": @"history_add", @"url": url, @"title": title ?: @"", @"profile_id": pid, @"at": now});
 }
@@ -2341,26 +2251,26 @@ static BOOL ProfileHasBookmark(NSString *url, NSString *pid) {
     return NO;
 }
 
-static void UpdateBookmarkState(void) {
-    if (!gBookmarkButton) return;
-    WKWebView *web = gActiveTab ? gViews[gActiveTab] : nil;
+static void UpdateBookmarkState(CrabWindowController *ui) {
+    if (!ui->_bookmarkButton) return;
+    WKWebView *web = ui->_activeTab ? gViews[ui->_activeTab] : nil;
     NSString *url = web.URL.absoluteString;
-    if (!url.length) url = gAddress ? gAddress.stringValue : @"";
-    NSString *pid = gSpace[@"profileId"] ?: @"";
+    if (!url.length) url = ui->_address ? ui->_address.stringValue : @"";
+    NSString *pid = ui->_space[@"profileId"] ?: @"";
     BOOL marked = ProfileHasBookmark(url, pid);
-    gBookmarkButton.image = SymbolImage(marked ? @"star.fill" : @"star",
+    ui->_bookmarkButton.image = SymbolImage(marked ? @"star.fill" : @"star",
         marked ? @"Remove Bookmark" : @"Bookmark", 13, NSFontWeightMedium,
         marked ? NSColor.systemYellowColor : NSColor.controlTextColor);
-    gBookmarkButton.toolTip = marked ? @"Remove Bookmark" : @"Bookmark";
-    [gBookmarkButton setAccessibilityLabel:gBookmarkButton.toolTip];
-    gBookmarkButton.enabled = (gActiveTab.length > 0 && IsWebURL(url));
+    ui->_bookmarkButton.toolTip = marked ? @"Remove Bookmark" : @"Bookmark";
+    [ui->_bookmarkButton setAccessibilityLabel:ui->_bookmarkButton.toolTip];
+    ui->_bookmarkButton.enabled = (ui->_activeTab.length > 0 && IsWebURL(url));
 }
 
-static NSArray *ScopedWork(void);
-static NSArray *LibraryRowsForKind(NSString *kind) {
+static NSArray *ScopedWork(CrabWindowController *ui);
+static NSArray *LibraryRowsForKind(CrabWindowController *ui, NSString *kind) {
     NSMutableArray *out = [NSMutableArray array];
-    NSString *pid = gSpace[@"profileId"] ?: @"";
-    NSString *q = [gLibraryQuery lowercaseString];
+    NSString *pid = ui->_space[@"profileId"] ?: @"";
+    NSString *q = [ui->_libraryQuery lowercaseString];
     if ([kind isEqual:@"saved"]) {
         for (NSDictionary *row in gSavedConversations) {
             if (![ConversationString(row, @"profileId") isEqualToString:pid]) continue;
@@ -2373,8 +2283,8 @@ static NSArray *LibraryRowsForKind(NSString *kind) {
         return out;
     }
     if ([kind isEqual:@"work"]) {
-        for (NSDictionary *row in ScopedWork()) {
-            if ([row[@"state"] isEqual:@"done"] && gShowCompleted.state != NSControlStateValueOn) continue;
+        for (NSDictionary *row in ScopedWork(ui)) {
+            if ([row[@"state"] isEqual:@"done"] && ui->_showCompleted.state != NSControlStateValueOn) continue;
             if (q.length) {
                 NSString *hay = [NSString stringWithFormat:@"%@ %@ %@", row[@"title"] ?: @"", row[@"summary"] ?: @"", row[@"state"] ?: @""];
                 if ([hay rangeOfString:q options:NSCaseInsensitiveSearch].location == NSNotFound) continue;
@@ -2398,9 +2308,9 @@ static NSArray *LibraryRowsForKind(NSString *kind) {
     return out;
 }
 
-static NSDictionary *DisplayedWork(void) {
-    NSInteger row = gLibraryTable.selectedRow;
-    return [gLibraryKind isEqual:@"work"] && row >= 0 && (NSUInteger)row < gLibraryRows.count ? gLibraryRows[(NSUInteger)row] : nil;
+static NSDictionary *DisplayedWork(CrabWindowController *ui) {
+    NSInteger row = ui->_libraryTable.selectedRow;
+    return [ui->_libraryKind isEqual:@"work"] && row >= 0 && (NSUInteger)row < ui->_libraryRows.count ? ui->_libraryRows[(NSUInteger)row] : nil;
 }
 
 static NSString *WorkStatus(NSDictionary *item) {
@@ -2411,17 +2321,17 @@ static NSString *WorkStatus(NSDictionary *item) {
 }
 
 static NSString *AgentName(NSDictionary *session);
-static NSArray *gAgentRows, *gApprovalRows;
+static NSArray *gAgentRows;
 
-static NSAttributedString *WorkDetail(NSDictionary *item, BOOL side) {
+static NSAttributedString *WorkDetail(CrabWindowController *ui, NSDictionary *item, BOOL side) {
     NSMutableAttributedString *body = [NSMutableAttributedString new];
     if (gWorkLoadError.length) {
         AppendChatBlock(body, @"Work unavailable", gWorkLoadError, NSColor.systemOrangeColor);
     } else if (!item) {
-        NSString *help = (!side && gLibraryRows.count) ? @"Select an item to read the agent’s claim and review it." :
-            !side && gLibraryQuery.length ? @"Try a different search or show completed work." :
+        NSString *help = (!side && ui->_libraryRows.count) ? @"Select an item to read the agent’s claim and review it." :
+            !side && ui->_libraryQuery.length ? @"Try a different search or show completed work." :
             @"Work appears here when an agent submits a draft or a result.";
-        AppendChatBlock(body, (!side && gLibraryRows.count) ? @"Work inbox" : @"No work to show", help, NSColor.secondaryLabelColor);
+        AppendChatBlock(body, (!side && ui->_libraryRows.count) ? @"Work inbox" : @"No work to show", help, NSColor.secondaryLabelColor);
     } else {
         if (side) AppendChatBlock(body, WorkStatus(item), ConversationString(item, @"title"), NSColor.labelColor);
         BOOL private = [item[@"isPrivate"] boolValue];
@@ -2441,119 +2351,119 @@ static NSAttributedString *WorkDetail(NSDictionary *item, BOOL side) {
     return body;
 }
 
-static NSArray *ScopedWork(void) {
-    NSString *key = [@"ps_" stringByAppendingString:gActiveTab ?: @""];
-    return ActiveProfileIncognito() ? gPrivateWork[key] ?: @[] : gWorkItems;
+static NSArray *ScopedWork(CrabWindowController *ui) {
+    NSString *key = [@"ps_" stringByAppendingString:ui->_activeTab ?: @""];
+    return ActiveProfileIncognito(ui) ? gPrivateWork[key] ?: @[] : gWorkItems;
 }
 
-static void UpdateSideWork(void) {
-    if (!gSideWorkPicker) return;
-    NSString *selected = gSelectedWorkId ?: [gSideWorkPicker.selectedItem.representedObject objectForKey:@"id"];
-    [gSideWorkPicker removeAllItems];
-    gSideWorkText.string = @"";
-    if (gWorkSwitcher.selectedSegment != 1) return;
-    for (NSDictionary *item in ScopedWork().reverseObjectEnumerator) {
+static void UpdateSideWork(CrabWindowController *ui) {
+    if (!ui->_sideWorkPicker) return;
+    NSString *selected = ui->_selectedWorkId ?: [ui->_sideWorkPicker.selectedItem.representedObject objectForKey:@"id"];
+    [ui->_sideWorkPicker removeAllItems];
+    ui->_sideWorkText.string = @"";
+    if (ui->_workSwitcher.selectedSegment != 1) return;
+    for (NSDictionary *item in ScopedWork(ui).reverseObjectEnumerator) {
         if ([item[@"state"] isEqual:@"done"]) continue;
         NSMenuItem *entry = [[NSMenuItem alloc] initWithTitle:ConversationString(item, @"title") action:nil keyEquivalent:@""];
         entry.representedObject = item;
-        [gSideWorkPicker.menu addItem:entry];
-        if ([selected isEqual:item[@"id"]]) { [gSideWorkPicker selectItem:entry]; gSelectedWorkId = nil; }
+        [ui->_sideWorkPicker.menu addItem:entry];
+        if ([selected isEqual:item[@"id"]]) { [ui->_sideWorkPicker selectItem:entry]; ui->_selectedWorkId = nil; }
     }
-    NSDictionary *item = gSideWorkPicker.selectedItem.representedObject;
-    gSideWorkPicker.enabled = item != nil;
-    gSideReview.enabled = item != nil && !gWorkLoadError;
-    if (!item) [gSideWorkPicker addItemWithTitle:@"No open work"];
-    [gSideWorkText.textStorage setAttributedString:WorkDetail(item, YES)];
-    [gSideWorkText scrollRangeToVisible:NSMakeRange(0, 0)];
+    NSDictionary *item = ui->_sideWorkPicker.selectedItem.representedObject;
+    ui->_sideWorkPicker.enabled = item != nil;
+    ui->_sideReview.enabled = item != nil && !gWorkLoadError;
+    if (!item) [ui->_sideWorkPicker addItemWithTitle:@"No open work"];
+    [ui->_sideWorkText.textStorage setAttributedString:WorkDetail(ui, item, YES)];
+    [ui->_sideWorkText scrollRangeToVisible:NSMakeRange(0, 0)];
 }
 
-static void UpdateWorkDetail(void) {
-    BOOL shown = [gLibraryKind isEqual:@"work"];
-    gWorkDetails.hidden = gShowCompleted.hidden = !shown;
-    gWorkDetailHeight.constant = shown ? 136 : 0;
-    gLibraryPanel.title = shown ? @"Library — Work" : @"Library";
-    if (!shown) { gWorkDetailText.string = @""; return; }
-    NSDictionary *item = DisplayedWork();
-    NSAttributedString *body = WorkDetail(item, NO);
-    if (![body.string isEqual:gWorkDetailText.string]) {
-        [gWorkDetailText.textStorage setAttributedString:body];
-        [gWorkDetailText scrollRangeToVisible:NSMakeRange(0, 0)];
+static void UpdateWorkDetail(CrabWindowController *ui) {
+    BOOL shown = [ui->_libraryKind isEqual:@"work"];
+    ui->_workDetails.hidden = ui->_showCompleted.hidden = !shown;
+    ui->_workDetailHeight.constant = shown ? 136 : 0;
+    ui->_libraryPanel.title = shown ? @"Library — Work" : @"Library";
+    if (!shown) { ui->_workDetailText.string = @""; return; }
+    NSDictionary *item = DisplayedWork(ui);
+    NSAttributedString *body = WorkDetail(ui, item, NO);
+    if (![body.string isEqual:ui->_workDetailText.string]) {
+        [ui->_workDetailText.textStorage setAttributedString:body];
+        [ui->_workDetailText scrollRangeToVisible:NSMakeRange(0, 0)];
     }
 }
 
-static void UpdateLibraryButtons(void) {
-    NSInteger selected = gLibraryTable ? gLibraryTable.selectedRow : -1;
-    BOOL has = selected >= 0 && (NSUInteger)selected < gLibraryRows.count;
-    BOOL downloadsKind = [gLibraryKind isEqual:@"downloads"];
-    BOOL workKind = [gLibraryKind isEqual:@"work"];
-    BOOL savedKind = [gLibraryKind isEqual:@"saved"];
-    if (gLibraryOpenButton) {
-        gLibraryOpenButton.hidden = workKind;
-        gLibraryOpenButton.enabled = has;
-        [gLibraryOpenButton setTitle:downloadsKind ? @"Reveal" : (savedKind ? @"Restore" : @"Open")];
+static void UpdateLibraryButtons(CrabWindowController *ui) {
+    NSInteger selected = ui->_libraryTable ? ui->_libraryTable.selectedRow : -1;
+    BOOL has = selected >= 0 && (NSUInteger)selected < ui->_libraryRows.count;
+    BOOL downloadsKind = [ui->_libraryKind isEqual:@"downloads"];
+    BOOL workKind = [ui->_libraryKind isEqual:@"work"];
+    BOOL savedKind = [ui->_libraryKind isEqual:@"saved"];
+    if (ui->_libraryOpenButton) {
+        ui->_libraryOpenButton.hidden = workKind;
+        ui->_libraryOpenButton.enabled = has;
+        [ui->_libraryOpenButton setTitle:downloadsKind ? @"Reveal" : (savedKind ? @"Restore" : @"Open")];
         if (downloadsKind && has) {
-            NSDictionary *item = gLibraryRows[(NSUInteger)selected];
+            NSDictionary *item = ui->_libraryRows[(NSUInteger)selected];
             NSString *destination = item[@"destination"] ?: @"";
             BOOL terminal = [item[@"state"] isEqual:@"completed"] || [item[@"state"] isEqual:@"failed"] || [item[@"state"] isEqual:@"canceled"];
-            gLibraryOpenButton.enabled = terminal && destination.length && [NSFileManager.defaultManager fileExistsAtPath:destination];
+            ui->_libraryOpenButton.enabled = terminal && destination.length && [NSFileManager.defaultManager fileExistsAtPath:destination];
         }
     }
-    if (gLibraryRemoveButton) {
-        gLibraryRemoveButton.enabled = has;
-        gLibraryRemoveButton.hidden = workKind;
+    if (ui->_libraryRemoveButton) {
+        ui->_libraryRemoveButton.enabled = has;
+        ui->_libraryRemoveButton.hidden = workKind;
     }
-    if (gLibraryCancelButton) {
-        gLibraryCancelButton.hidden = !downloadsKind;
-        BOOL active = downloadsKind && has && [gLibraryRows[(NSUInteger)selected][@"state"] isEqual:@"receiving"];
-        gLibraryCancelButton.enabled = active;
+    if (ui->_libraryCancelButton) {
+        ui->_libraryCancelButton.hidden = !downloadsKind;
+        BOOL active = downloadsKind && has && [ui->_libraryRows[(NSUInteger)selected][@"state"] isEqual:@"receiving"];
+        ui->_libraryCancelButton.enabled = active;
     }
-    UpdateWorkDetail();
-    gWorkListBottom.constant = workKind ? -27 : -1;
+    UpdateWorkDetail(ui);
+    ui->_workListBottom.constant = workKind ? -27 : -1;
     if (workKind && gWorkLoadError.length) has = NO;
-    if (gWorkCheckButton) {
-        gWorkCheckButton.hidden = !workKind;
-        gWorkCheckButton.enabled = workKind && has && ![DisplayedWork()[@"isPrivate"] boolValue];
+    if (ui->_workCheckButton) {
+        ui->_workCheckButton.hidden = !workKind;
+        ui->_workCheckButton.enabled = workKind && has && ![DisplayedWork(ui)[@"isPrivate"] boolValue];
     }
-    if (gLibraryClearButton) gLibraryClearButton.hidden = ![gLibraryKind isEqual:@"history"];
+    if (ui->_libraryClearButton) ui->_libraryClearButton.hidden = ![ui->_libraryKind isEqual:@"history"];
     NSString *state = @"";
-    if (workKind && has) state = gLibraryRows[(NSUInteger)selected][@"state"] ?: @"";
-    if (gWorkApproveButton) { gWorkApproveButton.hidden = !workKind; gWorkApproveButton.enabled = workKind && has && [state isEqual:@"readyForReview"]; }
-    if (gWorkChangesButton) { gWorkChangesButton.hidden = !workKind; gWorkChangesButton.enabled = workKind && has && [state isEqual:@"readyForReview"]; }
-    if (gWorkDiscardButton) { gWorkDiscardButton.hidden = !workKind; gWorkDiscardButton.enabled = workKind && has && ([state isEqual:@"readyForReview"] || [state isEqual:@"changesRequested"] || [state isEqual:@"drafted"] || [state isEqual:@"running"]); }
-    if (gWorkDoneButton) { gWorkDoneButton.hidden = !workKind; gWorkDoneButton.enabled = workKind && has && ([state isEqual:@"approved"] || [state isEqual:@"changesRequested"] || [state isEqual:@"discarded"]); }
-    if (gLibrarySearch) gLibrarySearch.stringValue = gLibraryQuery ?: @"";
-    if (gLibraryTabs) {
-        NSInteger idx = [gLibraryKind isEqual:@"bookmarks"] ? 1 : ([gLibraryKind isEqual:@"downloads"] ? 2 : ([gLibraryKind isEqual:@"work"] ? 3 : ([gLibraryKind isEqual:@"saved"] ? 4 : 0)));
-        gLibraryTabs.selectedSegment = idx;
+    if (workKind && has) state = ui->_libraryRows[(NSUInteger)selected][@"state"] ?: @"";
+    if (ui->_workApproveButton) { ui->_workApproveButton.hidden = !workKind; ui->_workApproveButton.enabled = workKind && has && [state isEqual:@"readyForReview"]; }
+    if (ui->_workChangesButton) { ui->_workChangesButton.hidden = !workKind; ui->_workChangesButton.enabled = workKind && has && [state isEqual:@"readyForReview"]; }
+    if (ui->_workDiscardButton) { ui->_workDiscardButton.hidden = !workKind; ui->_workDiscardButton.enabled = workKind && has && ([state isEqual:@"readyForReview"] || [state isEqual:@"changesRequested"] || [state isEqual:@"drafted"] || [state isEqual:@"running"]); }
+    if (ui->_workDoneButton) { ui->_workDoneButton.hidden = !workKind; ui->_workDoneButton.enabled = workKind && has && ([state isEqual:@"approved"] || [state isEqual:@"changesRequested"] || [state isEqual:@"discarded"]); }
+    if (ui->_librarySearch) ui->_librarySearch.stringValue = ui->_libraryQuery ?: @"";
+    if (ui->_libraryTabs) {
+        NSInteger idx = [ui->_libraryKind isEqual:@"bookmarks"] ? 1 : ([ui->_libraryKind isEqual:@"downloads"] ? 2 : ([ui->_libraryKind isEqual:@"work"] ? 3 : ([ui->_libraryKind isEqual:@"saved"] ? 4 : 0)));
+        ui->_libraryTabs.selectedSegment = idx;
     }
 }
 
-static void RefreshLibraryTable(void) {
+static void RefreshLibraryTable(CrabWindowController *ui) {
     NSString *selectedId = nil;
-    NSInteger prevRow = gLibraryTable ? gLibraryTable.selectedRow : -1;
-    if (prevRow >= 0 && (NSUInteger)prevRow < gLibraryRows.count) {
-        selectedId = [gLibraryRows[(NSUInteger)prevRow][@"id"] copy];
+    NSInteger prevRow = ui->_libraryTable ? ui->_libraryTable.selectedRow : -1;
+    if (prevRow >= 0 && (NSUInteger)prevRow < ui->_libraryRows.count) {
+        selectedId = [ui->_libraryRows[(NSUInteger)prevRow][@"id"] copy];
     }
-    gLibraryRows = LibraryRowsForKind(gLibraryKind ?: @"history");
-    if (gLibraryTable) {
-        gUpdating = YES;
-        [gLibraryTable reloadData];
+    ui->_libraryRows = LibraryRowsForKind(ui, ui->_libraryKind ?: @"history");
+    if (ui->_libraryTable) {
+        ui->_updating = YES;
+        [ui->_libraryTable reloadData];
         if (selectedId.length) {
-            for (NSUInteger i = 0; i < gLibraryRows.count; i++) {
-                if ([gLibraryRows[i][@"id"] isEqual:selectedId]) {
-                    [gLibraryTable selectRowIndexes:[NSIndexSet indexSetWithIndex:i] byExtendingSelection:NO];
+            for (NSUInteger i = 0; i < ui->_libraryRows.count; i++) {
+                if ([ui->_libraryRows[i][@"id"] isEqual:selectedId]) {
+                    [ui->_libraryTable selectRowIndexes:[NSIndexSet indexSetWithIndex:i] byExtendingSelection:NO];
                     break;
                 }
             }
         }
-        gUpdating = NO;
+        ui->_updating = NO;
     }
-    UpdateLibraryButtons();
+    UpdateLibraryButtons(ui);
 }
 
 // AppKit yields to the Blood owner of the review state machine. Watch atomic
 // replacements, including ones made by another local bridge or the CLI.
-static void SyncWorkInbox(BOOL acknowledge) {
+static void SyncWorkInbox(CrabWindowController *ui, BOOL acknowledge) {
     if (gUiRequest || !gSupportPath.length) return;
     NSString *path = [gSupportPath stringByAppendingPathComponent:@"workspace.json"];
     NSDictionary *file = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil];
@@ -2562,22 +2472,25 @@ static void SyncWorkInbox(BOOL acknowledge) {
     BOOL due = gWorkNextUpdate > 0 && NSDate.date.timeIntervalSince1970 >= gWorkNextUpdate;
     if (!refresh && !acknowledge && !due) return;
     gWorkStamp = stamp;
-    BOOL reading = ((gLibraryPanel.visible && [gLibraryKind isEqual:@"work"]) || (gWorkSwitcher.selectedSegment == 1 && !gChatPane.hidden)) && !ActiveProfileIncognito();
+    BOOL reading = ((ui->_libraryPanel.visible && [ui->_libraryKind isEqual:@"work"]) || (ui->_workSwitcher.selectedSegment == 1 && !ui->_chatPane.hidden)) && !ActiveProfileIncognito(ui);
     BOOL seen = acknowledge || reading;
+    gRequestWindow = ui;
     gUiRequest = [NSJSONSerialization dataWithJSONObject:@{@"kind":@"work_sync", @"refresh":@(refresh), @"acknowledge":@(seen)} options:0 error:nil];
 }
 
-static void RefreshWorkScope(void) {
-    UpdateSideWork();
-    if ([gLibraryKind isEqual:@"work"]) RefreshLibraryTable();
+static void RefreshWorkScope(CrabWindowController *ui) {
+    UpdateSideWork(ui);
+    if ([ui->_libraryKind isEqual:@"work"]) RefreshLibraryTable(ui);
 }
 
-static void PresentWorkResponse(NSDictionary *reply) {
+static void PresentWorkResponse(CrabWindowController *ui, NSDictionary *reply) {
     if (reply[@"attention"]) {
         NSUInteger count = [reply[@"attention"] unsignedIntegerValue];
-        gWorkAttention.stringValue = count ? [NSString stringWithFormat:@"●  %lu ready for review", (unsigned long)count] : @"";
-        gWorkAttention.hidden = count == 0;
-        gWorkAttentionHeight.constant = count ? 22 : 0;
+        for (CrabWindowController *window in gWindows) {
+            window->_workAttention.stringValue = count ? [NSString stringWithFormat:@"●  %lu ready for review", (unsigned long)count] : @"";
+            window->_workAttention.hidden = count == 0;
+            window->_workAttentionHeight.constant = count ? 22 : 0;
+        }
         gDismissWork.enabled = count != 0;
         NSTimeInterval next = [reply[@"next"] doubleValue];
         gWorkNextUpdate = next > NSDate.date.timeIntervalSince1970 ? next : 0;
@@ -2586,11 +2499,13 @@ static void PresentWorkResponse(NSDictionary *reply) {
         if ([reply[@"items"] isKindOfClass:NSArray.class] && (recovered || ![reply[@"items"] isEqual:gWorkItems])) {
             gWorkItems = [reply[@"items"] mutableCopy];
             for (NSString *wid in gWorkObservations.allKeys) {
-                if (![WorkGeneration(FindWorkItem(wid)) isEqual:gWorkObservations[wid][@"generation"]]) InvalidateWorkObservation(wid);
+                if (![WorkGeneration(FindWorkItem(wid)) isEqual:gWorkObservations[wid][@"generation"]]) InvalidateWorkObservation(ui, wid);
             }
-            if (gObservationPanel.visible) RefreshObservationPanel();
-            RefreshWorkScope();
-        } else if (gLibraryPanel.visible) UpdateLibraryButtons();
+            for (CrabWindowController *other in gWindows) {
+                if (other->_observationPanel.visible) RefreshObservationPanel(other);
+                RefreshWorkScope(other);
+            }
+        } else if (ui->_libraryPanel.visible) UpdateLibraryButtons(ui);
         return;
     }
     NSString *error = ConversationString(reply, @"error");
@@ -2599,7 +2514,7 @@ static void PresentWorkResponse(NSDictionary *reply) {
         if (!gPendingReview) {
             gWorkLoadError = error.length ? error : @"Could not read the work inbox.";
             gWorkNextUpdate = 0;
-            RefreshWorkScope();
+            RefreshWorkScope(ui);
             return;
         }
         gWorkStamp = nil;
@@ -2617,25 +2532,25 @@ static void PresentWorkResponse(NSDictionary *reply) {
             }
             if (gPrivatePageSessions[page]) gPrivateWork[page] = items;
         } else { gWorkStamp = nil; }
-        gSelectedWorkId = item[@"id"];
-        [gPageThreadPanel orderOut:nil];
-        gWorkSwitcher.selectedSegment = 1;
-        gChatScroll.hidden = YES;
-        gSideWork.hidden = NO;
-        RefreshWorkScope();
+        ui->_selectedWorkId = item[@"id"];
+        [ui->_pageThreadPanel orderOut:nil];
+        ui->_workSwitcher.selectedSegment = 1;
+        ui->_chatScroll.hidden = YES;
+        ui->_sideWork.hidden = NO;
+        RefreshWorkScope(ui);
     } else if ([item[@"isPrivate"] boolValue]) {
         NSMutableArray *items = gPrivateWork[gPendingReview[@"page"]];
         NSUInteger idx = [items indexOfObject:gPendingReview[@"item"]];
-        if (items && idx != NSNotFound) { items[idx] = item; RefreshWorkScope(); }
+        if (items && idx != NSNotFound) { items[idx] = item; RefreshWorkScope(ui); }
     } else {
         gWorkStamp = nil;
     }
     gPendingReview = nil;
-    SyncWorkInbox(NO);
+    SyncWorkInbox(ui, NO);
 }
 
-static void UpdateNavigationBanner(void);
-static void UpdateControlAvailability(void);
+static void UpdateNavigationBanner(CrabWindowController *ui);
+static void UpdateControlAvailability(CrabWindowController *ui);
 
 static NSString *SettingsString(NSString *key, NSString *fallback) {
     id value = gSettings[key];
@@ -2676,20 +2591,12 @@ static NSString *DownloadsDirectory(void) {
     return gDownloadsDirectory;
 }
 
-static void AttachPermissionArgs(NSMutableDictionary *args) {
+static void AttachPermissionArgs(CrabWindowController *ui, NSMutableDictionary *args) {
     if (!args) return;
     if (gSupportPath.length) args[@"permissionStore"] = [gSupportPath stringByAppendingPathComponent:@"web-permissions.json"];
-    args[@"permissionScope"] = gProfileUUID.length ? gProfileUUID : @"private";
+    args[@"permissionScope"] = ui->_profileUUID.length ? ui->_profileUUID : @"private";
 }
 
-static void SetupDownloadCapture(NSString *tid) {
-    if (!tid.length) return;
-    NSString *dir = DownloadsDirectory();
-    if (!dir.length) return;
-    WebCall(@"preview_set_downloads", @{@"tabId": tid, @"downloadDirectory": dir}, @"", ^(Object result) {
-        (void)result;
-    });
-}
 
 static NSMutableDictionary *FindDownloadRow(NSString *rowId, NSString *path) {
     for (NSMutableDictionary *row in gDownloads) {
@@ -2710,11 +2617,11 @@ static void CancelDownloadRow(NSDictionary *row) {
     }, @"", ^(Object result) { (void)result; });
 }
 
-static void HandleDownloadEvent(NSString *tid, NSString *type, NSDictionary *data) {
+static void HandleDownloadEvent(CrabWindowController *ui, NSString *tid, NSString *type, NSDictionary *data) {
     if (![data isKindOfClass:NSDictionary.class]) return;
     NSString *rid = [data[@"id"] isKindOfClass:NSString.class] ? data[@"id"] : @"";
     NSString *path = [data[@"path"] isKindOfClass:NSString.class] ? data[@"path"] : @"";
-    NSString *pid = gSpace[@"profileId"] ?: @"";
+    NSString *pid = ui->_space[@"profileId"] ?: @"";
     NSMutableDictionary *row = FindDownloadRow(rid, path);
     NSString *state = @"receiving";
     if ([type isEqual:@"download.finished"]) state = @"completed";
@@ -2727,7 +2634,7 @@ static void HandleDownloadEvent(NSString *tid, NSString *type, NSDictionary *dat
     }
     if (!row) {
         row = [NSMutableDictionary dictionary];
-        row[@"id"] = rid.length ? rid : NewLocalId(@"d");
+        row[@"id"] = rid.length ? rid : UniqueUIId(@"d");
         row[@"fileName"] = [data[@"fileName"] isKindOfClass:NSString.class] ? data[@"fileName"] : ([data[@"suggestedName"] isKindOfClass:NSString.class] ? data[@"suggestedName"] : (path.lastPathComponent ?: @"Download"));
         row[@"sourceURL"] = [data[@"sourceURL"] isKindOfClass:NSString.class] ? data[@"sourceURL"] : @"";
         row[@"destination"] = path;
@@ -2751,9 +2658,9 @@ static void HandleDownloadEvent(NSString *tid, NSString *type, NSDictionary *dat
         if (pending.length && ([type isEqual:@"download.started"] || (source.length && [source isEqual:pending]))) {
             [gPendingURLs removeObjectForKey:tid];
             [gTabErrors removeObjectForKey:tid];
-            if ([gActiveTab isEqual:tid]) {
-                UpdateNavigationBanner();
-                UpdateControlAvailability();
+            if ([ui->_activeTab isEqual:tid]) {
+                UpdateNavigationBanner(ui);
+                UpdateControlAvailability(ui);
             }
         }
     }
@@ -2775,12 +2682,12 @@ static void HandleDownloadEvent(NSString *tid, NSString *type, NSDictionary *dat
             @"profile_id": pid
         });
     }
-    if (gLibraryTable && [gLibraryKind isEqual:@"downloads"]) RefreshLibraryTable();
+    if (ui->_libraryTable && [ui->_libraryKind isEqual:@"downloads"]) RefreshLibraryTable(ui);
 }
 
-static void ProcessTabDownloads(void) {
-    if (!gTabs.count || !gViews.count) return;
-    NSArray *ids = gTabs.copy;
+static void ProcessTabDownloads(CrabWindowController *ui) {
+    if (!ui->_tabs.count || !gViews.count) return;
+    NSArray *ids = ui->_tabs.copy;
     for (NSDictionary *tab in ids) {
         NSString *tid = tab[@"id"];
         if (!tid.length || !gViews[tid]) continue;
@@ -2793,7 +2700,7 @@ static void ProcessTabDownloads(void) {
             NSString *type = ev[@"type"];
             if (![type isKindOfClass:NSString.class] || ![type hasPrefix:@"download."]) continue;
             id data = ev[@"data"];
-            if ([data isKindOfClass:NSDictionary.class]) HandleDownloadEvent(tid, type, data);
+            if ([data isKindOfClass:NSDictionary.class]) HandleDownloadEvent(ui, tid, type, data);
         }
     }
     NSMutableSet<NSString *> *activeTabs = [NSMutableSet set];
@@ -2820,12 +2727,12 @@ static void ProcessTabDownloads(void) {
             }
         }
     }
-    if (changed && gLibraryTable && [gLibraryKind isEqual:@"downloads"] && gLibraryPanel.visible) RefreshLibraryTable();
+    if (changed && ui->_libraryTable && [ui->_libraryKind isEqual:@"downloads"] && ui->_libraryPanel.visible) RefreshLibraryTable(ui);
 }
 
-static void LibraryRemoveRow(NSDictionary *row, NSString *kind) {
+static void LibraryRemoveRow(CrabWindowController *ui, NSDictionary *row, NSString *kind) {
     if (!row) return;
-    NSString *pid = gSpace[@"profileId"] ?: @"";
+    NSString *pid = ui->_space[@"profileId"] ?: @"";
     if ([kind isEqual:@"history"]) {
         NSString *rid = row[@"id"] ?: @"";
         for (NSInteger i = (NSInteger)gHistory.count - 1; i >= 0; i--) {
@@ -2841,7 +2748,7 @@ static void LibraryRemoveRow(NSDictionary *row, NSString *kind) {
             }
         }
         AppendOp(@{@"kind": @"bookmark_remove", @"id": rid, @"url": url, @"profile_id": pid});
-        UpdateBookmarkState();
+        UpdateBookmarkState(ui);
     } else {
         NSString *rid = row[@"id"] ?: @"";
         if ([row[@"state"] isEqual:@"receiving"]) {
@@ -2858,29 +2765,28 @@ static void LibraryRemoveRow(NSDictionary *row, NSString *kind) {
     }
 }
 
-static void LibraryClearHistory(void) {
-    NSString *pid = gSpace[@"profileId"] ?: @"";
+static void LibraryClearHistory(CrabWindowController *ui) {
+    NSString *pid = ui->_space[@"profileId"] ?: @"";
     for (NSInteger i = (NSInteger)gHistory.count - 1; i >= 0; i--) {
         if ([RowProfileId(gHistory[(NSUInteger)i]) isEqual:pid]) [gHistory removeObjectAtIndex:(NSUInteger)i];
     }
     AppendOp(@{@"kind": @"history_clear", @"profile_id": pid});
 }
 
-static void SelectTab(NSString *tabId);
-static void AssignTabToPane(NSString *paneId, NSString *tabId);
-static void SplitActive(BOOL rowSplit);
-static void SwitchToSpace(NSMutableDictionary *space);
+static void SelectTab(CrabWindowController *ui, NSString *tabId);
+static void AssignTabToPane(CrabWindowController *ui, NSString *paneId, NSString *tabId);
+static void SplitActive(CrabWindowController *ui, BOOL rowSplit);
+static void SwitchToSpace(CrabWindowController *ui, NSMutableDictionary *space);
 
-static void SaveActiveSpaceState(void) {
-    if (!gSpace) return;
-    gSpace[@"tabs"] = gTabs;
-    gSpace[@"panes"] = gPaneItems;
-    gSpace[@"layout"] = gLayout;
-    gSpace[@"active"] = gActiveTab ?: @"";
-    gSpace[@"activePane"] = gActivePane ?: @"";
-    gSpace[@"newIds"] = gNewIds;
-    gSpace[@"closedIds"] = gClosedIds;
-    for (NSMutableDictionary *tab in gTabs) {
+static void SaveActiveSpaceState(CrabWindowController *ui) {
+    if (!ui->_space) return;
+    if (!ActiveProfileIncognito(ui)) ui->_lastPublicSpace = ui->_space[@"id"];
+    ui->_space[@"tabs"] = ui->_tabs;
+    ui->_space[@"panes"] = ui->_paneItems;
+    ui->_space[@"layout"] = ui->_layout;
+    ui->_space[@"active"] = ui->_activeTab ?: @"";
+    ui->_space[@"activePane"] = ui->_activePane ?: @"";
+    for (NSMutableDictionary *tab in ui->_tabs) {
         NSString *tid = tab[@"id"];
         WKWebView *web = gViews[tid];
         if (web.URL.absoluteString.length) tab[@"url"] = web.URL.absoluteString;
@@ -2888,52 +2794,60 @@ static void SaveActiveSpaceState(void) {
     }
 }
 
-static void SavePatch(void) {
-    if (!gPatchPath.length) return;
-    SaveActiveSpaceState();
-    NSMutableDictionary *spacesPatch = [NSMutableDictionary dictionary];
+static NSDictionary *WindowPlacement(CrabWindowController *ui) {
+    return @{@"id":ui->_windowId, @"frame":ui->_window.stringWithSavedFrame,
+             @"sidebarCollapsed":@(ui->_sidebarCollapsed)};
+}
+
+// A single atomic handoff to Blood. Include the final owner for every
+// public space and tab, including background windows. Private rows never
+// cross this boundary, even if the private space was selected at quit.
+static BOOL SavePatch(void) {
+    if (!gPatchPath.length) return NO;
+    NSMutableArray *windows = [NSMutableArray array];
+    for (CrabWindowController *ui in gWindows) {
+        SaveActiveSpaceState(ui);
+        if (ui->_activeTab.length) SyncSavedConversationForTabIfSaved(ui, ui->_activeTab);
+        NSString *sid = ui->_lastPublicSpace;
+        if (!sid.length) return NO;
+        [windows addObject:@{@"id":ui->_windowId, @"activeSpace":sid}];
+        gWindowPlacements[ui->_windowId] = WindowPlacement(ui);
+    }
+    NSMutableArray *profiles = [NSMutableArray array];
     for (NSDictionary *profile in gProfiles) {
         if ([profile[@"isIncognito"] boolValue]) continue;
-        for (NSDictionary *space in profile[@"spaces"]) {
-            NSArray *tabs = space[@"tabs"] ?: @[];
-            NSDictionary *panes = space[@"panes"] ?: @{};
-            NSMutableDictionary *urls = [NSMutableDictionary dictionary];
-            NSMutableArray *newTabs = [NSMutableArray array];
-            NSMutableArray *order = [NSMutableArray array];
-            for (NSDictionary *tab in tabs) {
-                NSString *tid = tab[@"id"] ?: @"";
-                if (!tid.length) continue;
-                [order addObject:tid];
-                NSString *url = tab[@"url"] ?: @"";
-                if (url.length) urls[tid] = url;
-                if (![tab[@"existing"] boolValue]) {
-                    NSString *pane = @"";
-                    for (NSString *pid in panes) if ([panes[pid] isEqual:tid]) { pane = pid; break; }
-                    if (!pane.length) pane = [@"pn_" stringByAppendingString:tid];
-                    [newTabs addObject:@{@"id": tid, @"url": url, @"title": tab[@"title"] ?: @"", @"pane": pane}];
-                }
-            }
-            NSDictionary *sp = @{
-                @"active": space[@"active"] ?: @"",
-                @"active_pane": space[@"activePane"] ?: @"",
-                @"urls": urls,
-                @"new_tabs": newTabs,
-                @"closed": space[@"closedIds"] ?: @[],
-                @"order": order,
-                @"panes": panes,
-                @"layout": space[@"layout"] ?: @{@"kind": @"pane", @"paneID": @"pn_none"},
-            };
-            if (space[@"id"]) spacesPatch[space[@"id"]] = sp;
-        }
+        [profiles addObject:profile];
     }
-    NSDictionary *patch = @{
-        @"active_profile": ActiveProfileIncognito() ? @"" : gSpace[@"profileId"] ?: @"",
-        @"active_space": ActiveProfileIncognito() ? @"" : gSpace[@"id"] ?: @"",
-        @"spaces": spacesPatch,
-        @"ops": gOps ? [gOps copy] : @[],
-    };
+    NSMutableArray *discarded = [NSMutableArray array];
+    for (NSArray *ids in gDiscardedTabs.allValues) [discarded addObjectsFromArray:ids];
+    [gWindowPlacements removeObjectsForKeys:gClosedWindows.array];
+    NSDictionary *patch = @{@"focusedWindow":FrontWindow()->_windowId, @"windowPlacements":gWindowPlacements.allValues,
+        @"windows":windows, @"closedWindows":gClosedWindows.array, @"discardedTabs":discarded,
+        @"profiles":profiles, @"ops":gOps};
     NSData *data = [NSJSONSerialization dataWithJSONObject:patch options:0 error:nil];
-    if (data && !BNKWritePrivateData(gPatchPath, data)) NSLog(@"Could not save browser changes.");
+    return data && BNKWritePrivateData(gPatchPath, data);
+}
+
+static BOOL RequestQuit(void) {
+    if (gClosed) return YES;
+    if (gSaving) return NO;
+    gSaving = YES;
+    if (!SavePatch()) {
+        ShowError(@"CrabScape couldn’t save the windows. Check the support folder and available disk space, then quit again.");
+        gSaving = NO;
+        return NO;
+    }
+    gClosed = YES;
+    return YES;
+}
+
+static BOOL DropOnPane(CrabWindowController *ui, NSString *pid, id<NSDraggingInfo> sender) {
+    NSString *tid = [sender.draggingPasteboard stringForType:CrabTabType];
+    CrabWindowController *from = ControllerForTab(tid);
+    if (!from || sender.draggingSource != from->_table || !pid.length) return NO;
+    if (from != ui) return MoveBrowserTab(from, tid, ui, pid, -1);
+    AssignTabToPane(ui, pid, tid);
+    return YES;
 }
 
 @interface CrabDropOverlay : NSView
@@ -2954,11 +2868,12 @@ static void SavePatch(void) {
     self.superview.layer.borderWidth = 0.0;
 }
 - (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+    CrabWindowController *ui = (id)self.window.delegate;
+    if (!ui) return NO;
     self.superview.layer.borderWidth = 0.0;
     NSString *tid = [sender.draggingPasteboard stringForType:CrabTabType];
     if (!tid.length || !self.paneId.length) return NO;
-    AssignTabToPane(self.paneId, tid);
-    return YES;
+    return DropOnPane(ui, self.paneId, sender);
 }
 @end
 
@@ -2979,21 +2894,43 @@ static void SavePatch(void) {
     self.layer.borderWidth = 0.0;
 }
 - (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+    CrabWindowController *ui = (id)self.window.delegate;
+    if (!ui) return NO;
     self.layer.borderWidth = 0.0;
     NSString *tid = [sender.draggingPasteboard stringForType:CrabTabType];
     if (!tid.length || !self.paneId.length) return NO;
-    AssignTabToPane(self.paneId, tid);
-    return YES;
+    return DropOnPane(ui, self.paneId, sender);
 }
 @end
 
-@class CrabPaneView;
-static void LayoutNode(NSDictionary *node, NSRect rect) {
+// Focus follows a click inside WebKit, including a click on a form field.
+// Let WebKit receive that same event after selecting the owning pane.
+@interface CrabBrowserWindow : NSWindow
+@end
+@implementation CrabBrowserWindow
+- (void)sendEvent:(NSEvent *)event {
+    if (event.type == NSEventTypeLeftMouseDown || event.type == NSEventTypeRightMouseDown) {
+        CrabWindowController *ui = (id)self.delegate;
+        if (ui && !ui->_retired && ui->_paneViews.count > 1 && !self.attachedSheet) {
+            NSPoint point = [ui->_paneHost convertPoint:event.locationInWindow fromView:nil];
+            for (NSString *pid in ui->_paneViews) {
+                if (!NSPointInRect(point, ui->_paneViews[pid].frame)) continue;
+                NSString *tid = ui->_paneItems[pid];
+                if (tid.length && ![tid isEqual:ui->_activeTab]) SelectTab(ui, tid);
+                break;
+            }
+        }
+    }
+    [super sendEvent:event];
+}
+@end
+
+static void LayoutNode(CrabWindowController *ui, NSDictionary *node, NSRect rect) {
     if (![node isKindOfClass:NSDictionary.class]) return;
     NSString *kind = node[@"kind"];
     if ([kind isEqual:@"pane"]) {
         NSString *pid = node[@"paneID"];
-        NSView *view = gPaneViews[pid];
+        NSView *view = ui->_paneViews[pid];
         if (view) view.frame = rect;
         return;
     }
@@ -3010,47 +2947,82 @@ static void LayoutNode(NSDictionary *node, NSRect rect) {
         double lead = span * fraction;
         NSRect a = NSMakeRect(rect.origin.x, rect.origin.y, lead, rect.size.height);
         NSRect b = NSMakeRect(rect.origin.x + lead + gap, rect.origin.y, span - lead, rect.size.height);
-        LayoutNode(first, a);
-        LayoutNode(second, b);
+        LayoutNode(ui, first, a);
+        LayoutNode(ui, second, b);
     } else {
         double span = MAX(0.0, rect.size.height - gap);
         double lead = span * fraction;
         NSRect a = NSMakeRect(rect.origin.x, rect.origin.y + span - lead + gap, rect.size.width, lead);
         NSRect b = NSMakeRect(rect.origin.x, rect.origin.y, rect.size.width, span - lead);
-        LayoutNode(first, b);
-        LayoutNode(second, a);
+        LayoutNode(ui, first, b);
+        LayoutNode(ui, second, a);
     }
 }
 
-static void LayoutPanes(void) {
-    if (!gPaneHost) return;
-    LayoutNode(gLayout, gPaneHost.bounds);
+static void LayoutPanes(CrabWindowController *ui) {
+    if (!ui->_paneHost) return;
+    LayoutNode(ui, ui->_layout, ui->_paneHost.bounds);
 }
 
-static void AttachPaneItems(void) {
-    if (!gPaneViews) return;
-    for (NSString *pid in gPaneViews) {
-        NSView *container = gPaneViews[pid];
-        for (NSView *child in container.subviews.copy) [child removeFromSuperview];
-        NSString *item = gPaneItems[pid] ?: @"";
-        WKWebView *web = item.length ? gViews[item] : nil;
+static void TrackWebView(CrabWindowController *ui, NSString *tid, WKWebView *web);
+
+// Create views lazily on display. Restoring a workspace never waits for a
+// page load. Each tab keeps its view across selection and window transfers.
+static WKWebView *EmbeddedView(CrabWindowController *ui, NSDictionary *tab, NSString **problem) {
+    NSString *tid = tab[@"id"];
+    if (!tid.length) return nil;
+    if (gViews[tid]) return gViews[tid];
+    NSMutableDictionary *args = [@{@"url":tab[@"url"] ?: @"about:blank", @"tabId":tid,
+        @"downloadDirectory":DownloadsDirectory()} mutableCopy];
+    if (ui->_profileUUID.length) args[@"profile"] = ui->_profileUUID;
+    AttachPermissionArgs(ui, args);
+    NSDictionary *result = BNKOpenEmbeddedTab(args, gPageHook);
+    WKWebView *web = (WKWebView *)BNKView(tid);
+    if (result[@"error"] || !web) {
+        if (problem) *problem = result[@"error"] ?: @"Could not create a browser view.";
+        return nil;
+    }
+    gViews[tid] = web;
+    TrackWebView(ui, tid, web);
+    ApplyDefaultZoom(web);
+    return web;
+}
+
+static void AttachPaneItems(CrabWindowController *ui) {
+    if (!ui->_paneViews) return;
+    for (NSString *pid in ui->_paneViews) {
+        NSView *container = ui->_paneViews[pid];
+        NSString *item = ui->_paneItems[pid] ?: @"";
+        NSDictionary *tab = item.length ? TabForId(ui, item) : nil;
+        NSString *problem = nil;
+        BOOL fresh = tab && !gViews[item];
+        WKWebView *web = tab ? EmbeddedView(ui, tab, &problem) : nil;
+        for (NSView *child in container.subviews.copy) {
+            if (child != web && ![child isKindOfClass:CrabDropOverlay.class]) [child removeFromSuperview];
+        }
         if (web) {
-            [web removeFromSuperview];
-            web.frame = container.bounds;
-            web.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-            [container addSubview:web];
+            if (web.superview != container) {
+                [web removeFromSuperview];
+                web.frame = container.bounds;
+                web.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+                [container addSubview:web];
+            }
+            if (fresh) {
+                NSURL *url = [NSURL URLWithString:tab[@"url"] ?: @"about:blank"];
+                [web loadRequest:[NSURLRequest requestWithURL:url]];
+            }
         } else {
-            BOOL noTabs = (gTabs.count == 0);
+            BOOL noTabs = (ui->_tabs.count == 0);
             NSImageView *icon = [[NSImageView alloc] initWithFrame:NSZeroRect];
             icon.image = SymbolImage(noTabs ? @"globe" : @"macwindow", @"Empty pane",
                 noTabs ? 28 : 22, NSFontWeightRegular, NSColor.secondaryLabelColor);
             icon.translatesAutoresizingMaskIntoConstraints = NO;
             [icon.widthAnchor constraintEqualToConstant:34].active = YES;
             [icon.heightAnchor constraintEqualToConstant:34].active = YES;
-            NSTextField *title = [NSTextField labelWithString:noTabs ? @"No tabs open" : @"Empty pane"];
+            NSTextField *title = [NSTextField labelWithString:problem ? @"Tab unavailable" : noTabs ? @"No tabs open" : @"Empty pane"];
             title.font = [NSFont systemFontOfSize:15 weight:NSFontWeightSemibold];
             title.textColor = NSColor.labelColor;
-            NSTextField *hint = [NSTextField labelWithString:noTabs ? @"Choose New Tab below to start browsing." : @"Drop a tab here to show it in this pane."];
+            NSTextField *hint = [NSTextField labelWithString:problem ?: (noTabs ? @"Choose New Tab below to start browsing." : @"Drop a tab here to show it in this pane.")];
             hint.font = [NSFont systemFontOfSize:13 weight:NSFontWeightRegular];
             hint.textColor = NSColor.secondaryLabelColor;
             NSStackView *stack = [NSStackView stackViewWithViews:@[icon, title, hint]];
@@ -3071,36 +3043,36 @@ static void AttachPaneItems(void) {
             pv.dropOverlay.wantsLayer = YES;
             pv.dropOverlay.layer.cornerRadius = 8.0;
             pv.dropOverlay.layer.masksToBounds = YES;
-            BOOL multi = (gPaneViews.count > 1);
-            BOOL active = multi && [pid isEqualToString:gActivePane];
+            BOOL multi = (ui->_paneViews.count > 1);
+            BOOL active = multi && [pid isEqualToString:ui->_activePane];
             pv.dropOverlay.layer.borderWidth = multi ? (active ? 2.0 : 1.0) : 0.0;
             NSColor *border = active ? NSColor.controlAccentColor : [NSColor.separatorColor colorWithAlphaComponent:0.55];
             pv.dropOverlay.layer.borderColor = border.CGColor;
-            [container addSubview:pv.dropOverlay];
+            if (container.subviews.lastObject != pv.dropOverlay) [container addSubview:pv.dropOverlay];
         }
     }
-    LayoutPanes();
+    LayoutPanes(ui);
 }
 
-static void UpdateAddress(void) {
-    if (!gAddress) return;
-    WKWebView *web = gActiveTab ? gViews[gActiveTab] : nil;
+static void UpdateAddress(CrabWindowController *ui) {
+    if (!ui->_address) return;
+    WKWebView *web = ui->_activeTab ? gViews[ui->_activeTab] : nil;
     NSString *url = web.URL.absoluteString;
     if (!url.length) {
-        NSDictionary *tab = TabForId(gActiveTab);
+        NSDictionary *tab = TabForId(ui, ui->_activeTab);
         if (tab) url = tab[@"url"];
     }
-    gAddress.stringValue = url ?: @"";
+    ui->_address.stringValue = url ?: @"";
 }
 
-static void UpdateWindowTitle(void) {
-    if (!gWindow) return;
-    if (!gActiveTab.length) { gWindow.title = @"CrabScape"; return; }
-    NSDictionary *tab = TabForId(gActiveTab);
-    WKWebView *web = gActiveTab ? gViews[gActiveTab] : nil;
+static void UpdateWindowTitle(CrabWindowController *ui) {
+    if (!ui->_window) return;
+    if (!ui->_activeTab.length) { ui->_window.title = @"CrabScape"; return; }
+    NSDictionary *tab = TabForId(ui, ui->_activeTab);
+    WKWebView *web = ui->_activeTab ? gViews[ui->_activeTab] : nil;
     NSString *title = web.title.length ? web.title : (tab[@"title"] ?: @"CrabScape");
-    if (!title.length || [title isEqualToString:@"CrabScape"]) { gWindow.title = @"CrabScape"; return; }
-    gWindow.title = [NSString stringWithFormat:@"CrabScape — %@", title];
+    if (!title.length || [title isEqualToString:@"CrabScape"]) { ui->_window.title = @"CrabScape"; return; }
+    ui->_window.title = [NSString stringWithFormat:@"CrabScape — %@", title];
 }
 
 static NSString *HostLabel(NSString *raw) {
@@ -3131,9 +3103,9 @@ static BOOL SamePageURL(NSString *a, NSString *b) {
     return [(ua.query ?: @"") isEqualToString:(ub.query ?: @"")];
 }
 
-static void UpdateNavigationBanner(void);
-static void UpdateControlAvailability(void);
-static void CheckPendingNavigation(NSString *tabId);
+static void UpdateNavigationBanner(CrabWindowController *ui);
+static void UpdateControlAvailability(CrabWindowController *ui);
+static void CheckPendingNavigation(CrabWindowController *ui, NSString *tabId);
 
 @interface CrabWebWatcher : NSObject
 @property (nonatomic, weak) WKWebView *web;
@@ -3151,30 +3123,32 @@ static void CheckPendingNavigation(NSString *tabId);
     id newValue = change[NSKeyValueChangeNewKey];
     if ([newValue isKindOfClass:NSNumber.class]) nowLoading = [newValue boolValue];
     dispatch_async(dispatch_get_main_queue(), ^{
+        CrabWindowController *ui = ControllerForTab(tab);
+        if (!ui || gViews[tab] != self.web) return;
         if ([key isEqualToString:@"loading"] && nowLoading) {
             if (!gTabDocumentVersions) gTabDocumentVersions = [NSMutableDictionary dictionary];
             NSInteger version = [gTabDocumentVersions[tab] integerValue] + 1;
             gTabDocumentVersions[tab] = @(version);
             MarkObservationsForTabChanged(tab, @"Page started loading after the check.");
-            MarkSharedContextsStaleForTab(tab, @"navigation");
+            MarkSharedContextsStaleForTab(ui, tab, @"navigation");
         } else if ([key isEqualToString:@"URL"]) {
             MarkObservationsForTabChanged(tab, @"Page address changed after the check.");
-            MarkSharedContextsStaleForTab(tab, @"address_changed");
+            MarkSharedContextsStaleForTab(ui, tab, @"address_changed");
             NSDictionary *share = ShareInRoot(LoadCooperationRoot(), tab);
             if (share && ![WebOrigin(gViews[tab].URL) isEqual:share[@"origin"]]) StopSharingTab(tab);
         }
-        CheckPendingNavigation(tab);
+        CheckPendingNavigation(ui, tab);
     });
 }
 @end
 
-static void TrackWebView(NSString *tid, WKWebView *web) {
+static void TrackWebView(CrabWindowController *ui, NSString *tid, WKWebView *web) {
     if (!tid.length || !web) return;
     if (!gWebObservers) gWebObservers = [NSMutableDictionary dictionary];
     if (gWebObservers[tid]) return;
     if (!gTabDocumentVersions) gTabDocumentVersions = [NSMutableDictionary dictionary];
     gTabDocumentVersions[tid] = @((uint64_t)(NSDate.date.timeIntervalSince1970 * 1000000));
-    MarkSharedContextsStaleForTab(tid, @"new_document");
+    MarkSharedContextsStaleForTab(ui, tid, @"new_document");
     CrabWebWatcher *watcher = [CrabWebWatcher new];
     watcher.web = web;
     watcher.tabId = tid;
@@ -3184,7 +3158,7 @@ static void TrackWebView(NSString *tid, WKWebView *web) {
     [web addObserver:watcher forKeyPath:@"title" options:NSKeyValueObservingOptionNew context:&CrabWebKVO];
 }
 
-static void CheckPendingNavigation(NSString *tabId) {
+static void CheckPendingNavigation(CrabWindowController *ui, NSString *tabId) {
     if (!tabId.length || !gViews) return;
     WKWebView *web = gViews[tabId];
     if (!web) return;
@@ -3194,17 +3168,17 @@ static void CheckPendingNavigation(NSString *tabId) {
     if (address.length && ![address isEqual:previous]) row[@"url"] = address;
     if (![row[@"renamed"] boolValue] && web.title.length && ![web.title isEqual:row[@"title"]]) {
         row[@"title"] = web.title;
-        if (TabForId(tabId)) [gTable reloadData];
+        if (TabForId(ui, tabId)) [ui->_table reloadData];
     }
-    if ([gActiveTab isEqual:tabId]) {
-        if (!gAddress.currentEditor || [gAddress.stringValue isEqual:previous]) UpdateAddress();
-        UpdateWindowTitle();
+    if ([ui->_activeTab isEqual:tabId]) {
+        if (!ui->_address.currentEditor || [ui->_address.stringValue isEqual:previous]) UpdateAddress(ui);
+        UpdateWindowTitle(ui);
     }
     NSString *pending = gPendingURLs[tabId];
     if (pending.length && !web.loading) {
         NSString *current = web.URL.absoluteString ?: @"";
         if (SamePageURL(current, pending)) {
-            RecordHistoryVisit(current, web.title ?: @"");
+            RecordHistoryVisit(tabId, current, web.title ?: @"");
             [gPendingURLs removeObjectForKey:tabId];
             [gTabErrors removeObjectForKey:tabId];
         } else {
@@ -3212,118 +3186,129 @@ static void CheckPendingNavigation(NSString *tabId) {
             [gPendingURLs removeObjectForKey:tabId];
         }
     }
-    if ([gActiveTab isEqual:tabId]) {
-        UpdateNavigationBanner();
-        UpdateControlAvailability();
+    if ([ui->_activeTab isEqual:tabId]) {
+        UpdateNavigationBanner(ui);
+        UpdateControlAvailability(ui);
     }
-    RefreshChatContextStrip();
+    RefreshChatContextStrip(ui);
 }
 
-static void UpdateNavigationBanner(void) {
-    if (!gStatusBanner || !gStatusLabel) return;
-    WKWebView *web = gActiveTab ? gViews[gActiveTab] : nil;
-    NSString *errorURL = gActiveTab.length ? gTabErrors[gActiveTab] : nil;
-    NSString *pending = gActiveTab.length ? gPendingURLs[gActiveTab] : nil;
+static void UpdateNavigationBanner(CrabWindowController *ui) {
+    if (!ui->_statusBanner || !ui->_statusLabel) return;
+    WKWebView *web = ui->_activeTab ? gViews[ui->_activeTab] : nil;
+    NSString *errorURL = ui->_activeTab.length ? gTabErrors[ui->_activeTab] : nil;
+    NSString *pending = ui->_activeTab.length ? gPendingURLs[ui->_activeTab] : nil;
     if (errorURL.length) {
-        gStatusSpinner.hidden = YES;
-        [gStatusSpinner stopAnimation:nil];
-        gStatusIcon.hidden = NO;
-        gStatusLabel.stringValue = [NSString stringWithFormat:@"Can't reach %@ — check the address and try again.", HostLabel(errorURL)];
+        ui->_statusSpinner.hidden = YES;
+        [ui->_statusSpinner stopAnimation:nil];
+        ui->_statusIcon.hidden = NO;
+        ui->_statusLabel.stringValue = [NSString stringWithFormat:@"Can't reach %@ — check the address and try again.", HostLabel(errorURL)];
     } else if (web.loading || pending.length) {
-        gStatusIcon.hidden = YES;
-        gStatusSpinner.hidden = NO;
-        [gStatusSpinner startAnimation:nil];
+        ui->_statusIcon.hidden = YES;
+        ui->_statusSpinner.hidden = NO;
+        [ui->_statusSpinner startAnimation:nil];
         NSString *target = pending.length ? pending : (web.URL.absoluteString.length ? web.URL.absoluteString : @"page");
-        gStatusLabel.stringValue = [NSString stringWithFormat:@"Loading %@…", HostLabel(target)];
+        ui->_statusLabel.stringValue = [NSString stringWithFormat:@"Loading %@…", HostLabel(target)];
     } else {
-        gStatusSpinner.hidden = YES;
-        [gStatusSpinner stopAnimation:nil];
-        gStatusIcon.hidden = YES;
-        gStatusBanner.hidden = YES;
+        ui->_statusSpinner.hidden = YES;
+        [ui->_statusSpinner stopAnimation:nil];
+        ui->_statusIcon.hidden = YES;
+        ui->_statusBanner.hidden = YES;
         return;
     }
-    gStatusBanner.hidden = NO;
-    gStatusBanner.accessibilityLabel = gStatusLabel.stringValue;
+    ui->_statusBanner.hidden = NO;
+    ui->_statusBanner.accessibilityLabel = ui->_statusLabel.stringValue;
 }
 
-static void UpdateSiteButton(void) {
-    NSDictionary *notice = BNKRecentPermission(gActiveTab);
-    if (notice == gRecentPermission) return;
-    gRecentPermission = notice;
+static void UpdateSiteButton(CrabWindowController *ui) {
+    NSDictionary *notice = BNKRecentPermission(ui->_activeTab);
+    if (notice == ui->_recentPermission) return;
+    ui->_recentPermission = notice;
     BOOL allowed = [notice[@"decision"] isEqual:@"allowed"];
     NSString *kind = notice[@"permission_kind"];
     NSString *icon = [kind isEqual:@"geolocation"] ? @"location" : [kind isEqual:@"microphone"] ? @"mic" : @"camera";
     NSString *label = notice ? [NSString stringWithFormat:@"Site Permissions: %@ · %@", notice[@"detail"],
         [notice[@"remembered"] boolValue] ? @"Saved decision" : @"Once"] : @"Site Permissions";
-    gSiteButton.image = SymbolImage(notice ? [icon stringByAppendingString:allowed ? @".fill" : @".slash"] : @"slider.horizontal.3",
+    ui->_siteButton.image = SymbolImage(notice ? [icon stringByAppendingString:allowed ? @".fill" : @".slash"] : @"slider.horizontal.3",
         label, 13, NSFontWeightMedium, !notice ? NSColor.controlTextColor : allowed ? NSColor.systemGreenColor : NSColor.systemOrangeColor);
-    gSiteButton.accessibilityLabel = gSiteButton.toolTip = label;
+    ui->_siteButton.accessibilityLabel = ui->_siteButton.toolTip = label;
 }
 
-static void UpdateControlAvailability(void) {
-    UpdateSiteButton();
-    WKWebView *web = gActiveTab ? gViews[gActiveTab] : nil;
-    BOOL hasTab = (gActiveTab.length > 0 && web != nil);
-    if (gCloseButton) gCloseButton.enabled = hasTab;
-    if (gBackButton) gBackButton.enabled = hasTab && web.canGoBack;
-    if (gForwardButton) gForwardButton.enabled = hasTab && web.canGoForward;
-    if (gReloadButton) gReloadButton.enabled = hasTab;
-    if (gStopButton) gStopButton.enabled = hasTab && web.loading;
-    if (gZoomOutButton) gZoomOutButton.enabled = hasTab && web.pageZoom > 0.26;
-    if (gZoomInButton) gZoomInButton.enabled = hasTab && web.pageZoom < 3.99;
-    if (gHandoffButton) gHandoffButton.enabled = hasTab && gProfileUUID.length > 0;
-    if (gCookiesButton) gCookiesButton.enabled = hasTab;
-    if (gLibraryButton) gLibraryButton.enabled = YES;
-    UpdateBookmarkState();
+static void UpdateControlAvailability(CrabWindowController *ui) {
+    UpdateSiteButton(ui);
+    WKWebView *web = ui->_activeTab ? gViews[ui->_activeTab] : nil;
+    BOOL hasTab = (ui->_activeTab.length > 0 && web != nil);
+    if (ui->_closeButton) ui->_closeButton.enabled = hasTab;
+    if (ui->_backButton) ui->_backButton.enabled = hasTab && web.canGoBack;
+    if (ui->_forwardButton) ui->_forwardButton.enabled = hasTab && web.canGoForward;
+    if (ui->_reloadButton) ui->_reloadButton.enabled = hasTab;
+    if (ui->_stopButton) ui->_stopButton.enabled = hasTab && web.loading;
+    if (ui->_zoomOutButton) ui->_zoomOutButton.enabled = hasTab && web.pageZoom > 0.26;
+    if (ui->_zoomInButton) ui->_zoomInButton.enabled = hasTab && web.pageZoom < 3.99;
+    if (ui->_handoffButton) ui->_handoffButton.enabled = hasTab && ui->_profileUUID.length > 0;
+    if (ui->_cookiesButton) ui->_cookiesButton.enabled = hasTab;
+    if (ui->_libraryButton) ui->_libraryButton.enabled = YES;
+    UpdateBookmarkState(ui);
 }
 
-static void UpdateProfilePopup(void) {
-    if (!gProfilePopup || !gSpace) return;
-    NSString *sid = gSpace[@"id"];
-    for (NSUInteger i = 0; i < gSpaceChoices.count; i++) {
-        if ([gSpaceChoices[i][@"id"] isEqual:sid]) {
-            gSwitching = YES;
-            [gProfilePopup selectItemAtIndex:(NSInteger)i];
-            gSwitching = NO;
+static void UpdateProfilePopup(CrabWindowController *ui) {
+    if (!ui->_profilePopup || !ui->_space) return;
+    NSString *sid = ui->_space[@"id"];
+    for (NSUInteger i = 0; i < ui->_spaceChoices.count; i++) {
+        if ([ui->_spaceChoices[i][@"id"] isEqual:sid]) {
+            ui->_switching = YES;
+            [ui->_profilePopup selectItemAtIndex:(NSInteger)i];
+            ui->_switching = NO;
             break;
         }
     }
 }
 
-static void RebuildSpaceChoices(void) {
-    if (!gSpaceChoices || !gProfiles) return;
-    [gSpaceChoices removeAllObjects];
+static void RebuildSpaceChoices(CrabWindowController *ui) {
+    if (!ui->_spaceChoices || !gProfiles) return;
+    [ui->_spaceChoices removeAllObjects];
     for (NSDictionary *profile in gProfiles) {
         NSString *pname = ProfileDisplayName(profile);
         for (NSMutableDictionary *sm in (NSArray *)profile[@"spaces"]) {
+            if (![sm[@"windowId"] isEqual:ui->_windowId]) continue;
             sm[@"profileName"] = pname;
             NSString *stitle = sm[@"title"] ?: @"";
             NSString *label = pname;
             if (stitle.length) label = pname.length ? [NSString stringWithFormat:@"%@ — %@", pname, stitle] : stitle;
             if (!label.length) label = @"Profile";
             sm[@"choiceLabel"] = label;
-            [gSpaceChoices addObject:sm];
+            [ui->_spaceChoices addObject:sm];
         }
     }
 }
 
-static void RebuildProfilePopup(void) {
-    if (!gProfilePopup) return;
-    gSwitching = YES;
-    [gProfilePopup removeAllItems];
-    for (NSDictionary *choice in gSpaceChoices) {
-        [gProfilePopup addItemWithTitle:choice[@"choiceLabel"] ?: choice[@"title"] ?: @"Profile"];
+static void RebuildProfilePopup(CrabWindowController *ui) {
+    if (!ui->_profilePopup) return;
+    ui->_switching = YES;
+    [ui->_profilePopup removeAllItems];
+    for (NSDictionary *choice in ui->_spaceChoices) {
+        // NSPopUpButton suppresses duplicate titles. Keep row indices in
+        // lockstep with the space array, including older duplicates.
+        [ui->_profilePopup.menu addItemWithTitle:choice[@"choiceLabel"] ?: choice[@"title"] ?: @"Profile" action:nil keyEquivalent:@""];
     }
-    [gProfilePopup.menu addItem:[NSMenuItem separatorItem]];
+    [ui->_profilePopup.menu addItem:[NSMenuItem separatorItem]];
+    NSSet *local = [NSSet setWithArray:[ui->_spaceChoices valueForKey:@"profileId"]];
+    for (NSDictionary *profile in gProfiles) {
+        if ([profile[@"isIncognito"] boolValue] || [local containsObject:profile[@"id"]]) continue;
+        NSString *title = [NSString stringWithFormat:@"Open %@ Here", ProfileDisplayName(profile)];
+        NSMenuItem *item = [ui->_profilePopup.menu addItemWithTitle:title action:nil keyEquivalent:@""];
+        item.tag = 1000;
+        item.representedObject = profile[@"id"];
+    }
     NSArray *mgmt = @[@"New Space…", @"New Profile…", @"New Private Space…", @"Rename Space…", @"Rename Profile…", @"Delete Profile…"];
     for (NSInteger mi = 0; mi < (NSInteger)mgmt.count; mi++) {
         NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:mgmt[(NSUInteger)mi] action:nil keyEquivalent:@""];
         item.tag = 1001 + mi;
-        [gProfilePopup.menu addItem:item];
+        [ui->_profilePopup.menu addItem:item];
     }
-    gProfilePopup.menu.delegate = (id)gDelegate;
-    gSwitching = NO;
-    UpdateProfilePopup();
+    ui->_profilePopup.menu.delegate = (id)ui;
+    ui->_switching = NO;
+    UpdateProfilePopup(ui);
 }
 
 static NSMutableDictionary *ProfileForId(NSString *pid) {
@@ -3331,7 +3316,7 @@ static NSMutableDictionary *ProfileForId(NSString *pid) {
     return nil;
 }
 
-static void CreatePaneView(NSString *pid) {
+static void CreatePaneView(CrabWindowController *ui, NSString *pid) {
     CrabPaneView *container = [[CrabPaneView alloc] initWithFrame:NSMakeRect(0, 0, 100, 100)];
     container.paneId = pid;
     container.wantsLayer = YES;
@@ -3344,46 +3329,45 @@ static void CreatePaneView(NSString *pid) {
     overlay.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     [overlay registerForDraggedTypes:@[CrabTabType]];
     container.dropOverlay = overlay;
-    gPaneViews[pid] = container;
-    [gPaneHost addSubview:container];
+    ui->_paneViews[pid] = container;
+    [ui->_paneHost addSubview:container];
 }
 
-static void BuildPaneHost(void) {
-    if (!gPaneHost) return;
-    for (NSView *view in gPaneHost.subviews.copy) [view removeFromSuperview];
-    [gPaneViews removeAllObjects];
-    NSMutableArray *pending = [NSMutableArray arrayWithObject:gLayout ?: @{}];
+static void BuildPaneHost(CrabWindowController *ui) {
+    if (!ui->_paneHost) return;
+    for (NSView *view in ui->_paneHost.subviews.copy) [view removeFromSuperview];
+    [ui->_paneViews removeAllObjects];
+    NSMutableArray *pending = [NSMutableArray arrayWithObject:ui->_layout ?: @{}];
     while (pending.count) {
         NSDictionary *node = pending.lastObject;
         [pending removeLastObject];
         if (![node isKindOfClass:NSDictionary.class]) continue;
         if ([node[@"kind"] isEqual:@"pane"]) {
             NSString *pid = node[@"paneID"];
-            if (pid.length) CreatePaneView(pid);
+            if (pid.length) CreatePaneView(ui, pid);
         } else if ([node[@"kind"] isEqual:@"split"]) {
             if (node[@"first"]) [pending addObject:node[@"first"]];
             if (node[@"second"]) [pending addObject:node[@"second"]];
         }
     }
-    if (!gPaneItems.count && gActiveTab.length) {
-        NSString *pid = gActivePane.length ? gActivePane : @"pn_main";
-        gPaneItems[pid] = gActiveTab;
-        if (!gPaneViews[pid]) {
-            gLayout = @{@"kind": @"pane", @"paneID": pid};
-            BuildPaneHost();
+    if (!ui->_paneItems.count && ui->_activeTab.length) {
+        NSString *pid = ui->_activePane.length ? ui->_activePane : @"pn_main";
+        ui->_paneItems[pid] = ui->_activeTab;
+        if (!ui->_paneViews[pid]) {
+            ui->_layout = @{@"kind": @"pane", @"paneID": pid};
+            BuildPaneHost(ui);
             return;
         }
-        gActivePane = pid;
+        ui->_activePane = pid;
     }
-    AttachPaneItems();
+    AttachPaneItems(ui);
 }
 
-static NSDictionary *InsertSplit(NSDictionary *node, NSString *targetPane, NSString *newPane, BOOL rowSplit, NSInteger *counter) {
+static NSDictionary *InsertSplit(NSDictionary *node, NSString *targetPane, NSString *newPane, BOOL rowSplit) {
     if (![node isKindOfClass:NSDictionary.class]) return node;
     if ([node[@"kind"] isEqual:@"pane"]) {
         if ([node[@"paneID"] isEqual:targetPane]) {
-            (*counter)++;
-            NSString *splitId = [NSString stringWithFormat:@"sp_ui_%ld", (long)*counter];
+            NSString *splitId = UniqueUIId(@"split");
             return @{@"kind": @"split", @"id": splitId,
                      @"arrangement": rowSplit ? @"row" : @"column",
                      @"fraction": @0.5,
@@ -3394,8 +3378,8 @@ static NSDictionary *InsertSplit(NSDictionary *node, NSString *targetPane, NSStr
     }
     if (![node[@"kind"] isEqual:@"split"]) return node;
     NSMutableDictionary *out = [node mutableCopy];
-    out[@"first"] = InsertSplit(node[@"first"], targetPane, newPane, rowSplit, counter);
-    out[@"second"] = InsertSplit(node[@"second"], targetPane, newPane, rowSplit, counter);
+    out[@"first"] = InsertSplit(node[@"first"], targetPane, newPane, rowSplit);
+    out[@"second"] = InsertSplit(node[@"second"], targetPane, newPane, rowSplit);
     return out;
 }
 
@@ -3407,10 +3391,12 @@ static NSDictionary *InsertSplit(NSDictionary *node, NSString *targetPane, NSStr
     return NSDragOperationMove;
 }
 - (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)sender {
+    CrabWindowController *ui = (id)self.window.delegate;
+    if (!ui) return NSDragOperationNone;
     if (![sender.draggingPasteboard stringForType:CrabTabType].length) return NSDragOperationNone;
     NSPoint p = [self convertPoint:sender.draggingLocation fromView:nil];
-    for (NSString *pid in gPaneViews) {
-        NSView *view = gPaneViews[pid];
+    for (NSString *pid in ui->_paneViews) {
+        NSView *view = ui->_paneViews[pid];
         BOOL inside = NSPointInRect(p, view.frame);
         view.layer.borderWidth = inside ? 2.0 : 0.0;
         view.layer.borderColor = NSColor.controlAccentColor.CGColor;
@@ -3418,18 +3404,21 @@ static NSDictionary *InsertSplit(NSDictionary *node, NSString *targetPane, NSStr
     return NSDragOperationMove;
 }
 - (void)draggingExited:(nullable id<NSDraggingInfo>)sender {
-    for (NSString *pid in gPaneViews) gPaneViews[pid].layer.borderWidth = 0.0;
+    CrabWindowController *ui = (id)self.window.delegate;
+    if (!ui) return;
+    for (NSString *pid in ui->_paneViews) ui->_paneViews[pid].layer.borderWidth = 0.0;
 }
 - (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
-    for (NSString *pid in gPaneViews) gPaneViews[pid].layer.borderWidth = 0.0;
+    CrabWindowController *ui = (id)self.window.delegate;
+    if (!ui) return NO;
+    for (NSString *pid in ui->_paneViews) ui->_paneViews[pid].layer.borderWidth = 0.0;
     NSString *tid = [sender.draggingPasteboard stringForType:CrabTabType];
     if (!tid.length) return NO;
     NSPoint p = [self convertPoint:sender.draggingLocation fromView:nil];
-    for (NSString *pid in gPaneViews) {
-        NSView *view = gPaneViews[pid];
+    for (NSString *pid in ui->_paneViews) {
+        NSView *view = ui->_paneViews[pid];
         if (NSPointInRect(p, view.frame)) {
-            AssignTabToPane(pid, tid);
-            return YES;
+            return DropOnPane(ui, pid, sender);
         }
     }
     return NO;
@@ -3462,91 +3451,11 @@ static NSDictionary *InsertSplit(NSDictionary *node, NSString *targetPane, NSStr
 }
 @end
 
-@interface CrabUiDelegate : NSObject <NSWindowDelegate, NSApplicationDelegate, NSTableViewDataSource, NSTableViewDelegate, NSMenuDelegate, NSTextFieldDelegate>
-- (void)back:(id)sender;
-- (void)forward:(id)sender;
-- (void)reload:(id)sender;
-- (void)stop:(id)sender;
-- (void)zoomOut:(id)sender;
-- (void)zoomIn:(id)sender;
-- (void)navigate:(id)sender;
-- (void)newTab:(id)sender;
-- (void)closeTab:(id)sender;
-- (void)renameTab:(id)sender;
-- (void)togglePinTab:(id)sender;
-- (void)toggleBookmark:(id)sender;
-- (void)openLibraryKind:(NSString *)kind;
-- (void)libraryOpenSelected:(id)sender;
-- (void)libraryRemoveSelected:(id)sender;
-- (void)libraryCancelSelected:(id)sender;
-- (void)libraryClearHistory:(id)sender;
-- (void)libraryKindChanged:(id)sender;
-- (void)librarySearchChanged:(id)sender;
-- (void)showFind:(id)sender;
-- (void)chatSend:(id)sender;
-- (void)changeRecipient:(id)sender;
-- (void)toggleSaveConversation:(id)sender;
-- (void)showPageThread:(id)sender;
-- (void)closePageThread:(id)sender;
-- (void)followUp:(id)sender;
-- (void)shareTabWithAgent:(id)sender;
-- (void)takeOverTab:(id)sender;
-- (void)stopSharingTab:(id)sender;
-- (void)handbackTabWithNote:(id)sender;
-- (void)togglePauseAgentShares:(id)sender;
-- (void)showCancelTurnMenu:(id)sender;
-- (void)cancelTurnFromMenu:(id)sender;
-- (void)sharePagePicker:(id)sender;
-- (void)shareTabToActiveChat:(id)sender;
-- (void)shareActivePageWithChat:(id)sender;
-- (void)removeSharedContext:(id)sender;
-- (void)findNext:(id)sender;
-- (void)findPrevious:(id)sender;
-- (void)closeFind:(id)sender;
-- (void)handoff:(id)sender;
-- (void)showCookies:(id)sender;
-- (void)showLibrary:(id)sender;
-- (void)showWork:(id)sender;
-- (void)workApprove:(id)sender;
-- (void)workChanges:(id)sender;
-- (void)workDiscard:(id)sender;
-- (void)workDone:(id)sender;
-- (void)workCheckResult:(id)sender;
-- (void)runWorkCheck:(id)sender;
-- (void)closeObservation:(id)sender;
-- (void)showAgents:(id)sender;
-- (void)showSetup:(id)sender;
-- (void)changeAgent:(id)sender;
-- (void)reviewAgent:(id)sender;
-- (void)pauseAgents:(id)sender;
-- (void)endAgents:(id)sender;
-- (void)showSettings:(id)sender;
-- (void)settingsSave:(id)sender;
-- (void)settingsCancel:(id)sender;
-- (void)settingsChooseDownload:(id)sender;
-- (void)showHistory:(id)sender;
-- (void)showBookmarks:(id)sender;
-- (void)showDownloads:(id)sender;
-- (void)showSaved:(id)sender;
-- (void)openSavedConversation:(NSDictionary *)thread;
-- (void)splitRight:(id)sender;
-- (void)splitDown:(id)sender;
-- (void)profileChanged:(id)sender;
-- (void)handleProfileMenuTag:(NSInteger)tag;
-- (void)closeWindow:(id)sender;
-@end
+
 
 // Agent Mode shares only display-safe decisions across the process boundary.
 // The caller, RPC id, arguments and action stay in the process that parked them.
-static NSPanel *gAgentPanel;
-static NSButton *gAgentButton, *gAgentPause, *gAgentEnd, *gReviewButton;
-static NSPopUpButton *gAgentPicker;
-static NSTextField *gAgentSummary, *gAgentGrant, *gReviewSummary;
-static NSTextView *gAgentFeed;
-static NSAlert *gApprovalSheet;
-static NSTextField *gApprovalTimer;
 static NSSet *gCatalogueNames;
-static NSString *gVisibleRequest, *gActivitySignature;
 static NSMenuItem *gPauseMenu, *gEndMenu, *gReviewMenu;
 
 static NSString *AgentApprovalPath(void) {
@@ -3557,7 +3466,7 @@ static NSString *RequestKey(NSDictionary *row) {
     return [NSString stringWithFormat:@"%@/%@", ConversationString(row, @"sessionID"), ConversationNumber(row[@"request"], @"id")];
 }
 
-static NSArray *LiveApprovalRows(NSArray *sessions) {
+static NSArray *LiveApprovalRows(CrabWindowController *ui, NSArray *sessions) {
     NSDictionary *queue = ReadJSONFile(AgentApprovalPath());
     if (![queue[@"requests"] isKindOfClass:NSArray.class]) return @[];
     NSSet *live = [NSSet setWithArray:[sessions valueForKey:@"id"]];
@@ -3568,6 +3477,10 @@ static NSArray *LiveApprovalRows(NSArray *sessions) {
         NSDictionary *request = row[@"request"];
         if (ConversationNumber(request, @"expiresAt").doubleValue <= now) continue;
         if (![gCatalogueNames containsObject:ConversationString(request, @"tool")]) continue;
+        // Shared-page requests travel with the tab. Requests for app-owned
+        // Agent tabs have one presentation owner even as focus changes.
+        NSString *tid = ConversationString(request, @"tabId");
+        if ((tid.length ? ControllerForTab(tid) : gWindows.firstObject) != ui) continue;
         [rows addObject:row];
         if (rows.count == 32) break;
     }
@@ -3646,9 +3559,6 @@ static NSString *AgentName(NSDictionary *session) {
     return name.length ? SingleLineLabel(name, 80) : @"MCP";
 }
 
-static NSAlert *gPageConsent;
-static NSPopUpButton *gRecipientMenu;
-static NSButton *gConsentSend;
 
 static BOOL CanAnswerQuestions(NSDictionary *session) {
     return ![session[@"readOnly"] boolValue] && [session[@"grants"] containsObject:@"ask:user"] &&
@@ -3674,24 +3584,28 @@ static BOOL WaitingTurn(NSDictionary *turn) {
     return [state isEqual:@"pending"] || [state isEqual:@"received"];
 }
 
-static void PageRequestsChanged(void) {
-    gChatRaw = nil;
-    RefreshChatPane();
-    RefreshChatContextStrip();
-    if (gPageThreadPanel.visible) {
-        MarkAnsweredTurnsSeenForTab(gPageThreadTabId);
-        RefreshPageThreadPanel();
+static void RefreshWindowRequests(CrabWindowController *ui) {
+    ui->_chatRaw = nil;
+    RefreshChatPane(ui);
+    RefreshChatContextStrip(ui);
+    if (ui->_pageThreadPanel.visible) {
+        MarkAnsweredTurnsSeenForTab(ui->_pageThreadTabId);
+        RefreshPageThreadPanel(ui);
     }
-    [gTable reloadData];
+    [ui->_table reloadData];
+}
+
+static void PageRequestsChanged(void) {
+    for (CrabWindowController *browser in gWindows.copy) RefreshWindowRequests(browser);
 }
 
 #import "agent_setup.h"
 
 // The same recipient, editor, tab and document have to survive both the
 // asynchronous WebKit read and the person's review of the exact snapshot.
-static BOOL CaptureCurrent(NSDictionary *context, WKWebView *web, NSUInteger intent) {
+static BOOL CaptureCurrent(CrabWindowController *ui, NSDictionary *context, WKWebView *web, NSUInteger intent) {
     NSString *tid = context[@"tabId"];
-    return gCaptureIntent == intent && [tid isEqual:gActiveTab] && web == gViews[tid] && !web.loading &&
+    return ui->_captureIntent == intent && [tid isEqual:ui->_activeTab] && web == gViews[tid] && !web.loading &&
         [context[@"documentVersion"] isEqual:gTabDocumentVersions[tid] ?: @0] &&
         [context[@"url"] isEqual:web.URL.absoluteString ?: @""];
 }
@@ -3718,18 +3632,18 @@ static BOOL WakePrivateRecipients(void) {
     });
 }
 
-static void ExpirePrivatePrompts(NSSet *live) {
+static void ExpirePrivatePrompts(CrabWindowController *ui, NSSet *live) {
     for (NSString *qid in gPrivateQuestions.allKeys) {
         NSDictionary *event = gPrivateQuestions[qid];
         if (![live containsObject:event[@"sessionID"]] || [gCooperation[@"agentsPaused"] boolValue] ||
             [event[@"expiresAt"] doubleValue] <= NSDate.date.timeIntervalSince1970) {
             [gPrivateQuestions removeObjectForKey:qid];
-            gChatRaw = nil;
+            ui->_chatRaw = nil;
         }
     }
 }
 
-static BOOL EnqueueTurn(NSDictionary *turn, BOOL private) {
+static BOOL EnqueueTurn(CrabWindowController *ui, NSDictionary *turn, BOOL private) {
     NSDictionary *ctx = turn[@"context"];
     NSString *tab = ctx[@"tabId"];
     NSString *page = [@"ps_" stringByAppendingString:tab];
@@ -3740,9 +3654,9 @@ static BOOL EnqueueTurn(NSDictionary *turn, BOOL private) {
     for (NSUInteger i = 0; i < sessions.count; i++) if ([sessions[i][@"id"] isEqual:page]) { index = i; break; }
     NSDictionary *existing = private ? gPrivatePageSessions[page] : index == NSNotFound ? nil : sessions[index];
     NSMutableDictionary *session = [existing mutableCopy] ?: [@{@"id":page, @"tabId":tab,
-        @"profileId":gSpace[@"profileId"] ?: @"", @"isPrivate":private ? @YES : @NO,
+        @"profileId":ui->_space[@"profileId"] ?: @"", @"isPrivate":private ? @YES : @NO,
         @"sharedContexts":SharedContextsForSession(page, private)} mutableCopy];
-    if (![session[@"profileId"] isEqual:gSpace[@"profileId"]]) return NO;
+    if (![session[@"profileId"] isEqual:ui->_space[@"profileId"]]) return NO;
     NSMutableArray *turns = [session[@"turns"] mutableCopy] ?: [NSMutableArray array];
     if (turn[@"revisionOf"]) {
         NSDictionary *latest = LatestAnswer(turns);
@@ -3769,7 +3683,7 @@ static BOOL EnqueueTurn(NSDictionary *turn, BOOL private) {
         }
         root[@"sessions"] = sessions;
         if (!SavePageSessionsRoot(root)) return NO;
-        AppendChatLine(@{@"role":@"person", @"text":turn[@"question"], @"turn_id":turn[@"id"], @"page_session_id":page});
+        AppendChatLine(ui, @{@"role":@"person", @"text":turn[@"question"], @"turn_id":turn[@"id"], @"page_session_id":page});
         RecordPersonAudit(@"person_turn", @[page, tab, turn[@"id"]], @[
             @[@"page_session_id", page], @[@"question", turn[@"question"]], @[@"tab_id", tab], @[@"turn_id", turn[@"id"]]
         ]);
@@ -3782,9 +3696,9 @@ static BOOL EnqueueTurn(NSDictionary *turn, BOOL private) {
     return YES;
 }
 
-static void ReviewPageRequest(NSString *question, NSString *recipient, NSDictionary *revision, NSDictionary *ctx, WKWebView *web, NSUInteger intent) {
-    if (!CaptureCurrent(ctx, web, intent) || gWindow.attachedSheet || gPageConsent) return;
-    BOOL private = ActiveProfileIncognito();
+static void ReviewPageRequest(CrabWindowController *ui, NSString *question, NSString *recipient, NSDictionary *revision, NSDictionary *ctx, WKWebView *web, NSUInteger intent) {
+    if (!CaptureCurrent(ui, ctx, web, intent) || ui->_window.attachedSheet || ui->_pageConsent) return;
+    BOOL private = ActiveProfileIncognito(ui);
     NSString *tab = ctx[@"tabId"];
     NSString *page = [@"ps_" stringByAppendingString:tab];
     NSArray *attachments = SendableContexts(page, private);
@@ -3798,30 +3712,30 @@ static void ReviewPageRequest(NSString *question, NSString *recipient, NSDiction
     sheet.informativeText = private ?
         @"Only the chosen agent receives this question and excerpt. This browser keeps the thread in memory, but the agent may save it." :
         @"Review the question and the page content below. The chosen agent can reply for five minutes. It won’t gain control of this tab.";
-    gConsentSend = [sheet addButtonWithTitle:@"Send Request"];
-    gConsentSend.enabled = NO;
-    gConsentSend.keyEquivalent = @"\r";
-    gConsentSend.keyEquivalentModifierMask = NSEventModifierFlagCommand;
+    ui->_consentSend = [sheet addButtonWithTitle:@"Send Request"];
+    ui->_consentSend.enabled = NO;
+    ui->_consentSend.keyEquivalent = @"\r";
+    ui->_consentSend.keyEquivalentModifierMask = NSEventModifierFlagCommand;
     [sheet addButtonWithTitle:@"Cancel"].keyEquivalent = @"\e";
     NSView *accessory = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 440, 247)];
-    gRecipientMenu = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 217, 440, 28) pullsDown:NO];
-    gRecipientMenu.accessibilityLabel = @"Recipient for this page request";
-    [gRecipientMenu addItemWithTitle:@"Choose a connected agent…"];
+    ui->_recipientMenu = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 217, 440, 28) pullsDown:NO];
+    ui->_recipientMenu.accessibilityLabel = @"Recipient for this page request";
+    [ui->_recipientMenu addItemWithTitle:@"Choose a connected agent…"];
     for (NSDictionary *row in recipients) {
         NSString *sid = row[@"id"];
         NSString *line = [NSString stringWithFormat:@"%@ · %@", AgentName(row), sid];
-        [gRecipientMenu addItemWithTitle:line];
-        gRecipientMenu.lastItem.representedObject = sid;
-        gRecipientMenu.lastItem.toolTip = line;
+        [ui->_recipientMenu addItemWithTitle:line];
+        ui->_recipientMenu.lastItem.representedObject = sid;
+        ui->_recipientMenu.lastItem.toolTip = line;
         if ([sid isEqual:recipient]) {
-            [gRecipientMenu selectItem:gRecipientMenu.lastItem];
-            gConsentSend.enabled = YES;
+            [ui->_recipientMenu selectItem:ui->_recipientMenu.lastItem];
+            ui->_consentSend.enabled = YES;
         }
     }
-    gRecipientMenu.enabled = !recipient.length;
-    gRecipientMenu.target = gDelegate;
-    gRecipientMenu.action = @selector(changeRecipient:);
-    [accessory addSubview:gRecipientMenu];
+    ui->_recipientMenu.enabled = !recipient.length;
+    ui->_recipientMenu.target = ui;
+    ui->_recipientMenu.action = @selector(changeRecipient:);
+    [accessory addSubview:ui->_recipientMenu];
     NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, 440, 207)];
     scroll.borderType = NSBezelBorder;
     scroll.hasVerticalScroller = YES;
@@ -3843,18 +3757,19 @@ static void ReviewPageRequest(NSString *question, NSString *recipient, NSDiction
     [text.textStorage setAttributedString:content];
     text.selectedRange = NSMakeRange(0, 0);
     scroll.documentView = text;
-    [scroll.contentView scrollToPoint:NSZeroPoint];
+    [text.layoutManager ensureLayoutForTextContainer:text.textContainer];
+    [text sizeToFit];
     [accessory addSubview:scroll];
     sheet.accessoryView = accessory;
-    gPageConsent = sheet;
-    sheet.window.initialFirstResponder = recipient.length ? gConsentSend : gRecipientMenu;
-    [sheet beginSheetModalForWindow:gWindow completionHandler:^(NSModalResponse response) {
-        NSString *sid = gRecipientMenu.selectedItem.representedObject;
-        gPageConsent = nil;
-        gConsentSend = nil;
-        gRecipientMenu = nil;
+    ui->_pageConsent = sheet;
+    sheet.window.initialFirstResponder = recipient.length ? ui->_consentSend : ui->_recipientMenu;
+    [sheet beginSheetModalForWindow:ui->_window completionHandler:^(NSModalResponse response) {
+        NSString *sid = ui->_recipientMenu.selectedItem.representedObject;
+        ui->_pageConsent = nil;
+        ui->_consentSend = nil;
+        ui->_recipientMenu = nil;
         if (response != NSAlertFirstButtonReturn) return;
-        if (!CaptureCurrent(ctx, web, intent) || !PersonRecipient(sid) || ![SendableContexts(page, private) isEqual:attachments]) {
+        if (!CaptureCurrent(ui, ctx, web, intent) || !PersonRecipient(sid) || ![SendableContexts(page, private) isEqual:attachments]) {
             ShowError(@"The page, recipient or attachments changed. Review the request again. Nothing was sent.");
             return;
         }
@@ -3864,42 +3779,48 @@ static void ReviewPageRequest(NSString *question, NSString *recipient, NSDiction
             @"recipientName":AgentName(PersonRecipient(sid)), @"sharedContexts":attachments, @"state":@"pending",
             @"answerMode":@"full_answer", @"createdAt":now, @"updatedAt":now, @"answer":@"", @"sourceQuotes":@[]} mutableCopy];
         if (revision) [turn addEntriesFromDictionary:revision];
-        if (!EnqueueTurn(turn, private)) {
+        if (!EnqueueTurn(ui, turn, private)) {
             ShowError(@"The request couldn’t be saved. Review the thread before trying again. Your draft is still here.");
             return;
         }
-        if (!revision && !recipient.length) ClearSentDraft(tab);
-        if (!revision && recipient.length) gSetupPanel.question.stringValue = @"";
+        if (!revision && !recipient.length) ClearSentDraft(ui, tab);
+        if (!revision && recipient.length) ui->_setupPanel.question.stringValue = @"";
         PageRequestsChanged();
     }];
+    // The alert resizes its accessory when it becomes a sheet. Show the
+    // question first, even when the excerpt fills several scroll lengths.
+    [sheet.window.contentView layoutSubtreeIfNeeded];
+    [text scrollRangeToVisible:NSMakeRange(0, 0)];
+    [scroll.contentView scrollToPoint:NSZeroPoint];
+    [scroll reflectScrolledClipView:scroll.contentView];
 }
 
-static void PreparePageRequest(NSString *question, NSString *recipient, NSDictionary *revision) {
-    if (gPageConsent || gWindow.attachedSheet) return;
+static void PreparePageRequest(CrabWindowController *ui, NSString *question, NSString *recipient, NSDictionary *revision) {
+    if (ui->_pageConsent || ui->_window.attachedSheet) return;
     if ([question lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 8000) { ShowError(@"Shorten the question to 8,000 bytes or less."); return; }
     if (!PersonRecipients().count) {
         ShowError(@"Connect an agent with questions enabled in Agent → Connect an Agent. Your draft is still here.");
         return;
     }
-    NSString *tab = gActiveTab;
+    NSString *tab = ui->_activeTab;
     WKWebView *web = gViews[tab];
     if (!web || web.loading) { ShowError(@"Wait for the page to finish loading, then send the question again."); return; }
-    NSUInteger intent = ++gCaptureIntent;
+    NSUInteger intent = ++ui->_captureIntent;
     BOOL setup = recipient.length && !revision;
-    if (setup) { gSetupPanel.reading = intent; [gSetupPanel refresh]; }
+    if (setup) { ui->_setupPanel.reading = intent; [ui->_setupPanel refresh]; }
     NSDictionary *context = @{@"tabId":tab, @"documentVersion":gTabDocumentVersions[tab] ?: @0,
         @"url":web.URL.absoluteString ?: @"", @"title":web.title ?: @"", @"selectedText":@""};
     NSString *capture = @"(() => { const selected = document.activeElement?.matches('input,textarea') ? '' : (window.getSelection()?.toString() || '');"
         "return {selected: !!selected, text: (selected || document.body?.innerText || '').slice(0,16001)}; })()";
     [web evaluateJavaScript:capture inFrame:nil inContentWorld:WKContentWorld.defaultClientWorld completionHandler:^(id value, NSError *error) {
         if (setup) {
-            if (gSetupPanel.reading != intent || !gSetupPanel.visible) return;
-            gSetupPanel.reading = 0;
-            if (!CaptureCurrent(context, web, intent) || ExistingConversation() || !PersonRecipient(recipient)) return;
-            [gSetupPanel orderOut:nil];
-            [gWindow makeKeyAndOrderFront:nil];
+            if (ui->_setupPanel.reading != intent || !ui->_setupPanel.visible) return;
+            ui->_setupPanel.reading = 0;
+            if (!CaptureCurrent(ui, context, web, intent) || ExistingConversation(ui) || !PersonRecipient(recipient)) return;
+            [ui->_setupPanel orderOut:nil];
+            [ui->_window makeKeyAndOrderFront:nil];
         }
-        if (!CaptureCurrent(context, web, intent)) return;
+        if (!CaptureCurrent(ui, context, web, intent)) return;
         if (error || ![value isKindOfClass:NSDictionary.class] || ![value[@"text"] isKindOfClass:NSString.class]) { ShowError(@"Couldn’t read this page. Your question was not sent."); return; }
         NSMutableDictionary *ctx = [context mutableCopy];
         ctx[@"text"] = Excerpt(value[@"text"], 16000);
@@ -3908,7 +3829,7 @@ static void PreparePageRequest(NSString *question, NSString *recipient, NSDictio
             return;
         }
         if ([value[@"selected"] boolValue]) ctx[@"selectedText"] = ctx[@"text"];
-        ReviewPageRequest(question, recipient, revision, ctx, web, intent);
+        ReviewPageRequest(ui, question, recipient, revision, ctx, web, intent);
     }];
 }
 
@@ -3919,18 +3840,18 @@ static NSString *GrantLine(NSDictionary *session) {
     return [safe componentsJoinedByString:@", "];
 }
 
-static void UpdateAgentGrant(void) {
-    NSDictionary *row = gAgentPicker.selectedItem.representedObject;
+static void UpdateAgentGrant(CrabWindowController *ui) {
+    NSDictionary *row = ui->_agentPicker.selectedItem.representedObject;
     NSString *grant = GrantLine(row);
-    gAgentGrant.stringValue = grant.length ? grant : @"Connect an MCP client to see its permissions.";
-    gAgentGrant.toolTip = grant;
-    gAgentGrant.accessibilityLabel = gAgentGrant.stringValue;
+    ui->_agentGrant.stringValue = grant.length ? grant : @"Connect an MCP client to see its permissions.";
+    ui->_agentGrant.toolTip = grant;
+    ui->_agentGrant.accessibilityLabel = ui->_agentGrant.stringValue;
 }
 
 // Read a bounded tail only while the panel is open. Construct the three
 // columns from a timestamp and two allowlists. Never render the raw line.
-static void RefreshAgentFeed(BOOL paused) {
-    if (!gAgentPanel.visible) return;
+static void RefreshAgentFeed(CrabWindowController *ui, BOOL paused) {
+    if (!ui->_agentPanel.visible) return;
     NSString *path = [gSupportPath stringByAppendingPathComponent:@"audit.jsonl"];
     NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil];
     NSTimeInterval since = ConversationNumber(gCooperation, @"activitySince").doubleValue;
@@ -3938,8 +3859,8 @@ static void RefreshAgentFeed(BOOL paused) {
     for (NSDictionary *session in gAgentRows) earliest = MIN(earliest, ConversationNumber(session, @"connectedAt").doubleValue);
     since = MAX(since, earliest);
     NSString *sig = [NSString stringWithFormat:@"%llu/%@/%.6f/%d", attrs.fileSize, attrs.fileModificationDate, since, paused];
-    if ([sig isEqual:gActivitySignature]) return;
-    gActivitySignature = sig;
+    if ([sig isEqual:ui->_activitySignature]) return;
+    ui->_activitySignature = sig;
     NSMutableAttributedString *text = [NSMutableAttributedString new];
     if (gAgentRows.count && !paused && attrs.fileSize) {
         NSFileHandle *file = [NSFileHandle fileHandleForReadingFromURL:[NSURL fileURLWithPath:path] error:nil];
@@ -3977,12 +3898,12 @@ static void RefreshAgentFeed(BOOL paused) {
         NSString *empty = paused ? @"Activity is paused." : gAgentRows.count ? @"Connected. No calls yet." : @"Activity will appear when an agent connects.";
         [text appendAttributedString:[[NSAttributedString alloc] initWithString:empty attributes:@{NSFontAttributeName:[NSFont systemFontOfSize:13], NSForegroundColorAttributeName:NSColor.secondaryLabelColor}]];
     }
-    [gAgentFeed.textStorage setAttributedString:text];
-    gAgentFeed.accessibilityLabel = @"Recent activity, newest first";
-    [gAgentFeed scrollRangeToVisible:NSMakeRange(0, 0)];
+    [ui->_agentFeed.textStorage setAttributedString:text];
+    ui->_agentFeed.accessibilityLabel = @"Recent activity, newest first";
+    [ui->_agentFeed scrollRangeToVisible:NSMakeRange(0, 0)];
 }
 
-static void RefreshPageRequests(BOOL sessionsChanged) {
+static void RefreshPageRequests(CrabWindowController *ui, BOOL sessionsChanged) {
     static NSDictionary *lastSnapshot;
     NSMutableDictionary *root = LoadPageSessionsRoot();
     BOOL changed = lastSnapshot != gPageSnapshot;
@@ -4027,90 +3948,93 @@ static void RefreshPageRequests(BOOL sessionsChanged) {
     if (changed) {
         for (NSUInteger i = 0; i < diskCount; i++) {
             NSString *tab = ConversationString(sessions[i], @"tabId");
-            if (tab.length) ScheduleSavedConversationSync(tab);
+            if (tab.length) ScheduleSavedConversationSync(ui, tab);
         }
         PageRequestsChanged();
     }
 }
 
-static void RefreshAgentMode(void) {
-    if (!gAgentButton) return;
+static void RefreshAgentMode(CrabWindowController *ui) {
+    if (!ui->_agentButton) return;
     NSArray *sessions = LiveAgentSessions(YES);
     BOOL paused = [gCooperation[@"agentsPaused"] boolValue];
-    BOOL changed = ![gAgentRows isEqual:sessions];
+    BOOL changed = ![ui->_sessionRows isEqual:sessions];
     gAgentRows = sessions;
-    if (changed && gWorkSwitcher.selectedSegment == 1) UpdateSideWork();
-    if (gPrivateQuestions.count) ExpirePrivatePrompts([NSSet setWithArray:[sessions valueForKey:@"id"]]);
-    RefreshPageRequests(changed);
-    if (gSetupPanel.visible) [gSetupPanel refresh];
-    if (gPageConsent && gRecipientMenu.selectedItem.representedObject) gConsentSend.enabled = PersonRecipient(gRecipientMenu.selectedItem.representedObject) != nil;
-    gApprovalRows = paused ? @[] : LiveApprovalRows(sessions);
-    NSUInteger n = sessions.count, pending = gApprovalRows.count;
+    ui->_sessionRows = sessions;
+    if (changed && ui->_workSwitcher.selectedSegment == 1) UpdateSideWork(ui);
+    if (gPrivateQuestions.count) ExpirePrivatePrompts(ui, [NSSet setWithArray:[sessions valueForKey:@"id"]]);
+    RefreshPageRequests(ui, changed);
+    if (ui->_setupPanel.visible) [ui->_setupPanel refresh];
+    if (ui->_pageConsent && ui->_recipientMenu.selectedItem.representedObject) ui->_consentSend.enabled = PersonRecipient(ui->_recipientMenu.selectedItem.representedObject) != nil;
+    ui->_approvalRows = paused ? @[] : LiveApprovalRows(ui, sessions);
+    NSUInteger n = sessions.count, pending = ui->_approvalRows.count;
     NSUInteger httpPort = LoopbackHTTPPort();
     NSString *count = [NSString stringWithFormat:@"%lu connected", (unsigned long)n];
     NSString *identity = n ? AgentName(sessions.firstObject) : @"Agent";
-    NSString *status = paused ? @"Agents paused" : n ? [NSString stringWithFormat:@"%@ · %@", TruncateText(identity, 17), count] : @"No agent connected";
+    NSString *status = paused ? @"Agents paused" : n ? [NSString stringWithFormat:@"%@ · %@", identity, count] : @"No agent connected";
     if (httpPort) status = [NSString stringWithFormat:@"HTTP :%lu · %@", (unsigned long)httpPort, count];
     NSString *title = pending ? [NSString stringWithFormat:@"Review %lu request%@", (unsigned long)pending, pending == 1 ? @"" : @"s"] : status;
-    if (![gAgentButton.title isEqual:title] || changed) {
-        gAgentButton.title = title;
-        gAgentButton.image = SymbolImage(pending ? @"hand.raised.fill" : paused ? @"pause.circle.fill" : n ? @"person.2.fill" : @"person.2", @"Agent sessions", 14, NSFontWeightMedium, pending ? NSColor.systemOrangeColor : paused ? NSColor.systemYellowColor : n ? NSColor.systemGreenColor : NSColor.secondaryLabelColor);
-        gAgentButton.accessibilityLabel = [@"Agent sessions: " stringByAppendingString:title];
-        gAgentButton.toolTip = httpPort ? [NSString stringWithFormat:@"Local MCP on 127.0.0.1:%lu\n%@. Open Agent Sessions to pause or end access.", (unsigned long)httpPort, count] :
+    if (![ui->_agentButton.title isEqual:title] || changed) {
+        ui->_agentButton.title = title;
+        ui->_agentButton.image = SymbolImage(pending ? @"hand.raised.fill" : paused ? @"pause.circle.fill" : n ? @"person.2.fill" : @"person.2", @"Agent sessions", 14, NSFontWeightMedium, pending ? NSColor.systemOrangeColor : paused ? NSColor.systemYellowColor : n ? NSColor.systemGreenColor : NSColor.secondaryLabelColor);
+        ui->_agentButton.accessibilityLabel = [@"Agent sessions: " stringByAppendingString:title];
+        ui->_agentButton.toolTip = httpPort ? [NSString stringWithFormat:@"Local MCP on 127.0.0.1:%lu\n%@. Open Agent Sessions to pause or end access.", (unsigned long)httpPort, count] :
             n ? [NSString stringWithFormat:@"%@\n%@", status, GrantLine(sessions.firstObject)] : @"Agent sessions and recent activity";
     }
-    if (!gChatPendingPrompt.length) gChatStatus.stringValue = status;
-    NSString *badge = pending ? @(pending).stringValue : nil;
+    if (!ui->_chatPendingPrompt.length) ui->_chatStatus.stringValue = status;
+    NSUInteger total = 0;
+    for (CrabWindowController *window in gWindows) total += window->_approvalRows.count;
+    NSString *badge = total ? @(total).stringValue : nil;
     if (![NSApp.dockTile.badgeLabel isEqual:badge] && (badge || NSApp.dockTile.badgeLabel)) NSApp.dockTile.badgeLabel = badge;
     gPauseMenu.title = paused ? @"Resume Agents" : @"Pause Agents";
     BOOL launched = [NSFileManager.defaultManager fileExistsAtPath:[gSupportPath stringByAppendingPathComponent:@"blood-agent.json"]] ||
         [NSFileManager.defaultManager fileExistsAtPath:[gSupportPath stringByAppendingPathComponent:@"tcp.json"]];
     gPauseMenu.enabled = paused || n > 0 || launched || httpPort > 0;
     gEndMenu.enabled = gPauseMenu.enabled;
-    gReviewMenu.enabled = pending > 0;
-    if (gAgentPanel) {
-        gAgentSummary.stringValue = paused ? @"Agent access is paused" : n ? [NSString stringWithFormat:@"%@ · this Mac", count] : @"No agent connected";
-        if (httpPort) gAgentSummary.stringValue = [NSString stringWithFormat:@"Local HTTP :%lu · %@", (unsigned long)httpPort, count];
-        gAgentPause.title = gPauseMenu.title;
-        gAgentPause.enabled = gPauseMenu.enabled;
-        gAgentEnd.enabled = gEndMenu.enabled;
-        if (changed || gAgentPicker.numberOfItems != (NSInteger)MAX(1, n)) {
-            NSString *selected = ConversationString(gAgentPicker.selectedItem.representedObject, @"id");
-            [gAgentPicker removeAllItems];
-            if (!n) [gAgentPicker addItemWithTitle:@"No active sessions"];
+    if (ui == FrontWindow()) gReviewMenu.enabled = pending > 0;
+    if (ui->_agentPanel) {
+        ui->_agentSummary.stringValue = paused ? @"Agent access is paused" : n ? [NSString stringWithFormat:@"%@ · this Mac", count] : @"No agent connected";
+        if (httpPort) ui->_agentSummary.stringValue = [NSString stringWithFormat:@"Local HTTP :%lu · %@", (unsigned long)httpPort, count];
+        ui->_agentPause.title = gPauseMenu.title;
+        ui->_agentPause.enabled = gPauseMenu.enabled;
+        ui->_agentEnd.enabled = gEndMenu.enabled;
+        if (changed || ui->_agentPicker.numberOfItems != (NSInteger)MAX(1, n)) {
+            NSString *selected = ConversationString(ui->_agentPicker.selectedItem.representedObject, @"id");
+            [ui->_agentPicker removeAllItems];
+            if (!n) [ui->_agentPicker addItemWithTitle:@"No active sessions"];
             for (NSDictionary *row in gAgentRows) {
                 NSString *sid = ConversationString(row, @"id");
                 NSString *mode = [row[@"readOnly"] boolValue] ? @"Read only" : @"Own tabs";
                 NSString *line = [NSString stringWithFormat:@"%@ · %@ · %@   %@", AgentName(row), mode, ConversationString(row, @"transport").uppercaseString, sid];
-                [gAgentPicker addItemWithTitle:line];
-                gAgentPicker.lastItem.representedObject = row;
-                gAgentPicker.lastItem.toolTip = line;
-                if ([sid isEqual:selected]) [gAgentPicker selectItem:gAgentPicker.lastItem];
+                [ui->_agentPicker addItemWithTitle:line];
+                ui->_agentPicker.lastItem.representedObject = row;
+                ui->_agentPicker.lastItem.toolTip = line;
+                if ([sid isEqual:selected]) [ui->_agentPicker selectItem:ui->_agentPicker.lastItem];
             }
-            gAgentPicker.enabled = n > 0;
-            UpdateAgentGrant();
+            ui->_agentPicker.enabled = n > 0;
+            UpdateAgentGrant(ui);
         }
-        gReviewButton.enabled = pending > 0;
-        gReviewSummary.stringValue = pending ? [NSString stringWithFormat:@"%lu waiting for your decision", (unsigned long)pending] : @"No requests waiting";
-        gReviewSummary.textColor = pending ? NSColor.systemOrangeColor : NSColor.secondaryLabelColor;
-        RefreshAgentFeed(paused);
+        ui->_reviewButton.enabled = pending > 0;
+        ui->_reviewSummary.stringValue = pending ? [NSString stringWithFormat:@"%lu waiting for your decision", (unsigned long)pending] : @"No requests waiting";
+        ui->_reviewSummary.textColor = pending ? NSColor.systemOrangeColor : NSColor.secondaryLabelColor;
+        RefreshAgentFeed(ui, paused);
     }
-    if (gApprovalSheet) {
+    if (ui->_approvalSheet) {
         NSDictionary *match = nil;
-        for (NSDictionary *row in gApprovalRows) if ([RequestKey(row) isEqual:gVisibleRequest]) { match = row; break; }
+        for (NSDictionary *row in ui->_approvalRows) if ([RequestKey(row) isEqual:ui->_visibleRequest]) { match = row; break; }
         NSTimeInterval left = ConversationNumber(match[@"request"], @"expiresAt").doubleValue - NSDate.date.timeIntervalSince1970;
         if (!match || left <= 0) {
-            [gApprovalSheet.window.sheetParent endSheet:gApprovalSheet.window returnCode:NSModalResponseAbort];
+            [ui->_approvalSheet.window.sheetParent endSheet:ui->_approvalSheet.window returnCode:NSModalResponseAbort];
         } else {
-            gApprovalTimer.stringValue = [NSString stringWithFormat:@"Expires in %ld seconds", (long)ceil(left)];
+            ui->_approvalTimer.stringValue = [NSString stringWithFormat:@"Expires in %ld seconds", (long)ceil(left)];
         }
     }
 }
 
-static void ShowNextApproval(void) {
-    RefreshAgentMode();
-    if (!gApprovalRows.count || gApprovalSheet || gWindow.attachedSheet) return;
-    NSDictionary *row = gApprovalRows.firstObject;
+static void ShowNextApproval(CrabWindowController *ui) {
+    RefreshAgentMode(ui);
+    if (!ui->_approvalRows.count || ui->_approvalSheet || ui->_window.attachedSheet) return;
+    NSDictionary *row = ui->_approvalRows.firstObject;
     NSDictionary *req = row[@"request"];
     NSString *tool = ConversationString(req, @"tool");
     NSString *origin = ConversationString(req, @"origin");
@@ -4134,33 +4058,33 @@ static void ShowNextApproval(void) {
     if (remember) [alert addButtonWithTitle:@"Allow for This Session"];
     NSButton *deny = [alert addButtonWithTitle:@"Deny"];
     deny.keyEquivalent = @"\e";
-    gApprovalTimer = [NSTextField labelWithString:@"Waiting for a decision"];
-    gApprovalTimer.frame = NSMakeRect(0, 5, 192, 20);
-    gApprovalTimer.textColor = NSColor.secondaryLabelColor;
-    gApprovalTimer.font = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightRegular];
+    ui->_approvalTimer = [NSTextField labelWithString:@"Waiting for a decision"];
+    ui->_approvalTimer.frame = NSMakeRect(0, 5, 192, 20);
+    ui->_approvalTimer.textColor = NSColor.secondaryLabelColor;
+    ui->_approvalTimer.font = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightRegular];
     NSView *accessory = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 316, 30)];
-    [accessory addSubview:gApprovalTimer];
-    NSButton *pause = [NSButton buttonWithTitle:@"Pause Agents" target:gDelegate action:@selector(pauseAgents:)];
+    [accessory addSubview:ui->_approvalTimer];
+    NSButton *pause = [NSButton buttonWithTitle:@"Pause Agents" target:ui action:@selector(pauseAgents:)];
     pause.frame = NSMakeRect(193, 0, 123, 30);
     [accessory addSubview:pause];
     alert.accessoryView = accessory;
-    gVisibleRequest = key;
-    gApprovalSheet = alert;
-    [gAgentPanel orderOut:nil];
-    [gWindow makeKeyAndOrderFront:nil];
-    [alert beginSheetModalForWindow:gWindow completionHandler:^(NSModalResponse response) {
-        gApprovalSheet = nil;
-        gVisibleRequest = nil;
-        gApprovalTimer = nil;
+    ui->_visibleRequest = key;
+    ui->_approvalSheet = alert;
+    [ui->_agentPanel orderOut:nil];
+    [ui->_window makeKeyAndOrderFront:nil];
+    [alert beginSheetModalForWindow:ui->_window completionHandler:^(NSModalResponse response) {
+        ui->_approvalSheet = nil;
+        ui->_visibleRequest = nil;
+        ui->_approvalTimer = nil;
         if (response == NSModalResponseAbort) return;
         NSString *answer = response == NSAlertFirstButtonReturn ? @"allow_once" : (remember && response == NSAlertSecondButtonReturn) ? @"allow_session" : @"deny";
         if (!DecideApproval(key, answer)) {
             ShowError(@"This request expired, changed, or could not be saved. No approval was sent.");
             return;
         }
-        dispatch_async(dispatch_get_main_queue(), ^{ ShowNextApproval(); });
+        dispatch_async(dispatch_get_main_queue(), ^{ ShowNextApproval(ui); });
     }];
-    RefreshAgentMode();
+    RefreshAgentMode(ui);
 }
 
 static NSTextField *PanelLabel(NSView *parent, NSString *text, CGFloat size, NSFontWeight weight) {
@@ -4172,96 +4096,144 @@ static NSTextField *PanelLabel(NSView *parent, NSString *text, CGFloat size, NSF
     return label;
 }
 
-static void OpenAgentPanel(void) {
-    if (!gAgentPanel) {
-        gAgentPanel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 520, 540) styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable backing:NSBackingStoreBuffered defer:NO];
-        gAgentPanel.title = @"Agent Sessions";
-        gAgentPanel.minSize = NSMakeSize(480, 400);
-        gAgentPanel.releasedWhenClosed = NO;
-        NSView *view = gAgentPanel.contentView;
-        gAgentSummary = PanelLabel(view, @"", 17, NSFontWeightSemibold);
-        NSButton *setup = [NSButton buttonWithTitle:@"Connect an Agent…" target:gDelegate action:@selector(showSetup:)];
+static void OpenAgentPanel(CrabWindowController *ui) {
+    if (!ui->_agentPanel) {
+        ui->_agentPanel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 520, 540) styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable backing:NSBackingStoreBuffered defer:NO];
+        ui->_agentPanel.title = @"Agent Sessions";
+        ui->_agentPanel.minSize = NSMakeSize(480, 400);
+        ui->_agentPanel.releasedWhenClosed = NO;
+        NSView *view = ui->_agentPanel.contentView;
+        ui->_agentSummary = PanelLabel(view, @"", 17, NSFontWeightSemibold);
+        NSButton *setup = [NSButton buttonWithTitle:@"Connect an Agent…" target:ui action:@selector(showSetup:)];
         setup.translatesAutoresizingMaskIntoConstraints = NO;
         [view addSubview:setup];
-        gAgentGrant = PanelLabel(view, @"", 12, NSFontWeightRegular);
-        gAgentGrant.textColor = NSColor.secondaryLabelColor;
-        gReviewSummary = PanelLabel(view, @"", 13, NSFontWeightMedium);
+        ui->_agentGrant = PanelLabel(view, @"", 12, NSFontWeightRegular);
+        ui->_agentGrant.textColor = NSColor.secondaryLabelColor;
+        ui->_reviewSummary = PanelLabel(view, @"", 13, NSFontWeightMedium);
         NSTextField *activity = PanelLabel(view, @"Recent activity", 14, NSFontWeightSemibold);
-        gAgentPicker = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
-        gAgentPicker.target = gDelegate;
-        gAgentPicker.action = @selector(changeAgent:);
-        gAgentPicker.accessibilityLabel = @"Connected agent and session identifier";
-        gReviewButton = [NSButton buttonWithTitle:@"Review…" target:gDelegate action:@selector(reviewAgent:)];
-        gAgentPause = [NSButton buttonWithTitle:@"Pause Agents" target:gDelegate action:@selector(pauseAgents:)];
-        gAgentEnd = [NSButton buttonWithTitle:@"End Sessions…" target:gDelegate action:@selector(endAgents:)];
-        gAgentEnd.hasDestructiveAction = YES;
+        ui->_agentPicker = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+        ui->_agentPicker.target = ui;
+        ui->_agentPicker.action = @selector(changeAgent:);
+        ui->_agentPicker.accessibilityLabel = @"Connected agent and session identifier";
+        ui->_reviewButton = [NSButton buttonWithTitle:@"Review…" target:ui action:@selector(reviewAgent:)];
+        ui->_agentPause = [NSButton buttonWithTitle:@"Pause Agents" target:ui action:@selector(pauseAgents:)];
+        ui->_agentEnd = [NSButton buttonWithTitle:@"End Sessions…" target:ui action:@selector(endAgents:)];
+        ui->_agentEnd.hasDestructiveAction = YES;
         NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSZeroRect];
         scroll.hasVerticalScroller = YES;
         scroll.autohidesScrollers = YES;
         scroll.borderType = NSBezelBorder;
-        gAgentFeed = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 470, 280)];
-        gAgentFeed.textContainerInset = NSMakeSize(8, 8);
-        gAgentFeed.editable = NO;
-        gAgentFeed.selectable = YES;
-        gAgentFeed.verticallyResizable = YES;
-        gAgentFeed.autoresizingMask = NSViewWidthSizable;
-        gAgentFeed.textContainer.widthTracksTextView = YES;
-        scroll.documentView = gAgentFeed;
-        for (NSView *v in @[gAgentPicker, gReviewButton, gAgentPause, gAgentEnd, scroll]) {
+        ui->_agentFeed = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 470, 280)];
+        ui->_agentFeed.textContainerInset = NSMakeSize(8, 8);
+        ui->_agentFeed.editable = NO;
+        ui->_agentFeed.selectable = YES;
+        ui->_agentFeed.verticallyResizable = YES;
+        ui->_agentFeed.autoresizingMask = NSViewWidthSizable;
+        ui->_agentFeed.textContainer.widthTracksTextView = YES;
+        scroll.documentView = ui->_agentFeed;
+        for (NSView *v in @[ui->_agentPicker, ui->_reviewButton, ui->_agentPause, ui->_agentEnd, scroll]) {
             v.translatesAutoresizingMaskIntoConstraints = NO;
             [view addSubview:v];
         }
-        for (NSView *v in @[gAgentPicker, gAgentGrant, scroll]) {
+        for (NSView *v in @[ui->_agentPicker, ui->_agentGrant, scroll]) {
             [v.leadingAnchor constraintEqualToAnchor:view.leadingAnchor constant:20].active = YES;
             [v.trailingAnchor constraintEqualToAnchor:view.trailingAnchor constant:-20].active = YES;
         }
         [NSLayoutConstraint activateConstraints:@[
-            [gAgentSummary.topAnchor constraintEqualToAnchor:view.topAnchor constant:18],
-            [gAgentSummary.leadingAnchor constraintEqualToAnchor:view.leadingAnchor constant:20],
-            [setup.centerYAnchor constraintEqualToAnchor:gAgentSummary.centerYAnchor],
+            [ui->_agentSummary.topAnchor constraintEqualToAnchor:view.topAnchor constant:18],
+            [ui->_agentSummary.leadingAnchor constraintEqualToAnchor:view.leadingAnchor constant:20],
+            [setup.centerYAnchor constraintEqualToAnchor:ui->_agentSummary.centerYAnchor],
             [setup.trailingAnchor constraintEqualToAnchor:view.trailingAnchor constant:-20],
-            [gAgentSummary.trailingAnchor constraintLessThanOrEqualToAnchor:setup.leadingAnchor constant:-8],
-            [gAgentPicker.topAnchor constraintEqualToAnchor:gAgentSummary.bottomAnchor constant:12],
-            [gAgentGrant.topAnchor constraintEqualToAnchor:gAgentPicker.bottomAnchor constant:5],
-            [gReviewButton.topAnchor constraintEqualToAnchor:gAgentGrant.bottomAnchor constant:14],
-            [gReviewButton.trailingAnchor constraintEqualToAnchor:scroll.trailingAnchor],
-            [gReviewSummary.leadingAnchor constraintEqualToAnchor:scroll.leadingAnchor],
-            [gReviewSummary.centerYAnchor constraintEqualToAnchor:gReviewButton.centerYAnchor],
+            [ui->_agentSummary.trailingAnchor constraintLessThanOrEqualToAnchor:setup.leadingAnchor constant:-8],
+            [ui->_agentPicker.topAnchor constraintEqualToAnchor:ui->_agentSummary.bottomAnchor constant:12],
+            [ui->_agentGrant.topAnchor constraintEqualToAnchor:ui->_agentPicker.bottomAnchor constant:5],
+            [ui->_reviewButton.topAnchor constraintEqualToAnchor:ui->_agentGrant.bottomAnchor constant:14],
+            [ui->_reviewButton.trailingAnchor constraintEqualToAnchor:scroll.trailingAnchor],
+            [ui->_reviewSummary.leadingAnchor constraintEqualToAnchor:scroll.leadingAnchor],
+            [ui->_reviewSummary.centerYAnchor constraintEqualToAnchor:ui->_reviewButton.centerYAnchor],
             [activity.leadingAnchor constraintEqualToAnchor:scroll.leadingAnchor],
-            [activity.topAnchor constraintEqualToAnchor:gReviewButton.bottomAnchor constant:18],
+            [activity.topAnchor constraintEqualToAnchor:ui->_reviewButton.bottomAnchor constant:18],
             [scroll.topAnchor constraintEqualToAnchor:activity.bottomAnchor constant:10],
-            [scroll.bottomAnchor constraintEqualToAnchor:gAgentPause.topAnchor constant:-18],
-            [gAgentPause.leadingAnchor constraintEqualToAnchor:scroll.leadingAnchor],
-            [gAgentPause.bottomAnchor constraintEqualToAnchor:view.bottomAnchor constant:-18],
-            [gAgentEnd.trailingAnchor constraintEqualToAnchor:scroll.trailingAnchor],
-            [gAgentEnd.centerYAnchor constraintEqualToAnchor:gAgentPause.centerYAnchor]
+            [scroll.bottomAnchor constraintEqualToAnchor:ui->_agentPause.topAnchor constant:-18],
+            [ui->_agentPause.leadingAnchor constraintEqualToAnchor:scroll.leadingAnchor],
+            [ui->_agentPause.bottomAnchor constraintEqualToAnchor:view.bottomAnchor constant:-18],
+            [ui->_agentEnd.trailingAnchor constraintEqualToAnchor:scroll.trailingAnchor],
+            [ui->_agentEnd.centerYAnchor constraintEqualToAnchor:ui->_agentPause.centerYAnchor]
         ]];
-        [gAgentPanel center];
+        [ui->_agentPanel center];
     }
-    [gAgentPanel makeKeyAndOrderFront:nil];
-    RefreshAgentMode();
+    [ui->_agentPanel makeKeyAndOrderFront:nil];
+    RefreshAgentMode(ui);
 }
 
-@implementation CrabUiDelegate
+static void ReleaseBrowserTab(CrabWindowController *ui, NSString *tid) {
+    MarkObservationsForTabChanged(tid, @"Tab was closed after the check.");
+    MarkSharedContextsStaleForTab(ui, tid, @"tab_closed");
+    NSString *pageID = [@"ps_" stringByAppendingString:tid];
+    if (gPrivatePageSessions[pageID]) {
+        for (NSString *qid in gPrivateQuestions.allKeys) {
+            if ([gPrivateQuestions[qid][@"page_session_id"] isEqual:pageID]) [gPrivateQuestions removeObjectForKey:qid];
+        }
+        for (NSDictionary *t in gPrivatePageSessions[pageID][@"turns"]) [gSeenTurnIds removeObject:t[@"id"]];
+        WakePrivateRecipients();
+    }
+    if (gPrivateWork[pageID]) {
+        if (ui->_reviewSheet) [ui->_reviewSheet.window.sheetParent endSheet:ui->_reviewSheet.window returnCode:NSAlertSecondButtonReturn];
+        [gPrivateWork removeObjectForKey:pageID];
+        ui->_libraryQuery = @"";
+        RefreshWorkScope(ui);
+    }
+    [gPrivatePageSessions removeObjectForKey:pageID];
+    [gPrivateSharedContexts removeObjectForKey:pageID];
+    [gChatDrafts removeObjectForKey:tid];
+    [gChatDraftEdited removeObject:tid];
+    [gTabDocumentVersions removeObjectForKey:tid];
+    if (ShareInRoot(LoadCooperationRoot(), tid)) StopSharingTab(tid);
+    if (gWebObservers[tid]) {
+        WKWebView *web = gViews[tid];
+        if (web) {
+            @try { [web removeObserver:gWebObservers[tid] forKeyPath:@"loading"]; }
+            @catch (NSException *exception) { (void)exception; }
+            @try { [web removeObserver:gWebObservers[tid] forKeyPath:@"title"]; }
+            @catch (NSException *exception) { (void)exception; }
+            @try { [web removeObserver:gWebObservers[tid] forKeyPath:@"URL"]; }
+            @catch (NSException *exception) { (void)exception; }
+        }
+        [gWebObservers removeObjectForKey:tid];
+    }
+    [gPendingURLs removeObjectForKey:tid];
+    [gTabErrors removeObjectForKey:tid];
+    [gViews[tid] removeFromSuperview];
+    [gViews removeObjectForKey:tid];
+    WebCall(@"preview_close", @{@"tabId":tid}, @"", ^(Object result) { (void)result; });
+}
+
+static NSMutableDictionary *BlankTab(NSString *url) {
+    return [@{@"id":UniqueUIId(@"tab"), @"title":@"New Tab", @"url":url, @"pinned":@NO, @"existing":@NO} mutableCopy];
+}
+
+#import "windows.h"
+
+@implementation CrabWindowController
 - (void)showSetup:(id)sender {
-    [gAgentPanel orderOut:nil];
-    if (!gSetupPanel) gSetupPanel = [CrabAgentSetup new];
-    [gSetupPanel refresh];
-    [gSetupPanel makeKeyAndOrderFront:nil];
+    [self->_agentPanel orderOut:nil];
+    if (!self->_setupPanel) self->_setupPanel = [[CrabAgentSetup alloc] initForWindow:self];
+    [self->_setupPanel refresh];
+    [self->_setupPanel makeKeyAndOrderFront:nil];
 }
 - (void)changeRecipient:(id)sender {
-    gConsentSend.enabled = PersonRecipient(gRecipientMenu.selectedItem.representedObject) != nil;
+    self->_consentSend.enabled = PersonRecipient(self->_recipientMenu.selectedItem.representedObject) != nil;
 }
 - (void)showAgents:(id)sender {
-    if (sender == gAgentButton && gApprovalRows.count) { ShowNextApproval(); return; }
-    OpenAgentPanel();
+    if (sender == self->_agentButton && self->_approvalRows.count) { ShowNextApproval(self); return; }
+    OpenAgentPanel(self);
 }
-- (void)changeAgent:(id)sender { UpdateAgentGrant(); }
-- (void)reviewAgent:(id)sender { ShowNextApproval(); }
+- (void)changeAgent:(id)sender { UpdateAgentGrant(self); }
+- (void)reviewAgent:(id)sender { ShowNextApproval(self); }
 - (void)pauseAgents:(id)sender {
     BOOL pause = ![gCooperation[@"agentsPaused"] boolValue];
     if (!SetAgentControl(pause, NO)) ShowError(@"Agent access could not be changed. Try again.");
-    RefreshAgentMode();
+    RefreshAgentMode(self);
 }
 - (void)endAgents:(id)sender {
     NSAlert *alert = [NSAlert new];
@@ -4271,18 +4243,18 @@ static void OpenAgentPanel(void) {
     [alert addButtonWithTitle:@"End Sessions"].hasDestructiveAction = YES;
     if ([alert runModal] != NSAlertSecondButtonReturn) return;
     if (!SetAgentControl(NO, YES)) ShowError(@"Could not end the sessions. Try again.");
-    RefreshAgentMode();
+    RefreshAgentMode(self);
 }
 - (NSInteger)numberOfRowsInTableView:(NSTableView *)tableView {
-    if (tableView == gLibraryTable) return (NSInteger)gLibraryRows.count;
-    return (NSInteger)gTabs.count;
+    if (tableView == self->_libraryTable) return (NSInteger)self->_libraryRows.count;
+    return (NSInteger)self->_tabs.count;
 }
 - (NSTableRowView *)tableView:(NSTableView *)tableView rowViewForRow:(NSInteger)row {
-    if (tableView == gLibraryTable) return [[NSTableRowView alloc] initWithFrame:NSZeroRect];
+    if (tableView == self->_libraryTable) return [[NSTableRowView alloc] initWithFrame:NSZeroRect];
     return [[CrabTabRowView alloc] initWithFrame:NSZeroRect];
 }
 - (NSView *)tableView:(NSTableView *)tableView viewForTableColumn:(NSTableColumn *)tableColumn row:(NSInteger)row {
-    if (tableView == gLibraryTable) {
+    if (tableView == self->_libraryTable) {
         NSTableCellView *cell = [tableView makeViewWithIdentifier:@"CrabLibraryCell" owner:self];
         if (!cell) {
             cell = [[NSTableCellView alloc] initWithFrame:NSMakeRect(0, 0, 580, 30)];
@@ -4301,21 +4273,21 @@ static void OpenAgentPanel(void) {
                 [field.centerYAnchor constraintEqualToAnchor:cell.centerYAnchor],
             ]];
         }
-        if (row >= 0 && (NSUInteger)row < gLibraryRows.count) {
-            NSDictionary *item = gLibraryRows[(NSUInteger)row];
+        if (row >= 0 && (NSUInteger)row < self->_libraryRows.count) {
+            NSDictionary *item = self->_libraryRows[(NSUInteger)row];
             NSString *label = @"";
-            if ([gLibraryKind isEqual:@"history"]) {
+            if ([self->_libraryKind isEqual:@"history"]) {
                 label = [NSString stringWithFormat:@"%@ — %@", item[@"title"] ?: item[@"url"] ?: @"", FormatWhen(item[@"visitedAt"])];
-            } else if ([gLibraryKind isEqual:@"bookmarks"]) {
+            } else if ([self->_libraryKind isEqual:@"bookmarks"]) {
                 label = [NSString stringWithFormat:@"%@ — %@", item[@"title"] ?: item[@"url"] ?: @"", item[@"url"] ?: @""];
-            } else if ([gLibraryKind isEqual:@"saved"]) {
+            } else if ([self->_libraryKind isEqual:@"saved"]) {
                 NSString *title = ConversationString(item, @"title");
                 if (!title.length) title = ConversationString(item, @"url");
                 if (!title.length) title = @"Saved conversation";
                 label = [NSString stringWithFormat:@"%@ — Saved %@", title, FormatWhen(item[@"updatedAt"] ?: item[@"savedAt"])];
                 NSString *draft = ConversationString(item, @"draft");
                 if (draft.length) label = [NSString stringWithFormat:@"%@ · Draft: %@", label, TruncateText(draft, 60)];
-            } else if ([gLibraryKind isEqual:@"work"]) {
+            } else if ([self->_libraryKind isEqual:@"work"]) {
                 label = [NSString stringWithFormat:@"%@%@  ·  %@", [item[@"isPrivate"] boolValue] ? @"Private · " : @"",
                     WorkStatus(item), ConversationString(item, @"title")];
             } else {
@@ -4364,8 +4336,8 @@ static void OpenAgentPanel(void) {
             [badge.leadingAnchor constraintGreaterThanOrEqualToAnchor:field.trailingAnchor constant:8],
         ]];
     }
-    if (row >= 0 && (NSUInteger)row < gTabs.count) {
-        NSDictionary *tab = gTabs[row];
+    if (row >= 0 && (NSUInteger)row < self->_tabs.count) {
+        NSDictionary *tab = self->_tabs[row];
         NSString *title = tab[@"title"] ?: @"New Tab";
         NSString *liveTitle = gViews[tab[@"id"]].title;
         if (liveTitle.length && ![tab[@"renamed"] boolValue]) title = liveTitle;
@@ -4393,24 +4365,25 @@ static void OpenAgentPanel(void) {
     return cell;
 }
 - (void)menuNeedsUpdate:(NSMenu *)menu {
-    if (menu == gTabMenu) {
-        if (gTable.clickedRow >= 0 && gTable.clickedRow < (NSInteger)gTabs.count) {
-            SelectTab(gTabs[(NSUInteger)gTable.clickedRow][@"id"]);
+    if (menu == self->_tabMenu) {
+        if (self->_table.clickedRow >= 0 && self->_table.clickedRow < (NSInteger)self->_tabs.count) {
+            SelectTab(self, self->_tabs[(NSUInteger)self->_table.clickedRow][@"id"]);
         }
-        NSDictionary *tab = TabForId(gActiveTab);
+        NSDictionary *tab = TabForId(self, self->_activeTab);
+        UpdateMoveMenu(self);
         BOOL pinned = [tab[@"pinned"] boolValue];
         RefreshCooperation();
-        NSDictionary *share = ShareInRoot(gCooperation, gActiveTab);
+        NSDictionary *share = ShareInRoot(gCooperation, self->_activeTab);
         BOOL paused = [gCooperation[@"paused"] boolValue];
         BOOL taken = [share[@"takenOver"] boolValue];
-        BOOL canShare = ![FindTabOwner(gActiveTab)[@"isIncognito"] boolValue] && WebOrigin(gViews[gActiveTab].URL).length;
+        BOOL canShare = ![FindTabOwner(self->_activeTab)[@"isIncognito"] boolValue] && WebOrigin(gViews[self->_activeTab].URL).length;
         for (NSMenuItem *item in menu.itemArray) {
             if (item.action == @selector(togglePinTab:)) {
                 item.title = pinned ? @"Unpin Tab" : @"Pin Tab";
             } else if (item.tag == 900) {
                 item.hidden = !share;
-                item.title = CooperationBadgeForTab(gActiveTab);
-                item.toolTip = CooperationDetailForTab(gActiveTab);
+                item.title = CooperationBadgeForTab(self->_activeTab);
+                item.toolTip = CooperationDetailForTab(self->_activeTab);
                 item.enabled = NO;
             } else if (item.action == @selector(shareTabWithAgent:)) {
                 item.enabled = canShare && ConnectedAgentSessions().count > 0;
@@ -4421,7 +4394,7 @@ static void OpenAgentPanel(void) {
                 item.hidden = !share;
             } else if (item.action == @selector(handbackTabWithNote:)) {
                 item.hidden = !share;
-                item.enabled = canShare && [WebOrigin(gViews[gActiveTab].URL) isEqual:share[@"origin"]];
+                item.enabled = canShare && [WebOrigin(gViews[self->_activeTab].URL) isEqual:share[@"origin"]];
             } else if (item.action == @selector(togglePauseAgentShares:)) {
                 item.title = paused ? @"Resume Agent Sharing" : @"Pause Agent Sharing";
                 item.hidden = !paused && ![gCooperation[@"shares"] count];
@@ -4430,46 +4403,53 @@ static void OpenAgentPanel(void) {
     }
 }
 - (void)menuWillOpen:(NSMenu *)menu {
-    if (menu == gProfilePopup.menu) {
-        gUpdating = YES;
-        [gTable deselectAll:nil];
-        gUpdating = NO;
+    if (menu == self->_profilePopup.menu) {
+        self->_updating = YES;
+        [self->_table deselectAll:nil];
+        self->_updating = NO;
     }
 }
 - (void)menuDidClose:(NSMenu *)menu {
-    if (menu == gProfilePopup.menu && gActiveTab.length) {
-        gUpdating = YES;
-        for (NSUInteger i = 0; i < gTabs.count; i++) {
-            if ([gTabs[i][@"id"] isEqual:gActiveTab]) {
-                [gTable selectRowIndexes:[NSIndexSet indexSetWithIndex:i] byExtendingSelection:NO];
+    if (menu == self->_profilePopup.menu && self->_activeTab.length) {
+        self->_updating = YES;
+        for (NSUInteger i = 0; i < self->_tabs.count; i++) {
+            if ([self->_tabs[i][@"id"] isEqual:self->_activeTab]) {
+                [self->_table selectRowIndexes:[NSIndexSet indexSetWithIndex:i] byExtendingSelection:NO];
                 break;
             }
         }
-        gUpdating = NO;
+        self->_updating = NO;
     }
 }
 - (void)tableViewSelectionDidChange:(NSNotification *)notification {
-    if (notification.object == gLibraryTable) {
-        UpdateLibraryButtons();
+    if (notification.object == self->_libraryTable) {
+        UpdateLibraryButtons(self);
         return;
     }
-    if (gUpdating) return;
-    NSInteger row = gTable.selectedRow;
-    if (row >= 0 && (NSUInteger)row < gTabs.count) {
-        SelectTab(gTabs[row][@"id"]);
+    if (self->_updating) return;
+    NSInteger row = self->_table.selectedRow;
+    if (row >= 0 && (NSUInteger)row < self->_tabs.count) {
+        SelectTab(self, self->_tabs[row][@"id"]);
     }
 }
 - (id<NSPasteboardWriting>)tableView:(NSTableView *)tableView pasteboardWriterForRow:(NSInteger)row {
-    if (row < 0 || (NSUInteger)row >= gTabs.count) return nil;
+    if (tableView != self->_table) return nil;
+    if (row < 0 || (NSUInteger)row >= self->_tabs.count) return nil;
     NSPasteboardItem *item = [NSPasteboardItem new];
-    NSString *tid = gTabs[row][@"id"];
+    NSString *tid = self->_tabs[row][@"id"];
     if (!tid.length) return nil;
     [item setString:tid forType:CrabTabType];
-    gDraggingTab = YES;
     return item;
 }
+- (void)tableView:(NSTableView *)tableView draggingSession:(NSDraggingSession *)session willBeginAtPoint:(NSPoint)screenPoint forRowIndexes:(NSIndexSet *)rows {
+    gDraggingTab = tableView == self->_table;
+    if (gDraggingTab) session.animatesToStartingPositionsOnCancelOrFail = NO;
+}
 - (NSDragOperation)tableView:(NSTableView *)tableView validateDrop:(id<NSDraggingInfo>)info proposedRow:(NSInteger)row proposedDropOperation:(NSTableViewDropOperation)dropOperation {
-    if (![info.draggingPasteboard stringForType:CrabTabType].length) return NSDragOperationNone;
+    NSString *tid = [info.draggingPasteboard stringForType:CrabTabType];
+    CrabWindowController *from = ControllerForTab(tid);
+    if (!from || info.draggingSource != from->_table || tableView != self->_table ||
+        (from != self && !CanMoveBrowserTab(from, tid, self))) return NSDragOperationNone;
     [tableView setDropRow:row dropOperation:NSTableViewDropAbove];
     return NSDragOperationMove;
 }
@@ -4477,71 +4457,102 @@ static void OpenAgentPanel(void) {
     gDraggingTab = NO;
     NSString *tid = [info.draggingPasteboard stringForType:CrabTabType];
     if (!tid.length) return NO;
+    CrabWindowController *source = ControllerForTab(tid);
+    if (!source || info.draggingSource != source->_table || tableView != self->_table) return NO;
+    if (source != self) return MoveBrowserTab(source, tid, self, nil, row);
     NSInteger from = NSNotFound;
-    for (NSUInteger i = 0; i < gTabs.count; i++) {
-        if ([gTabs[i][@"id"] isEqual:tid]) { from = (NSInteger)i; break; }
+    for (NSUInteger i = 0; i < self->_tabs.count; i++) {
+        if ([self->_tabs[i][@"id"] isEqual:tid]) { from = (NSInteger)i; break; }
     }
     if (from == NSNotFound) return NO;
     NSInteger insert = row;
     if (from < insert) insert--;
     if (insert < 0) insert = 0;
-    if (insert >= (NSInteger)gTabs.count) insert = (NSInteger)gTabs.count - 1;
+    if (insert >= (NSInteger)self->_tabs.count) insert = (NSInteger)self->_tabs.count - 1;
     if (insert == from) return YES;
-    NSMutableDictionary *tab = gTabs[(NSUInteger)from];
-    [gTabs removeObjectAtIndex:(NSUInteger)from];
-    [gTabs insertObject:tab atIndex:(NSUInteger)insert];
+    NSMutableDictionary *tab = self->_tabs[(NSUInteger)from];
+    [self->_tabs removeObjectAtIndex:(NSUInteger)from];
+    [self->_tabs insertObject:tab atIndex:(NSUInteger)insert];
     [tableView reloadData];
-    SelectTab(tab[@"id"]);
+    SelectTab(self, tab[@"id"]);
     return YES;
 }
 - (void)tableView:(NSTableView *)tableView draggingSession:(NSDraggingSession *)session endedAtPoint:(NSPoint)screenPoint operation:(NSDragOperation)operation {
     gDraggingTab = NO;
+    // When a drop misses every window AppKit may still consider mouseExited
+    // the current event. Escape cancels while the primary button is down.
+    if (operation != NSDragOperationNone || (NSEvent.pressedMouseButtons & 1) ||
+        (NSApp.currentEvent.type == NSEventTypeKeyDown && NSApp.currentEvent.keyCode == 53)) return;
+    for (NSWindow *window in NSApp.windows) if (window.visible && NSPointInRect(screenPoint, window.frame)) return;
+    NSString *tid = [session.draggingPasteboard stringForType:CrabTabType];
+    if (tid.length && tableView == self->_table) {
+        CrabWindowController *next = NewBrowserWindow(self, tid, nil);
+        if (next) {
+            NSRect frame = next->_window.frame;
+            frame.origin = NSMakePoint(screenPoint.x - 110, screenPoint.y - NSHeight(frame) + 20);
+            [next->_window setFrame:[next->_window constrainFrameRect:frame toScreen:nil] display:YES];
+        }
+    }
+}
+- (void)windowDidBecomeMain:(NSNotification *)note { BindWindowCommands(self); }
+- (BOOL)windowShouldClose:(NSWindow *)sender {
+    if (sender != self->_window) return YES;
+    if (sender.attachedSheet) { NSBeep(); return NO; }
+    return gWindows.count > 1 || RequestQuit();
 }
 - (void)windowWillClose:(NSNotification *)note {
-    gClosed = YES;
-    SavePatch();
+    if (note.object == self->_window && !self->_retired && !gClosed) RetireWindow(self);
 }
-- (void)closeWindow:(id)sender {
-    if (gWindow) [gWindow performClose:sender];
+- (void)closeWindow:(id)sender { [self->_window performClose:sender]; }
+- (void)newWindow:(id)sender { NewBrowserWindow(self, nil, nil); }
+- (void)reopenWindow:(id)sender { ReopenBrowserWindow(); }
+- (BOOL)validateMenuItem:(NSMenuItem *)item {
+    if (self->_retired) return NO;
+    if (item.action == @selector(reopenWindow:)) return gReopenWindows.count > 0;
+    if (item.action == @selector(reopenTab:)) return !self->_window.attachedSheet && [self->_space[@"recentlyClosed"] count] > 0;
+    if (item.action == @selector(closeTab:)) return self->_activeTab.length > 0 && !self->_window.attachedSheet;
+    if (item.action == @selector(closeWindow:) || item.action == @selector(newTab:)) return !self->_window.attachedSheet;
+    return YES;
 }
-- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
-    SavePatch();
-    return NSTerminateNow;
+- (void)moveTabToWindow:(NSMenuItem *)sender {
+    NSString *wid = sender.representedObject;
+    if (!wid.length) { NewBrowserWindow(self, self->_activeTab, nil); return; }
+    if (!MoveBrowserTab(self, self->_activeTab, WindowWithID(wid), nil, -1)) NSBeep();
 }
 - (void)windowDidResize:(NSNotification *)note {
-    LayoutPanes();
-    UpdateChatVisibility();
+    LayoutPanes(self);
+    UpdateChatVisibility(self);
 }
 - (void)back:(id)sender {
-    WKWebView *web = gActiveTab ? gViews[gActiveTab] : nil;
+    WKWebView *web = self->_activeTab ? gViews[self->_activeTab] : nil;
     if (web.canGoBack) [web goBack];
 }
 - (void)forward:(id)sender {
-    WKWebView *web = gActiveTab ? gViews[gActiveTab] : nil;
+    WKWebView *web = self->_activeTab ? gViews[self->_activeTab] : nil;
     if (web.canGoForward) [web goForward];
 }
 - (void)reload:(id)sender {
-    WKWebView *web = gActiveTab ? gViews[gActiveTab] : nil;
+    WKWebView *web = self->_activeTab ? gViews[self->_activeTab] : nil;
     if (web) [web reload];
 }
 - (void)stop:(id)sender {
-    WKWebView *web = gActiveTab ? gViews[gActiveTab] : nil;
+    WKWebView *web = self->_activeTab ? gViews[self->_activeTab] : nil;
     if (web) [web stopLoading];
 }
 - (void)zoomOut:(id)sender {
-    WKWebView *web = gActiveTab ? gViews[gActiveTab] : nil;
+    WKWebView *web = self->_activeTab ? gViews[self->_activeTab] : nil;
     if (web) web.pageZoom = MAX(0.25, web.pageZoom / 1.2);
-    UpdateControlAvailability();
+    UpdateControlAvailability(self);
 }
 - (void)zoomIn:(id)sender {
-    WKWebView *web = gActiveTab ? gViews[gActiveTab] : nil;
+    WKWebView *web = self->_activeTab ? gViews[self->_activeTab] : nil;
     if (web) web.pageZoom = MIN(4.0, web.pageZoom * 1.2);
-    UpdateControlAvailability();
+    UpdateControlAvailability(self);
 }
 - (void)navigate:(id)sender {
-    WKWebView *web = gActiveTab ? gViews[gActiveTab] : nil;
-    if (!web || !gAddress) return;
-    NSString *raw = [gAddress.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    WKWebView *web = self->_activeTab ? gViews[self->_activeTab] : nil;
+    if (!web || !self->_address) return;
+    NSString *raw = [self->_address.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if (!raw.length) return;
     if (![raw containsString:@"://"] && ![raw hasPrefix:@"about:"]) {
         BOOL hasSpace = [raw rangeOfCharacterFromSet:NSCharacterSet.whitespaceCharacterSet].location != NSNotFound;
@@ -4557,104 +4568,67 @@ static void OpenAgentPanel(void) {
     }
     NSURL *url = [NSURL URLWithString:raw];
     if (!url) return;
-    NSString *tid = gActiveTab;
+    NSString *tid = self->_activeTab;
     gPendingURLs[tid] = url.absoluteString;
     [gTabErrors removeObjectForKey:tid];
-    UpdateNavigationBanner();
+    UpdateNavigationBanner(self);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        CheckPendingNavigation(tid);
+        CrabWindowController *owner = ControllerForTab(tid);
+        if (owner) CheckPendingNavigation(owner, tid);
     });
     [web loadRequest:[NSURLRequest requestWithURL:url]];
-    UpdateControlAvailability();
+    UpdateControlAvailability(self);
 }
 - (void)newTab:(id)sender {
-    static NSInteger counter = 0;
-    counter++;
-    NSString *tid = [NSString stringWithFormat:@"ui_%d_%ld", (int)getpid(), (long)counter];
-    NSMutableDictionary *args = [NSMutableDictionary dictionaryWithDictionary:@{@"url": @"about:blank", @"tabId": tid, @"offscreen": @YES, @"width": @1024, @"height": @768, @"downloadDirectory": DownloadsDirectory()}];
-    if (gProfileUUID.length) args[@"profile"] = gProfileUUID;
-    AttachPermissionArgs(args);
-    WebCall(@"preview_open", args, @"", ^(Object result) {
-        if (result[@"error"]) { ShowError(result[@"error"]); return; }
-        NSView *view = BNKView(tid);
-        if (!view) { ShowError(@"Missing native view"); return; }
-        [view removeFromSuperview];
-        [view.window close];
-        WKWebView *web = (WKWebView *)view;
-        gViews[tid] = web;
-        TrackWebView(tid, web);
-        ApplyDefaultZoom(web);
-        SetupDownloadCapture(tid);
-        NSMutableDictionary *tab = [NSMutableDictionary dictionaryWithDictionary:@{@"id": tid, @"title": @"New Tab", @"url": @"about:blank", @"pinned": @NO, @"existing": @NO}];
-        [gTabs addObject:tab];
-        [gNewIds addObject:tid];
-        [gTable reloadData];
-        SelectTab(tid);
-        if (gNewTabPendingURL.length) {
-            NSString *target = gNewTabPendingURL;
-            gNewTabPendingURL = nil;
-            gAddress.stringValue = target;
-            [self navigate:nil];
-        }
-    });
+    if (self->_retired || self->_window.attachedSheet) return;
+    NSString *target = self->_newTabPendingURL;
+    self->_newTabPendingURL = nil;
+    NSMutableDictionary *tab = BlankTab(@"about:blank");
+    [self->_tabs addObject:tab];
+    [self->_table reloadData];
+    SelectTab(self, tab[@"id"]);
+    if (target.length) {
+        self->_address.stringValue = target;
+        [self navigate:nil];
+    } else {
+        [self->_window makeFirstResponder:self->_address];
+        [self->_address selectText:nil];
+    }
 }
 - (void)closeTab:(id)sender {
-    if (!gActiveTab.length) return;
-    NSString *tid = gActiveTab;
-    NSDictionary *tab = TabForId(tid);
-    if (tab && [tab[@"existing"] boolValue]) [gClosedIds addObject:tid];
-    MarkObservationsForTabChanged(tid, @"Tab was closed after the check.");
-    MarkSharedContextsStaleForTab(tid, @"tab_closed");
-    NSString *pageID = [@"ps_" stringByAppendingString:tid];
-    ClearPagePresentation();
-    if (gPrivatePageSessions[pageID]) {
-        for (NSString *qid in gPrivateQuestions.allKeys) {
-            if ([gPrivateQuestions[qid][@"page_session_id"] isEqual:pageID]) [gPrivateQuestions removeObjectForKey:qid];
+    if (!self->_activeTab.length || self->_window.attachedSheet) return;
+    NSString *tid = self->_activeTab;
+    // A final tab closes its window. Keep it in the window undo stack,
+    // without ever putting private browsing into that stack.
+    if (gWindows.count > 1 && self->_tabs.count == 1) {
+        BOOL otherTabs = NO;
+        for (NSDictionary *space in self->_spaceChoices) {
+            if (space != self->_space && [space[@"tabs"] count]) { otherTabs = YES; break; }
         }
-        for (NSDictionary *t in gPrivatePageSessions[pageID][@"turns"]) [gSeenTurnIds removeObject:t[@"id"]];
-        WakePrivateRecipients();
+        if (!otherTabs) { [self closeWindow:nil]; return; }
     }
-    if (gPrivateWork[pageID]) {
-        if (gReviewSheet) [gReviewSheet.window.sheetParent endSheet:gReviewSheet.window returnCode:NSAlertSecondButtonReturn];
-        [gPrivateWork removeObjectForKey:pageID];
-        gLibraryQuery = @"";
-        RefreshWorkScope();
+    SaveActiveSpaceState(self);
+    if (!ActiveProfileIncognito(self)) {
+        NSMutableDictionary *tab = (id)TabForId(self, tid);
+        tab[@"closedAt"] = @(NSDate.date.timeIntervalSince1970);
+        [self->_space[@"recentlyClosed"] addObject:tab];
     }
-    [gPrivatePageSessions removeObjectForKey:pageID];
-    [gPrivateSharedContexts removeObjectForKey:pageID];
-    [gChatDrafts removeObjectForKey:tid];
-    [gChatDraftEdited removeObject:tid];
-    [gTabDocumentVersions removeObjectForKey:tid];
-    if (ShareInRoot(LoadCooperationRoot(), tid)) StopSharingTab(tid);
-    WebCall(@"preview_close", @{@"tabId": tid}, @"", ^(Object result) { (void)result; });
-    for (NSMutableDictionary *t in gTabs) {
-        if ([t[@"id"] isEqual:tid]) { [gTabs removeObject:t]; break; }
-    }
-    if (gWebObservers[tid]) {
-        WKWebView *web = gViews[tid];
-        if (web) {
-            @try { [web removeObserver:gWebObservers[tid] forKeyPath:@"loading"]; }
-            @catch (NSException *exception) { (void)exception; }
-            @try { [web removeObserver:gWebObservers[tid] forKeyPath:@"title"]; }
-            @catch (NSException *exception) { (void)exception; }
-            @try { [web removeObserver:gWebObservers[tid] forKeyPath:@"URL"]; }
-            @catch (NSException *exception) { (void)exception; }
-        }
-        [gWebObservers removeObjectForKey:tid];
-    }
-    [gPendingURLs removeObjectForKey:tid];
-    [gTabErrors removeObjectForKey:tid];
-    [gViews removeObjectForKey:tid];
-    for (NSString *pid in gPaneItems) {
-        if ([gPaneItems[pid] isEqual:tid]) gPaneItems[pid] = @"";
-    }
-    gActiveTab = nil;
-    if (gTabs.count) SelectTab(gTabs[0][@"id"]);
-    else { AttachPaneItems(); UpdateAddress(); UpdateWindowTitle(); UpdateNavigationBanner(); UpdateControlAvailability(); RefreshChatPane(); RefreshChatContextStrip(); UpdateChatSaveButton(); [gTable reloadData]; }
+    SyncSavedConversationForTabIfSaved(self, tid);
+    ReleaseBrowserTab(self, tid);
+    RemoveTabRow(self, tid);
+}
+- (void)reopenTab:(id)sender {
+    NSMutableArray *closed = self->_space[@"recentlyClosed"];
+    if (!closed.count || self->_window.attachedSheet || ActiveProfileIncognito(self)) { NSBeep(); return; }
+    NSMutableDictionary *tab = closed.lastObject;
+    [closed removeLastObject];
+    [self->_tabs addObject:tab];
+    [self->_table reloadData];
+    SelectTab(self, tab[@"id"]);
 }
 - (void)renameTab:(id)sender {
-    if (!gActiveTab.length) return;
-    NSMutableDictionary *tab = (NSMutableDictionary *)TabForId(gActiveTab);
+    if (!self->_activeTab.length) return;
+    NSMutableDictionary *tab = (NSMutableDictionary *)TabForId(self, self->_activeTab);
     if (!tab) return;
     NSAlert *alert = [[NSAlert alloc] init];
     alert.messageText = @"Rename Tab";
@@ -4669,30 +4643,30 @@ static void OpenAgentPanel(void) {
     if (!name.length) return;
     tab[@"title"] = name;
     tab[@"renamed"] = @YES;
-    AppendOp(@{@"kind": @"tab_title", @"tab_id": gActiveTab, @"title": name});
-    [gTable reloadData];
-    SelectTab(gActiveTab);
-    UpdateWindowTitle();
+    AppendOp(@{@"kind": @"tab_title", @"tab_id": self->_activeTab, @"title": name});
+    [self->_table reloadData];
+    SelectTab(self, self->_activeTab);
+    UpdateWindowTitle(self);
 }
 - (void)togglePinTab:(id)sender {
-    if (!gActiveTab.length) return;
-    NSMutableDictionary *tab = (NSMutableDictionary *)TabForId(gActiveTab);
+    if (!self->_activeTab.length) return;
+    NSMutableDictionary *tab = (NSMutableDictionary *)TabForId(self, self->_activeTab);
     if (!tab) return;
     BOOL pinned = ![tab[@"pinned"] boolValue];
     tab[@"pinned"] = @(pinned);
-    AppendOp(@{@"kind": @"tab_pin", @"tab_id": gActiveTab, @"pinned": @(pinned)});
-    [gTable reloadData];
-    SelectTab(gActiveTab);
+    AppendOp(@{@"kind": @"tab_pin", @"tab_id": self->_activeTab, @"pinned": @(pinned)});
+    [self->_table reloadData];
+    SelectTab(self, self->_activeTab);
 }
 - (void)toggleBookmark:(id)sender {
-    if (!gActiveTab.length) return;
-    WKWebView *web = gViews[gActiveTab];
+    if (!self->_activeTab.length) return;
+    WKWebView *web = gViews[self->_activeTab];
     NSString *url = web.URL.absoluteString;
-    if (!url.length) url = gAddress.stringValue;
+    if (!url.length) url = self->_address.stringValue;
     if (!IsWebURL(url)) return;
-    NSDictionary *tab = TabForId(gActiveTab);
+    NSDictionary *tab = TabForId(self, self->_activeTab);
     NSString *title = web.title.length ? web.title : (tab[@"title"] ?: url);
-    NSString *pid = gSpace[@"profileId"] ?: @"";
+    NSString *pid = self->_space[@"profileId"] ?: @"";
     NSDictionary *existing = nil;
     for (NSDictionary *row in gBookmarks) {
         if ([row[@"url"] isEqual:url] && [RowProfileId(row) isEqual:pid]) { existing = row; break; }
@@ -4702,190 +4676,190 @@ static void OpenAgentPanel(void) {
         AppendOp(@{@"kind": @"bookmark_remove", @"id": existing[@"id"] ?: @"", @"url": url, @"profile_id": pid});
     } else {
         NSNumber *now = @([[NSDate date] timeIntervalSince1970]);
-        NSDictionary *row = @{@"id": NewLocalId(@"b"), @"url": url, @"title": title, @"createdAt": now, @"profileID": @{@"rawValue": pid}};
+        NSDictionary *row = @{@"id": UniqueUIId(@"b"), @"url": url, @"title": title, @"createdAt": now, @"profileID": @{@"rawValue": pid}};
         [gBookmarks insertObject:row atIndex:0];
         AppendOp(@{@"kind": @"bookmark_add", @"url": url, @"title": title, @"profile_id": pid, @"at": now});
     }
-    UpdateBookmarkState();
-    RefreshLibraryTable();
+    UpdateBookmarkState(self);
+    RefreshLibraryTable(self);
 }
 - (void)openLibraryKind:(NSString *)kind {
-    gLibraryKind = kind ?: @"history";
-    if ([gLibraryKind isEqual:@"work"] && !ActiveProfileIncognito()) SyncWorkInbox(YES);
-    if ([gLibraryKind isEqual:@"saved"]) {
+    self->_libraryKind = kind ?: @"history";
+    if ([self->_libraryKind isEqual:@"work"] && !ActiveProfileIncognito(self)) SyncWorkInbox(self, YES);
+    if ([self->_libraryKind isEqual:@"saved"]) {
         LoadSavedConversationsFromDisk();
-        UpdateChatSaveButton();
+        UpdateChatSaveButton(self);
     }
-    if (!gLibraryPanel) {
-        gLibraryPanel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 640, 460)
+    if (!self->_libraryPanel) {
+        self->_libraryPanel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 640, 460)
             styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable)
             backing:NSBackingStoreBuffered defer:NO];
-        gLibraryPanel.title = @"Library";
-        gLibraryPanel.releasedWhenClosed = NO;
-        gLibraryPanel.minSize = NSMakeSize(610, 380);
+        self->_libraryPanel.title = @"Library";
+        self->_libraryPanel.releasedWhenClosed = NO;
+        self->_libraryPanel.minSize = NSMakeSize(610, 380);
         NSView *root = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 640, 460)];
-        gLibraryPanel.contentView = root;
-        gLibraryTabs = [NSSegmentedControl segmentedControlWithLabels:@[@"History", @"Bookmarks", @"Downloads", @"Work", @"Saved"]
+        self->_libraryPanel.contentView = root;
+        self->_libraryTabs = [NSSegmentedControl segmentedControlWithLabels:@[@"History", @"Bookmarks", @"Downloads", @"Work", @"Saved"]
             trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(libraryKindChanged:)];
-        gLibraryTabs.translatesAutoresizingMaskIntoConstraints = NO;
-        [root addSubview:gLibraryTabs];
-        gLibrarySearch = [[NSSearchField alloc] initWithFrame:NSZeroRect];
-        gLibrarySearch.placeholderString = @"Search";
-        gLibrarySearch.translatesAutoresizingMaskIntoConstraints = NO;
-        gLibrarySearch.target = self;
-        gLibrarySearch.action = @selector(librarySearchChanged:);
-        [root addSubview:gLibrarySearch];
+        self->_libraryTabs.translatesAutoresizingMaskIntoConstraints = NO;
+        [root addSubview:self->_libraryTabs];
+        self->_librarySearch = [[NSSearchField alloc] initWithFrame:NSZeroRect];
+        self->_librarySearch.placeholderString = @"Search";
+        self->_librarySearch.translatesAutoresizingMaskIntoConstraints = NO;
+        self->_librarySearch.target = self;
+        self->_librarySearch.action = @selector(librarySearchChanged:);
+        [root addSubview:self->_librarySearch];
         NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSZeroRect];
         scroll.translatesAutoresizingMaskIntoConstraints = NO;
         scroll.hasVerticalScroller = YES;
         scroll.autohidesScrollers = YES;
         scroll.borderType = NSBezelBorder;
-        gLibraryTable = [[NSTableView alloc] initWithFrame:NSZeroRect];
+        self->_libraryTable = [[NSTableView alloc] initWithFrame:NSZeroRect];
         NSTableColumn *col = [[NSTableColumn alloc] initWithIdentifier:@"library"];
         col.width = 580;
         col.resizingMask = NSTableColumnAutoresizingMask;
-        [gLibraryTable addTableColumn:col];
-        gLibraryTable.headerView = nil;
-        gLibraryTable.rowHeight = 30;
-        gLibraryTable.dataSource = self;
-        gLibraryTable.delegate = self;
-        gLibraryTable.target = self;
-        gLibraryTable.doubleAction = @selector(libraryOpenSelected:);
-        scroll.documentView = gLibraryTable;
+        [self->_libraryTable addTableColumn:col];
+        self->_libraryTable.headerView = nil;
+        self->_libraryTable.rowHeight = 30;
+        self->_libraryTable.dataSource = self;
+        self->_libraryTable.delegate = self;
+        self->_libraryTable.target = self;
+        self->_libraryTable.doubleAction = @selector(libraryOpenSelected:);
+        scroll.documentView = self->_libraryTable;
         [root addSubview:scroll];
-        gWorkDetails = [NSTextView scrollableTextView];
-        gWorkDetails.translatesAutoresizingMaskIntoConstraints = NO;
-        gWorkDetails.borderType = NSBezelBorder;
-        gWorkDetails.hasVerticalScroller = YES;
-        gWorkDetailText = gWorkDetails.documentView;
-        gWorkDetailText.editable = NO;
-        gWorkDetailText.textContainerInset = NSMakeSize(8, 6);
-        gWorkDetailText.accessibilityLabel = @"Work summary and decision";
-        [root addSubview:gWorkDetails];
-        gShowCompleted = [NSButton checkboxWithTitle:@"Show completed" target:self action:@selector(showCompleted:)];
-        gShowCompleted.translatesAutoresizingMaskIntoConstraints = NO;
-        [root addSubview:gShowCompleted];
-        gWorkDetailHeight = [gWorkDetails.heightAnchor constraintEqualToConstant:0];
-        gLibraryOpenButton = [NSButton buttonWithTitle:@"Open" target:self action:@selector(libraryOpenSelected:)];
-        gLibraryCancelButton = [NSButton buttonWithTitle:@"Cancel" target:self action:@selector(libraryCancelSelected:)];
-        gLibraryRemoveButton = [NSButton buttonWithTitle:@"Remove" target:self action:@selector(libraryRemoveSelected:)];
-        gLibraryClearButton = [NSButton buttonWithTitle:@"Clear History…" target:self action:@selector(libraryClearHistory:)];
-        gWorkApproveButton = [NSButton buttonWithTitle:@"Approve" target:self action:@selector(workApprove:)];
-        gWorkChangesButton = [NSButton buttonWithTitle:@"Request Changes…" target:self action:@selector(workChanges:)];
-        gWorkDiscardButton = [NSButton buttonWithTitle:@"Discard" target:self action:@selector(workDiscard:)];
-        gWorkDoneButton = [NSButton buttonWithTitle:@"Done" target:self action:@selector(workDone:)];
-        gWorkCheckButton = [NSButton buttonWithTitle:@"Check Result…" target:self action:@selector(workCheckResult:)];
-        for (NSButton *b in @[gLibraryOpenButton, gLibraryCancelButton, gLibraryRemoveButton, gLibraryClearButton, gWorkApproveButton, gWorkChangesButton, gWorkDiscardButton, gWorkDoneButton, gWorkCheckButton]) {
+        self->_workDetails = [NSTextView scrollableTextView];
+        self->_workDetails.translatesAutoresizingMaskIntoConstraints = NO;
+        self->_workDetails.borderType = NSBezelBorder;
+        self->_workDetails.hasVerticalScroller = YES;
+        self->_workDetailText = self->_workDetails.documentView;
+        self->_workDetailText.editable = NO;
+        self->_workDetailText.textContainerInset = NSMakeSize(8, 6);
+        self->_workDetailText.accessibilityLabel = @"Work summary and decision";
+        [root addSubview:self->_workDetails];
+        self->_showCompleted = [NSButton checkboxWithTitle:@"Show completed" target:self action:@selector(showCompleted:)];
+        self->_showCompleted.translatesAutoresizingMaskIntoConstraints = NO;
+        [root addSubview:self->_showCompleted];
+        self->_workDetailHeight = [self->_workDetails.heightAnchor constraintEqualToConstant:0];
+        self->_libraryOpenButton = [NSButton buttonWithTitle:@"Open" target:self action:@selector(libraryOpenSelected:)];
+        self->_libraryCancelButton = [NSButton buttonWithTitle:@"Cancel" target:self action:@selector(libraryCancelSelected:)];
+        self->_libraryRemoveButton = [NSButton buttonWithTitle:@"Remove" target:self action:@selector(libraryRemoveSelected:)];
+        self->_libraryClearButton = [NSButton buttonWithTitle:@"Clear History…" target:self action:@selector(libraryClearHistory:)];
+        self->_workApproveButton = [NSButton buttonWithTitle:@"Approve" target:self action:@selector(workApprove:)];
+        self->_workChangesButton = [NSButton buttonWithTitle:@"Request Changes…" target:self action:@selector(workChanges:)];
+        self->_workDiscardButton = [NSButton buttonWithTitle:@"Discard" target:self action:@selector(workDiscard:)];
+        self->_workDoneButton = [NSButton buttonWithTitle:@"Done" target:self action:@selector(workDone:)];
+        self->_workCheckButton = [NSButton buttonWithTitle:@"Check Result…" target:self action:@selector(workCheckResult:)];
+        for (NSButton *b in @[self->_libraryOpenButton, self->_libraryCancelButton, self->_libraryRemoveButton, self->_libraryClearButton, self->_workApproveButton, self->_workChangesButton, self->_workDiscardButton, self->_workDoneButton, self->_workCheckButton]) {
             b.bezelStyle = NSBezelStyleTexturedRounded;
             b.translatesAutoresizingMaskIntoConstraints = NO;
             [root addSubview:b];
         }
         [NSLayoutConstraint activateConstraints:@[
-            gWorkDetailHeight,
-            [gWorkDetails.leadingAnchor constraintEqualToAnchor:scroll.leadingAnchor],
-            [gWorkDetails.trailingAnchor constraintEqualToAnchor:scroll.trailingAnchor],
-            [gWorkDetails.bottomAnchor constraintEqualToAnchor:gLibraryOpenButton.topAnchor constant:-10],
-            [gShowCompleted.trailingAnchor constraintEqualToAnchor:scroll.trailingAnchor],
-            [gShowCompleted.bottomAnchor constraintEqualToAnchor:gWorkDetails.topAnchor constant:-5],
+            self->_workDetailHeight,
+            [self->_workDetails.leadingAnchor constraintEqualToAnchor:scroll.leadingAnchor],
+            [self->_workDetails.trailingAnchor constraintEqualToAnchor:scroll.trailingAnchor],
+            [self->_workDetails.bottomAnchor constraintEqualToAnchor:self->_libraryOpenButton.topAnchor constant:-10],
+            [self->_showCompleted.trailingAnchor constraintEqualToAnchor:scroll.trailingAnchor],
+            [self->_showCompleted.bottomAnchor constraintEqualToAnchor:self->_workDetails.topAnchor constant:-5],
         ]];
         [NSLayoutConstraint activateConstraints:@[
-            [gLibraryTabs.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:14],
-            [gLibraryTabs.topAnchor constraintEqualToAnchor:root.topAnchor constant:12],
-            [gLibraryTabs.heightAnchor constraintEqualToConstant:26],
-            [gLibrarySearch.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-14],
-            [gLibrarySearch.topAnchor constraintEqualToAnchor:root.topAnchor constant:11],
-            [gLibrarySearch.leadingAnchor constraintGreaterThanOrEqualToAnchor:gLibraryTabs.trailingAnchor constant:12],
-            [gLibrarySearch.widthAnchor constraintGreaterThanOrEqualToConstant:160],
+            [self->_libraryTabs.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:14],
+            [self->_libraryTabs.topAnchor constraintEqualToAnchor:root.topAnchor constant:12],
+            [self->_libraryTabs.heightAnchor constraintEqualToConstant:26],
+            [self->_librarySearch.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-14],
+            [self->_librarySearch.topAnchor constraintEqualToAnchor:root.topAnchor constant:11],
+            [self->_librarySearch.leadingAnchor constraintGreaterThanOrEqualToAnchor:self->_libraryTabs.trailingAnchor constant:12],
+            [self->_librarySearch.widthAnchor constraintGreaterThanOrEqualToConstant:160],
             [scroll.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:14],
             [scroll.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-14],
-            [scroll.topAnchor constraintEqualToAnchor:gLibraryTabs.bottomAnchor constant:10],
-            (gWorkListBottom = [scroll.bottomAnchor constraintEqualToAnchor:gWorkDetails.topAnchor constant:-1]),
-            [gLibraryOpenButton.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:14],
-            [gLibraryOpenButton.bottomAnchor constraintEqualToAnchor:root.bottomAnchor constant:-12],
-            [gLibraryCancelButton.leadingAnchor constraintEqualToAnchor:gLibraryOpenButton.trailingAnchor constant:8],
-            [gLibraryCancelButton.bottomAnchor constraintEqualToAnchor:root.bottomAnchor constant:-12],
-            [gLibraryRemoveButton.leadingAnchor constraintEqualToAnchor:gLibraryCancelButton.trailingAnchor constant:8],
-            [gLibraryRemoveButton.bottomAnchor constraintEqualToAnchor:root.bottomAnchor constant:-12],
-            [gLibraryClearButton.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-14],
-            [gLibraryClearButton.bottomAnchor constraintEqualToAnchor:root.bottomAnchor constant:-12],
-            [gWorkApproveButton.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:14],
-            [gWorkApproveButton.bottomAnchor constraintEqualToAnchor:root.bottomAnchor constant:-12],
-            [gWorkChangesButton.leadingAnchor constraintEqualToAnchor:gWorkApproveButton.trailingAnchor constant:8],
-            [gWorkChangesButton.bottomAnchor constraintEqualToAnchor:root.bottomAnchor constant:-12],
-            [gWorkDiscardButton.leadingAnchor constraintEqualToAnchor:gWorkChangesButton.trailingAnchor constant:8],
-            [gWorkDiscardButton.bottomAnchor constraintEqualToAnchor:root.bottomAnchor constant:-12],
-            [gWorkDoneButton.leadingAnchor constraintEqualToAnchor:gWorkDiscardButton.trailingAnchor constant:8],
-            [gWorkDoneButton.bottomAnchor constraintEqualToAnchor:root.bottomAnchor constant:-12],
-            [gWorkCheckButton.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-14],
-            [gWorkCheckButton.bottomAnchor constraintEqualToAnchor:root.bottomAnchor constant:-12],
+            [scroll.topAnchor constraintEqualToAnchor:self->_libraryTabs.bottomAnchor constant:10],
+            (self->_workListBottom = [scroll.bottomAnchor constraintEqualToAnchor:self->_workDetails.topAnchor constant:-1]),
+            [self->_libraryOpenButton.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:14],
+            [self->_libraryOpenButton.bottomAnchor constraintEqualToAnchor:root.bottomAnchor constant:-12],
+            [self->_libraryCancelButton.leadingAnchor constraintEqualToAnchor:self->_libraryOpenButton.trailingAnchor constant:8],
+            [self->_libraryCancelButton.bottomAnchor constraintEqualToAnchor:root.bottomAnchor constant:-12],
+            [self->_libraryRemoveButton.leadingAnchor constraintEqualToAnchor:self->_libraryCancelButton.trailingAnchor constant:8],
+            [self->_libraryRemoveButton.bottomAnchor constraintEqualToAnchor:root.bottomAnchor constant:-12],
+            [self->_libraryClearButton.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-14],
+            [self->_libraryClearButton.bottomAnchor constraintEqualToAnchor:root.bottomAnchor constant:-12],
+            [self->_workApproveButton.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:14],
+            [self->_workApproveButton.bottomAnchor constraintEqualToAnchor:root.bottomAnchor constant:-12],
+            [self->_workChangesButton.leadingAnchor constraintEqualToAnchor:self->_workApproveButton.trailingAnchor constant:8],
+            [self->_workChangesButton.bottomAnchor constraintEqualToAnchor:root.bottomAnchor constant:-12],
+            [self->_workDiscardButton.leadingAnchor constraintEqualToAnchor:self->_workChangesButton.trailingAnchor constant:8],
+            [self->_workDiscardButton.bottomAnchor constraintEqualToAnchor:root.bottomAnchor constant:-12],
+            [self->_workDoneButton.leadingAnchor constraintEqualToAnchor:self->_workDiscardButton.trailingAnchor constant:8],
+            [self->_workDoneButton.bottomAnchor constraintEqualToAnchor:root.bottomAnchor constant:-12],
+            [self->_workCheckButton.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-14],
+            [self->_workCheckButton.bottomAnchor constraintEqualToAnchor:root.bottomAnchor constant:-12],
         ]];
     }
-    RefreshLibraryTable();
-    [gLibraryPanel center];
-    [gLibraryPanel makeKeyAndOrderFront:nil];
+    RefreshLibraryTable(self);
+    [self->_libraryPanel center];
+    [self->_libraryPanel makeKeyAndOrderFront:nil];
 }
 - (void)libraryKindChanged:(id)sender {
-    NSInteger idx = gLibraryTabs.selectedSegment;
-    if (idx == 3 && !ActiveProfileIncognito()) SyncWorkInbox(YES);
-    gLibraryKind = idx == 1 ? @"bookmarks" : (idx == 2 ? @"downloads" : (idx == 3 ? @"work" : (idx == 4 ? @"saved" : @"history")));
-    if ([gLibraryKind isEqual:@"saved"]) {
+    NSInteger idx = self->_libraryTabs.selectedSegment;
+    if (idx == 3 && !ActiveProfileIncognito(self)) SyncWorkInbox(self, YES);
+    self->_libraryKind = idx == 1 ? @"bookmarks" : (idx == 2 ? @"downloads" : (idx == 3 ? @"work" : (idx == 4 ? @"saved" : @"history")));
+    if ([self->_libraryKind isEqual:@"saved"]) {
         LoadSavedConversationsFromDisk();
-        UpdateChatSaveButton();
+        UpdateChatSaveButton(self);
     }
-    RefreshLibraryTable();
+    RefreshLibraryTable(self);
 }
 - (void)librarySearchChanged:(id)sender {
-    gLibraryQuery = [gLibrarySearch.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    RefreshLibraryTable();
+    self->_libraryQuery = [self->_librarySearch.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    RefreshLibraryTable(self);
 }
 - (void)libraryOpenSelected:(id)sender {
-    NSInteger row = gLibraryTable.selectedRow;
-    if (row < 0 || (NSUInteger)row >= gLibraryRows.count) return;
-    NSDictionary *item = gLibraryRows[(NSUInteger)row];
-    if ([gLibraryKind isEqual:@"saved"]) {
+    NSInteger row = self->_libraryTable.selectedRow;
+    if (row < 0 || (NSUInteger)row >= self->_libraryRows.count) return;
+    NSDictionary *item = self->_libraryRows[(NSUInteger)row];
+    if ([self->_libraryKind isEqual:@"saved"]) {
         [self openSavedConversation:item];
         return;
     }
-    if ([gLibraryKind isEqual:@"work"]) {
+    if ([self->_libraryKind isEqual:@"work"]) {
         [self workCheckResult:nil];
         return;
     }
-    if ([gLibraryKind isEqual:@"downloads"]) {
+    if ([self->_libraryKind isEqual:@"downloads"]) {
         NSString *destination = item[@"destination"] ?: @"";
         if (!destination.length || ![[NSFileManager defaultManager] fileExistsAtPath:destination]) return;
         [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:destination]]];
-        [gLibraryPanel orderOut:nil];
+        [self->_libraryPanel orderOut:nil];
         return;
     }
     NSString *url = item[@"url"] ?: item[@"sourceURL"] ?: @"";
     if (!url.length) return;
-    [gLibraryPanel orderOut:nil];
-    if (gActiveTab.length && gViews[gActiveTab]) {
-        gAddress.stringValue = url;
+    [self->_libraryPanel orderOut:nil];
+    if (self->_activeTab.length && gViews[self->_activeTab]) {
+        self->_address.stringValue = url;
         [self navigate:nil];
     } else {
-        gNewTabPendingURL = url;
+        self->_newTabPendingURL = url;
         [self newTab:nil];
     }
 }
 - (void)libraryRemoveSelected:(id)sender {
-    NSInteger row = gLibraryTable.selectedRow;
-    if (row < 0 || (NSUInteger)row >= gLibraryRows.count) return;
-    NSDictionary *item = gLibraryRows[(NSUInteger)row];
-    if ([gLibraryKind isEqual:@"saved"]) {
+    NSInteger row = self->_libraryTable.selectedRow;
+    if (row < 0 || (NSUInteger)row >= self->_libraryRows.count) return;
+    NSDictionary *item = self->_libraryRows[(NSUInteger)row];
+    if ([self->_libraryKind isEqual:@"saved"]) {
         NSString *error = RemoveSavedConversationById(ConversationString(item, @"id"));
         if (error.length) ShowError(error);
-        UpdateChatSaveButton();
-        RefreshLibraryTable();
+        UpdateChatSaveButton(self);
+        RefreshLibraryTable(self);
         return;
     }
-    LibraryRemoveRow(item, gLibraryKind);
-    RefreshLibraryTable();
+    LibraryRemoveRow(self, item, self->_libraryKind);
+    RefreshLibraryTable(self);
 }
 - (void)libraryCancelSelected:(id)sender {
-    NSInteger row = gLibraryTable.selectedRow;
-    if (row < 0 || (NSUInteger)row >= gLibraryRows.count) return;
-    CancelDownloadRow(gLibraryRows[(NSUInteger)row]);
+    NSInteger row = self->_libraryTable.selectedRow;
+    if (row < 0 || (NSUInteger)row >= self->_libraryRows.count) return;
+    CancelDownloadRow(self->_libraryRows[(NSUInteger)row]);
 }
 - (void)libraryClearHistory:(id)sender {
     NSAlert *alert = [[NSAlert alloc] init];
@@ -4894,41 +4868,42 @@ static void OpenAgentPanel(void) {
     [alert addButtonWithTitle:@"Clear"];
     [alert addButtonWithTitle:@"Cancel"];
     if ([alert runModal] != NSAlertFirstButtonReturn) return;
-    LibraryClearHistory();
-    RefreshLibraryTable();
+    LibraryClearHistory(self);
+    RefreshLibraryTable(self);
 }
 - (void)performFind:(BOOL)backwards {
-    WKWebView *web = gActiveTab ? gViews[gActiveTab] : nil;
-    if (!web || !gFindField) return;
-    NSString *query = gFindField.stringValue ?: @"";
-    if (!query.length) { gFindStatus.stringValue = @""; return; }
+    WKWebView *web = self->_activeTab ? gViews[self->_activeTab] : nil;
+    if (!web || !self->_findField) return;
+    NSString *query = self->_findField.stringValue ?: @"";
+    if (!query.length) { self->_findStatus.stringValue = @""; return; }
     WKFindConfiguration *config = [WKFindConfiguration new];
     config.backwards = backwards;
     config.caseSensitive = NO;
     config.wraps = YES;
     [web findString:query withConfiguration:config completionHandler:^(WKFindResult *result) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            gFindStatus.stringValue = result.matchFound ? @"Match" : @"Not found";
+            self->_findStatus.stringValue = result.matchFound ? @"Match" : @"Not found";
         });
     }];
 }
-- (void)chatSend:(id)sender { SendChatMessage(gChatInput.stringValue); }
+- (void)chatSend:(id)sender { SendChatMessage(self, self->_chatInput.stringValue); }
 - (void)controlTextDidChange:(NSNotification *)notification {
-    if (notification.object != gChatInput || !gActiveTab.length || !gChatInput) return;
-    gCaptureIntent++;
+    if (notification.object != self->_chatInput || !self->_activeTab.length || !self->_chatInput) return;
+    FitChatDraft(self);
+    self->_captureIntent++;
     if (!gChatDrafts) gChatDrafts = [NSMutableDictionary dictionary];
     if (!gChatDraftEdited) gChatDraftEdited = [NSMutableSet set];
-    gChatDrafts[gActiveTab] = gChatInput.stringValue ?: @"";
-    [gChatDraftEdited addObject:gActiveTab];
-    ScheduleSavedConversationSync(gActiveTab);
+    gChatDrafts[self->_activeTab] = self->_chatInput.stringValue ?: @"";
+    [gChatDraftEdited addObject:self->_activeTab];
+    ScheduleSavedConversationSync(self, self->_activeTab);
 }
 - (void)toggleSaveConversation:(id)sender {
-    NSString *tabId = gActiveTab ?: @"";
+    NSString *tabId = self->_activeTab ?: @"";
     if (!tabId.length) return;
     if (!gChatDrafts) gChatDrafts = [NSMutableDictionary dictionary];
     if (!gChatDraftEdited) gChatDraftEdited = [NSMutableSet set];
-    if (gChatInput) {
-        gChatDrafts[tabId] = gChatInput.stringValue ?: @"";
+    if (self->_chatInput) {
+        gChatDrafts[tabId] = self->_chatInput.stringValue ?: @"";
         [gChatDraftEdited addObject:tabId];
     }
     NSDictionary *owner = FindTabOwner(tabId);
@@ -4943,18 +4918,18 @@ static void OpenAgentPanel(void) {
         NSString *error = RemoveSavedConversationById(psid);
         if (error.length) { ShowError(error); return; }
     } else {
-        NSMutableDictionary *thread = BuildSavedConversationForTab(tabId, nil);
+        NSMutableDictionary *thread = BuildSavedConversationForTab(self, tabId, nil);
         if (!thread) { ShowError(@"This conversation cannot be saved."); return; }
         NSString *error = UpsertSavedConversation(thread);
         if (error.length) { ShowError(error); return; }
     }
-    UpdateChatSaveButton();
-    if (gLibraryPanel.visible && [gLibraryKind isEqual:@"saved"]) RefreshLibraryTable();
+    UpdateChatSaveButton(self);
+    if (self->_libraryPanel.visible && [self->_libraryKind isEqual:@"saved"]) RefreshLibraryTable(self);
 }
 - (void)sharePagePicker:(id)sender {
-    if (!gActiveTab.length) return;
+    if (!self->_activeTab.length) return;
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Share Page"];
-    for (NSDictionary *tab in gTabs) {
+    for (NSDictionary *tab in self->_tabs) {
         NSString *tid = tab[@"id"] ?: @"";
         if (!tid.length) continue;
         NSString *title = tab[@"title"] ?: @"";
@@ -4974,38 +4949,38 @@ static void OpenAgentPanel(void) {
     if ([button isKindOfClass:NSButton.class]) {
         [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, button.bounds.size.height) inView:button];
     } else {
-        [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, 0) inView:gChatPane];
+        [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, 0) inView:self->_chatPane];
     }
 }
 - (void)shareTabToActiveChat:(id)sender {
     NSString *sourceTabId = [sender isKindOfClass:NSMenuItem.class] ? ((NSMenuItem *)sender).representedObject : nil;
-    if ([sourceTabId isKindOfClass:NSString.class] && sourceTabId.length && gActiveTab.length) {
-        ShareTabWithPageChat(sourceTabId, gActiveTab);
+    if ([sourceTabId isKindOfClass:NSString.class] && sourceTabId.length && self->_activeTab.length) {
+        ShareTabWithPageChat(self, sourceTabId, self->_activeTab);
     }
 }
 - (void)shareActivePageWithChat:(id)sender {
-    if (gActiveTab.length) ShareTabWithPageChat(gActiveTab, gActiveTab);
+    if (self->_activeTab.length) ShareTabWithPageChat(self, self->_activeTab, self->_activeTab);
 }
 - (void)removeSharedContext:(id)sender {
     NSButton *button = [sender isKindOfClass:NSButton.class] ? (NSButton *)sender : nil;
-    NSString *tabId = gActiveTab ?: @"";
-    if (!button || !tabId.length || !gChatContextRows) return;
+    NSString *tabId = self->_activeTab ?: @"";
+    if (!button || !tabId.length || !self->_chatContextRows) return;
     NSInteger idx = button.tag;
-    if (idx < 0 || (NSUInteger)idx >= gChatContextRows.count) return;
-    NSDictionary *ctx = gChatContextRows[(NSUInteger)idx];
+    if (idx < 0 || (NSUInteger)idx >= self->_chatContextRows.count) return;
+    NSDictionary *ctx = self->_chatContextRows[(NSUInteger)idx];
     NSString *cid = [ctx[@"id"] isKindOfClass:NSString.class] ? ctx[@"id"] : @"";
     if (!cid.length) return;
-    BOOL isPrivate = ActiveProfileIncognito();
+    BOOL isPrivate = ActiveProfileIncognito(self);
     NSString *psid = [@"ps_" stringByAppendingString:tabId];
     NSArray *existing = SharedContextsForSession(psid, isPrivate);
     NSMutableArray *updated = [NSMutableArray array];
     for (NSDictionary *c in existing) if (![c[@"id"] isEqual:cid]) [updated addObject:c];
     if (updated.count == existing.count) return;
-    NSDictionary *targetTab = TabForId(tabId);
+    NSDictionary *targetTab = TabForId(self, tabId);
     WKWebView *web = gViews[tabId];
     NSString *title = web.title.length ? web.title : (targetTab[@"title"] ?: @"");
     NSString *url = web.URL.absoluteString ?: (targetTab[@"url"] ?: @"");
-    if (!SaveSharedContextsForSession(psid, updated, isPrivate, targetTab, gSpace[@"profileId"] ?: @"", title, url)) {
+    if (!SaveSharedContextsForSession(psid, updated, isPrivate, targetTab, self->_space[@"profileId"] ?: @"", title, url)) {
         ShowError(@"Could not remove the shared page context.");
         return;
     }
@@ -5015,43 +4990,55 @@ static void OpenAgentPanel(void) {
         @[@"page_session_id", psid],
         @[@"tab_id", sourceTabId]
     ]);
-    RefreshChatContextStrip();
+    RefreshChatContextStrip(self);
 }
 - (void)showFind:(id)sender {
-    if (!gActiveTab.length || !gFindBar) return;
-    gFindBar.hidden = NO;
-    [gWindow makeFirstResponder:gFindField];
-    [gFindField selectText:nil];
+    if (!self->_activeTab.length || !self->_findBar) return;
+    self->_findBar.hidden = NO;
+    [self->_window makeFirstResponder:self->_findField];
+    [self->_findField selectText:nil];
 }
 - (void)findNext:(id)sender { [self performFind:NO]; }
 - (void)findPrevious:(id)sender { [self performFind:YES]; }
 - (void)closeFind:(id)sender {
-    if (gFindBar) gFindBar.hidden = YES;
-    if (gFindStatus) gFindStatus.stringValue = @"";
-    WKWebView *web = gActiveTab ? gViews[gActiveTab] : nil;
-    if (web) [gWindow makeFirstResponder:web];
+    if (self->_findBar) self->_findBar.hidden = YES;
+    if (self->_findStatus) self->_findStatus.stringValue = @"";
+    WKWebView *web = self->_activeTab ? gViews[self->_activeTab] : nil;
+    if (web) [self->_window makeFirstResponder:web];
 }
-- (void)splitRight:(id)sender { SplitActive(YES); }
-- (void)splitDown:(id)sender { SplitActive(NO); }
+- (void)splitRight:(id)sender { SplitActive(self, YES); }
+- (void)splitDown:(id)sender { SplitActive(self, NO); }
 - (void)profileChanged:(id)sender {
-    if (gSwitching) return;
-    NSInteger idx = gProfilePopup.indexOfSelectedItem;
+    if (self->_switching) return;
+    NSInteger idx = self->_profilePopup.indexOfSelectedItem;
     if (idx >= 0) {
-        NSMenuItem *item = [gProfilePopup itemAtIndex:idx];
+        NSMenuItem *item = [self->_profilePopup itemAtIndex:idx];
+        if (item.tag == 1000) {
+            UpdateProfilePopup(self);
+            NSMutableDictionary *profile = ProfileForId(item.representedObject);
+            if (!profile || [profile[@"isIncognito"] boolValue]) return;
+            NSMutableDictionary *space = [self makeEmptySpaceForProfile:profile title:profile[@"name"]];
+            AppendOp(@{@"kind":@"new_space", @"window_id":self->_windowId, @"profile_id":profile[@"id"],
+                       @"space_id":space[@"id"], @"title":space[@"title"]});
+            RefreshProfileMenus();
+            SwitchToSpace(self, space);
+            return;
+        }
         if (item && item.tag >= 1001) {
-            UpdateProfilePopup();
+            UpdateProfilePopup(self);
             [self handleProfileMenuTag:item.tag];
             return;
         }
     }
-    if (idx < 0 || (NSUInteger)idx >= gSpaceChoices.count) return;
-    SwitchToSpace(gSpaceChoices[(NSUInteger)idx]);
+    if (idx < 0 || (NSUInteger)idx >= self->_spaceChoices.count) return;
+    SwitchToSpace(self, self->_spaceChoices[(NSUInteger)idx]);
 }
 - (NSMutableDictionary *)makeEmptySpaceForProfile:(NSDictionary *)profile title:(NSString *)title {
     NSString *sid = UniqueUIId(@"sp");
     NSString *paneId = UniqueUIId(@"pn");
     NSMutableDictionary *space = [NSMutableDictionary dictionaryWithDictionary:@{
         @"id": sid,
+        @"windowId": self->_windowId,
         @"title": title,
         @"profileId": profile[@"id"] ?: @"",
         @"profileName": profile[@"name"] ?: @"",
@@ -5060,8 +5047,7 @@ static void OpenAgentPanel(void) {
         @"activePane": paneId,
         @"layout": @{@"kind": @"pane", @"paneID": paneId},
         @"panes": [NSMutableDictionary dictionary],
-        @"newIds": [NSMutableArray array],
-        @"closedIds": [NSMutableArray array],
+        @"recentlyClosed": [NSMutableArray array],
         @"tabs": [NSMutableArray array],
     }];
     [(NSMutableArray *)profile[@"spaces"] addObject:space];
@@ -5071,29 +5057,28 @@ static void OpenAgentPanel(void) {
     if (tag == 1001) {
         NSString *name = PromptForName(@"New Space", @"Name the new space.", @"");
         if (!name.length) return;
-        NSString *pid = gSpace[@"profileId"] ?: @"";
+        NSString *pid = self->_space[@"profileId"] ?: @"";
         NSMutableDictionary *profile = ProfileForId(pid);
         if (!profile) return;
         NSMutableDictionary *space = [self makeEmptySpaceForProfile:profile title:name];
-        AppendOp(@{@"kind": @"new_space", @"profile_id": pid, @"space_id": space[@"id"], @"title": name});
-        RebuildSpaceChoices();
-        RebuildProfilePopup();
-        SwitchToSpace(space);
+        AppendOp(@{@"kind": @"new_space", @"window_id": self->_windowId, @"profile_id": pid, @"space_id": space[@"id"], @"title": name});
+        RebuildSpaceChoices(self);
+        RebuildProfilePopup(self);
+        SwitchToSpace(self, space);
     } else if (tag == 1002) {
         NSString *name = PromptForName(@"New Profile", @"Name the new profile.", @"Work");
-        if (!name.length) return;
+        if (!name.length || !CheckProfileName(name, nil)) return;
         NSString *pid = UniqueUIId(@"pf");
-        NSString *storage = UniqueStorageId();
+        NSString *storage = UniqueUIId(@"profile");
         NSString *uuid = NativeProfileUUID(storage);
         NSMutableDictionary *profile = [NSMutableDictionary dictionaryWithDictionary:@{
             @"id": pid, @"name": name, @"storageID": storage, @"isIncognito": @NO, @"isAgent": @NO, @"uuid": uuid, @"spaces": [NSMutableArray array]
         }];
         NSMutableDictionary *space = [self makeEmptySpaceForProfile:profile title:name];
         [gProfiles addObject:profile];
-        AppendOp(@{@"kind": @"new_profile", @"profile_id": pid, @"storage_id": storage, @"name": name, @"space_id": space[@"id"], @"space_title": name});
-        RebuildSpaceChoices();
-        RebuildProfilePopup();
-        SwitchToSpace(space);
+        AppendOp(@{@"kind": @"new_profile", @"window_id": self->_windowId, @"profile_id": pid, @"storage_id": storage, @"name": name, @"space_id": space[@"id"], @"space_title": name});
+        RefreshProfileMenus();
+        SwitchToSpace(self, space);
     } else if (tag == 1003) {
         NSMutableDictionary *profile = nil;
         for (NSMutableDictionary *candidate in gProfiles) {
@@ -5112,92 +5097,91 @@ static void OpenAgentPanel(void) {
                 name = [NSString stringWithFormat:@"%@ %ld", base, (long)suffix++];
             }
             NSString *pid = UniqueUIId(@"pf");
-            NSString *storage = UniqueStorageId();
+            NSString *storage = UniqueUIId(@"profile");
             profile = [NSMutableDictionary dictionaryWithDictionary:@{
                 @"id": pid, @"name": name, @"storageID": storage, @"isIncognito": @YES, @"isAgent": @NO, @"uuid": @"", @"spaces": [NSMutableArray array]
             }];
             [gProfiles addObject:profile];
             NSMutableDictionary *space = [self makeEmptySpaceForProfile:profile title:name];
-            AppendOp(@{@"kind": @"new_profile", @"profile_id": pid, @"storage_id": storage, @"name": name, @"space_id": space[@"id"], @"space_title": name, @"incognito": @YES});
-            RebuildSpaceChoices();
-            RebuildProfilePopup();
-            SwitchToSpace(space);
+            AppendOp(@{@"kind": @"new_profile", @"window_id": self->_windowId, @"profile_id": pid, @"storage_id": storage, @"name": name, @"space_id": space[@"id"], @"space_title": name, @"incognito": @YES});
+            RebuildSpaceChoices(self);
+            RebuildProfilePopup(self);
+            SwitchToSpace(self, space);
             return;
         }
-        NSArray *spaces = (NSArray *)profile[@"spaces"];
-        if (spaces.count) {
-            SwitchToSpace(spaces.firstObject);
-            return;
+        for (NSMutableDictionary *other in profile[@"spaces"]) {
+            if ([other[@"windowId"] isEqual:self->_windowId]) { SwitchToSpace(self, other); return; }
         }
         NSString *title = profile[@"name"] ?: @"Private";
         NSMutableDictionary *space = [self makeEmptySpaceForProfile:profile title:title];
-        AppendOp(@{@"kind": @"new_space", @"profile_id": profile[@"id"] ?: @"", @"space_id": space[@"id"], @"title": title});
-        RebuildSpaceChoices();
-        RebuildProfilePopup();
-        SwitchToSpace(space);
+        AppendOp(@{@"kind": @"new_space", @"window_id": self->_windowId, @"profile_id": profile[@"id"] ?: @"", @"space_id": space[@"id"], @"title": title});
+        RebuildSpaceChoices(self);
+        RebuildProfilePopup(self);
+        SwitchToSpace(self, space);
     } else if (tag == 1004) {
-        NSString *name = PromptForName(@"Rename Space", @"Enter a new space name.", gSpace[@"title"] ?: @"");
+        NSString *name = PromptForName(@"Rename Space", @"Enter a new space name.", self->_space[@"title"] ?: @"");
         if (!name.length) return;
-        gSpace[@"title"] = name;
-        AppendOp(@{@"kind": @"rename_space", @"space_id": gSpace[@"id"] ?: @"", @"title": name});
-        RebuildSpaceChoices();
-        RebuildProfilePopup();
+        self->_space[@"title"] = name;
+        AppendOp(@{@"kind": @"rename_space", @"space_id": self->_space[@"id"] ?: @"", @"title": name});
+        RebuildSpaceChoices(self);
+        RebuildProfilePopup(self);
     } else if (tag == 1005) {
-        NSString *pid = gSpace[@"profileId"] ?: @"";
+        NSString *pid = self->_space[@"profileId"] ?: @"";
         NSMutableDictionary *profile = ProfileForId(pid);
         if (!profile) return;
         NSString *old = profile[@"name"] ?: @"";
         NSString *name = PromptForName(@"Rename Profile", @"Enter a new profile name.", old);
-        if (!name.length || [name isEqual:old]) return;
+        if (!name.length || [name isEqual:old] || !CheckProfileName(name, profile)) return;
         profile[@"name"] = name;
         for (NSMutableDictionary *space in (NSArray *)profile[@"spaces"]) {
             space[@"profileName"] = ProfileDisplayName(profile);
             if ([space[@"title"] isEqual:old]) space[@"title"] = name;
         }
         AppendOp(@{@"kind": @"rename_profile", @"profile_id": pid, @"name": name});
-        RebuildSpaceChoices();
-        RebuildProfilePopup();
+        RefreshProfileMenus();
     } else if (tag == 1006) {
-        NSString *pid = gSpace[@"profileId"] ?: @"";
+        NSString *pid = self->_space[@"profileId"] ?: @"";
         NSMutableDictionary *profile = ProfileForId(pid);
         if (!profile) return;
-        NSUInteger count = 0;
-        for (NSDictionary *p in gProfiles) if (![p[@"isAgent"] boolValue]) count++;
-        if (count <= 1) { ShowError(@"The last profile cannot be deleted."); return; }
+        BOOL isPrivate = [profile[@"isIncognito"] boolValue];
+        for (NSDictionary *window in gReopenWindows) {
+            if ([gClosedWindows containsObject:window[@"id"]]) continue;
+            if ([[window[@"spaces"] valueForKey:@"profileId"] containsObject:pid]) {
+                ShowError(@"A saved window uses this profile. Reopen that window and close it before deleting the profile.");
+                return;
+            }
+        }
+        for (NSDictionary *s in profile[@"spaces"]) {
+            if (![s[@"windowId"] isEqual:self->_windowId]) {
+                ShowError(@"Close other windows using this profile before deleting it.");
+                return;
+            }
+        }
+        NSMutableDictionary *fallback = nil;
+        for (NSMutableDictionary *other in self->_spaceChoices) {
+            NSDictionary *owner = ProfileForId(other[@"profileId"]);
+            if (owner != profile && ![owner[@"isIncognito"] boolValue]) { fallback = other; break; }
+        }
+        if (!fallback) { ShowError(@"Keep at least one regular profile in this window."); return; }
         NSAlert *alert = [[NSAlert alloc] init];
         alert.messageText = [NSString stringWithFormat:@"Delete %@?", profile[@"name"] ?: @"Profile"];
         alert.informativeText = @"Its spaces and tabs will be removed from this workspace.";
         [alert addButtonWithTitle:@"Delete"];
         [alert addButtonWithTitle:@"Cancel"];
         if ([alert runModal] != NSAlertFirstButtonReturn) return;
-        for (NSDictionary *space in (NSArray *)profile[@"spaces"]) {
-            for (NSDictionary *tab in (NSArray *)space[@"tabs"]) {
-                NSString *tid = tab[@"id"];
-                if (tid.length) {
-                    MarkObservationsForTabChanged(tid, @"Tab was closed after the check.");
-                    MarkSharedContextsStaleForTab(tid, @"profile_deleted");
-                    WebCall(@"preview_close", @{@"tabId": tid}, @"", ^(Object result) { (void)result; });
-                }
-            }
+        SwitchToSpace(self, fallback);
+        for (NSDictionary *space in profile[@"spaces"]) {
+            for (NSDictionary *tab in space[@"tabs"]) ReleaseBrowserTab(self, tab[@"id"]);
         }
-        NSString *removedSpaceId = gSpace[@"id"];
-        if ([profile[@"isIncognito"] boolValue]) BNKEndPrivateSession();
+        if (isPrivate) BNKEndPrivateSession();
+        else AppendOp(@{@"kind":@"delete_profile", @"profile_id":pid});
         [gProfiles removeObject:profile];
-        if (gPermissionPanel.visible) [self closePermissions:nil];
-        AppendOp(@{@"kind": @"delete_profile", @"profile_id": pid});
-        RebuildSpaceChoices();
-        BOOL stillPresent = NO;
-        for (NSDictionary *s in gSpaceChoices) if ([s[@"id"] isEqual:removedSpaceId]) stillPresent = YES;
-        if (stillPresent) {
-            RebuildProfilePopup();
-        } else if (gSpaceChoices.count) {
-            RebuildProfilePopup();
-            SwitchToSpace(gSpaceChoices.firstObject);
-        }
+        if (self->_permissionPanel.visible) [self closePermissions:nil];
+        RefreshProfileMenus();
     }
 }
 - (void)settingsCancel:(id)sender {
-    if (gSettingsPanel) [gSettingsPanel orderOut:nil];
+    if (self->_settingsPanel) [self->_settingsPanel orderOut:nil];
 }
 - (void)settingsChooseDownload:(id)sender {
     NSOpenPanel *panel = [NSOpenPanel openPanel];
@@ -5205,27 +5189,27 @@ static void OpenAgentPanel(void) {
     panel.canChooseDirectories = YES;
     panel.allowsMultipleSelection = NO;
     panel.canCreateDirectories = YES;
-    if (!gSettingsPanel) return;
-    NSString *current = gSettingsDownloadField.stringValue ?: @"";
+    if (!self->_settingsPanel) return;
+    NSString *current = self->_settingsDownloadField.stringValue ?: @"";
     if (current.length && current.isAbsolutePath) panel.directoryURL = [NSURL fileURLWithPath:current isDirectory:YES];
-    [panel beginSheetModalForWindow:gSettingsPanel completionHandler:^(NSModalResponse result) {
-        if (result == NSModalResponseOK && panel.URL.path.length) gSettingsDownloadField.stringValue = panel.URL.path;
+    [panel beginSheetModalForWindow:self->_settingsPanel completionHandler:^(NSModalResponse result) {
+        if (result == NSModalResponseOK && panel.URL.path.length) self->_settingsDownloadField.stringValue = panel.URL.path;
     }];
 }
 - (void)settingsSave:(id)sender {
-    NSString *search = [gSettingsSearchField.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSString *search = [self->_settingsSearchField.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if (![search containsString:@"%s"] || !([search hasPrefix:@"http://"] || [search hasPrefix:@"https://"])) {
         ShowError(@"Search template needs an http(s) URL containing %s.");
         return;
     }
-    NSString *zoomText = [gSettingsZoomField.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSString *zoomText = [self->_settingsZoomField.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     NSScanner *scanner = [NSScanner scannerWithString:zoomText];
     double zoom = 0;
     if (![scanner scanDouble:&zoom] || !scanner.isAtEnd || !(zoom >= 0.25 && zoom <= 5.0)) {
         ShowError(@"Default zoom must be a number between 0.25 and 5.0.");
         return;
     }
-    NSString *dir = [gSettingsDownloadField.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSString *dir = [self->_settingsDownloadField.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if (dir.length) {
         if (!dir.isAbsolutePath) { ShowError(@"Download directory must be an absolute path."); return; }
         NSError *error = nil;
@@ -5234,7 +5218,7 @@ static void OpenAgentPanel(void) {
             return;
         }
     }
-    BOOL restore = gSettingsRestoreCheckbox.state == NSControlStateValueOn;
+    BOOL restore = self->_settingsRestoreCheckbox.state == NSControlStateValueOn;
     NSMutableDictionary *next = [NSMutableDictionary dictionaryWithDictionary:@{
         @"searchTemplate": search,
         @"defaultZoom": @(zoom),
@@ -5250,152 +5234,152 @@ static void OpenAgentPanel(void) {
     gSettings = next;
     gDownloadsDirectory = nil;
     AppendOp(op);
-    if (gSettingsPanel) [gSettingsPanel orderOut:nil];
+    if (self->_settingsPanel) [self->_settingsPanel orderOut:nil];
 }
 static NSString *SitePermissionPath(void) {
     return [gSupportPath stringByAppendingPathComponent:@"web-permissions.json"];
 }
 
-static void RefreshSitePermissions(NSString *result) {
-    NSString *scope = gPermissionProfile.selectedItem.representedObject;
-    NSDictionary *selected = gPermissionSite.selectedItem.representedObject;
-    [gPermissionSite removeAllItems];
-    gPermissionRows = BNKSitePermissions(SitePermissionPath(), scope);
-    for (NSDictionary *row in gPermissionRows) {
+static void RefreshSitePermissions(CrabWindowController *ui, NSString *result) {
+    NSString *scope = ui->_permissionProfile.selectedItem.representedObject;
+    NSDictionary *selected = ui->_permissionSite.selectedItem.representedObject;
+    [ui->_permissionSite removeAllItems];
+    ui->_permissionRows = BNKSitePermissions(SitePermissionPath(), scope);
+    for (NSDictionary *row in ui->_permissionRows) {
         NSString *title = [NSString stringWithFormat:@"%@  ·  %@  ·  %@", row[@"origin"],
             BNKPermissionLabel(row[@"kind"]), [row[@"decision"] isEqual:@"allowed"] ? @"Allowed" : @"Denied"];
         NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title action:nil keyEquivalent:@""];
         item.representedObject = row;
-        [gPermissionSite.menu addItem:item];
-        if ([selected isEqual:row]) [gPermissionSite selectItem:item];
+        [ui->_permissionSite.menu addItem:item];
+        if ([selected isEqual:row]) [ui->_permissionSite selectItem:item];
     }
-    if (!gPermissionRows.count) [gPermissionSite addItemWithTitle:gPermissionRows ? @"No saved site decisions" : @"Permissions unavailable"];
-    gPermissionSite.enabled = gPermissionForget.enabled = gPermissionClear.enabled = gPermissionRows.count > 0;
-    if (!gPermissionRows) result = @"Couldn’t read this profile’s site permissions. No changes were made.";
+    if (!ui->_permissionRows.count) [ui->_permissionSite addItemWithTitle:ui->_permissionRows ? @"No saved site decisions" : @"Permissions unavailable"];
+    ui->_permissionSite.enabled = ui->_permissionForget.enabled = ui->_permissionClear.enabled = ui->_permissionRows.count > 0;
+    if (!ui->_permissionRows) result = @"Couldn’t read this profile’s site permissions. No changes were made.";
     else if (!result.length) result = [scope isEqual:@"private"] ?
         @"Only in memory for this private session. Forgetting a decision lets the site ask again." :
         @"Sites can ask again after you forget a decision. Reload an open page to apply changes.";
-    gPermissionStatus.stringValue = result;
+    ui->_permissionStatus.stringValue = result;
 }
 
-static void LoadPermissionProfiles(void) {
-    [gPermissionProfile removeAllItems];
+static void LoadPermissionProfiles(CrabWindowController *ui) {
+    [ui->_permissionProfile removeAllItems];
     for (NSDictionary *profile in gProfiles) {
         NSString *scope = [profile[@"isIncognito"] boolValue] ? @"private" : ConversationString(profile, @"uuid");
         if (!scope.length) continue;
         NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:ProfileDisplayName(profile) action:nil keyEquivalent:@""];
         item.representedObject = scope;
-        [gPermissionProfile.menu addItem:item];
-        if ([profile[@"id"] isEqual:gSpace[@"profileId"]]) [gPermissionProfile selectItem:item];
+        [ui->_permissionProfile.menu addItem:item];
+        if ([profile[@"id"] isEqual:ui->_space[@"profileId"]]) [ui->_permissionProfile selectItem:item];
     }
     if (gAgentPermissionScope.length) {
         NSMenuItem *agent = [[NSMenuItem alloc] initWithTitle:@"Agent" action:nil keyEquivalent:@""];
         agent.representedObject = gAgentPermissionScope;
-        [gPermissionProfile.menu addItem:agent];
+        [ui->_permissionProfile.menu addItem:agent];
     }
-    RefreshSitePermissions(nil);
+    RefreshSitePermissions(ui, nil);
 }
 
 - (void)permissionChange:(NSNotification *)notice {
-    if (gPermissionPanel.visible && [gPermissionProfile.selectedItem.representedObject isEqual:notice.object])
-        RefreshSitePermissions(@"Site permissions changed. Reload an open page to apply changes.");
+    if (self->_permissionPanel.visible && [self->_permissionProfile.selectedItem.representedObject isEqual:notice.object])
+        RefreshSitePermissions(self, @"Site permissions changed. Reload an open page to apply changes.");
 }
-- (void)permissionProfileChanged:(id)sender { RefreshSitePermissions(nil); }
+- (void)permissionProfileChanged:(id)sender { RefreshSitePermissions(self, nil); }
 - (void)forgetSitePermission:(id)sender {
-    NSString *scope = gPermissionProfile.selectedItem.representedObject;
-    NSDictionary *item = gPermissionSite.selectedItem.representedObject;
+    NSString *scope = self->_permissionProfile.selectedItem.representedObject;
+    NSDictionary *item = self->_permissionSite.selectedItem.representedObject;
     if (!scope.length || !item) return;
-    BOOL all = sender == gPermissionClear;
-    NSArray *rows = all ? gPermissionRows : @[item];
+    BOOL all = sender == self->_permissionClear;
+    NSArray *rows = all ? self->_permissionRows : @[item];
     NSAlert *alert = [NSAlert new];
-    alert.messageText = all ? [NSString stringWithFormat:@"Forget all site decisions for %@?", gPermissionProfile.titleOfSelectedItem] :
+    alert.messageText = all ? [NSString stringWithFormat:@"Forget all site decisions for %@?", self->_permissionProfile.titleOfSelectedItem] :
         [NSString stringWithFormat:@"Forget the %@ decision for %@?", BNKPermissionLabel(item[@"kind"]).lowercaseString, item[@"origin"]];
     alert.informativeText = @"Sites will be able to ask for access again. This leaves other profiles and macOS privacy settings unchanged.";
     [alert addButtonWithTitle:all ? @"Forget All" : @"Forget"].hasDestructiveAction = YES;
     [alert addButtonWithTitle:@"Cancel"];
-    [alert beginSheetModalForWindow:gPermissionPanel completionHandler:^(NSModalResponse response) {
-        if (response != NSAlertFirstButtonReturn || ![scope isEqual:gPermissionProfile.selectedItem.representedObject]) return;
+    [alert beginSheetModalForWindow:self->_permissionPanel completionHandler:^(NSModalResponse response) {
+        if (response != NSAlertFirstButtonReturn || ![scope isEqual:self->_permissionProfile.selectedItem.representedObject]) return;
         BOOL changed = BNKForgetSitePermissions(SitePermissionPath(),scope,rows);
-        RefreshSitePermissions(changed ? @"Decision removed. Reload the page to let the site ask again." :
+        RefreshSitePermissions(self, changed ? @"Decision removed. Reload the page to let the site ask again." :
             @"The decisions changed or couldn’t be saved. Check the current list and try again.");
     }];
 }
 - (void)closePermissions:(id)sender {
-    [gPermissionPanel orderOut:nil];
-    [gPermissionSite removeAllItems];
-    gPermissionRows = nil;
+    [self->_permissionPanel orderOut:nil];
+    [self->_permissionSite removeAllItems];
+    self->_permissionRows = nil;
 }
 - (void)showPermissions:(id)sender {
-    if (!gPermissionPanel) {
-        gPermissionPanel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 545, 240)
+    if (!self->_permissionPanel) {
+        self->_permissionPanel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 545, 240)
             styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable
             backing:NSBackingStoreBuffered defer:NO];
-        gPermissionPanel.minSize = NSMakeSize(490, 265);
-        gPermissionPanel.title = @"Site Permissions";
-        gPermissionPanel.releasedWhenClosed = NO;
-        NSView *root = gPermissionPanel.contentView;
+        self->_permissionPanel.minSize = NSMakeSize(490, 265);
+        self->_permissionPanel.title = @"Site Permissions";
+        self->_permissionPanel.releasedWhenClosed = NO;
+        NSView *root = self->_permissionPanel.contentView;
         NSTextField *profile = [NSTextField labelWithString:@"Profile"];
         NSTextField *site = [NSTextField labelWithString:@"Saved decisions"];
-        gPermissionProfile = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
-        gPermissionSite = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
-        gPermissionProfile.accessibilityLabel = @"Permission profile";
-        gPermissionSite.accessibilityLabel = @"Saved site permission";
-        gPermissionProfile.target = self;
-        gPermissionProfile.action = @selector(permissionProfileChanged:);
-        gPermissionStatus = [NSTextField wrappingLabelWithString:@""];
-        gPermissionStatus.textColor = NSColor.secondaryLabelColor;
-        gPermissionStatus.font = [NSFont systemFontOfSize:12];
-        gPermissionForget = [NSButton buttonWithTitle:@"Forget Decision…" target:self action:@selector(forgetSitePermission:)];
-        gPermissionClear = [NSButton buttonWithTitle:@"Clear All…" target:self action:@selector(forgetSitePermission:)];
+        self->_permissionProfile = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+        self->_permissionSite = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+        self->_permissionProfile.accessibilityLabel = @"Permission profile";
+        self->_permissionSite.accessibilityLabel = @"Saved site permission";
+        self->_permissionProfile.target = self;
+        self->_permissionProfile.action = @selector(permissionProfileChanged:);
+        self->_permissionStatus = [NSTextField wrappingLabelWithString:@""];
+        self->_permissionStatus.textColor = NSColor.secondaryLabelColor;
+        self->_permissionStatus.font = [NSFont systemFontOfSize:12];
+        self->_permissionForget = [NSButton buttonWithTitle:@"Forget Decision…" target:self action:@selector(forgetSitePermission:)];
+        self->_permissionClear = [NSButton buttonWithTitle:@"Clear All…" target:self action:@selector(forgetSitePermission:)];
         NSButton *done = [NSButton buttonWithTitle:@"Done" target:self action:@selector(closePermissions:)];
         done.keyEquivalent = @"\033";
-        for (NSView *view in @[profile, site, gPermissionProfile, gPermissionSite, gPermissionStatus, gPermissionForget, gPermissionClear, done]) {
+        for (NSView *view in @[profile, site, self->_permissionProfile, self->_permissionSite, self->_permissionStatus, self->_permissionForget, self->_permissionClear, done]) {
             view.translatesAutoresizingMaskIntoConstraints = NO;
             [root addSubview:view];
         }
-        for (NSView *view in @[profile,site,gPermissionProfile,gPermissionSite,gPermissionStatus]) {
+        for (NSView *view in @[profile,site,self->_permissionProfile,self->_permissionSite,self->_permissionStatus]) {
             [view.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:20].active = YES;
             [view.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-20].active = YES;
             [view setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
         }
         [NSLayoutConstraint activateConstraints:@[
             [profile.topAnchor constraintEqualToAnchor:root.topAnchor constant:16],
-            [gPermissionProfile.topAnchor constraintEqualToAnchor:profile.bottomAnchor constant:4],
-            [site.topAnchor constraintEqualToAnchor:gPermissionProfile.bottomAnchor constant:14],
-            [gPermissionSite.topAnchor constraintEqualToAnchor:site.bottomAnchor constant:4],
-            [gPermissionStatus.topAnchor constraintEqualToAnchor:gPermissionSite.bottomAnchor constant:8],
-            [gPermissionForget.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:18],
-            [gPermissionForget.bottomAnchor constraintEqualToAnchor:root.bottomAnchor constant:-16],
-            [gPermissionClear.leadingAnchor constraintEqualToAnchor:gPermissionForget.trailingAnchor constant:6],
-            [gPermissionClear.centerYAnchor constraintEqualToAnchor:gPermissionForget.centerYAnchor],
+            [self->_permissionProfile.topAnchor constraintEqualToAnchor:profile.bottomAnchor constant:4],
+            [site.topAnchor constraintEqualToAnchor:self->_permissionProfile.bottomAnchor constant:14],
+            [self->_permissionSite.topAnchor constraintEqualToAnchor:site.bottomAnchor constant:4],
+            [self->_permissionStatus.topAnchor constraintEqualToAnchor:self->_permissionSite.bottomAnchor constant:8],
+            [self->_permissionForget.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:18],
+            [self->_permissionForget.bottomAnchor constraintEqualToAnchor:root.bottomAnchor constant:-16],
+            [self->_permissionClear.leadingAnchor constraintEqualToAnchor:self->_permissionForget.trailingAnchor constant:6],
+            [self->_permissionClear.centerYAnchor constraintEqualToAnchor:self->_permissionForget.centerYAnchor],
             [done.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-18],
-            [done.centerYAnchor constraintEqualToAnchor:gPermissionForget.centerYAnchor],
+            [done.centerYAnchor constraintEqualToAnchor:self->_permissionForget.centerYAnchor],
         ]];
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(permissionChange:) name:BNKSitePermissionChanged object:nil];
     }
-    LoadPermissionProfiles();
-    if (sender == gSiteButton) {
-        NSString *origin = gRecentPermission[@"origin"] ?: WebOrigin(gViews[gActiveTab].URL);
-        for (NSMenuItem *entry in gPermissionSite.itemArray) {
+    LoadPermissionProfiles(self);
+    if (sender == self->_siteButton) {
+        NSString *origin = self->_recentPermission[@"origin"] ?: WebOrigin(gViews[self->_activeTab].URL);
+        for (NSMenuItem *entry in self->_permissionSite.itemArray) {
             NSDictionary *row = entry.representedObject;
             if (![row[@"origin"] isEqual:origin]) continue;
-            [gPermissionSite selectItem:entry];
-            if ([row[@"kind"] isEqual:gRecentPermission[@"permission_kind"]]) break;
+            [self->_permissionSite selectItem:entry];
+            if ([row[@"kind"] isEqual:self->_recentPermission[@"permission_kind"]]) break;
         }
     }
-    [gPermissionPanel center];
-    [gPermissionPanel makeKeyAndOrderFront:nil];
+    [self->_permissionPanel center];
+    [self->_permissionPanel makeKeyAndOrderFront:nil];
 }
 
 - (void)showSettings:(id)sender {
-    if (!gSettingsPanel) {
-        gSettingsPanel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 560, 290)
+    if (!self->_settingsPanel) {
+        self->_settingsPanel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 560, 290)
             styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
             backing:NSBackingStoreBuffered defer:NO];
-        gSettingsPanel.title = @"Settings";
-        gSettingsPanel.releasedWhenClosed = NO;
+        self->_settingsPanel.title = @"Settings";
+        self->_settingsPanel.releasedWhenClosed = NO;
         NSView *root = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 560, 290)];
-        gSettingsPanel.contentView = root;
+        self->_settingsPanel.contentView = root;
         NSArray *labels = @[@"Search template", @"Default zoom", @"Download directory"];
         for (NSUInteger i = 0; i < labels.count; i++) {
             NSTextField *label = [NSTextField labelWithString:labels[i]];
@@ -5407,26 +5391,26 @@ static void LoadPermissionProfiles(void) {
             [label.topAnchor constraintEqualToAnchor:root.topAnchor constant:18 + i * 44].active = YES;
             [label.widthAnchor constraintEqualToConstant:130].active = YES;
         }
-        gSettingsSearchField = [[NSTextField alloc] initWithFrame:NSZeroRect];
-        gSettingsSearchField.placeholderString = @"https://duckduckgo.com/?q=%s";
-        gSettingsZoomField = [[NSTextField alloc] initWithFrame:NSZeroRect];
-        gSettingsZoomField.placeholderString = @"1.0";
-        gSettingsDownloadField = [[NSTextField alloc] initWithFrame:NSZeroRect];
-        gSettingsDownloadField.placeholderString = @"Default Downloads folder";
+        self->_settingsSearchField = [[NSTextField alloc] initWithFrame:NSZeroRect];
+        self->_settingsSearchField.placeholderString = @"https://duckduckgo.com/?q=%s";
+        self->_settingsZoomField = [[NSTextField alloc] initWithFrame:NSZeroRect];
+        self->_settingsZoomField.placeholderString = @"1.0";
+        self->_settingsDownloadField = [[NSTextField alloc] initWithFrame:NSZeroRect];
+        self->_settingsDownloadField.placeholderString = @"Default Downloads folder";
         NSButton *chooseButton = [NSButton buttonWithTitle:@"Choose…" target:self action:@selector(settingsChooseDownload:)];
         chooseButton.bezelStyle = NSBezelStyleTexturedRounded;
-        for (NSView *field in @[gSettingsSearchField, gSettingsZoomField, gSettingsDownloadField, chooseButton]) {
+        for (NSView *field in @[self->_settingsSearchField, self->_settingsZoomField, self->_settingsDownloadField, chooseButton]) {
             field.translatesAutoresizingMaskIntoConstraints = NO;
             [root addSubview:field];
         }
-        gSettingsRestoreCheckbox = [NSButton checkboxWithTitle:@"Restore previous session on launch" target:nil action:nil];
-        gSettingsRestoreCheckbox.translatesAutoresizingMaskIntoConstraints = NO;
-        [root addSubview:gSettingsRestoreCheckbox];
+        self->_settingsRestoreCheckbox = [NSButton checkboxWithTitle:@"Restore previous session on launch" target:nil action:nil];
+        self->_settingsRestoreCheckbox.translatesAutoresizingMaskIntoConstraints = NO;
+        [root addSubview:self->_settingsRestoreCheckbox];
         NSButton *sites = [NSButton buttonWithTitle:@"Site Permissions…" target:self action:@selector(showPermissions:)];
         sites.translatesAutoresizingMaskIntoConstraints = NO;
         [root addSubview:sites];
-        [sites.leadingAnchor constraintEqualToAnchor:gSettingsRestoreCheckbox.leadingAnchor].active = YES;
-        [sites.topAnchor constraintEqualToAnchor:gSettingsRestoreCheckbox.bottomAnchor constant:18].active = YES;
+        [sites.leadingAnchor constraintEqualToAnchor:self->_settingsRestoreCheckbox.leadingAnchor].active = YES;
+        [sites.topAnchor constraintEqualToAnchor:self->_settingsRestoreCheckbox.bottomAnchor constant:18].active = YES;
         NSButton *saveButton = [NSButton buttonWithTitle:@"Save" target:self action:@selector(settingsSave:)];
         saveButton.bezelStyle = NSBezelStyleTexturedRounded;
         saveButton.keyEquivalent = @"\r";
@@ -5438,23 +5422,23 @@ static void LoadPermissionProfiles(void) {
         [root addSubview:saveButton];
         [root addSubview:cancelButton];
         [NSLayoutConstraint activateConstraints:@[
-            [gSettingsSearchField.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:156],
-            [gSettingsSearchField.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-16],
-            [gSettingsSearchField.topAnchor constraintEqualToAnchor:root.topAnchor constant:14],
-            [gSettingsSearchField.heightAnchor constraintEqualToConstant:24],
-            [gSettingsZoomField.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:156],
-            [gSettingsZoomField.topAnchor constraintEqualToAnchor:root.topAnchor constant:58],
-            [gSettingsZoomField.widthAnchor constraintEqualToConstant:100],
-            [gSettingsZoomField.heightAnchor constraintEqualToConstant:24],
-            [gSettingsDownloadField.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:156],
-            [gSettingsDownloadField.trailingAnchor constraintEqualToAnchor:chooseButton.leadingAnchor constant:-8],
-            [gSettingsDownloadField.topAnchor constraintEqualToAnchor:root.topAnchor constant:102],
-            [gSettingsDownloadField.heightAnchor constraintEqualToConstant:24],
+            [self->_settingsSearchField.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:156],
+            [self->_settingsSearchField.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-16],
+            [self->_settingsSearchField.topAnchor constraintEqualToAnchor:root.topAnchor constant:14],
+            [self->_settingsSearchField.heightAnchor constraintEqualToConstant:24],
+            [self->_settingsZoomField.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:156],
+            [self->_settingsZoomField.topAnchor constraintEqualToAnchor:root.topAnchor constant:58],
+            [self->_settingsZoomField.widthAnchor constraintEqualToConstant:100],
+            [self->_settingsZoomField.heightAnchor constraintEqualToConstant:24],
+            [self->_settingsDownloadField.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:156],
+            [self->_settingsDownloadField.trailingAnchor constraintEqualToAnchor:chooseButton.leadingAnchor constant:-8],
+            [self->_settingsDownloadField.topAnchor constraintEqualToAnchor:root.topAnchor constant:102],
+            [self->_settingsDownloadField.heightAnchor constraintEqualToConstant:24],
             [chooseButton.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-16],
-            [chooseButton.centerYAnchor constraintEqualToAnchor:gSettingsDownloadField.centerYAnchor],
+            [chooseButton.centerYAnchor constraintEqualToAnchor:self->_settingsDownloadField.centerYAnchor],
             [chooseButton.widthAnchor constraintEqualToConstant:84],
-            [gSettingsRestoreCheckbox.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:156],
-            [gSettingsRestoreCheckbox.topAnchor constraintEqualToAnchor:root.topAnchor constant:150],
+            [self->_settingsRestoreCheckbox.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:156],
+            [self->_settingsRestoreCheckbox.topAnchor constraintEqualToAnchor:root.topAnchor constant:150],
             [saveButton.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-16],
             [saveButton.bottomAnchor constraintEqualToAnchor:root.bottomAnchor constant:-14],
             [saveButton.widthAnchor constraintEqualToConstant:80],
@@ -5463,17 +5447,17 @@ static void LoadPermissionProfiles(void) {
             [cancelButton.widthAnchor constraintEqualToConstant:80],
         ]];
     }
-    gSettingsSearchField.stringValue = SettingsString(@"searchTemplate", @"https://duckduckgo.com/?q=%s");
-    gSettingsZoomField.stringValue = [NSString stringWithFormat:@"%.2f", SettingsDefaultZoom()];
+    self->_settingsSearchField.stringValue = SettingsString(@"searchTemplate", @"https://duckduckgo.com/?q=%s");
+    self->_settingsZoomField.stringValue = [NSString stringWithFormat:@"%.2f", SettingsDefaultZoom()];
     id d = gSettings[@"downloadDir"];
-    gSettingsDownloadField.stringValue = [d isKindOfClass:NSString.class] ? d : @"";
+    self->_settingsDownloadField.stringValue = [d isKindOfClass:NSString.class] ? d : @"";
     BOOL restore = YES;
     id r = gSettings[@"restoreSessionOnLaunch"];
     if ([r isKindOfClass:NSNumber.class]) restore = [r boolValue];
-    gSettingsRestoreCheckbox.state = restore ? NSControlStateValueOn : NSControlStateValueOff;
-    [gSettingsPanel center];
-    [gSettingsPanel makeKeyAndOrderFront:nil];
-    [gSettingsPanel makeFirstResponder:gSettingsSearchField];
+    self->_settingsRestoreCheckbox.state = restore ? NSControlStateValueOn : NSControlStateValueOff;
+    [self->_settingsPanel center];
+    [self->_settingsPanel makeKeyAndOrderFront:nil];
+    [self->_settingsPanel makeFirstResponder:self->_settingsSearchField];
 }
 - (void)showLibrary:(id)sender {
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Library"];
@@ -5502,22 +5486,22 @@ static void LoadPermissionProfiles(void) {
 - (void)showSaved:(id)sender { [self openLibraryKind:@"saved"]; }
 - (void)openSavedConversation:(NSDictionary *)thread {
     if (!thread) return;
-    [gLibraryPanel orderOut:nil];
-    RestoreSavedConversationThread(thread);
+    [self->_libraryPanel orderOut:nil];
+    RestoreSavedConversationThread(self, thread);
 }
 - (void)switchAgentView:(id)sender {
-    BOOL work = gWorkSwitcher.selectedSegment == 1;
-    gChatScroll.hidden = work;
-    gSideWork.hidden = !work;
-    if (work && !ActiveProfileIncognito()) SyncWorkInbox(YES);
-    UpdateSideWork();
+    BOOL work = self->_workSwitcher.selectedSegment == 1;
+    self->_chatScroll.hidden = work;
+    self->_sideWork.hidden = !work;
+    if (work && !ActiveProfileIncognito(self)) SyncWorkInbox(self, YES);
+    UpdateSideWork(self);
 }
 - (void)selectSideWork:(id)sender {
-    [gSideWorkText.textStorage setAttributedString:WorkDetail(gSideWorkPicker.selectedItem.representedObject, YES)];
-    [gSideWorkText scrollRangeToVisible:NSMakeRange(0, 0)];
+    [self->_sideWorkText.textStorage setAttributedString:WorkDetail(self, self->_sideWorkPicker.selectedItem.representedObject, YES)];
+    [self->_sideWorkText scrollRangeToVisible:NSMakeRange(0, 0)];
 }
 - (void)reviewSideWork:(NSButton *)sender {
-    NSDictionary *item = gSideWorkPicker.selectedItem.representedObject;
+    NSDictionary *item = self->_sideWorkPicker.selectedItem.representedObject;
     NSString *state = ConversationString(item, @"state");
     if (!item) return;
     NSMenu *menu = [NSMenu new];
@@ -5537,57 +5521,58 @@ static void LoadPermissionProfiles(void) {
 - (void)sideVerdict:(NSMenuItem *)option {
     NSDictionary *selection = option.representedObject;
     [self reviewItem:selection[@"claim"] decision:selection[@"decision"]
-        label:[option.title stringByReplacingOccurrencesOfString:@"…" withString:@""] window:gWindow];
+        label:[option.title stringByReplacingOccurrencesOfString:@"…" withString:@""] window:self->_window];
 }
 - (void)openSideClaim:(id)sender {
-    NSString *wid = [gSideWorkPicker.selectedItem.representedObject objectForKey:@"id"];
-    gLibraryQuery = @"";
+    NSString *wid = [self->_sideWorkPicker.selectedItem.representedObject objectForKey:@"id"];
+    self->_libraryQuery = @"";
     [self showWork:nil];
-    for (NSUInteger i = 0; i < gLibraryRows.count; i++) {
-        if ([wid isEqual:gLibraryRows[i][@"id"]]) {
-            [gLibraryTable selectRowIndexes:[NSIndexSet indexSetWithIndex:i] byExtendingSelection:NO];
-            [gLibraryTable scrollRowToVisible:i];
+    for (NSUInteger i = 0; i < self->_libraryRows.count; i++) {
+        if ([wid isEqual:self->_libraryRows[i][@"id"]]) {
+            [self->_libraryTable selectRowIndexes:[NSIndexSet indexSetWithIndex:i] byExtendingSelection:NO];
+            [self->_libraryTable scrollRowToVisible:i];
             break;
         }
     }
 }
 - (void)keepReply:(id)sender {
-    if (gUiRequest || gPendingReview || ![gPageThreadTabId isEqual:gActiveTab]) return;
-    NSDictionary *turn = LatestAnswer(PageSessionRecordForTab(gActiveTab)[@"turns"]);
-    if (!gLatestAnswerId.length || ![turn[@"id"] isEqual:gLatestAnswerId]) { RefreshPageThreadPanel(); return; }
-    BOOL private = ActiveProfileIncognito();
-    NSString *page = [@"ps_" stringByAppendingString:gActiveTab];
+    if (gUiRequest || gPendingReview || ![self->_pageThreadTabId isEqual:self->_activeTab]) return;
+    NSDictionary *turn = LatestAnswer(PageSessionRecordForTab(self->_activeTab)[@"turns"]);
+    if (!self->_latestAnswerId.length || ![turn[@"id"] isEqual:self->_latestAnswerId]) { RefreshPageThreadPanel(self); return; }
+    BOOL private = ActiveProfileIncognito(self);
+    NSString *page = [@"ps_" stringByAppendingString:self->_activeTab];
     NSAlert *alert = [NSAlert new];
     alert.messageText = private ? @"Keep this reply in the private tab?" : @"Keep this reply in Work?";
     alert.informativeText = private ? @"Closing the tab discards the reply and any review." :
         @"The work inbox saves your question as a title and the latest reply as an unverified claim on this Mac. The page excerpt is excluded.";
     [alert addButtonWithTitle:@"Keep Reply"];
     [alert addButtonWithTitle:@"Cancel"];
-    [alert beginSheetModalForWindow:gPageThreadPanel completionHandler:^(NSModalResponse result) {
+    [alert beginSheetModalForWindow:self->_pageThreadPanel completionHandler:^(NSModalResponse result) {
         if (result != NSAlertFirstButtonReturn) return;
-        if (![page isEqual:[@"ps_" stringByAppendingString:gActiveTab ?: @""]] || gUiRequest || gPendingReview ||
-            ![turn isEqual:LatestAnswer(PageSessionRecordForTab(gActiveTab)[@"turns"])]) {
+        if (![page isEqual:[@"ps_" stringByAppendingString:self->_activeTab ?: @""]] || gUiRequest || gPendingReview ||
+            ![turn isEqual:LatestAnswer(PageSessionRecordForTab(self->_activeTab)[@"turns"])]) {
             ShowError(@"The reply or tab changed. Read it again before keeping it."); return;
         }
         NSString *title = TruncateText(ConversationString(turn, @"question"), 200);
-        NSDictionary *request = @{@"kind":@"keep_reply", @"turn":turn[@"id"], @"tab":gActiveTab,
+        NSDictionary *request = @{@"kind":@"keep_reply", @"turn":turn[@"id"], @"tab":self->_activeTab,
             @"author":ConversationString(turn, @"recipientSessionID"), @"title":title,
             @"answer":ConversationString(turn, @"answer"), @"is_private":@(private)};
         gPendingReview = @{@"keep":@YES, @"page":page};
+        gRequestWindow = self;
         gUiRequest = [NSJSONSerialization dataWithJSONObject:request options:0 error:nil];
     }];
 }
-- (void)dismissWork:(id)sender { SyncWorkInbox(YES); }
-- (void)showCompleted:(id)sender { RefreshLibraryTable(); }
+- (void)dismissWork:(id)sender { SyncWorkInbox(self, YES); }
+- (void)showCompleted:(id)sender { RefreshLibraryTable(self); }
 - (void)submitWorkReview:(NSString *)decision label:(NSString *)label {
-    [self reviewItem:DisplayedWork() decision:decision label:label window:gLibraryPanel];
+    [self reviewItem:DisplayedWork(self) decision:decision label:label window:self->_libraryPanel];
 }
 - (void)reviewItem:(NSDictionary *)item decision:(NSString *)decision label:(NSString *)label window:(NSWindow *)host {
-    if (!item || gUiRequest || gPendingReview || gWorkLoadError || gReviewSheet) return;
-    NSString *page = [@"ps_" stringByAppendingString:gActiveTab ?: @""];
+    if (!item || gUiRequest || gPendingReview || gWorkLoadError || self->_reviewSheet) return;
+    NSString *page = [@"ps_" stringByAppendingString:self->_activeTab ?: @""];
     BOOL private = [item[@"isPrivate"] boolValue];
     NSAlert *sheet = [NSAlert new];
-    gReviewSheet = sheet;
+    self->_reviewSheet = sheet;
     sheet.messageText = [NSString stringWithFormat:@"%@ · Revision %@", label, item[@"claimRevision"] ?: item[@"revision"]];
     sheet.informativeText = [NSString stringWithFormat:@"%@\n\n%@", TruncateText(ConversationString(item, @"title"), 200),
         private ? @"The agent can read your decision and note until you close this private tab." :
@@ -5602,7 +5587,7 @@ static void LoadPermissionProfiles(void) {
     if ([decision isEqual:@"discarded"]) confirm.hasDestructiveAction = YES;
     [sheet addButtonWithTitle:@"Cancel"];
     [sheet beginSheetModalForWindow:host completionHandler:^(NSModalResponse result) {
-        gReviewSheet = nil;
+        self->_reviewSheet = nil;
         if (result != NSAlertFirstButtonReturn) return;
         if (gUiRequest || gPendingReview || (private && ![gPrivateWork[page] containsObject:item])) {
             ShowError(@"The work changed. Review the current claim and try again.");
@@ -5613,70 +5598,71 @@ static void LoadPermissionProfiles(void) {
             @"claim_revision":item[@"claimRevision"] ?: item[@"revision"]} mutableCopy];
         if (private) request[@"private_item"] = item;
         gPendingReview = @{@"item":item, @"page":page};
+        gRequestWindow = self;
         gUiRequest = [NSJSONSerialization dataWithJSONObject:request options:0 error:nil];
     }];
 }
 - (void)workCheckResult:(id)sender {
-    if ([DisplayedWork()[@"isPrivate"] boolValue]) return;
-    NSInteger row = gLibraryTable.selectedRow;
-    if (row < 0 || (NSUInteger)row >= gLibraryRows.count) return;
-    NSDictionary *item = gLibraryRows[(NSUInteger)row];
+    if ([DisplayedWork(self)[@"isPrivate"] boolValue]) return;
+    NSInteger row = self->_libraryTable.selectedRow;
+    if (row < 0 || (NSUInteger)row >= self->_libraryRows.count) return;
+    NSDictionary *item = self->_libraryRows[(NSUInteger)row];
     NSString *wid = [item[@"id"] isKindOfClass:NSString.class] ? item[@"id"] : @"";
     if (!wid.length) return;
-    gObservationWorkId = wid;
-    if (!gObservationPanel) {
-        gObservationPanel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 580, 520)
+    self->_observationWorkId = wid;
+    if (!self->_observationPanel) {
+        self->_observationPanel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 580, 520)
             styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable)
             backing:NSBackingStoreBuffered defer:NO];
-        gObservationPanel.title = @"Check Result";
-        gObservationPanel.releasedWhenClosed = NO;
-        gObservationPanel.minSize = NSMakeSize(460, 360);
+        self->_observationPanel.title = @"Check Result";
+        self->_observationPanel.releasedWhenClosed = NO;
+        self->_observationPanel.minSize = NSMakeSize(460, 360);
         NSView *root = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 580, 520)];
-        gObservationPanel.contentView = root;
-        gObservationClaim = [NSTextField labelWithString:@""];
-        gObservationClaim.translatesAutoresizingMaskIntoConstraints = NO;
-        gObservationClaim.lineBreakMode = NSLineBreakByWordWrapping;
-        gObservationClaim.maximumNumberOfLines = 5;
-        gObservationClaim.cell.wraps = YES;
-        gObservationClaim.font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightMedium];
-        gObservationClaim.textColor = NSColor.labelColor;
-        [gObservationClaim setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
-        [root addSubview:gObservationClaim];
-        gObservationPhrase = [[NSTextField alloc] initWithFrame:NSZeroRect];
-        gObservationPhrase.translatesAutoresizingMaskIntoConstraints = NO;
-        gObservationPhrase.placeholderString = @"Exact confirmation phrase (optional)";
-        [gObservationPhrase setAccessibilityLabel:@"Exact confirmation phrase"];
-        [root addSubview:gObservationPhrase];
+        self->_observationPanel.contentView = root;
+        self->_observationClaim = [NSTextField labelWithString:@""];
+        self->_observationClaim.translatesAutoresizingMaskIntoConstraints = NO;
+        self->_observationClaim.lineBreakMode = NSLineBreakByWordWrapping;
+        self->_observationClaim.maximumNumberOfLines = 5;
+        self->_observationClaim.cell.wraps = YES;
+        self->_observationClaim.font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightMedium];
+        self->_observationClaim.textColor = NSColor.labelColor;
+        [self->_observationClaim setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+        [root addSubview:self->_observationClaim];
+        self->_observationPhrase = [[NSTextField alloc] initWithFrame:NSZeroRect];
+        self->_observationPhrase.translatesAutoresizingMaskIntoConstraints = NO;
+        self->_observationPhrase.placeholderString = @"Exact confirmation phrase (optional)";
+        [self->_observationPhrase setAccessibilityLabel:@"Exact confirmation phrase"];
+        [root addSubview:self->_observationPhrase];
         NSButton *checkButton = [NSButton buttonWithTitle:@"Check Result" target:self action:@selector(runWorkCheck:)];
         checkButton.bezelStyle = NSBezelStyleTexturedRounded;
         checkButton.translatesAutoresizingMaskIntoConstraints = NO;
         checkButton.keyEquivalent = @"\r";
         [root addSubview:checkButton];
-        gObservationStatus = [NSTextField labelWithString:@""];
-        gObservationStatus.translatesAutoresizingMaskIntoConstraints = NO;
-        gObservationStatus.font = [NSFont systemFontOfSize:11 weight:NSFontWeightRegular];
-        gObservationStatus.textColor = NSColor.secondaryLabelColor;
-        gObservationStatus.lineBreakMode = NSLineBreakByTruncatingTail;
-        [root addSubview:gObservationStatus];
+        self->_observationStatus = [NSTextField labelWithString:@""];
+        self->_observationStatus.translatesAutoresizingMaskIntoConstraints = NO;
+        self->_observationStatus.font = [NSFont systemFontOfSize:11 weight:NSFontWeightRegular];
+        self->_observationStatus.textColor = NSColor.secondaryLabelColor;
+        self->_observationStatus.lineBreakMode = NSLineBreakByTruncatingTail;
+        [root addSubview:self->_observationStatus];
         NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSZeroRect];
         scroll.translatesAutoresizingMaskIntoConstraints = NO;
         scroll.hasVerticalScroller = YES;
         scroll.autohidesScrollers = YES;
         scroll.borderType = NSBezelBorder;
-        gObservationText = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 548, 320)];
-        gObservationText.editable = NO;
-        gObservationText.selectable = YES;
-        gObservationText.richText = NO;
-        gObservationText.font = [NSFont systemFontOfSize:12 weight:NSFontWeightRegular];
-        gObservationText.textColor = NSColor.labelColor;
-        gObservationText.backgroundColor = NSColor.textBackgroundColor;
-        gObservationText.textContainerInset = NSMakeSize(8, 8);
-        gObservationText.autoresizingMask = NSViewWidthSizable;
-        gObservationText.verticallyResizable = YES;
-        gObservationText.horizontallyResizable = NO;
-        gObservationText.textContainer.widthTracksTextView = YES;
-        [gObservationText setAccessibilityLabel:@"Check result observations"];
-        scroll.documentView = gObservationText;
+        self->_observationText = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 548, 320)];
+        self->_observationText.editable = NO;
+        self->_observationText.selectable = YES;
+        self->_observationText.richText = NO;
+        self->_observationText.font = [NSFont systemFontOfSize:12 weight:NSFontWeightRegular];
+        self->_observationText.textColor = NSColor.labelColor;
+        self->_observationText.backgroundColor = NSColor.textBackgroundColor;
+        self->_observationText.textContainerInset = NSMakeSize(8, 8);
+        self->_observationText.autoresizingMask = NSViewWidthSizable;
+        self->_observationText.verticallyResizable = YES;
+        self->_observationText.horizontallyResizable = NO;
+        self->_observationText.textContainer.widthTracksTextView = YES;
+        [self->_observationText setAccessibilityLabel:@"Check result observations"];
+        scroll.documentView = self->_observationText;
         [root addSubview:scroll];
         NSButton *closeButton = [NSButton buttonWithTitle:@"Close" target:self action:@selector(closeObservation:)];
         closeButton.bezelStyle = NSBezelStyleTexturedRounded;
@@ -5684,22 +5670,22 @@ static void LoadPermissionProfiles(void) {
         closeButton.keyEquivalent = @"\e";
         [root addSubview:closeButton];
         [NSLayoutConstraint activateConstraints:@[
-            [gObservationClaim.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:16],
-            [gObservationClaim.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-16],
-            [gObservationClaim.topAnchor constraintEqualToAnchor:root.topAnchor constant:14],
-            [gObservationPhrase.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:16],
-            [gObservationPhrase.topAnchor constraintEqualToAnchor:gObservationClaim.bottomAnchor constant:12],
-            [gObservationPhrase.heightAnchor constraintEqualToConstant:24],
-            [checkButton.leadingAnchor constraintEqualToAnchor:gObservationPhrase.trailingAnchor constant:8],
+            [self->_observationClaim.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:16],
+            [self->_observationClaim.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-16],
+            [self->_observationClaim.topAnchor constraintEqualToAnchor:root.topAnchor constant:14],
+            [self->_observationPhrase.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:16],
+            [self->_observationPhrase.topAnchor constraintEqualToAnchor:self->_observationClaim.bottomAnchor constant:12],
+            [self->_observationPhrase.heightAnchor constraintEqualToConstant:24],
+            [checkButton.leadingAnchor constraintEqualToAnchor:self->_observationPhrase.trailingAnchor constant:8],
             [checkButton.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-16],
-            [checkButton.centerYAnchor constraintEqualToAnchor:gObservationPhrase.centerYAnchor],
+            [checkButton.centerYAnchor constraintEqualToAnchor:self->_observationPhrase.centerYAnchor],
             [checkButton.widthAnchor constraintEqualToConstant:120],
-            [gObservationStatus.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:16],
-            [gObservationStatus.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-16],
-            [gObservationStatus.topAnchor constraintEqualToAnchor:gObservationPhrase.bottomAnchor constant:10],
+            [self->_observationStatus.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:16],
+            [self->_observationStatus.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-16],
+            [self->_observationStatus.topAnchor constraintEqualToAnchor:self->_observationPhrase.bottomAnchor constant:10],
             [scroll.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:16],
             [scroll.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-16],
-            [scroll.topAnchor constraintEqualToAnchor:gObservationStatus.bottomAnchor constant:8],
+            [scroll.topAnchor constraintEqualToAnchor:self->_observationStatus.bottomAnchor constant:8],
             [scroll.bottomAnchor constraintEqualToAnchor:closeButton.topAnchor constant:-10],
             [closeButton.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-16],
             [closeButton.bottomAnchor constraintEqualToAnchor:root.bottomAnchor constant:-12],
@@ -5709,21 +5695,21 @@ static void LoadPermissionProfiles(void) {
     NSDictionary *work = FindWorkItem(wid);
     NSMutableDictionary *existing = WorkObservationForWork(work);
     NSString *existingPhrase = [existing[@"checkedPhrase"] isKindOfClass:NSString.class] ? existing[@"checkedPhrase"] : @"";
-    gObservationPhrase.stringValue = existingPhrase;
-    RefreshObservationPanel();
-    [gObservationPanel center];
-    [gObservationPanel makeKeyAndOrderFront:nil];
+    self->_observationPhrase.stringValue = existingPhrase;
+    RefreshObservationPanel(self);
+    [self->_observationPanel center];
+    [self->_observationPanel makeKeyAndOrderFront:nil];
 }
 - (void)runWorkCheck:(id)sender {
-    NSString *wid = gObservationWorkId ?: @"";
+    NSString *wid = self->_observationWorkId ?: @"";
     if (!wid.length) return;
     NSDictionary *item = FindWorkItem(wid);
-    if (!item) { RefreshObservationPanel(); return; }
+    if (!item) { RefreshObservationPanel(self); return; }
     NSString *generation = WorkGeneration(item);
     if (!gWorkObservationTokens) gWorkObservationTokens = [NSMutableDictionary dictionary];
     NSNumber *token = @([gWorkObservationTokens[wid] integerValue] + 1);
     gWorkObservationTokens[wid] = token;
-    NSString *rawPhrase = gObservationPhrase.stringValue ?: @"";
+    NSString *rawPhrase = self->_observationPhrase.stringValue ?: @"";
     NSString *phrase = rawPhrase.length > 500 ? TruncateText(rawPhrase, 500) : rawPhrase;
     NSNumber *now = @([[NSDate date] timeIntervalSince1970]);
     NSMutableDictionary *obs = [@{
@@ -5738,7 +5724,7 @@ static void LoadPermissionProfiles(void) {
     if ([item[@"isPrivate"] boolValue]) {
         obs[@"note"] = @"Private work items are not checked.";
         StoreWorkObservation(wid, obs);
-        RefreshObservationPanel();
+        RefreshObservationPanel(self);
         return;
     }
     NSArray *rawRefs = [item[@"tabIDs"] isKindOfClass:NSArray.class] ? item[@"tabIDs"] : @[];
@@ -5751,7 +5737,7 @@ static void LoadPermissionProfiles(void) {
     if (!tabIds.count) {
         obs[@"note"] = @"This work item has no referenced pages to check.";
         StoreWorkObservation(wid, obs);
-        RefreshObservationPanel();
+        RefreshObservationPanel(self);
         return;
     }
     NSUInteger limit = MIN(tabIds.count, (NSUInteger)8);
@@ -5770,7 +5756,7 @@ static void LoadPermissionProfiles(void) {
         for (id page in slots) if ([page isKindOfClass:NSDictionary.class]) [finalPages addObject:page];
         obs[@"pages"] = finalPages;
         StoreWorkObservation(wid, obs);
-        if (gObservationPanel.visible && [gObservationWorkId isEqual:wid]) RefreshObservationPanel();
+        if (self->_observationPanel.visible && [self->_observationWorkId isEqual:wid]) RefreshObservationPanel(self);
     };
     NSString *script = @"(function(){var t=document.body?(document.body.innerText||''):'';var cap=t.slice(0,8000);return JSON.stringify({url:location.href||'',title:document.title||'',text:cap,truncated:t.length>8000,total:t.length,ready:document.readyState||''});})()";
     for (NSUInteger i = 0; i < limit; i++) {
@@ -5856,20 +5842,20 @@ static void LoadPermissionProfiles(void) {
     finish();
 }
 - (void)closeObservation:(id)sender {
-    if (gObservationPanel) [gObservationPanel orderOut:nil];
+    if (self->_observationPanel) [self->_observationPanel orderOut:nil];
 }
 - (void)showPageThread:(id)sender {
-    OpenPageThreadPanel();
+    OpenPageThreadPanel(self);
 }
 - (void)shareTabWithAgent:(id)sender {
-    if (!gActiveTab.length) return;
+    if (!self->_activeTab.length) return;
     NSArray *sessions = ConnectedAgentSessions();
     if (!sessions.count) {
         ShowError(@"Connect an agent session before sharing a tab.");
         return;
     }
     NSString *chosen = @"";
-    NSString *tid = gActiveTab;
+    NSString *tid = self->_activeTab;
     NSString *origin = WebOrigin(gViews[tid].URL);
     {
         NSAlert *alert = [[NSAlert alloc] init];
@@ -5888,68 +5874,68 @@ static void LoadPermissionProfiles(void) {
         if ([alert runModal] != NSAlertFirstButtonReturn) return;
         chosen = [popup.selectedItem.representedObject isKindOfClass:NSString.class] ? popup.selectedItem.representedObject : @"";
     }
-    if (![gActiveTab isEqual:tid] || ![WebOrigin(gViews[tid].URL) isEqual:origin]) { ShowError(@"The page changed. Share the current page again."); return; }
-    NSString *error = ShareActiveTabWithSession(chosen);
+    if (![self->_activeTab isEqual:tid] || ![WebOrigin(gViews[tid].URL) isEqual:origin]) { ShowError(@"The page changed. Share the current page again."); return; }
+    NSString *error = ShareActiveTabWithSession(self, chosen);
     if (error.length) ShowError(error);
 }
 - (void)takeOverTab:(id)sender {
-    if (!ChangeSharedControl(gActiveTab, YES, nil)) ShowError(@"Could not take over the tab. Check sharing and try again.");
+    if (!ChangeSharedControl(self->_activeTab, YES, nil)) ShowError(@"Could not take over the tab. Check sharing and try again.");
 }
 - (void)stopSharingTab:(id)sender {
-    if (!StopSharingTab(gActiveTab)) ShowError(@"Could not stop sharing. Check the tab and try again.");
+    if (!StopSharingTab(self->_activeTab)) ShowError(@"Could not stop sharing. Check the tab and try again.");
 }
 - (void)handbackTabWithNote:(id)sender {
-    if (!gActiveTab.length) return;
+    if (!self->_activeTab.length) return;
     NSString *note = PromptForNote(@"Hand Back Tab", @"Add a note for the agent. It must read the page again before acting.");
     if (!note) return;
-    if (!ChangeSharedControl(gActiveTab, NO, TruncateText(note, 2000))) ShowError(@"The share or website changed. Share the current page again.");
+    if (!ChangeSharedControl(self->_activeTab, NO, TruncateText(note, 2000))) ShowError(@"The share or website changed. Share the current page again.");
 }
 - (void)togglePauseAgentShares:(id)sender {
     if (!ToggleSharedPause()) ShowError(@"Could not change sharing. Try again.");
 }
 - (void)closePageThread:(id)sender {
-    if (gPageThreadPanel) [gPageThreadPanel orderOut:nil];
+    if (self->_pageThreadPanel) [self->_pageThreadPanel orderOut:nil];
 }
 - (void)followUp:(id)sender {
-    if (![gPageThreadTabId isEqual:gActiveTab] || !gLatestAnswerId.length) return;
-    NSDictionary *turn = LatestAnswer(PageSessionRecordForTab(gActiveTab)[@"turns"]);
+    if (![self->_pageThreadTabId isEqual:self->_activeTab] || !self->_latestAnswerId.length) return;
+    NSDictionary *turn = LatestAnswer(PageSessionRecordForTab(self->_activeTab)[@"turns"]);
     NSDictionary *ctx = turn[@"context"];
     NSString *recipient = ConversationString(turn, @"recipientSessionID");
-    WKWebView *web = gViews[gActiveTab];
-    NSUInteger intent = ++gCaptureIntent;
-    if (![turn[@"id"] isEqual:gLatestAnswerId] || !PersonRecipient(recipient) || !web ||
-        !CaptureCurrent(ctx, web, intent)) {
+    WKWebView *web = gViews[self->_activeTab];
+    NSUInteger intent = ++self->_captureIntent;
+    if (![turn[@"id"] isEqual:self->_latestAnswerId] || !PersonRecipient(recipient) || !web ||
+        !CaptureCurrent(self, ctx, web, intent)) {
         ShowError(@"The page, reply or agent changed. Send a new question from the current page.");
         return;
     }
-    BOOL revise = sender == gReviseButton;
+    BOOL revise = sender == self->_reviseButton;
     NSDictionary *revision = @{};
     if (revise) {
-        NSRange range = gPageThreadText.selectedRange;
-        if (!range.length || gLatestAnswerRange.location == NSNotFound ||
-            !NSEqualRanges(NSIntersectionRange(range, gLatestAnswerRange), range) ||
-            !NSEqualRanges([gPageThreadText.string rangeOfComposedCharacterSequencesForRange:range], range)) {
+        NSRange range = self->_pageThreadText.selectedRange;
+        if (!range.length || self->_latestAnswerRange.location == NSNotFound ||
+            !NSEqualRanges(NSIntersectionRange(range, self->_latestAnswerRange), range) ||
+            !NSEqualRanges([self->_pageThreadText.string rangeOfComposedCharacterSequencesForRange:range], range)) {
             ShowError(@"Select the passage you want to replace within the latest reply.");
             return;
         }
         revision = @{@"answerMode":@"replace_passage", @"revisionOf":turn[@"id"],
-            @"targetQuote":[gPageThreadText.string substringWithRange:range],
-            @"startUTF16":@(range.location - gLatestAnswerRange.location), @"lengthUTF16":@(range.length)};
+            @"targetQuote":[self->_pageThreadText.string substringWithRange:range],
+            @"startUTF16":@(range.location - self->_latestAnswerRange.location), @"lengthUTF16":@(range.length)};
     }
     NSString *question = PromptForText(revise ? @"Revise a passage" : @"Follow up on this reply",
         revise ? @"What should change in this passage?" : @"What else would you like to ask about this excerpt?", @"", @"Review…");
     if (!question.length) return;
     if ([question lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 8000) { ShowError(@"Shorten your question to 8,000 bytes."); return; }
-    if (!CaptureCurrent(ctx, web, intent) || ![turn[@"id"] isEqual:LatestAnswer(PageSessionRecordForTab(gActiveTab)[@"turns"])[@"id"]]) {
+    if (!CaptureCurrent(self, ctx, web, intent) || ![turn[@"id"] isEqual:LatestAnswer(PageSessionRecordForTab(self->_activeTab)[@"turns"])[@"id"]]) {
         ShowError(@"The page or answer changed. Review the latest reply before asking again.");
         return;
     }
-    [gPageThreadPanel orderOut:nil];
-    ReviewPageRequest(question, recipient, revision, ctx, web, intent);
+    [self->_pageThreadPanel orderOut:nil];
+    ReviewPageRequest(self, question, recipient, revision, ctx, web, intent);
 }
 - (void)showCancelTurnMenu:(id)sender {
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Cancel Request"];
-    NSDictionary *session = PageSessionRecordForTab(gPageThreadTabId ?: @"");
+    NSDictionary *session = PageSessionRecordForTab(self->_pageThreadTabId ?: @"");
     NSArray *turns = [session[@"turns"] isKindOfClass:NSArray.class] ? session[@"turns"] : @[];
     for (NSDictionary *turn in turns) {
         if (![turn isKindOfClass:NSDictionary.class]) continue;
@@ -5975,40 +5961,40 @@ static void LoadPermissionProfiles(void) {
 - (void)cancelTurnFromMenu:(id)sender {
     NSString *turnId = [sender isKindOfClass:NSMenuItem.class] ? ((NSMenuItem *)sender).representedObject : nil;
     if (![turnId isKindOfClass:NSString.class] || !turnId.length) return;
-    NSString *error = CancelPersonTurn(turnId);
+    NSString *error = CancelPersonTurn(self, turnId);
     if (error.length) ShowError(error);
-    if (gTable) [gTable reloadData];
-    RefreshPageThreadPanel();
+    if (self->_table) [self->_table reloadData];
+    RefreshPageThreadPanel(self);
 }
 - (void)workApprove:(id)sender { [self submitWorkReview:@"approved" label:@"Approve"]; }
 - (void)workChanges:(id)sender { [self submitWorkReview:@"changesRequested" label:@"Request Changes"]; }
 - (void)workDiscard:(id)sender { [self submitWorkReview:@"discarded" label:@"Discard"]; }
 - (void)workDone:(id)sender { [self submitWorkReview:@"done" label:@"Done"]; }
 - (void)handoff:(id)sender {
-    if (!gActiveTab.length) return;
-    NSString *tid = gActiveTab;
-    NSDictionary *tab = TabForId(tid);
-    if (gProfileUUID.length == 0 || !tab) { ShowError(@"Handoff requires a persistent profile tab"); return; }
-    BOOL show = !gHandoffActive;
+    if (!self->_activeTab.length) return;
+    NSString *tid = self->_activeTab;
+    NSDictionary *tab = TabForId(self, tid);
+    if (self->_profileUUID.length == 0 || !tab) { ShowError(@"Handoff requires a persistent profile tab"); return; }
+    BOOL show = !self->_handoffActive;
     WebCall(@"preview_handoff", @{@"tabId": tid, @"show": @(show)}, @"", ^(Object result) {
         if (result[@"error"]) { ShowError(result[@"error"]); return; }
-        gHandoffActive = show;
-        gHandoffButton.title = show ? @"Return from Handoff" : @"Handoff";
+        self->_handoffActive = show;
+        self->_handoffButton.title = show ? @"Return from Handoff" : @"Handoff";
         if (!show) {
             NSView *view = BNKView(tid);
             if (view) {
                 [view removeFromSuperview];
                 gViews[tid] = (WKWebView *)view;
-                TrackWebView(tid, (WKWebView *)view);
+                TrackWebView(self, tid, (WKWebView *)view);
             }
         }
-        AttachPaneItems();
-        UpdateWindowTitle();
+        AttachPaneItems(self);
+        UpdateWindowTitle(self);
     });
 }
 - (void)showCookies:(id)sender {
-    if (!gActiveTab.length) return;
-    NSString *tid = gActiveTab;
+    if (!self->_activeTab.length) return;
+    NSString *tid = self->_activeTab;
     WebCall(@"preview_cookies", @{@"tabId": tid}, @"", ^(Object result) {
         NSDictionary *cookies = result[@"cookies"] ?: result;
         NSData *data = [NSJSONSerialization dataWithJSONObject:cookies options:NSJSONWritingPrettyPrinted error:nil];
@@ -6022,189 +6008,132 @@ static void LoadPermissionProfiles(void) {
 }
 @end
 
-static void SelectTab(NSString *tabId) {
-    if (!tabId.length) return;
-    if (gHandoffActive && gActiveTab.length && ![gActiveTab isEqual:tabId]) {
-        NSString *old = gActiveTab;
+static void SelectTab(CrabWindowController *ui, NSString *tabId) {
+    if (!tabId.length || ui->_retired || !TabForId(ui, tabId)) return;
+    if (ui->_handoffActive && ui->_activeTab.length && ![ui->_activeTab isEqual:tabId]) {
+        NSString *old = ui->_activeTab;
         WebCall(@"preview_handoff", @{@"tabId": old, @"show": @NO}, @"", ^(Object result) {
             (void)result;
             NSView *view = BNKView(old);
-            if (view) { [view removeFromSuperview]; gViews[old] = (WKWebView *)view; TrackWebView(old, (WKWebView *)view); }
-            gHandoffActive = NO;
-            gHandoffButton.title = @"Handoff";
+            if (view) { [view removeFromSuperview]; gViews[old] = (WKWebView *)view; TrackWebView(ui, old, (WKWebView *)view); }
+            ui->_handoffActive = NO;
+            ui->_handoffButton.title = @"Handoff";
         });
     }
-    if (gChatInput) {
-        if (gActiveTab.length && ![gActiveTab isEqualToString:tabId]) {
+    if (ui->_chatInput && ![ui->_activeTab isEqual:tabId]) {
+        if (ui->_activeTab.length) {
             if (!gChatDrafts) gChatDrafts = [NSMutableDictionary dictionary];
-            gChatDrafts[gActiveTab] = gChatInput.stringValue ?: @"";
+            gChatDrafts[ui->_activeTab] = ui->_chatInput.stringValue ?: @"";
         }
         NSString *draft = gChatDrafts ? gChatDrafts[tabId] : nil;
-        gChatInput.stringValue = [draft isKindOfClass:NSString.class] ? draft : @"";
+        ui->_chatInput.stringValue = [draft isKindOfClass:NSString.class] ? draft : @"";
+        FitChatDraft(ui);
     }
-    if (![gActiveTab isEqual:tabId]) { gChatRaw = nil; gCaptureIntent++; }
-    gActiveTab = tabId;
-    RefreshWorkScope();
-    RefreshChatPane();
-    NSDictionary *tab = TabForId(tabId);
-    if (gActivePane.length && tab) gPaneItems[gActivePane] = tabId;
-    gUpdating = YES;
+    if (![ui->_activeTab isEqual:tabId]) { ui->_chatRaw = nil; ui->_captureIntent++; }
+    ui->_activeTab = tabId;
+    RefreshWorkScope(ui);
+    RefreshChatPane(ui);
+    NSDictionary *tab = TabForId(ui, tabId);
+    for (NSString *pid in ui->_paneItems) {
+        if ([ui->_paneItems[pid] isEqual:tabId]) { ui->_activePane = pid; break; }
+    }
+    if (ui->_activePane.length && tab) ui->_paneItems[ui->_activePane] = tabId;
+    ui->_updating = YES;
     NSUInteger row = NSNotFound;
-    for (NSUInteger i = 0; i < gTabs.count; i++) {
-        if ([gTabs[i][@"id"] isEqual:tabId]) { row = i; break; }
+    for (NSUInteger i = 0; i < ui->_tabs.count; i++) {
+        if ([ui->_tabs[i][@"id"] isEqual:tabId]) { row = i; break; }
     }
-    if (row != NSNotFound) [gTable selectRowIndexes:[NSIndexSet indexSetWithIndex:row] byExtendingSelection:NO];
-    gUpdating = NO;
-    AttachPaneItems();
-    UpdateAddress();
-    UpdateWindowTitle();
-    UpdateNavigationBanner();
-    UpdateControlAvailability();
-    RefreshChatContextStrip();
-    UpdateChatSaveButton();
+    if (row != NSNotFound) [ui->_table selectRowIndexes:[NSIndexSet indexSetWithIndex:row] byExtendingSelection:NO];
+    ui->_updating = NO;
+    AttachPaneItems(ui);
+    UpdateAddress(ui);
+    UpdateWindowTitle(ui);
+    UpdateNavigationBanner(ui);
+    UpdateControlAvailability(ui);
+    RefreshChatContextStrip(ui);
+    UpdateChatSaveButton(ui);
 }
 
-static void AssignTabToPane(NSString *paneId, NSString *tabId) {
-    if (!paneId.length || !tabId.length || !TabForId(tabId)) return;
-    if (!gPaneViews[paneId]) return;
-    NSString *targetItem = gPaneItems[paneId] ?: @"";
+static void AssignTabToPane(CrabWindowController *ui, NSString *paneId, NSString *tabId) {
+    if (!paneId.length || !tabId.length || !TabForId(ui, tabId)) return;
+    if (!ui->_paneViews[paneId]) return;
+    NSString *targetItem = ui->_paneItems[paneId] ?: @"";
     NSString *sourcePane = nil;
-    for (NSString *pid in gPaneItems.allKeys) {
+    for (NSString *pid in ui->_paneItems.allKeys) {
         if ([pid isEqual:paneId]) continue;
-        if ([gPaneItems[pid] isEqual:tabId]) { sourcePane = pid; break; }
+        if ([ui->_paneItems[pid] isEqual:tabId]) { sourcePane = pid; break; }
     }
     if (sourcePane.length) {
-        gPaneItems[sourcePane] = targetItem;
+        ui->_paneItems[sourcePane] = targetItem;
     } else {
-        for (NSString *pid in gPaneItems.allKeys) {
-            if (![pid isEqual:paneId] && [gPaneItems[pid] isEqual:tabId]) gPaneItems[pid] = @"";
+        for (NSString *pid in ui->_paneItems.allKeys) {
+            if (![pid isEqual:paneId] && [ui->_paneItems[pid] isEqual:tabId]) ui->_paneItems[pid] = @"";
         }
     }
-    gPaneItems[paneId] = tabId;
-    gActivePane = paneId;
-    SelectTab(tabId);
+    ui->_paneItems[paneId] = tabId;
+    ui->_activePane = paneId;
+    SelectTab(ui, tabId);
 }
 
-static void SplitActive(BOOL rowSplit) {
-    if (!gActivePane.length || !gPaneViews[gActivePane]) {
+static void SplitActive(CrabWindowController *ui, BOOL rowSplit) {
+    if (!ui->_activePane.length || !ui->_paneViews[ui->_activePane]) {
         ShowError(@"Select a pane to split");
         return;
     }
-    static NSInteger splitCounter = 0;
-    splitCounter++;
-    NSString *tid = [NSString stringWithFormat:@"ui_%d_split_%ld", (int)getpid(), (long)splitCounter];
-    NSString *newPane = [@"pn_" stringByAppendingString:tid];
-    WKWebView *current = gActiveTab ? gViews[gActiveTab] : nil;
-    NSString *url = current.URL.absoluteString ?: TabForId(gActiveTab)[@"url"] ?: @"about:blank";
-    NSMutableDictionary *args = [NSMutableDictionary dictionaryWithDictionary:@{@"url": url, @"tabId": tid, @"offscreen": @YES, @"width": @1024, @"height": @768, @"downloadDirectory": DownloadsDirectory()}];
-    if (gProfileUUID.length) args[@"profile"] = gProfileUUID;
-    AttachPermissionArgs(args);
-    NSString *targetPane = gActivePane;
-    WebCall(@"preview_open", args, @"", ^(Object result) {
-        if (result[@"error"]) { ShowError(result[@"error"]); return; }
-        NSView *view = BNKView(tid);
-        if (!view) { ShowError(@"Missing native view"); return; }
-        [view removeFromSuperview];
-        [view.window close];
-        gViews[tid] = (WKWebView *)view;
-        TrackWebView(tid, (WKWebView *)view);
-        ApplyDefaultZoom((WKWebView *)view);
-        SetupDownloadCapture(tid);
-        NSMutableDictionary *tab = [NSMutableDictionary dictionaryWithDictionary:@{@"id": tid, @"title": @"New Tab", @"url": url, @"pinned": @NO, @"existing": @NO}];
-        [gTabs addObject:tab];
-        [gNewIds addObject:tid];
-        gPaneItems[newPane] = tid;
-        static NSInteger splitIdCounter = 0;
-        gLayout = InsertSplit(gLayout ?: @{@"kind": @"pane", @"paneID": targetPane}, targetPane, newPane, rowSplit, &splitIdCounter);
-        gSpace[@"layout"] = gLayout;
-        CreatePaneView(newPane);
-        gActivePane = newPane;
-        AttachPaneItems();
-        [gTable reloadData];
-        SelectTab(tid);
-    });
+    WKWebView *current = ui->_activeTab ? gViews[ui->_activeTab] : nil;
+    NSString *url = current.URL.absoluteString ?: TabForId(ui, ui->_activeTab)[@"url"] ?: @"about:blank";
+    NSMutableDictionary *tab = BlankTab(url);
+    NSString *newPane = UniqueUIId(@"pn");
+    [ui->_tabs addObject:tab];
+    ui->_paneItems[newPane] = tab[@"id"];
+    ui->_layout = InsertSplit(ui->_layout, ui->_activePane, newPane, rowSplit);
+    ui->_space[@"layout"] = ui->_layout;
+    CreatePaneView(ui, newPane);
+    ui->_activePane = newPane;
+    [ui->_table reloadData];
+    SelectTab(ui, tab[@"id"]);
 }
 
-static void EnsureSpaceTabs(void (^done)(void)) {
-    NSMutableArray<NSDictionary *> *missing = [NSMutableArray array];
-    for (NSDictionary *tab in gTabs) {
-        NSString *tid = tab[@"id"];
-        if (tid.length && !gViews[tid]) [missing addObject:tab];
-    }
-    if (!missing.count) { done(); return; }
-    __block NSInteger pending = (NSInteger)missing.count;
-    __block BOOL finished = NO;
-    for (NSDictionary *tab in missing) {
-        NSString *tid = tab[@"id"];
-        NSString *url = tab[@"url"] ?: @"about:blank";
-        NSMutableDictionary *args = [NSMutableDictionary dictionaryWithDictionary:@{@"url": url, @"tabId": tid, @"offscreen": @YES, @"width": @1024, @"height": @768, @"downloadDirectory": DownloadsDirectory()}];
-        if (gProfileUUID.length) args[@"profile"] = gProfileUUID;
-        AttachPermissionArgs(args);
-        WebCall(@"preview_open", args, @"", ^(Object result) {
-            if (result[@"error"]) { ShowError(result[@"error"]); }
-            else {
-                NSView *view = BNKView(tid);
-                if (view) {
-                    [view removeFromSuperview];
-                    [view.window close];
-                    WKWebView *web = (WKWebView *)view;
-                    web.frame = NSMakeRect(0, 0, 100, 100);
-                    gViews[tid] = web;
-                    TrackWebView(tid, web);
-                    ApplyDefaultZoom(web);
-                    SetupDownloadCapture(tid);
-                }
-            }
-            pending--;
-            if (pending <= 0 && !finished) { finished = YES; done(); }
-        });
-    }
+static void BuildAndSelectForSpace(CrabWindowController *ui) {
+    BuildPaneHost(ui);
+    [ui->_table reloadData];
+    NSString *preferred = ui->_space[@"active"] ?: @"";
+    if (preferred.length && TabForId(ui, preferred)) SelectTab(ui, preferred);
+    else if (ui->_tabs.count) SelectTab(ui, ui->_tabs[0][@"id"]);
+    else { ui->_activeTab = nil; AttachPaneItems(ui); UpdateAddress(ui); UpdateWindowTitle(ui); UpdateControlAvailability(ui); UpdateChatSaveButton(ui); }
+    RefreshChatContextStrip(ui);
+    UpdateProfilePopup(ui);
 }
 
-static void BuildAndSelectForSpace(void) {
-    BuildPaneHost();
-    [gTable reloadData];
-    NSString *preferred = gSpace[@"active"] ?: @"";
-    if (preferred.length && TabForId(preferred)) SelectTab(preferred);
-    else if (gTabs.count) SelectTab(gTabs[0][@"id"]);
-    else { gActiveTab = nil; AttachPaneItems(); UpdateAddress(); UpdateWindowTitle(); UpdateControlAvailability(); UpdateChatSaveButton(); }
-    RefreshChatContextStrip();
-    UpdateProfilePopup();
-}
-
-static void SwitchToSpace(NSMutableDictionary *space) {
-    if (!space || space == gSpace) return;
-    SaveActiveSpaceState();
-    if (gActiveTab.length && gChatInput) {
+static void SwitchToSpace(CrabWindowController *ui, NSMutableDictionary *space) {
+    if (!space || space == ui->_space || ![space[@"windowId"] isEqual:ui->_windowId]) return;
+    SaveActiveSpaceState(ui);
+    if (ui->_activeTab.length && ui->_chatInput) {
         if (!gChatDrafts) gChatDrafts = [NSMutableDictionary dictionary];
-        gChatDrafts[gActiveTab] = gChatInput.stringValue ?: @"";
+        gChatDrafts[ui->_activeTab] = ui->_chatInput.stringValue ?: @"";
     }
-    ClearPagePresentation();
-    if (ActiveProfileIncognito() && [gLibraryKind isEqual:@"work"]) {
-        gLibraryQuery = @"";
-        if (gReviewSheet) [gReviewSheet.window.sheetParent endSheet:gReviewSheet.window returnCode:NSAlertSecondButtonReturn];
+    ClearPagePresentation(ui);
+    if (ActiveProfileIncognito(ui) && [ui->_libraryKind isEqual:@"work"]) {
+        ui->_libraryQuery = @"";
+        if (ui->_reviewSheet) [ui->_reviewSheet.window.sheetParent endSheet:ui->_reviewSheet.window returnCode:NSAlertSecondButtonReturn];
     }
-    gSpace = space;
-    gTabs = gSpace[@"tabs"];
-    gPaneItems = gSpace[@"panes"];
-    gLayout = gSpace[@"layout"] ?: @{@"kind": @"pane", @"paneID": @"pn_main"};
-    gProfileUUID = gSpace[@"profileUUID"] ?: @"";
-    gNewIds = gSpace[@"newIds"];
-    gClosedIds = gSpace[@"closedIds"];
-    gActiveTab = nil;
-    RefreshWorkScope();
-    gActivePane = gSpace[@"activePane"] ?: gPaneItems.allKeys.firstObject ?: @"";
-    if (!gPaneItems.count) {
-        NSString *pid = gActivePane.length ? gActivePane : @"pn_main";
-        gPaneItems[pid] = @"";
-        gLayout = @{@"kind": @"pane", @"paneID": pid};
-        gActivePane = pid;
+    ui->_space = space;
+    ui->_tabs = ui->_space[@"tabs"];
+    ui->_paneItems = ui->_space[@"panes"];
+    ui->_layout = ui->_space[@"layout"] ?: @{@"kind": @"pane", @"paneID": @"pn_main"};
+    ui->_profileUUID = ui->_space[@"profileUUID"] ?: @"";
+    ui->_activeTab = nil;
+    RefreshWorkScope(ui);
+    ui->_activePane = ui->_space[@"activePane"] ?: ui->_paneItems.allKeys.firstObject ?: @"";
+    if (!ui->_paneItems.count) {
+        NSString *pid = ui->_activePane.length ? ui->_activePane : @"pn_main";
+        ui->_paneItems[pid] = @"";
+        ui->_layout = @{@"kind": @"pane", @"paneID": pid};
+        ui->_activePane = pid;
     }
-    gHandoffActive = NO;
-    gHandoffButton.title = @"Handoff";
-    EnsureSpaceTabs(^{
-        BuildAndSelectForSpace();
-    });
+    ui->_handoffActive = NO;
+    ui->_handoffButton.title = @"Handoff";
+    BuildAndSelectForSpace(ui);
 }
 
 static NSButton *ToolbarIconButton(NSString *symbol, NSString *label, id target, SEL action) {
@@ -6298,7 +6227,8 @@ static NSDictionary *PrivateRequestCommand(NSDictionary *args) {
             }
             if ([NSJSONSerialization dataWithJSONObject:items options:0 error:nil].length > 4 * 1024 * 1024) return @{@"full":@YES};
             gPrivateWork[key] = items;
-            if ([page[@"tabId"] isEqual:gActiveTab]) RefreshWorkScope();
+            CrabWindowController *ui = ControllerForTab(page[@"tabId"]);
+            if (ui && [page[@"tabId"] isEqual:ui->_activeTab]) RefreshWorkScope(ui);
             return @{@"accepted":@YES};
         }
         if (![event isKindOfClass:NSDictionary.class] || ![event[@"sessionID"] isEqual:sid] ||
@@ -6577,13 +6507,15 @@ static NSDictionary *RotateLayoutNode(NSDictionary *node) {
     return out;
 }
 
-static NSDictionary *EqualizeLayoutNode(NSDictionary *node) {
-    if (![node isKindOfClass:NSDictionary.class]) return node;
+static NSDictionary *EqualizeLayoutNode(NSDictionary *node, NSUInteger *count) {
+    *count = 1;
     if (![node[@"kind"] isEqualToString:@"split"]) return node;
+    NSUInteger first, second;
     NSMutableDictionary *out = [node mutableCopy];
-    out[@"fraction"] = @0.5;
-    if ([node[@"first"] isKindOfClass:NSDictionary.class]) out[@"first"] = EqualizeLayoutNode(node[@"first"]);
-    if ([node[@"second"] isKindOfClass:NSDictionary.class]) out[@"second"] = EqualizeLayoutNode(node[@"second"]);
+    out[@"first"] = EqualizeLayoutNode(node[@"first"], &first);
+    out[@"second"] = EqualizeLayoutNode(node[@"second"], &second);
+    *count = first + second;
+    out[@"fraction"] = @((double)first / (double)*count);
     return out;
 }
 
@@ -6607,38 +6539,46 @@ static NSDictionary *ResizeLayoutNode(NSDictionary *node, NSString *paneId, doub
     return out;
 }
 
-static void SetSidebarCollapsedState(BOOL collapsed) {
-    gSidebarCollapsed = collapsed;
-    if (gSidebarWidthConstraint) gSidebarWidthConstraint.constant = collapsed ? 0.0 : 250.0;
-    if (gSidebarView) gSidebarView.hidden = collapsed;
-    if (gSidebarDividerView) gSidebarDividerView.hidden = collapsed;
-    LayoutPanes();
+static void SetSidebarCollapsedState(CrabWindowController *ui, BOOL collapsed) {
+    ui->_sidebarCollapsed = collapsed;
+    if (ui->_sidebarWidthConstraint) ui->_sidebarWidthConstraint.constant = collapsed ? 0.0 : 250.0;
+    if (ui->_sidebarView) ui->_sidebarView.hidden = collapsed;
+    if (ui->_sidebarDividerView) ui->_sidebarDividerView.hidden = collapsed;
+    LayoutPanes(ui);
 }
 
-static NSString *ShellSnapshotJSON(NSString *op, BOOL ok, NSString *notice) {
+static NSString *ShellSnapshotJSON(CrabWindowController *ui, NSString *op, BOOL ok, NSString *notice) {
     NSMutableDictionary *out = [NSMutableDictionary dictionary];
     out[@"ok"] = @(ok);
     out[@"op"] = op ?: @"";
-    out[@"window_number"] = @(gWindow.windowNumber);
-    out[@"agents"] = @{@"connected":@(gAgentRows.count), @"pending":@(gApprovalRows.count),
-        @"paused":@([gCooperation[@"agentsPaused"] boolValue]), @"panel":@(gAgentPanel.visible ? gAgentPanel.windowNumber : 0),
-        @"setup":@(gSetupPanel.visible ? gSetupPanel.windowNumber : 0),
-        @"review":@(gApprovalSheet.window.visible ? gApprovalSheet.window.windowNumber : 0)};
+    out[@"window_id"] = ui->_windowId;
+    out[@"focused_window"] = FrontWindow()->_windowId;
+    NSMutableArray *windows = [NSMutableArray array];
+    for (CrabWindowController *win in gWindows) {
+        [windows addObject:@{@"id":win->_windowId, @"window_number":@(win->_window.windowNumber),
+            @"active_tab":win->_activeTab ?: @"", @"space_id":win->_space[@"id"] ?: @"", @"tabs":@(win->_tabs.count)}];
+    }
+    out[@"windows"] = windows;
+    out[@"window_number"] = @(ui->_window.windowNumber);
+    out[@"agents"] = @{@"connected":@(gAgentRows.count), @"pending":@(ui->_approvalRows.count),
+        @"paused":@([gCooperation[@"agentsPaused"] boolValue]), @"panel":@(ui->_agentPanel.visible ? ui->_agentPanel.windowNumber : 0),
+        @"setup":@(ui->_setupPanel.visible ? ui->_setupPanel.windowNumber : 0),
+        @"review":@(ui->_approvalSheet.window.visible ? ui->_approvalSheet.window.windowNumber : 0)};
     if (notice.length) out[@"notice"] = notice;
-    out[@"active_tab"] = gActiveTab ?: @"";
-    WKWebView *web = gActiveTab.length ? gViews[gActiveTab] : nil;
-    NSDictionary *tab = gActiveTab.length ? TabForId(gActiveTab) : nil;
+    out[@"active_tab"] = ui->_activeTab ?: @"";
+    WKWebView *web = ui->_activeTab.length ? gViews[ui->_activeTab] : nil;
+    NSDictionary *tab = ui->_activeTab.length ? TabForId(ui, ui->_activeTab) : nil;
     NSString *url = web.URL.absoluteString ?: (tab[@"url"] ?: @"");
     out[@"url"] = url ?: @"";
-    out[@"address"] = gAddress.stringValue ?: @"";
+    out[@"address"] = ui->_address.stringValue ?: @"";
     out[@"title"] = web.title.length ? web.title : (tab[@"title"] ?: @"");
-    out[@"space_id"] = gSpace[@"id"] ?: @"";
-    out[@"space_title"] = gSpace[@"title"] ?: @"";
-    out[@"profile_id"] = gSpace[@"profileId"] ?: @"";
-    out[@"sidebar_collapsed"] = @(gSidebarCollapsed);
-    out[@"layout"] = gLayout ?: @{};
+    out[@"space_id"] = ui->_space[@"id"] ?: @"";
+    out[@"space_title"] = ui->_space[@"title"] ?: @"";
+    out[@"profile_id"] = ui->_space[@"profileId"] ?: @"";
+    out[@"sidebar_collapsed"] = @(ui->_sidebarCollapsed);
+    out[@"layout"] = ui->_layout ?: @{};
     NSMutableArray *tabs = [NSMutableArray array];
-    for (NSDictionary *row in gTabs) {
+    for (NSDictionary *row in ui->_tabs) {
         [tabs addObject:@{
             @"id": row[@"id"] ?: @"",
             @"title": row[@"title"] ?: @"",
@@ -6649,11 +6589,11 @@ static NSString *ShellSnapshotJSON(NSString *op, BOOL ok, NSString *notice) {
     }
     out[@"tabs"] = tabs;
     NSMutableArray *panes = [NSMutableArray array];
-    for (NSString *pid in [gPaneItems.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+    for (NSString *pid in [ui->_paneItems.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
         [panes addObject:@{
             @"id": pid ?: @"",
-            @"tab_id": gPaneItems[pid] ?: @"",
-            @"active": @([pid isEqualToString:gActivePane ?: @""])
+            @"tab_id": ui->_paneItems[pid] ?: @"",
+            @"active": @([pid isEqualToString:ui->_activePane ?: @""])
         }];
     }
     out[@"panes"] = panes;
@@ -6661,7 +6601,7 @@ static NSString *ShellSnapshotJSON(NSString *op, BOOL ok, NSString *notice) {
     return data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"{\"ok\":false,\"notice\":\"snapshot encoding failed\"}";
 }
 
-static NSString *HandleShellControlRequest(NSString *line) {
+static NSString *HandleShellControlRequest(CrabWindowController *ui, NSString *line) {
     NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
     id obj = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
     if (![obj isKindOfClass:NSDictionary.class]) {
@@ -6669,90 +6609,130 @@ static NSString *HandleShellControlRequest(NSString *line) {
     }
     NSDictionary *req = obj;
     NSString *op = ShellArgString(req, @[@"op"]);
-    if (!op.length) return ShellSnapshotJSON(@"", NO, @"Missing op");
+    NSString *wid = ShellArgString(req, @[@"window_id", @"window"]);
+    if (wid.length) {
+        CrabWindowController *target = WindowWithID(wid);
+        if (!target) return ShellSnapshotJSON(ui, op, NO, @"Unknown window");
+        ui = target;
+    }
+    if (!op.length) return ShellSnapshotJSON(ui, @"", NO, @"Missing op");
+    if ([op isEqual:@"new_window"] || [op isEqual:@"tear_out"]) {
+        NSString *tid = ShellArgString(req, @[@"item", @"tab_id"]);
+        BOOL tear = [op isEqual:@"tear_out"];
+        if (tear && !tid.length) tid = ui->_activeTab;
+        if (tear && !tid.length) return ShellSnapshotJSON(ui, op, NO, @"No tab to move");
+        CrabWindowController *next = NewBrowserWindow(ui, tear ? tid : nil, ShellArgString(req, @[@"url"]));
+        return ShellSnapshotJSON(next ?: ui, op, next != nil, next ? @"" : @"This tab cannot move to another window");
+    }
+    if ([op isEqual:@"move_tab_to_window"]) {
+        NSString *tid = ShellArgString(req, @[@"item", @"tab_id"]);
+        CrabWindowController *dest = WindowWithID(ShellArgString(req, @[@"target_window", @"target"]));
+        BOOL ok = MoveBrowserTab(ui, tid.length ? tid : ui->_activeTab, dest, ShellArgString(req, @[@"pane_id"]), -1);
+        return ShellSnapshotJSON(ok ? dest : ui, op, ok, ok ? @"" : @"Choose an available window in the same profile");
+    }
+    if ([op isEqual:@"focus_window"]) {
+        [ui->_window makeKeyAndOrderFront:nil];
+        return ShellSnapshotJSON(ui, op, YES, @"");
+    }
+    if ([op isEqual:@"close_window"]) {
+        if (ui->_window.attachedSheet) return ShellSnapshotJSON(ui, op, NO, @"Finish the current sheet first");
+        [ui closeWindow:nil];
+        return ShellSnapshotJSON(FrontWindow(), op, ui->_retired || gClosed, @"");
+    }
+    if ([op isEqual:@"reopen_window"]) {
+        CrabWindowController *next = ReopenBrowserWindow();
+        return ShellSnapshotJSON(next ?: ui, op, next != nil, next ? @"" : @"No recently closed window");
+    }
     if ([op isEqualToString:@"state"]) {
-        return ShellSnapshotJSON(op, YES, @"");
+        return ShellSnapshotJSON(ui, op, YES, @"");
     }
     if ([op isEqualToString:@"navigate"]) {
         NSString *url = ShellArgString(req, @[@"url"]);
-        if (!url.length) return ShellSnapshotJSON(op, NO, @"navigate needs url");
-        if (!gActiveTab.length) return ShellSnapshotJSON(op, NO, @"No active tab");
-        gAddress.stringValue = url;
-        [gDelegate navigate:nil];
-        return ShellSnapshotJSON(op, YES, @"navigation requested");
+        if (!url.length) return ShellSnapshotJSON(ui, op, NO, @"navigate needs url");
+        if (!ui->_activeTab.length) return ShellSnapshotJSON(ui, op, NO, @"No active tab");
+        ui->_address.stringValue = url;
+        [ui navigate:nil];
+        return ShellSnapshotJSON(ui, op, YES, @"navigation requested");
     }
     if ([op isEqualToString:@"new_tab"]) {
         NSString *url = ShellArgString(req, @[@"url"]);
-        if (url.length) gNewTabPendingURL = url;
-        [gDelegate newTab:nil];
-        return ShellSnapshotJSON(op, YES, @"new tab opening");
+        if (url.length) ui->_newTabPendingURL = url;
+        [ui newTab:nil];
+        return ShellSnapshotJSON(ui, op, YES, @"new tab opening");
+    }
+    if ([op isEqual:@"reopen_tab"]) {
+        BOOL ok = [ui->_space[@"recentlyClosed"] count] && !ui->_window.attachedSheet && !ActiveProfileIncognito(ui);
+        if (ok) [ui reopenTab:nil];
+        return ShellSnapshotJSON(ui, op, ok, ok ? @"" : @"No recently closed tab here");
     }
     if ([op isEqualToString:@"select_tab"]) {
         NSString *tid = ShellArgString(req, @[@"tab_id", @"id", @"tab", @"item"]);
-        if (!tid.length || !TabForId(tid)) return ShellSnapshotJSON(op, NO, @"Unknown tab");
-        SelectTab(tid);
-        return ShellSnapshotJSON(op, YES, @"");
+        if (!tid.length || !TabForId(ui, tid)) return ShellSnapshotJSON(ui, op, NO, @"Unknown tab");
+        SelectTab(ui, tid);
+        return ShellSnapshotJSON(ui, op, YES, @"");
     }
     if ([op isEqualToString:@"close_tab"]) {
+        if (ui->_window.attachedSheet) return ShellSnapshotJSON(ui, op, NO, @"Finish the current sheet first");
         NSString *tid = ShellArgString(req, @[@"tab_id", @"id", @"tab", @"item"]);
-        if (tid.length && !TabForId(tid)) return ShellSnapshotJSON(op, NO, @"Unknown tab");
-        if (!tid.length && !gActiveTab.length) return ShellSnapshotJSON(op, NO, @"No active tab");
-        if (tid.length && ![tid isEqualToString:gActiveTab]) SelectTab(tid);
-        [gDelegate closeTab:nil];
-        return ShellSnapshotJSON(op, YES, @"");
+        if (tid.length && !TabForId(ui, tid)) return ShellSnapshotJSON(ui, op, NO, @"Unknown tab");
+        if (!tid.length && !ui->_activeTab.length) return ShellSnapshotJSON(ui, op, NO, @"No active tab");
+        if (tid.length && ![tid isEqualToString:ui->_activeTab]) SelectTab(ui, tid);
+        [ui closeTab:nil];
+        return ShellSnapshotJSON(ui->_retired ? FrontWindow() : ui, op, YES, @"");
     }
     if ([op isEqualToString:@"split"]) {
         NSString *arr = ShellArgString(req, @[@"arrangement", @"orientation", @"direction", @"axis"]);
         BOOL rowSplit = !([arr isEqualToString:@"column"] || [arr isEqualToString:@"down"]);
-        if (rowSplit) [gDelegate splitRight:nil]; else [gDelegate splitDown:nil];
-        return ShellSnapshotJSON(op, YES, @"split requested");
+        if (rowSplit) [ui splitRight:nil]; else [ui splitDown:nil];
+        return ShellSnapshotJSON(ui, op, YES, @"split requested");
     }
     if ([op isEqualToString:@"rotate_panes"]) {
-        gLayout = RotateLayoutNode(gLayout ?: @{@"kind": @"pane", @"paneID": gActivePane ?: @"pn_main"});
-        LayoutPanes();
-        SaveActiveSpaceState();
-        return ShellSnapshotJSON(op, YES, @"");
+        ui->_layout = RotateLayoutNode(ui->_layout ?: @{@"kind": @"pane", @"paneID": ui->_activePane ?: @"pn_main"});
+        LayoutPanes(ui);
+        SaveActiveSpaceState(ui);
+        return ShellSnapshotJSON(ui, op, YES, @"");
     }
     if ([op isEqualToString:@"equalize_panes"]) {
-        gLayout = EqualizeLayoutNode(gLayout ?: @{@"kind": @"pane", @"paneID": gActivePane ?: @"pn_main"});
-        LayoutPanes();
-        SaveActiveSpaceState();
-        return ShellSnapshotJSON(op, YES, @"");
+        NSUInteger count;
+        ui->_layout = EqualizeLayoutNode(ui->_layout, &count);
+        LayoutPanes(ui);
+        SaveActiveSpaceState(ui);
+        return ShellSnapshotJSON(ui, op, YES, @"");
     }
     if ([op isEqualToString:@"resize_split"]) {
         double fraction = 0.5;
-        if (!ShellArgNumber(req, @[@"fraction", @"ratio"], &fraction)) return ShellSnapshotJSON(op, NO, @"resize_split needs fraction");
-        if (fraction < 0.05 || fraction > 0.95) return ShellSnapshotJSON(op, NO, @"fraction must be within 0.05..0.95");
+        if (!ShellArgNumber(req, @[@"fraction", @"ratio"], &fraction)) return ShellSnapshotJSON(ui, op, NO, @"resize_split needs fraction");
+        if (fraction < 0.05 || fraction > 0.95) return ShellSnapshotJSON(ui, op, NO, @"fraction must be within 0.05..0.95");
         NSString *pane = ShellArgString(req, @[@"pane_id", @"pane", @"split"]);
-        if (!pane.length) pane = gActivePane ?: @"";
-        if (!pane.length || !gPaneViews[pane]) return ShellSnapshotJSON(op, NO, @"Unknown pane");
+        if (!pane.length) pane = ui->_activePane ?: @"";
+        if (!pane.length || !ui->_paneViews[pane]) return ShellSnapshotJSON(ui, op, NO, @"Unknown pane");
         BOOL changed = NO;
-        NSDictionary *next = ResizeLayoutNode(gLayout ?: @{}, pane, fraction, &changed);
-        if (!changed) return ShellSnapshotJSON(op, NO, @"No split contains that pane");
-        gLayout = next;
-        LayoutPanes();
-        SaveActiveSpaceState();
-        return ShellSnapshotJSON(op, YES, @"");
+        NSDictionary *next = ResizeLayoutNode(ui->_layout ?: @{}, pane, fraction, &changed);
+        if (!changed) return ShellSnapshotJSON(ui, op, NO, @"No split contains that pane");
+        ui->_layout = next;
+        LayoutPanes(ui);
+        SaveActiveSpaceState(ui);
+        return ShellSnapshotJSON(ui, op, YES, @"");
     }
     if ([op isEqualToString:@"focus_page"]) {
         NSString *tid = ShellArgString(req, @[@"tab_id", @"id", @"tab", @"item"]);
         if (tid.length) {
-            if (!TabForId(tid)) return ShellSnapshotJSON(op, NO, @"Unknown tab");
-            SelectTab(tid);
+            if (!TabForId(ui, tid)) return ShellSnapshotJSON(ui, op, NO, @"Unknown tab");
+            SelectTab(ui, tid);
         }
-        if (!gActiveTab.length) return ShellSnapshotJSON(op, NO, @"No active tab");
-        WKWebView *web = gViews[gActiveTab];
-        if (web && gWindow) [gWindow makeFirstResponder:web];
-        return ShellSnapshotJSON(op, YES, @"");
+        if (!ui->_activeTab.length) return ShellSnapshotJSON(ui, op, NO, @"No active tab");
+        WKWebView *web = gViews[ui->_activeTab];
+        if (web && ui->_window) [ui->_window makeFirstResponder:web];
+        return ShellSnapshotJSON(ui, op, YES, @"");
     }
     if ([op isEqualToString:@"move_tab"]) {
         NSString *tid = ShellArgString(req, @[@"tab_id", @"id", @"tab", @"item"]);
-        if (!tid.length) tid = gActiveTab ?: @"";
+        if (!tid.length) tid = ui->_activeTab ?: @"";
         NSInteger from = NSNotFound;
-        for (NSUInteger i = 0; i < gTabs.count; i++) {
-            if ([gTabs[i][@"id"] isEqualToString:tid]) { from = (NSInteger)i; break; }
+        for (NSUInteger i = 0; i < ui->_tabs.count; i++) {
+            if ([ui->_tabs[i][@"id"] isEqualToString:tid]) { from = (NSInteger)i; break; }
         }
-        if (from == NSNotFound) return ShellSnapshotJSON(op, NO, @"Unknown tab");
+        if (from == NSNotFound) return ShellSnapshotJSON(ui, op, NO, @"Unknown tab");
         NSInteger insert = from;
         NSString *dir = ShellArgString(req, @[@"direction", @"to"]);
         double indexNumber = 0;
@@ -6764,55 +6744,52 @@ static NSString *HandleShellControlRequest(NSString *line) {
             insert = from - 1;
         }
         if (insert < 0) insert = 0;
-        if (insert >= (NSInteger)gTabs.count) insert = (NSInteger)gTabs.count - 1;
+        if (insert >= (NSInteger)ui->_tabs.count) insert = (NSInteger)ui->_tabs.count - 1;
         if (insert != from) {
-            NSMutableDictionary *row = gTabs[(NSUInteger)from];
-            [gTabs removeObjectAtIndex:(NSUInteger)from];
-            [gTabs insertObject:row atIndex:(NSUInteger)insert];
-            [gTable reloadData];
+            NSMutableDictionary *row = ui->_tabs[(NSUInteger)from];
+            [ui->_tabs removeObjectAtIndex:(NSUInteger)from];
+            [ui->_tabs insertObject:row atIndex:(NSUInteger)insert];
+            [ui->_table reloadData];
         }
-        SelectTab(tid);
-        return ShellSnapshotJSON(op, YES, @"");
+        SelectTab(ui, tid);
+        return ShellSnapshotJSON(ui, op, YES, @"");
     }
     if ([op isEqualToString:@"move_tab_beside"]) {
         NSString *tid = ShellArgString(req, @[@"tab_id", @"id", @"tab", @"item"]);
-        if (!tid.length) tid = gActiveTab ?: @"";
-        if (!TabForId(tid)) return ShellSnapshotJSON(op, NO, @"Unknown tab");
+        if (!tid.length) tid = ui->_activeTab ?: @"";
+        if (!TabForId(ui, tid)) return ShellSnapshotJSON(ui, op, NO, @"Unknown tab");
         NSString *pane = ShellArgString(req, @[@"pane_id", @"pane", @"target"]);
-        if (!pane.length) pane = gActivePane ?: @"";
-        if (!pane.length || !gPaneViews[pane]) return ShellSnapshotJSON(op, NO, @"Unknown pane");
-        AssignTabToPane(pane, tid);
-        return ShellSnapshotJSON(op, YES, @"");
+        if (!pane.length) pane = ui->_activePane ?: @"";
+        if (!pane.length || !ui->_paneViews[pane]) return ShellSnapshotJSON(ui, op, NO, @"Unknown pane");
+        AssignTabToPane(ui, pane, tid);
+        return ShellSnapshotJSON(ui, op, YES, @"");
     }
     if ([op isEqualToString:@"toggle_sidebar"]) {
         double requested = 0;
-        BOOL collapsed = ShellArgNumber(req, @[@"collapsed"], &requested) ? requested != 0.0 : !gSidebarCollapsed;
-        SetSidebarCollapsedState(collapsed);
-        return ShellSnapshotJSON(op, YES, @"");
+        BOOL collapsed = ShellArgNumber(req, @[@"collapsed"], &requested) ? requested != 0.0 : !ui->_sidebarCollapsed;
+        SetSidebarCollapsedState(ui, collapsed);
+        return ShellSnapshotJSON(ui, op, YES, @"");
     }
     if ([op isEqual:@"open_agents"]) {
-        OpenAgentPanel();
-        return ShellSnapshotJSON(op, YES, @"");
+        OpenAgentPanel(ui);
+        return ShellSnapshotJSON(ui, op, YES, @"");
     }
     if ([op isEqual:@"open_setup"]) {
-        [gDelegate showSetup:nil];
-        return ShellSnapshotJSON(op, YES, @"");
+        [ui showSetup:nil];
+        return ShellSnapshotJSON(ui, op, YES, @"");
     }
     if ([op isEqual:@"review_request"]) {
-        ShowNextApproval();
-        return ShellSnapshotJSON(op, gApprovalSheet != nil, gApprovalSheet ? @"" : @"No pending request");
+        ShowNextApproval(ui);
+        return ShellSnapshotJSON(ui, op, ui->_approvalSheet != nil, ui->_approvalSheet ? @"" : @"No pending request");
     }
     if ([op isEqualToString:@"open_settings"]) {
-        [gDelegate showSettings:nil];
-        return ShellSnapshotJSON(op, YES, @"Settings opened");
+        [ui showSettings:nil];
+        return ShellSnapshotJSON(ui, op, YES, @"Settings opened");
     }
     if ([op isEqualToString:@"quit"]) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [gDelegate closeWindow:nil];
-        });
-        return ShellSnapshotJSON(op, YES, @"quitting");
+        return ShellSnapshotJSON(ui, op, RequestQuit(), @"quitting");
     }
-    return ShellSnapshotJSON(op, NO, @"Unknown op");
+    return ShellSnapshotJSON(ui, op, NO, @"Unknown op");
 }
 
 static void ShutdownShellControl(void) {
@@ -6863,7 +6840,7 @@ static void StartShellControlServer(NSString *support) {
     gShellClients = [NSMutableDictionary dictionary];
 }
 
-static void ProcessShellControl(void) {
+static void ProcessShellControl(CrabWindowController *ui) {
     if (gShellListenFd < 0) return;
     if (!gShellClients) gShellClients = [NSMutableDictionary dictionary];
     struct pollfd pfds[65];
@@ -6917,7 +6894,7 @@ static void ProcessShellControl(void) {
             NSData *lineData = [buffer subdataWithRange:NSMakeRange(0, nl)];
             [buffer replaceBytesInRange:NSMakeRange(0, nl + 1) withBytes:NULL length:0];
             NSString *line = [[NSString alloc] initWithData:lineData encoding:NSUTF8StringEncoding] ?: @"";
-            NSString *response = HandleShellControlRequest(line);
+            NSString *response = HandleShellControlRequest(ui, line);
             NSData *out = [[response stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding];
             const uint8_t *outBytes = out.bytes;
             NSUInteger remaining = out.length;
@@ -6935,105 +6912,666 @@ static void ProcessShellControl(void) {
     }
 }
 
+static void InstallBrowserMenus(CrabWindowController *ui) {
+    if (NSApp.mainMenu) return;
+    NSMenu *main = [NSMenu new];
+    NSMenuItem *appItem = [NSMenuItem new];
+    [main addItem:appItem];
+    NSMenu *appMenu = [[NSMenu alloc] initWithTitle:@"CrabScape"];
+    NSMenuItem *settingsItem = [[NSMenuItem alloc] initWithTitle:@"Settings…" action:@selector(showSettings:) keyEquivalent:@","];
+    settingsItem.target = ui;
+    [appMenu addItem:settingsItem];
+    [appMenu addItem:[NSMenuItem separatorItem]];
+    [appMenu addItemWithTitle:@"Quit CrabScape" action:@selector(terminate:) keyEquivalent:@"q"];
+    appItem.submenu = appMenu;
+    NSMenuItem *fileItem = [NSMenuItem new];
+    [main addItem:fileItem];
+    NSMenu *fileMenu = [[NSMenu alloc] initWithTitle:@"File"];
+    NSMenuItem *newItem = [[NSMenuItem alloc] initWithTitle:@"New Tab" action:@selector(newTab:) keyEquivalent:@"t"];
+    newItem.target = ui;
+    [fileMenu addItem:newItem];
+    [fileMenu addItemWithTitle:@"Reopen Closed Tab" action:@selector(reopenTab:) keyEquivalent:@"T"].target = ui;
+    [fileMenu addItemWithTitle:@"New Window" action:@selector(newWindow:) keyEquivalent:@"n"].target = ui;
+    [fileMenu addItemWithTitle:@"Reopen Closed Window" action:@selector(reopenWindow:) keyEquivalent:@"N"].target = ui;
+    NSMenuItem *closeTabItem = [[NSMenuItem alloc] initWithTitle:@"Close Tab" action:@selector(closeTab:) keyEquivalent:@"w"];
+    closeTabItem.target = ui;
+    [fileMenu addItem:closeTabItem];
+    NSMenuItem *closeWinItem = [[NSMenuItem alloc] initWithTitle:@"Close Window" action:@selector(closeWindow:) keyEquivalent:@"W"];
+    closeWinItem.target = ui;
+    [fileMenu addItem:closeWinItem];
+    [fileMenu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *splitRightItem = [[NSMenuItem alloc] initWithTitle:@"Split Right" action:@selector(splitRight:) keyEquivalent:@"\\"];
+    splitRightItem.target = ui;
+    [fileMenu addItem:splitRightItem];
+    NSMenuItem *splitDownItem = [[NSMenuItem alloc] initWithTitle:@"Split Down" action:@selector(splitDown:) keyEquivalent:@"\\"];
+    splitDownItem.target = ui;
+    splitDownItem.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
+    [fileMenu addItem:splitDownItem];
+    fileItem.submenu = fileMenu;
+    NSMenuItem *editItem = [NSMenuItem new];
+    [main addItem:editItem];
+    NSMenu *editMenu = [[NSMenu alloc] initWithTitle:@"Edit"];
+    NSMenuItem *findItem = [[NSMenuItem alloc] initWithTitle:@"Find…" action:@selector(showFind:) keyEquivalent:@"f"];
+    findItem.target = ui;
+    [editMenu addItem:findItem];
+    editItem.submenu = editMenu;
+    NSMenuItem *agentItem = [NSMenuItem new];
+[main addItem:agentItem];
+NSMenu *agentMenu = [[NSMenu alloc] initWithTitle:@"Agent"];
+agentMenu.autoenablesItems = NO;
+NSMenuItem *showAgent = [agentMenu addItemWithTitle:@"Agent Sessions…" action:@selector(showAgents:) keyEquivalent:@"J"];
+showAgent.target = ui;
+[agentMenu addItemWithTitle:@"Connect an Agent…" action:@selector(showSetup:) keyEquivalent:@""].target = ui;
+gReviewMenu = [agentMenu addItemWithTitle:@"Review Request…" action:@selector(reviewAgent:) keyEquivalent:@""];
+gReviewMenu.target = ui;
+[agentMenu addItemWithTitle:@"Review Work…" action:@selector(showWork:) keyEquivalent:@""].target = ui;
+gDismissWork = [agentMenu addItemWithTitle:@"Dismiss Agent Alert" action:@selector(dismissWork:) keyEquivalent:@""];
+gDismissWork.target = ui;
+gDismissWork.enabled = NO;
+[agentMenu addItem:NSMenuItem.separatorItem];
+gPauseMenu = [agentMenu addItemWithTitle:@"Pause Agents" action:@selector(pauseAgents:) keyEquivalent:@""];
+gPauseMenu.target = ui;
+gEndMenu = [agentMenu addItemWithTitle:@"End Sessions…" action:@selector(endAgents:) keyEquivalent:@""];
+gEndMenu.target = ui;
+agentItem.submenu = agentMenu;
+NSMenuItem *libraryItem = [NSMenuItem new];
+    [main addItem:libraryItem];
+    NSMenu *libraryMenu = [[NSMenu alloc] initWithTitle:@"Library"];
+    NSMenuItem *historyItem = [[NSMenuItem alloc] initWithTitle:@"History" action:@selector(showHistory:) keyEquivalent:@""];
+    historyItem.target = ui;
+    [libraryMenu addItem:historyItem];
+    NSMenuItem *bookmarksItem = [[NSMenuItem alloc] initWithTitle:@"Bookmarks" action:@selector(showBookmarks:) keyEquivalent:@""];
+    bookmarksItem.target = ui;
+    [libraryMenu addItem:bookmarksItem];
+    NSMenuItem *downloadsItem = [[NSMenuItem alloc] initWithTitle:@"Downloads" action:@selector(showDownloads:) keyEquivalent:@""];
+    downloadsItem.target = ui;
+    [libraryMenu addItem:downloadsItem];
+    NSMenuItem *workItem = [[NSMenuItem alloc] initWithTitle:@"Work…" action:@selector(showWork:) keyEquivalent:@""];
+    workItem.target = ui;
+    [libraryMenu addItem:workItem];
+    NSMenuItem *savedItem = [[NSMenuItem alloc] initWithTitle:@"Saved…" action:@selector(showSaved:) keyEquivalent:@""];
+    savedItem.target = ui;
+    [libraryMenu addItem:savedItem];
+    libraryItem.submenu = libraryMenu;
+    NSMenuItem *windowItem = [NSMenuItem new];
+    [main addItem:windowItem];
+    NSMenu *windowMenu = [[NSMenu alloc] initWithTitle:@"Window"];
+    [windowMenu addItemWithTitle:@"Minimize" action:@selector(performMiniaturize:) keyEquivalent:@"m"];
+    [windowMenu addItemWithTitle:@"Bring All to Front" action:@selector(arrangeInFront:) keyEquivalent:@""];
+    windowItem.submenu = windowMenu;
+    [NSApp setMainMenu:main];
+    [NSApp setWindowsMenu:windowMenu];
+}
+
+static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace) {
+    @autoreleasepool {
+        ui->_paneViews = [NSMutableDictionary dictionary];
+        ui->_spaceChoices = [NSMutableArray array];
+        ui->_libraryQuery = @"";
+        RebuildSpaceChoices(ui);
+        for (NSMutableDictionary *space in ui->_spaceChoices) {
+            if ([space[@"id"] isEqual:activeSpace]) { ui->_space = space; break; }
+        }
+        if (!ui->_space) return NO;
+        ui->_lastPublicSpace = activeSpace;
+        InstallBrowserMenus(ui);
+        [gWindows addObject:ui];
+        ui->_tabs = ui->_space[@"tabs"];
+        ui->_paneItems = ui->_space[@"panes"];
+        ui->_layout = ui->_space[@"layout"];
+        ui->_profileUUID = ui->_space[@"profileUUID"] ?: @"";
+        ui->_activePane = ui->_space[@"activePane"] ?: ui->_paneItems.allKeys.firstObject ?: @"";
+        if (!ui->_paneItems.count) {
+            NSString *pid = ui->_activePane.length ? ui->_activePane : @"pn_main";
+            ui->_paneItems[pid] = ui->_tabs.count ? ui->_tabs[0][@"id"] : @"";
+            ui->_layout = @{@"kind": @"pane", @"paneID": pid};
+            ui->_activePane = pid;
+        }
+        NSRect frame = NSMakeRect(0, 0, 1280, 860);
+        NSWindow *window = [[CrabBrowserWindow alloc] initWithContentRect:frame
+            styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable)
+            backing:NSBackingStoreBuffered defer:NO];
+        window.title = @"CrabScape";
+        window.tabbingMode = NSWindowTabbingModeDisallowed;
+        window.releasedWhenClosed = NO;
+        window.delegate = ui;
+        ui->_window = window;
+        NSView *root = [[NSView alloc] initWithFrame:frame];
+        CrabSidebarView *sidebar = [[CrabSidebarView alloc] initWithFrame:NSMakeRect(0, 0, 250, 860)];
+        sidebar.translatesAutoresizingMaskIntoConstraints = NO;
+        NSView *content = [[NSView alloc] initWithFrame:NSMakeRect(250, 0, 1030, 860)];
+        content.translatesAutoresizingMaskIntoConstraints = NO;
+        NSView *sidebarDivider = [[NSView alloc] initWithFrame:NSZeroRect];
+        sidebarDivider.wantsLayer = YES;
+        sidebarDivider.layer.backgroundColor = [NSColor.separatorColor colorWithAlphaComponent:0.55].CGColor;
+        sidebarDivider.translatesAutoresizingMaskIntoConstraints = NO;
+        ui->_sidebarView = sidebar;
+        ui->_sidebarDividerView = sidebarDivider;
+        ui->_sidebarWidthConstraint = [sidebar.widthAnchor constraintEqualToConstant:250];
+        ui->_sidebarCollapsed = NO;
+        ui->_chatPane = [[CrabSidebarView alloc] initWithFrame:NSZeroRect];
+        ui->_chatPane.translatesAutoresizingMaskIntoConstraints = NO;
+        ui->_chatPane.hidden = YES;
+        ui->_chatDivider = [[NSView alloc] initWithFrame:NSZeroRect];
+        ui->_chatDivider.wantsLayer = YES;
+        ui->_chatDivider.layer.backgroundColor = [NSColor.separatorColor colorWithAlphaComponent:0.55].CGColor;
+        ui->_chatDivider.translatesAutoresizingMaskIntoConstraints = NO;
+        ui->_chatDivider.hidden = YES;
+        NSTextField *chatTitle = [NSTextField labelWithString:@"Agent"];
+        chatTitle.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
+        chatTitle.textColor = NSColor.labelColor;
+        chatTitle.translatesAutoresizingMaskIntoConstraints = NO;
+        [ui->_chatPane addSubview:chatTitle];
+        ui->_sharePageButton = [NSButton buttonWithTitle:@"Share Page…" target:ui action:@selector(sharePagePicker:)];
+        ui->_sharePageButton.bezelStyle = NSBezelStyleTexturedRounded;
+        ui->_sharePageButton.controlSize = NSControlSizeSmall;
+        ui->_sharePageButton.translatesAutoresizingMaskIntoConstraints = NO;
+        ui->_sharePageButton.toolTip = @"Attach an open page snapshot to this page's chat";
+        [ui->_sharePageButton setAccessibilityLabel:@"Share Page with Chat"];
+        [ui->_chatPane addSubview:ui->_sharePageButton];
+        ui->_chatSaveButton = [NSButton buttonWithTitle:@"Save" target:ui action:@selector(toggleSaveConversation:)];
+        ui->_chatSaveButton.bezelStyle = NSBezelStyleTexturedRounded;
+        ui->_chatSaveButton.controlSize = NSControlSizeSmall;
+        ui->_chatSaveButton.translatesAutoresizingMaskIntoConstraints = NO;
+        ui->_chatSaveButton.enabled = NO;
+        ui->_chatSaveButton.toolTip = @"Save this conversation on this Mac";
+        [ui->_chatSaveButton setAccessibilityLabel:@"Save conversation"];
+        [ui->_chatPane addSubview:ui->_chatSaveButton];
+        ui->_chatStatus = [NSTextField labelWithString:@"Idle"];
+        ui->_chatStatus.font = [NSFont systemFontOfSize:11 weight:NSFontWeightRegular];
+        ui->_chatStatus.textColor = NSColor.secondaryLabelColor;
+        ui->_chatStatus.lineBreakMode = NSLineBreakByTruncatingTail;
+        [ui->_chatStatus setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+        ui->_chatStatus.translatesAutoresizingMaskIntoConstraints = NO;
+        [ui->_chatPane addSubview:ui->_chatStatus];
+        ui->_pageThreadButton = [NSButton buttonWithTitle:@"Thread" target:ui action:@selector(showPageThread:)];
+        ui->_pageThreadButton.bezelStyle = NSBezelStyleTexturedRounded;
+        ui->_pageThreadButton.controlSize = NSControlSizeSmall;
+        ui->_pageThreadButton.translatesAutoresizingMaskIntoConstraints = NO;
+        ui->_pageThreadButton.enabled = NO;
+        ui->_pageThreadButton.toolTip = @"Open this page's thread and cancel controls";
+        [ui->_pageThreadButton setAccessibilityLabel:@"Open page thread"];
+        [ui->_chatPane addSubview:ui->_pageThreadButton];
+        ui->_chatContextStack = [[NSStackView alloc] initWithFrame:NSZeroRect];
+        ui->_chatContextStack.orientation = NSUserInterfaceLayoutOrientationVertical;
+        ui->_chatContextStack.alignment = NSLayoutAttributeLeading;
+        ui->_chatContextStack.spacing = 2;
+        ui->_chatContextStack.translatesAutoresizingMaskIntoConstraints = NO;
+        [ui->_chatPane addSubview:ui->_chatContextStack];
+        NSScrollView *chatScroll = [[NSScrollView alloc] initWithFrame:NSZeroRect];
+        chatScroll.translatesAutoresizingMaskIntoConstraints = NO;
+        chatScroll.hasVerticalScroller = YES;
+        chatScroll.autohidesScrollers = YES;
+        chatScroll.drawsBackground = NO;
+        chatScroll.borderType = NSNoBorder;
+        ui->_chatText = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 276, 400)];
+        ui->_chatText.editable = NO;
+        ui->_chatText.selectable = YES;
+        ui->_chatText.drawsBackground = NO;
+        ui->_chatText.richText = YES;
+        ui->_chatText.textContainerInset = NSMakeSize(6, 8);
+        ui->_chatText.verticallyResizable = YES;
+        ui->_chatText.horizontallyResizable = NO;
+        ui->_chatText.autoresizingMask = NSViewWidthSizable;
+        ui->_chatText.textContainer.widthTracksTextView = YES;
+        ui->_chatText.textContainer.containerSize = NSMakeSize(276, CGFLOAT_MAX);
+        chatScroll.documentView = ui->_chatText;
+        [ui->_chatPane addSubview:chatScroll];
+        ui->_chatScroll = chatScroll;
+        ui->_workSwitcher = [NSSegmentedControl segmentedControlWithLabels:@[@"Conversation", @"Work"]
+            trackingMode:NSSegmentSwitchTrackingSelectOne target:ui action:@selector(switchAgentView:)];
+        ui->_workSwitcher.selectedSegment = 0;
+        ui->_workSwitcher.translatesAutoresizingMaskIntoConstraints = NO;
+        [ui->_chatPane addSubview:ui->_workSwitcher];
+        ui->_sideWork = [NSView new];
+        ui->_sideWork.hidden = YES;
+        ui->_sideWork.translatesAutoresizingMaskIntoConstraints = NO;
+        [ui->_chatPane addSubview:ui->_sideWork];
+        ui->_sideWorkPicker = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+        ui->_sideWorkPicker.accessibilityLabel = @"Work item";
+        ui->_sideWorkPicker.target = ui;
+        ui->_sideWorkPicker.action = @selector(selectSideWork:);
+        [ui->_sideWorkPicker setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+        ui->_sideReview = [NSButton buttonWithTitle:@"Review…" target:ui action:@selector(reviewSideWork:)];
+        NSScrollView *detail = [NSTextView scrollableTextView];
+        detail.borderType = NSNoBorder;
+        detail.drawsBackground = NO;
+        detail.hasVerticalScroller = YES;
+        ui->_sideWorkText = detail.documentView;
+        ui->_sideWorkText.editable = NO;
+        ui->_sideWorkText.drawsBackground = NO;
+        ui->_sideWorkText.textContainerInset = NSMakeSize(4, 8);
+        ui->_sideWorkText.accessibilityLabel = @"Agent work";
+        for (NSView *view in @[ui->_sideWorkPicker, ui->_sideReview, detail]) {
+            view.translatesAutoresizingMaskIntoConstraints = NO;
+            [ui->_sideWork addSubview:view];
+        }
+        [NSLayoutConstraint activateConstraints:@[
+            [ui->_workSwitcher.leadingAnchor constraintEqualToAnchor:ui->_chatPane.leadingAnchor constant:12],
+            [ui->_workSwitcher.trailingAnchor constraintEqualToAnchor:ui->_chatPane.trailingAnchor constant:-12],
+            [ui->_workSwitcher.topAnchor constraintEqualToAnchor:ui->_chatContextStack.bottomAnchor constant:6],
+            [ui->_sideWork.leadingAnchor constraintEqualToAnchor:ui->_chatPane.leadingAnchor constant:10],
+            [ui->_sideWork.trailingAnchor constraintEqualToAnchor:ui->_chatPane.trailingAnchor constant:-10],
+            [ui->_sideWork.topAnchor constraintEqualToAnchor:chatScroll.topAnchor],
+            [ui->_sideWork.bottomAnchor constraintEqualToAnchor:chatScroll.bottomAnchor],
+            [ui->_sideWorkPicker.leadingAnchor constraintEqualToAnchor:ui->_sideWork.leadingAnchor],
+            [ui->_sideWorkPicker.trailingAnchor constraintEqualToAnchor:ui->_sideWork.trailingAnchor],
+            [ui->_sideWorkPicker.topAnchor constraintEqualToAnchor:ui->_sideWork.topAnchor constant:4],
+            [detail.topAnchor constraintEqualToAnchor:ui->_sideWorkPicker.bottomAnchor constant:6],
+            [detail.leadingAnchor constraintEqualToAnchor:ui->_sideWork.leadingAnchor],
+            [detail.trailingAnchor constraintEqualToAnchor:ui->_sideWork.trailingAnchor],
+            [detail.bottomAnchor constraintEqualToAnchor:ui->_sideReview.topAnchor constant:-6],
+            [ui->_sideReview.leadingAnchor constraintEqualToAnchor:ui->_sideWork.leadingAnchor],
+            [ui->_sideReview.bottomAnchor constraintEqualToAnchor:ui->_sideWork.bottomAnchor constant:-4],
+        ]];
+        ui->_chatInput = [[NSTextField alloc] initWithFrame:NSZeroRect];
+        ui->_chatInput.placeholderString = @"Message the agent…";
+        ui->_chatInput.accessibilityLabel = @"Message the agent";
+        ui->_chatInput.cell.wraps = YES;
+        ui->_chatInput.cell.scrollable = NO;
+        ui->_draftHeight = [ui->_chatInput.heightAnchor constraintEqualToConstant:30];
+        [ui->_chatInput setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+        ui->_chatInput.target = ui;
+        ui->_chatInput.action = @selector(chatSend:);
+        ui->_chatInput.delegate = ui;
+        ui->_chatInput.translatesAutoresizingMaskIntoConstraints = NO;
+        [ui->_chatPane addSubview:ui->_chatInput];
+        NSButton *chatSendButton = [NSButton buttonWithTitle:@"Send" target:ui action:@selector(chatSend:)];
+        chatSendButton.bezelStyle = NSBezelStyleTexturedRounded;
+        chatSendButton.translatesAutoresizingMaskIntoConstraints = NO;
+        [ui->_chatPane addSubview:chatSendButton];
+        [NSLayoutConstraint activateConstraints:@[
+            [chatTitle.leadingAnchor constraintEqualToAnchor:ui->_chatPane.leadingAnchor constant:14],
+            [chatTitle.topAnchor constraintEqualToAnchor:ui->_chatPane.topAnchor constant:12],
+            [chatTitle.trailingAnchor constraintLessThanOrEqualToAnchor:ui->_chatSaveButton.leadingAnchor constant:-6],
+            [ui->_chatSaveButton.trailingAnchor constraintEqualToAnchor:ui->_sharePageButton.leadingAnchor constant:-6],
+            [ui->_chatSaveButton.centerYAnchor constraintEqualToAnchor:chatTitle.centerYAnchor],
+            [ui->_chatSaveButton.heightAnchor constraintEqualToConstant:22],
+            [ui->_sharePageButton.trailingAnchor constraintEqualToAnchor:ui->_chatPane.trailingAnchor constant:-10],
+            [ui->_sharePageButton.centerYAnchor constraintEqualToAnchor:chatTitle.centerYAnchor],
+            [ui->_sharePageButton.heightAnchor constraintEqualToConstant:22],
+            [ui->_chatStatus.leadingAnchor constraintEqualToAnchor:ui->_chatPane.leadingAnchor constant:14],
+            [ui->_chatStatus.topAnchor constraintEqualToAnchor:chatTitle.bottomAnchor constant:2],
+            [ui->_chatStatus.trailingAnchor constraintLessThanOrEqualToAnchor:ui->_pageThreadButton.leadingAnchor constant:-6],
+            [ui->_pageThreadButton.trailingAnchor constraintEqualToAnchor:ui->_chatPane.trailingAnchor constant:-10],
+            [ui->_pageThreadButton.centerYAnchor constraintEqualToAnchor:ui->_chatStatus.centerYAnchor],
+            [ui->_pageThreadButton.heightAnchor constraintEqualToConstant:22],
+            [ui->_chatContextStack.leadingAnchor constraintEqualToAnchor:ui->_chatPane.leadingAnchor constant:12],
+            [ui->_chatContextStack.trailingAnchor constraintEqualToAnchor:ui->_chatPane.trailingAnchor constant:-12],
+            [ui->_chatContextStack.topAnchor constraintEqualToAnchor:ui->_chatStatus.bottomAnchor constant:6],
+            [chatScroll.leadingAnchor constraintEqualToAnchor:ui->_chatPane.leadingAnchor],
+            [chatScroll.trailingAnchor constraintEqualToAnchor:ui->_chatPane.trailingAnchor],
+            [chatScroll.topAnchor constraintEqualToAnchor:ui->_workSwitcher.bottomAnchor constant:6],
+            [chatScroll.bottomAnchor constraintEqualToAnchor:ui->_chatInput.topAnchor constant:-8],
+            [ui->_chatInput.leadingAnchor constraintEqualToAnchor:ui->_chatPane.leadingAnchor constant:12],
+            [ui->_chatInput.bottomAnchor constraintEqualToAnchor:ui->_chatPane.bottomAnchor constant:-12],
+            ui->_draftHeight,
+            [chatSendButton.leadingAnchor constraintEqualToAnchor:ui->_chatInput.trailingAnchor constant:8],
+            [chatSendButton.trailingAnchor constraintEqualToAnchor:ui->_chatPane.trailingAnchor constant:-12],
+            [chatSendButton.centerYAnchor constraintEqualToAnchor:ui->_chatInput.centerYAnchor],
+            [chatSendButton.widthAnchor constraintEqualToConstant:58],
+            [chatSendButton.heightAnchor constraintEqualToConstant:30],
+        ]];
+        ui->_chatWidthConstraint = [ui->_chatPane.widthAnchor constraintEqualToConstant:300];
+
+        ui->_profilePopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 230, 28) pullsDown:NO];
+        ui->_profilePopup.translatesAutoresizingMaskIntoConstraints = NO;
+        ui->_profilePopup.target = ui;
+        ui->_profilePopup.action = @selector(profileChanged:);
+        ui->_profilePopup.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
+        ui->_profilePopup.toolTip = @"Switch profile or space";
+        [ui->_profilePopup setAccessibilityLabel:@"Profile and space"];
+        RebuildProfilePopup(ui);
+        [sidebar addSubview:ui->_profilePopup];
+        NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 52, 250, 750)];
+        scroll.translatesAutoresizingMaskIntoConstraints = NO;
+        scroll.hasVerticalScroller = YES;
+        scroll.autohidesScrollers = YES;
+        scroll.scrollerStyle = NSScrollerStyleOverlay;
+        scroll.drawsBackground = NO;
+        scroll.contentView.drawsBackground = NO;
+        ui->_table = [[NSTableView alloc] initWithFrame:scroll.bounds];
+        NSTableColumn *col = [[NSTableColumn alloc] initWithIdentifier:@"tab"];
+        col.width = 250;
+        col.resizingMask = NSTableColumnAutoresizingMask;
+        [ui->_table addTableColumn:col];
+        ui->_table.headerView = nil;
+        ui->_table.rowHeight = 36;
+        ui->_table.intercellSpacing = NSMakeSize(0, 0);
+        ui->_table.backgroundColor = NSColor.clearColor;
+        ui->_table.columnAutoresizingStyle = NSTableViewLastColumnOnlyAutoresizingStyle;
+        ui->_table.dataSource = ui;
+        ui->_table.delegate = ui;
+        ui->_table.selectionHighlightStyle = NSTableViewSelectionHighlightStyleSourceList;
+        [ui->_table registerForDraggedTypes:@[CrabTabType]];
+        [ui->_table setDraggingSourceOperationMask:NSDragOperationMove forLocal:YES];
+        [ui->_table setDraggingSourceOperationMask:NSDragOperationNone forLocal:NO];
+        scroll.documentView = ui->_table;
+        scroll.scrollerStyle = NSScrollerStyleOverlay;
+        scroll.autohidesScrollers = YES;
+        scroll.drawsBackground = NO;
+        scroll.contentView.drawsBackground = NO;
+        ui->_table.backgroundColor = NSColor.clearColor;
+        ui->_tabMenu = [[NSMenu alloc] initWithTitle:@"Tab"];
+        NSMenuItem *ctxCoopStatus = [[NSMenuItem alloc] initWithTitle:@"Shared with agent" action:nil keyEquivalent:@""];
+        ctxCoopStatus.tag = 900;
+        ctxCoopStatus.hidden = YES;
+        ui->_tabMenu.autoenablesItems = NO;
+        [ui->_tabMenu addItem:ctxCoopStatus];
+        NSMenuItem *ctxThread = [[NSMenuItem alloc] initWithTitle:@"Page Thread…" action:@selector(showPageThread:) keyEquivalent:@""];
+        ctxThread.target = ui;
+        [ui->_tabMenu addItem:ctxThread];
+        NSMenuItem *ctxShareAgent = [[NSMenuItem alloc] initWithTitle:@"Share with Agent Session…" action:@selector(shareTabWithAgent:) keyEquivalent:@""];
+        ctxShareAgent.target = ui;
+        [ui->_tabMenu addItem:ctxShareAgent];
+        NSMenuItem *ctxStopShare = [[NSMenuItem alloc] initWithTitle:@"Stop Sharing" action:@selector(stopSharingTab:) keyEquivalent:@""];
+        ctxStopShare.target = ui;
+        [ui->_tabMenu addItem:ctxStopShare];
+        NSMenuItem *ctxTakeOver = [[NSMenuItem alloc] initWithTitle:@"Take Over Tab" action:@selector(takeOverTab:) keyEquivalent:@""];
+        ctxTakeOver.target = ui;
+        [ui->_tabMenu addItem:ctxTakeOver];
+        NSMenuItem *ctxHandback = [[NSMenuItem alloc] initWithTitle:@"Hand Back Tab with Note…" action:@selector(handbackTabWithNote:) keyEquivalent:@""];
+        ctxHandback.target = ui;
+        [ui->_tabMenu addItem:ctxHandback];
+        NSMenuItem *ctxPause = [[NSMenuItem alloc] initWithTitle:@"Pause / Resume Agent Sharing" action:@selector(togglePauseAgentShares:) keyEquivalent:@""];
+        ctxPause.target = ui;
+        [ui->_tabMenu addItem:ctxPause];
+        NSMenuItem *ctxShare = [[NSMenuItem alloc] initWithTitle:@"Share with This Page's Chat" action:@selector(shareActivePageWithChat:) keyEquivalent:@""];
+        ctxShare.target = ui;
+        [ui->_tabMenu addItem:ctxShare];
+        [ui->_tabMenu addItem:[NSMenuItem separatorItem]];
+        NSMenuItem *ctxSplitRight = [[NSMenuItem alloc] initWithTitle:@"Split Right" action:@selector(splitRight:) keyEquivalent:@""];
+        ctxSplitRight.target = ui;
+        [ui->_tabMenu addItem:ctxSplitRight];
+        NSMenuItem *ctxSplitDown = [[NSMenuItem alloc] initWithTitle:@"Split Down" action:@selector(splitDown:) keyEquivalent:@""];
+        ctxSplitDown.target = ui;
+        [ui->_tabMenu addItem:ctxSplitDown];
+        [ui->_tabMenu addItem:[NSMenuItem separatorItem]];
+        NSMenuItem *ctxRename = [[NSMenuItem alloc] initWithTitle:@"Rename Tab…" action:@selector(renameTab:) keyEquivalent:@""];
+        ctxRename.target = ui;
+        ctxRename.tag = 11;
+        [ui->_tabMenu addItem:ctxRename];
+        NSMenuItem *ctxPin = [[NSMenuItem alloc] initWithTitle:@"Pin Tab" action:@selector(togglePinTab:) keyEquivalent:@""];
+        ctxPin.target = ui;
+        ctxPin.tag = 12;
+        [ui->_tabMenu addItem:ctxPin];
+        ui->_moveToWindow = [ui->_tabMenu addItemWithTitle:@"Move Tab to Window" action:nil keyEquivalent:@""];
+        [ui->_tabMenu addItem:[NSMenuItem separatorItem]];
+        NSMenuItem *ctxCloseTab = [[NSMenuItem alloc] initWithTitle:@"Close Tab" action:@selector(closeTab:) keyEquivalent:@""];
+        ctxCloseTab.target = ui;
+        [ui->_tabMenu addItem:ctxCloseTab];
+        ui->_tabMenu.delegate = ui;
+        ui->_table.menu = ui->_tabMenu;
+        [sidebar addSubview:scroll];
+        NSButton *newBtn = [NSButton buttonWithTitle:@"New Tab" target:ui action:@selector(newTab:)];
+        NSButton *closeBtn = [NSButton buttonWithTitle:@"Close" target:ui action:@selector(closeTab:)];
+        ui->_closeButton = closeBtn;
+        newBtn.bezelStyle = NSBezelStyleTexturedRounded;
+        closeBtn.bezelStyle = NSBezelStyleTexturedRounded;
+        newBtn.toolTip = @"New tab (⌘T)";
+        closeBtn.toolTip = @"Close tab (⌘W)";
+        newBtn.translatesAutoresizingMaskIntoConstraints = NO;
+        closeBtn.translatesAutoresizingMaskIntoConstraints = NO;
+        [newBtn.heightAnchor constraintEqualToConstant:28].active = YES;
+        [closeBtn.heightAnchor constraintEqualToConstant:28].active = YES;
+        [sidebar addSubview:newBtn];
+        [sidebar addSubview:closeBtn];
+        ui->_agentButton = [NSButton buttonWithTitle:@"" target:ui action:@selector(showAgents:)];
+        ui->_agentButton.translatesAutoresizingMaskIntoConstraints = NO;
+        ui->_agentButton.bezelStyle = NSBezelStyleTexturedRounded;
+        ui->_agentButton.imagePosition = NSImageLeading;
+        ui->_agentButton.alignment = NSTextAlignmentLeft;
+        ui->_agentButton.lineBreakMode = NSLineBreakByTruncatingTail;
+        ui->_agentButton.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
+        [sidebar addSubview:ui->_agentButton];
+        ui->_workAttention = [NSTextField labelWithString:@""];
+        ui->_workAttention.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
+        ui->_workAttention.textColor = NSColor.secondaryLabelColor;
+        ui->_workAttention.hidden = YES;
+        ui->_workAttention.translatesAutoresizingMaskIntoConstraints = NO;
+        ui->_workAttentionHeight = [ui->_workAttention.heightAnchor constraintEqualToConstant:0];
+        [sidebar addSubview:ui->_workAttention];
+        CrabSidebarFadeView *fade = [[CrabSidebarFadeView alloc] initWithFrame:NSZeroRect];
+        fade.translatesAutoresizingMaskIntoConstraints = NO;
+        [sidebar addSubview:fade];
+        [fade.leadingAnchor constraintEqualToAnchor:sidebar.leadingAnchor].active = YES;
+        [fade.trailingAnchor constraintEqualToAnchor:sidebar.trailingAnchor].active = YES;
+        [fade.bottomAnchor constraintEqualToAnchor:ui->_workAttention.topAnchor constant:-6].active = YES;
+        [fade.heightAnchor constraintEqualToConstant:18].active = YES;
+
+        NSView *bar = [[NSView alloc] initWithFrame:NSMakeRect(0, 816, 1030, 44)];
+        bar.translatesAutoresizingMaskIntoConstraints = NO;
+        NSButton *back = ToolbarIconButton(@"chevron.left", @"Back", ui, @selector(back:));
+        NSButton *forward = ToolbarIconButton(@"chevron.right", @"Forward", ui, @selector(forward:));
+        NSButton *reload = ToolbarIconButton(@"arrow.clockwise", @"Reload", ui, @selector(reload:));
+        NSButton *stop = ToolbarIconButton(@"stop.fill", @"Stop", ui, @selector(stop:));
+        ui->_siteButton = ToolbarIconButton(@"slider.horizontal.3", @"Site Permissions", ui, @selector(showPermissions:));
+        ui->_bookmarkButton = ToolbarIconButton(@"star", @"Bookmark", ui, @selector(toggleBookmark:));
+        NSButton *zoomOut = ToolbarIconButton(@"minus.magnifyingglass", @"Zoom Out", ui, @selector(zoomOut:));
+        NSButton *zoomIn = ToolbarIconButton(@"plus.magnifyingglass", @"Zoom In", ui, @selector(zoomIn:));
+        ui->_address = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 500, 26)];
+        ui->_address.placeholderString = @"Enter a URL";
+        ui->_address.target = ui;
+        ui->_address.action = @selector(navigate:);
+        [ui->_address setContentHuggingPriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+        [ui->_address setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+        ui->_handoffButton = [NSButton buttonWithTitle:@"Handoff" target:ui action:@selector(handoff:)];
+        NSButton *cookies = [NSButton buttonWithTitle:@"Cookies" target:ui action:@selector(showCookies:)];
+        NSButton *library = [NSButton buttonWithTitle:@"Library" target:ui action:@selector(showLibrary:)];
+        ui->_backButton = back;
+        ui->_forwardButton = forward;
+        ui->_reloadButton = reload;
+        ui->_stopButton = stop;
+        ui->_zoomOutButton = zoomOut;
+        ui->_zoomInButton = zoomIn;
+        ui->_cookiesButton = cookies;
+        ui->_libraryButton = library;
+        for (NSButton *b in @[ui->_handoffButton, cookies, library]) {
+            b.bezelStyle = NSBezelStyleTexturedRounded;
+            b.translatesAutoresizingMaskIntoConstraints = NO;
+            [b.heightAnchor constraintEqualToConstant:28].active = YES;
+        }
+        [ui->_address.heightAnchor constraintEqualToConstant:28].active = YES;
+        NSStackView *stack = [NSStackView stackViewWithViews:@[back, forward, reload, stop, ui->_siteButton, ui->_address, ui->_bookmarkButton, zoomOut, zoomIn, ui->_handoffButton, cookies, library]];
+        stack.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+        stack.alignment = NSLayoutAttributeCenterY;
+        stack.distribution = NSStackViewDistributionFill;
+        stack.spacing = 2;
+        stack.edgeInsets = NSEdgeInsetsMake(6, 8, 6, 8);
+        stack.translatesAutoresizingMaskIntoConstraints = NO;
+        [bar addSubview:stack];
+        ui->_paneHost = [[CrabDropHostView alloc] initWithFrame:NSMakeRect(0, 0, 1030, 816)];
+        ui->_paneHost.translatesAutoresizingMaskIntoConstraints = NO;
+        [ui->_paneHost registerForDraggedTypes:@[CrabTabType]];
+        [content addSubview:bar];
+        [content addSubview:ui->_paneHost];
+        ui->_statusBanner = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, 360, 30)];
+        ui->_statusBanner.material = NSVisualEffectMaterialHUDWindow;
+        ui->_statusBanner.blendingMode = NSVisualEffectBlendingModeWithinWindow;
+        ui->_statusBanner.state = NSVisualEffectStateActive;
+        ui->_statusBanner.wantsLayer = YES;
+        ui->_statusBanner.layer.cornerRadius = 15;
+        ui->_statusBanner.layer.masksToBounds = YES;
+        ui->_statusBanner.translatesAutoresizingMaskIntoConstraints = NO;
+        ui->_statusBanner.hidden = YES;
+        ui->_statusSpinner = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(0, 0, 14, 14)];
+        ui->_statusSpinner.style = NSProgressIndicatorStyleSpinning;
+        ui->_statusSpinner.controlSize = NSControlSizeSmall;
+        ui->_statusSpinner.displayedWhenStopped = NO;
+        ui->_statusSpinner.translatesAutoresizingMaskIntoConstraints = NO;
+        [ui->_statusSpinner.widthAnchor constraintEqualToConstant:14].active = YES;
+        [ui->_statusSpinner.heightAnchor constraintEqualToConstant:14].active = YES;
+        ui->_statusIcon = [[NSImageView alloc] initWithFrame:NSMakeRect(0, 0, 16, 16)];
+        ui->_statusIcon.image = [NSImage imageWithSystemSymbolName:@"exclamationmark.triangle.fill" accessibilityDescription:@"Error"];
+        ui->_statusIcon.contentTintColor = NSColor.systemOrangeColor;
+        ui->_statusIcon.hidden = YES;
+        ui->_statusIcon.translatesAutoresizingMaskIntoConstraints = NO;
+        [ui->_statusIcon.widthAnchor constraintEqualToConstant:16].active = YES;
+        [ui->_statusIcon.heightAnchor constraintEqualToConstant:16].active = YES;
+        ui->_statusLabel = [NSTextField labelWithString:@""];
+        ui->_statusLabel.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
+        ui->_statusLabel.textColor = NSColor.labelColor;
+        ui->_statusLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+        ui->_statusLabel.translatesAutoresizingMaskIntoConstraints = NO;
+        NSStackView *statusStack = [NSStackView stackViewWithViews:@[ui->_statusSpinner, ui->_statusIcon, ui->_statusLabel]];
+        statusStack.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+        statusStack.alignment = NSLayoutAttributeCenterY;
+        statusStack.spacing = 6;
+        statusStack.edgeInsets = NSEdgeInsetsMake(7, 12, 7, 14);
+        statusStack.translatesAutoresizingMaskIntoConstraints = NO;
+        [ui->_statusBanner addSubview:statusStack];
+        [content addSubview:ui->_statusBanner];
+        ui->_findBar = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, 360, 36)];
+        ui->_findBar.material = NSVisualEffectMaterialHUDWindow;
+        ui->_findBar.blendingMode = NSVisualEffectBlendingModeWithinWindow;
+        ui->_findBar.state = NSVisualEffectStateActive;
+        ui->_findBar.wantsLayer = YES;
+        ui->_findBar.layer.cornerRadius = 18;
+        ui->_findBar.layer.masksToBounds = YES;
+        ui->_findBar.translatesAutoresizingMaskIntoConstraints = NO;
+        ui->_findBar.hidden = YES;
+        ui->_findField = [[NSSearchField alloc] initWithFrame:NSZeroRect];
+        ui->_findField.placeholderString = @"Find in page";
+        ui->_findField.target = ui;
+        ui->_findField.action = @selector(findNext:);
+        ui->_findField.translatesAutoresizingMaskIntoConstraints = NO;
+        [ui->_findField.widthAnchor constraintEqualToConstant:200].active = YES;
+        ui->_findStatus = [NSTextField labelWithString:@""];
+        ui->_findStatus.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
+        ui->_findStatus.textColor = NSColor.secondaryLabelColor;
+        ui->_findStatus.alignment = NSTextAlignmentCenter;
+        ui->_findStatus.translatesAutoresizingMaskIntoConstraints = NO;
+        [ui->_findStatus.widthAnchor constraintEqualToConstant:68].active = YES;
+        NSButton *findPrev = ToolbarIconButton(@"chevron.up", @"Previous Match", ui, @selector(findPrevious:));
+        NSButton *findNext = ToolbarIconButton(@"chevron.down", @"Next Match", ui, @selector(findNext:));
+        NSButton *findClose = ToolbarIconButton(@"xmark", @"Close Find", ui, @selector(closeFind:));
+        NSStackView *findStack = [NSStackView stackViewWithViews:@[ui->_findField, ui->_findStatus, findPrev, findNext, findClose]];
+        findStack.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+        findStack.alignment = NSLayoutAttributeCenterY;
+        findStack.spacing = 4;
+        findStack.edgeInsets = NSEdgeInsetsMake(4, 10, 4, 8);
+        findStack.translatesAutoresizingMaskIntoConstraints = NO;
+        [ui->_findBar addSubview:findStack];
+        [content addSubview:ui->_findBar];
+        [root addSubview:sidebar];
+        [root addSubview:content];
+        [root addSubview:ui->_chatPane];
+        [root addSubview:ui->_chatDivider];
+        [root addSubview:sidebarDivider];
+        [NSLayoutConstraint activateConstraints:@[
+            [sidebar.leadingAnchor constraintEqualToAnchor:root.leadingAnchor],
+            [sidebar.topAnchor constraintEqualToAnchor:root.topAnchor],
+            [sidebar.bottomAnchor constraintEqualToAnchor:root.bottomAnchor],
+            ui->_sidebarWidthConstraint,
+            [sidebarDivider.trailingAnchor constraintEqualToAnchor:sidebar.trailingAnchor],
+            [sidebarDivider.topAnchor constraintEqualToAnchor:root.topAnchor],
+            [sidebarDivider.bottomAnchor constraintEqualToAnchor:root.bottomAnchor],
+            [sidebarDivider.widthAnchor constraintEqualToConstant:1],
+            ui->_chatWidthConstraint,
+            [ui->_chatPane.trailingAnchor constraintEqualToAnchor:root.trailingAnchor],
+            [ui->_chatPane.topAnchor constraintEqualToAnchor:root.topAnchor],
+            [ui->_chatPane.bottomAnchor constraintEqualToAnchor:root.bottomAnchor],
+            [ui->_chatDivider.trailingAnchor constraintEqualToAnchor:ui->_chatPane.leadingAnchor],
+            [ui->_chatDivider.topAnchor constraintEqualToAnchor:root.topAnchor],
+            [ui->_chatDivider.bottomAnchor constraintEqualToAnchor:root.bottomAnchor],
+            [ui->_chatDivider.widthAnchor constraintEqualToConstant:1],
+            [content.leadingAnchor constraintEqualToAnchor:sidebar.trailingAnchor],
+            [content.trailingAnchor constraintEqualToAnchor:ui->_chatPane.leadingAnchor],
+            [content.topAnchor constraintEqualToAnchor:root.topAnchor],
+            [content.bottomAnchor constraintEqualToAnchor:root.bottomAnchor],
+            [ui->_profilePopup.leadingAnchor constraintEqualToAnchor:sidebar.leadingAnchor constant:10],
+            [ui->_profilePopup.trailingAnchor constraintEqualToAnchor:sidebar.trailingAnchor constant:-10],
+            [ui->_profilePopup.topAnchor constraintEqualToAnchor:sidebar.topAnchor constant:14],
+            [ui->_profilePopup.heightAnchor constraintEqualToConstant:28],
+            [scroll.leadingAnchor constraintEqualToAnchor:sidebar.leadingAnchor],
+            [scroll.trailingAnchor constraintEqualToAnchor:sidebar.trailingAnchor],
+            [scroll.topAnchor constraintEqualToAnchor:ui->_profilePopup.bottomAnchor constant:8],
+            [scroll.bottomAnchor constraintEqualToAnchor:ui->_workAttention.topAnchor constant:-8],
+            ui->_workAttentionHeight,
+            [ui->_workAttention.bottomAnchor constraintEqualToAnchor:ui->_agentButton.topAnchor constant:-2],
+            [ui->_workAttention.leadingAnchor constraintEqualToAnchor:sidebar.leadingAnchor constant:16],
+            [ui->_workAttention.trailingAnchor constraintEqualToAnchor:sidebar.trailingAnchor constant:-12],
+            [ui->_agentButton.leadingAnchor constraintEqualToAnchor:sidebar.leadingAnchor constant:10],
+            [ui->_agentButton.trailingAnchor constraintEqualToAnchor:sidebar.trailingAnchor constant:-10],
+            [ui->_agentButton.heightAnchor constraintEqualToConstant:34],
+            [ui->_agentButton.bottomAnchor constraintEqualToAnchor:newBtn.topAnchor constant:-8],
+            [newBtn.leadingAnchor constraintEqualToAnchor:sidebar.leadingAnchor constant:10],
+            [newBtn.bottomAnchor constraintEqualToAnchor:sidebar.bottomAnchor constant:-10],
+            [closeBtn.trailingAnchor constraintEqualToAnchor:sidebar.trailingAnchor constant:-10],
+            [closeBtn.bottomAnchor constraintEqualToAnchor:sidebar.bottomAnchor constant:-10],
+            [bar.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
+            [bar.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
+            [bar.topAnchor constraintEqualToAnchor:content.topAnchor],
+            [bar.heightAnchor constraintEqualToConstant:44],
+            [stack.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor],
+            [stack.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor],
+            [stack.topAnchor constraintEqualToAnchor:bar.topAnchor],
+            [stack.bottomAnchor constraintEqualToAnchor:bar.bottomAnchor],
+            [ui->_paneHost.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
+            [ui->_paneHost.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
+            [ui->_paneHost.topAnchor constraintEqualToAnchor:bar.bottomAnchor],
+            [ui->_paneHost.bottomAnchor constraintEqualToAnchor:content.bottomAnchor],
+            [statusStack.leadingAnchor constraintEqualToAnchor:ui->_statusBanner.leadingAnchor],
+            [statusStack.trailingAnchor constraintEqualToAnchor:ui->_statusBanner.trailingAnchor],
+            [statusStack.topAnchor constraintEqualToAnchor:ui->_statusBanner.topAnchor],
+            [statusStack.bottomAnchor constraintEqualToAnchor:ui->_statusBanner.bottomAnchor],
+            [ui->_statusBanner.centerXAnchor constraintEqualToAnchor:content.centerXAnchor],
+            [ui->_statusBanner.topAnchor constraintEqualToAnchor:bar.bottomAnchor constant:10],
+            [ui->_statusBanner.leadingAnchor constraintGreaterThanOrEqualToAnchor:content.leadingAnchor constant:12],
+            [ui->_statusBanner.trailingAnchor constraintLessThanOrEqualToAnchor:content.trailingAnchor constant:-12],
+            [findStack.leadingAnchor constraintEqualToAnchor:ui->_findBar.leadingAnchor],
+            [findStack.trailingAnchor constraintEqualToAnchor:ui->_findBar.trailingAnchor],
+            [findStack.topAnchor constraintEqualToAnchor:ui->_findBar.topAnchor],
+            [findStack.bottomAnchor constraintEqualToAnchor:ui->_findBar.bottomAnchor],
+            [ui->_findBar.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-12],
+            [ui->_findBar.topAnchor constraintEqualToAnchor:bar.bottomAnchor constant:10],
+        ]];
+        window.contentView = root;
+        window.contentMinSize = NSMakeSize(900, 520);
+        [window center];
+        NSDictionary *placement = gWindowPlacements[ui->_windowId];
+        if ([placement[@"frame"] length] > 0 && [placement[@"frame"] length] <= 256) {
+            [window setFrameFromString:placement[@"frame"]];
+            if (!window.screen) [window center];
+        } else if (gWindows.count > 1) {
+            NSRect previous = gWindows[gWindows.count - 2]->_window.frame;
+            [window cascadeTopLeftFromPoint:NSMakePoint(NSMinX(previous) + 24, NSMaxY(previous) - 24)];
+        }
+        if ([placement[@"sidebarCollapsed"] boolValue]) SetSidebarCollapsedState(ui, YES);
+        [window makeKeyAndOrderFront:nil];
+        BindWindowCommands(ui);
+        BuildAndSelectForSpace(ui);
+        UpdateControlAvailability(ui);
+        UpdateBookmarkState(ui);
+        UpdateChatVisibility(ui);
+        RefreshChatPane(ui);
+        UpdateChatSaveButton(ui);
+        RefreshAgentMode(ui);
+        return YES;
+    }
+}
+
 uint64_t crab_ui_open_workspace(const void *stateBytes, size_t stateLen) {
     @autoreleasepool {
         if (!NSThread.isMainThread) return 0;
         NSData *data = [NSData dataWithBytes:stateBytes length:stateLen];
-        NSDictionary *state = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        NSDictionary *state = [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:nil];
         if (![state isKindOfClass:NSDictionary.class]) return 0;
         [NSApplication sharedApplication];
-        if (!gDelegate) gDelegate = [CrabUiDelegate new];
-        [NSApp setDelegate:gDelegate];
+        gWindows = [NSMutableArray array];
+        gReopenWindows = [NSMutableArray array];
+        gDiscardedTabs = [NSMutableDictionary dictionary];
+        gWindowPlacements = [NSMutableDictionary dictionary];
+        gPageHook = state[@"pageHook"] ?: @"";
+        gClosedWindows = [NSMutableOrderedSet orderedSet];
+        gApplicationDelegate = [CrabApplicationDelegate new];
+        [NSApp setDelegate:gApplicationDelegate];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
-        if (!NSApp.mainMenu) {
-            NSMenu *main = [NSMenu new];
-            NSMenuItem *appItem = [NSMenuItem new];
-            [main addItem:appItem];
-            NSMenu *appMenu = [[NSMenu alloc] initWithTitle:@"CrabScape"];
-            NSMenuItem *settingsItem = [[NSMenuItem alloc] initWithTitle:@"Settings…" action:@selector(showSettings:) keyEquivalent:@","];
-            settingsItem.target = gDelegate;
-            [appMenu addItem:settingsItem];
-            [appMenu addItem:[NSMenuItem separatorItem]];
-            [appMenu addItemWithTitle:@"Quit CrabScape" action:@selector(terminate:) keyEquivalent:@"q"];
-            appItem.submenu = appMenu;
-            NSMenuItem *fileItem = [NSMenuItem new];
-            [main addItem:fileItem];
-            NSMenu *fileMenu = [[NSMenu alloc] initWithTitle:@"File"];
-            NSMenuItem *newItem = [[NSMenuItem alloc] initWithTitle:@"New Tab" action:@selector(newTab:) keyEquivalent:@"t"];
-            newItem.target = gDelegate;
-            [fileMenu addItem:newItem];
-            NSMenuItem *closeTabItem = [[NSMenuItem alloc] initWithTitle:@"Close Tab" action:@selector(closeTab:) keyEquivalent:@"w"];
-            closeTabItem.target = gDelegate;
-            [fileMenu addItem:closeTabItem];
-            NSMenuItem *closeWinItem = [[NSMenuItem alloc] initWithTitle:@"Close Window" action:@selector(closeWindow:) keyEquivalent:@"W"];
-            closeWinItem.target = gDelegate;
-            [fileMenu addItem:closeWinItem];
-            [fileMenu addItem:[NSMenuItem separatorItem]];
-            NSMenuItem *splitRightItem = [[NSMenuItem alloc] initWithTitle:@"Split Right" action:@selector(splitRight:) keyEquivalent:@"\\"];
-            splitRightItem.target = gDelegate;
-            [fileMenu addItem:splitRightItem];
-            NSMenuItem *splitDownItem = [[NSMenuItem alloc] initWithTitle:@"Split Down" action:@selector(splitDown:) keyEquivalent:@"\\"];
-            splitDownItem.target = gDelegate;
-            splitDownItem.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
-            [fileMenu addItem:splitDownItem];
-            fileItem.submenu = fileMenu;
-            NSMenuItem *editItem = [NSMenuItem new];
-            [main addItem:editItem];
-            NSMenu *editMenu = [[NSMenu alloc] initWithTitle:@"Edit"];
-            NSMenuItem *findItem = [[NSMenuItem alloc] initWithTitle:@"Find…" action:@selector(showFind:) keyEquivalent:@"f"];
-            findItem.target = gDelegate;
-            [editMenu addItem:findItem];
-            editItem.submenu = editMenu;
-            NSMenuItem *agentItem = [NSMenuItem new];
-        [main addItem:agentItem];
-        NSMenu *agentMenu = [[NSMenu alloc] initWithTitle:@"Agent"];
-        agentMenu.autoenablesItems = NO;
-        NSMenuItem *showAgent = [agentMenu addItemWithTitle:@"Agent Sessions…" action:@selector(showAgents:) keyEquivalent:@"J"];
-        showAgent.target = gDelegate;
-        [agentMenu addItemWithTitle:@"Connect an Agent…" action:@selector(showSetup:) keyEquivalent:@""].target = gDelegate;
-        gReviewMenu = [agentMenu addItemWithTitle:@"Review Request…" action:@selector(reviewAgent:) keyEquivalent:@""];
-        gReviewMenu.target = gDelegate;
-        [agentMenu addItemWithTitle:@"Review Work…" action:@selector(showWork:) keyEquivalent:@""].target = gDelegate;
-        gDismissWork = [agentMenu addItemWithTitle:@"Dismiss Agent Alert" action:@selector(dismissWork:) keyEquivalent:@""];
-        gDismissWork.target = gDelegate;
-        gDismissWork.enabled = NO;
-        [agentMenu addItem:NSMenuItem.separatorItem];
-        gPauseMenu = [agentMenu addItemWithTitle:@"Pause Agents" action:@selector(pauseAgents:) keyEquivalent:@""];
-        gPauseMenu.target = gDelegate;
-        gEndMenu = [agentMenu addItemWithTitle:@"End Sessions…" action:@selector(endAgents:) keyEquivalent:@""];
-        gEndMenu.target = gDelegate;
-        agentItem.submenu = agentMenu;
-        NSMenuItem *libraryItem = [NSMenuItem new];
-            [main addItem:libraryItem];
-            NSMenu *libraryMenu = [[NSMenu alloc] initWithTitle:@"Library"];
-            NSMenuItem *historyItem = [[NSMenuItem alloc] initWithTitle:@"History" action:@selector(showHistory:) keyEquivalent:@""];
-            historyItem.target = gDelegate;
-            [libraryMenu addItem:historyItem];
-            NSMenuItem *bookmarksItem = [[NSMenuItem alloc] initWithTitle:@"Bookmarks" action:@selector(showBookmarks:) keyEquivalent:@""];
-            bookmarksItem.target = gDelegate;
-            [libraryMenu addItem:bookmarksItem];
-            NSMenuItem *downloadsItem = [[NSMenuItem alloc] initWithTitle:@"Downloads" action:@selector(showDownloads:) keyEquivalent:@""];
-            downloadsItem.target = gDelegate;
-            [libraryMenu addItem:downloadsItem];
-            NSMenuItem *workItem = [[NSMenuItem alloc] initWithTitle:@"Work…" action:@selector(showWork:) keyEquivalent:@""];
-            workItem.target = gDelegate;
-            [libraryMenu addItem:workItem];
-            NSMenuItem *savedItem = [[NSMenuItem alloc] initWithTitle:@"Saved…" action:@selector(showSaved:) keyEquivalent:@""];
-            savedItem.target = gDelegate;
-            [libraryMenu addItem:savedItem];
-            libraryItem.submenu = libraryMenu;
-            [NSApp setMainMenu:main];
-        }
         gViews = [NSMutableDictionary dictionary];
-        gPaneItems = [NSMutableDictionary dictionary];
-        gPaneViews = [NSMutableDictionary dictionary];
         gPendingURLs = [NSMutableDictionary dictionary];
         gTabErrors = [NSMutableDictionary dictionary];
         gWebObservers = [NSMutableDictionary dictionary];
-        gHandoffActive = NO;
-        gActiveTab = nil;
         gProfiles = [NSMutableArray array];
-        gSpaceChoices = [NSMutableArray array];
         gPatchPath = state[@"patch"] ?: @"";
         gSupportPath = state[@"support"] ?: @"";
         gSetupGuide = state[@"setup"];
@@ -7043,7 +7581,6 @@ uint64_t crab_ui_open_workspace(const void *stateBytes, size_t stateLen) {
         gChatDrafts = [NSMutableDictionary dictionary];
         gChatDraftEdited = [NSMutableSet set];
         gSeenTurnIds = [NSMutableSet set];
-        gChatRawInitialized = NO;
         gSavedConversations = [NSMutableArray array];
         gConversationsArchiveError = nil;
         LoadSavedConversationsFromDisk();
@@ -7059,603 +7596,46 @@ uint64_t crab_ui_open_workspace(const void *stateBytes, size_t stateLen) {
         gSettings = [state[@"settings"] isKindOfClass:NSDictionary.class] ? state[@"settings"] : @{};
         gDownloadsDirectory = nil;
         if (!gSuppressedDownloadIds) gSuppressedDownloadIds = [NSMutableSet set];
-        NSDictionary *initialSpace = nil;
-        NSString *activeSpaceId = state[@"activeSpace"] ?: @"";
-        for (NSDictionary *profile in state[@"profiles"] ?: @[]) {
-            NSMutableDictionary *pm = [profile mutableCopy];
-            NSMutableArray *spaces = [NSMutableArray array];
-            for (NSDictionary *s in profile[@"spaces"] ?: @[]) {
-                NSMutableDictionary *sm = [NSMutableDictionary dictionary];
-                sm[@"id"] = s[@"id"] ?: @"";
-                sm[@"title"] = s[@"title"] ?: @"CrabScape";
-                sm[@"profileId"] = s[@"profileId"] ?: profile[@"id"] ?: @"";
-                sm[@"profileName"] = profile[@"name"] ?: @"";
-                sm[@"profileUUID"] = s[@"profileUUID"] ?: @"";
-                sm[@"active"] = s[@"active"] ?: @"";
-                sm[@"activePane"] = s[@"activePane"] ?: @"";
-                sm[@"layout"] = s[@"layout"] ?: @{@"kind": @"pane", @"paneID": @"pn_main"};
-                sm[@"panes"] = [NSMutableDictionary dictionaryWithDictionary:s[@"panes"] ?: @{}];
-                sm[@"newIds"] = [NSMutableArray array];
-                sm[@"closedIds"] = [NSMutableArray array];
-                NSMutableArray *tabs = [NSMutableArray array];
-                for (NSDictionary *t in s[@"tabs"] ?: @[]) {
-                    NSMutableDictionary *tm = [t mutableCopy];
-                    tm[@"existing"] = @YES;
-                    [tabs addObject:tm];
-                    NSView *view = BNKView(tm[@"id"]);
-                    if (view) {
-                        [view removeFromSuperview];
-                        [view.window close];
-                        gViews[tm[@"id"]] = (WKWebView *)view;
-                        TrackWebView(tm[@"id"], (WKWebView *)view);
-                        ApplyDefaultZoom((WKWebView *)view);
-                        SetupDownloadCapture(tm[@"id"]);
+        gCatalogueNames = [NSSet setWithArray:state[@"toolNames"] ?: @[]];
+        NSDictionary *scene = state[@"scene"];
+        gAgentProfileName = scene[@"agentProfileName"];
+        // Mutable containers are the live representation of Blood's typed scene.
+        for (NSMutableDictionary *profile in scene[@"profiles"]) {
+            profile[@"isIncognito"] = @NO;
+            [gProfiles addObject:profile];
+        }
+        for (NSDictionary *entry in gSettings[@"windowPlacements"]) {
+            if ([entry[@"id"] length]) gWindowPlacements[entry[@"id"]] = entry;
+        }
+        BOOL restore = !gSettings[@"restoreSessionOnLaunch"] || [gSettings[@"restoreSessionOnLaunch"] boolValue];
+        NSString *preferred = scene[@"focusedWindow"];
+        for (NSDictionary *row in scene[@"windows"]) {
+            if (!restore && ![row[@"id"] isEqual:preferred]) {
+                // Leave unopened windows on disk. Reopen Window can still
+                // restore them, including their profile and split layouts.
+                NSMutableArray *spaces = [NSMutableArray array];
+                for (NSDictionary *profile in gProfiles) {
+                    for (NSDictionary *space in [profile[@"spaces"] copy]) {
+                        if (![space[@"windowId"] isEqual:row[@"id"]]) continue;
+                        [spaces addObject:space];
+                        [profile[@"spaces"] removeObjectIdenticalTo:space];
                     }
                 }
-                sm[@"tabs"] = tabs;
-                [spaces addObject:sm];
-                if (!initialSpace && [sm[@"id"] isEqual:activeSpaceId]) initialSpace = sm;
+                [gReopenWindows addObject:@{@"id":row[@"id"], @"activeSpace":row[@"activeSpace"], @"spaces":spaces}];
+                continue;
             }
-            pm[@"isIncognito"] = profile[@"isIncognito"] ?: @NO;
-            pm[@"spaces"] = spaces;
-            [gProfiles addObject:pm];
+            CrabWindowController *ui = [CrabWindowController new];
+            ui->_windowId = row[@"id"];
+            if (!OpenBrowserWindow(ui, row[@"activeSpace"])) return 0;
         }
-        if (!initialSpace) {
-            for (NSDictionary *profile in gProfiles) {
-                NSArray *spaces = profile[@"spaces"];
-                if (spaces.count) { initialSpace = spaces[0]; break; }
-            }
-        }
-        if (!initialSpace) return 0;
-        gSpace = [initialSpace mutableCopy];
-        // Keep the same mutable dictionary object referenced inside gProfiles.
-        for (NSDictionary *profile in gProfiles) {
-            NSMutableArray *spaces = profile[@"spaces"];
-            for (NSUInteger i = 0; i < spaces.count; i++) {
-                if ([spaces[i][@"id"] isEqual:gSpace[@"id"]]) {
-                    gSpace = spaces[i];
-                    break;
-                }
-            }
-        }
-        [gSpaceChoices removeAllObjects];
-        for (NSDictionary *profile in gProfiles) {
-            NSString *pname = ProfileDisplayName(profile);
-            for (NSMutableDictionary *sm in (NSArray *)profile[@"spaces"]) {
-                sm[@"profileName"] = pname;
-                NSString *stitle = sm[@"title"] ?: @"";
-                NSString *label = pname;
-                if (stitle.length) {
-                    label = pname.length ? [NSString stringWithFormat:@"%@ — %@", pname, stitle] : stitle;
-                }
-                if (!label.length) label = @"Profile";
-                sm[@"choiceLabel"] = label;
-                [gSpaceChoices addObject:sm];
-            }
-        }
-        gTabs = gSpace[@"tabs"];
-        gPaneItems = gSpace[@"panes"];
-        gLayout = gSpace[@"layout"];
-        gProfileUUID = gSpace[@"profileUUID"] ?: @"";
-        gNewIds = gSpace[@"newIds"];
-        gClosedIds = gSpace[@"closedIds"];
-        gActivePane = gSpace[@"activePane"] ?: gPaneItems.allKeys.firstObject ?: @"";
-        if (!gPaneItems.count) {
-            NSString *pid = gActivePane.length ? gActivePane : @"pn_main";
-            gPaneItems[pid] = gTabs.count ? gTabs[0][@"id"] : @"";
-            gLayout = @{@"kind": @"pane", @"paneID": pid};
-            gActivePane = pid;
-        }
-        NSRect frame = NSMakeRect(0, 0, 1280, 860);
-        NSWindow *window = [[NSWindow alloc] initWithContentRect:frame
-            styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable)
-            backing:NSBackingStoreBuffered defer:NO];
-        window.title = state[@"title"] ?: @"CrabScape";
-        window.releasedWhenClosed = NO;
-        window.delegate = gDelegate;
-        gClosed = NO;
-        NSView *root = [[NSView alloc] initWithFrame:frame];
-        CrabSidebarView *sidebar = [[CrabSidebarView alloc] initWithFrame:NSMakeRect(0, 0, 250, 860)];
-        sidebar.translatesAutoresizingMaskIntoConstraints = NO;
-        NSView *content = [[NSView alloc] initWithFrame:NSMakeRect(250, 0, 1030, 860)];
-        content.translatesAutoresizingMaskIntoConstraints = NO;
-        NSView *sidebarDivider = [[NSView alloc] initWithFrame:NSZeroRect];
-        sidebarDivider.wantsLayer = YES;
-        sidebarDivider.layer.backgroundColor = [NSColor.separatorColor colorWithAlphaComponent:0.55].CGColor;
-        sidebarDivider.translatesAutoresizingMaskIntoConstraints = NO;
-        gSidebarView = sidebar;
-        gSidebarDividerView = sidebarDivider;
-        gSidebarWidthConstraint = [sidebar.widthAnchor constraintEqualToConstant:250];
-        gSidebarCollapsed = NO;
-        gChatPane = [[CrabSidebarView alloc] initWithFrame:NSZeroRect];
-        gChatPane.translatesAutoresizingMaskIntoConstraints = NO;
-        gChatPane.hidden = YES;
-        gChatDivider = [[NSView alloc] initWithFrame:NSZeroRect];
-        gChatDivider.wantsLayer = YES;
-        gChatDivider.layer.backgroundColor = [NSColor.separatorColor colorWithAlphaComponent:0.55].CGColor;
-        gChatDivider.translatesAutoresizingMaskIntoConstraints = NO;
-        gChatDivider.hidden = YES;
-        NSTextField *chatTitle = [NSTextField labelWithString:@"Agent"];
-        chatTitle.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
-        chatTitle.textColor = NSColor.labelColor;
-        chatTitle.translatesAutoresizingMaskIntoConstraints = NO;
-        [gChatPane addSubview:chatTitle];
-        gSharePageButton = [NSButton buttonWithTitle:@"Share Page…" target:gDelegate action:@selector(sharePagePicker:)];
-        gSharePageButton.bezelStyle = NSBezelStyleTexturedRounded;
-        gSharePageButton.controlSize = NSControlSizeSmall;
-        gSharePageButton.translatesAutoresizingMaskIntoConstraints = NO;
-        gSharePageButton.toolTip = @"Attach an open page snapshot to this page's chat";
-        [gSharePageButton setAccessibilityLabel:@"Share Page with Chat"];
-        [gChatPane addSubview:gSharePageButton];
-        gChatSaveButton = [NSButton buttonWithTitle:@"Save" target:gDelegate action:@selector(toggleSaveConversation:)];
-        gChatSaveButton.bezelStyle = NSBezelStyleTexturedRounded;
-        gChatSaveButton.controlSize = NSControlSizeSmall;
-        gChatSaveButton.translatesAutoresizingMaskIntoConstraints = NO;
-        gChatSaveButton.enabled = NO;
-        gChatSaveButton.toolTip = @"Save this conversation on this Mac";
-        [gChatSaveButton setAccessibilityLabel:@"Save conversation"];
-        [gChatPane addSubview:gChatSaveButton];
-        gChatStatus = [NSTextField labelWithString:@"Idle"];
-        gChatStatus.font = [NSFont systemFontOfSize:11 weight:NSFontWeightRegular];
-        gChatStatus.textColor = NSColor.secondaryLabelColor;
-        gChatStatus.translatesAutoresizingMaskIntoConstraints = NO;
-        [gChatPane addSubview:gChatStatus];
-        gPageThreadButton = [NSButton buttonWithTitle:@"Thread" target:gDelegate action:@selector(showPageThread:)];
-        gPageThreadButton.bezelStyle = NSBezelStyleTexturedRounded;
-        gPageThreadButton.controlSize = NSControlSizeSmall;
-        gPageThreadButton.translatesAutoresizingMaskIntoConstraints = NO;
-        gPageThreadButton.enabled = NO;
-        gPageThreadButton.toolTip = @"Open this page's thread and cancel controls";
-        [gPageThreadButton setAccessibilityLabel:@"Open page thread"];
-        [gChatPane addSubview:gPageThreadButton];
-        gChatContextStack = [[NSStackView alloc] initWithFrame:NSZeroRect];
-        gChatContextStack.orientation = NSUserInterfaceLayoutOrientationVertical;
-        gChatContextStack.alignment = NSLayoutAttributeLeading;
-        gChatContextStack.spacing = 2;
-        gChatContextStack.translatesAutoresizingMaskIntoConstraints = NO;
-        [gChatPane addSubview:gChatContextStack];
-        NSScrollView *chatScroll = [[NSScrollView alloc] initWithFrame:NSZeroRect];
-        chatScroll.translatesAutoresizingMaskIntoConstraints = NO;
-        chatScroll.hasVerticalScroller = YES;
-        chatScroll.autohidesScrollers = YES;
-        chatScroll.drawsBackground = NO;
-        chatScroll.borderType = NSNoBorder;
-        gChatText = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 276, 400)];
-        gChatText.editable = NO;
-        gChatText.selectable = YES;
-        gChatText.drawsBackground = NO;
-        gChatText.richText = YES;
-        gChatText.textContainerInset = NSMakeSize(6, 8);
-        gChatText.verticallyResizable = YES;
-        gChatText.horizontallyResizable = NO;
-        gChatText.autoresizingMask = NSViewWidthSizable;
-        gChatText.textContainer.widthTracksTextView = YES;
-        gChatText.textContainer.containerSize = NSMakeSize(276, CGFLOAT_MAX);
-        chatScroll.documentView = gChatText;
-        [gChatPane addSubview:chatScroll];
-        gChatScroll = chatScroll;
-        gWorkSwitcher = [NSSegmentedControl segmentedControlWithLabels:@[@"Conversation", @"Work"]
-            trackingMode:NSSegmentSwitchTrackingSelectOne target:gDelegate action:@selector(switchAgentView:)];
-        gWorkSwitcher.selectedSegment = 0;
-        gWorkSwitcher.translatesAutoresizingMaskIntoConstraints = NO;
-        [gChatPane addSubview:gWorkSwitcher];
-        gSideWork = [NSView new];
-        gSideWork.hidden = YES;
-        gSideWork.translatesAutoresizingMaskIntoConstraints = NO;
-        [gChatPane addSubview:gSideWork];
-        gSideWorkPicker = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
-        gSideWorkPicker.accessibilityLabel = @"Work item";
-        gSideWorkPicker.target = gDelegate;
-        gSideWorkPicker.action = @selector(selectSideWork:);
-        [gSideWorkPicker setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
-        gSideReview = [NSButton buttonWithTitle:@"Review…" target:gDelegate action:@selector(reviewSideWork:)];
-        NSScrollView *detail = [NSTextView scrollableTextView];
-        detail.borderType = NSNoBorder;
-        detail.drawsBackground = NO;
-        detail.hasVerticalScroller = YES;
-        gSideWorkText = detail.documentView;
-        gSideWorkText.editable = NO;
-        gSideWorkText.drawsBackground = NO;
-        gSideWorkText.textContainerInset = NSMakeSize(4, 8);
-        gSideWorkText.accessibilityLabel = @"Agent work";
-        for (NSView *view in @[gSideWorkPicker, gSideReview, detail]) {
-            view.translatesAutoresizingMaskIntoConstraints = NO;
-            [gSideWork addSubview:view];
-        }
-        [NSLayoutConstraint activateConstraints:@[
-            [gWorkSwitcher.leadingAnchor constraintEqualToAnchor:gChatPane.leadingAnchor constant:12],
-            [gWorkSwitcher.trailingAnchor constraintEqualToAnchor:gChatPane.trailingAnchor constant:-12],
-            [gWorkSwitcher.topAnchor constraintEqualToAnchor:gChatContextStack.bottomAnchor constant:6],
-            [gSideWork.leadingAnchor constraintEqualToAnchor:gChatPane.leadingAnchor constant:10],
-            [gSideWork.trailingAnchor constraintEqualToAnchor:gChatPane.trailingAnchor constant:-10],
-            [gSideWork.topAnchor constraintEqualToAnchor:chatScroll.topAnchor],
-            [gSideWork.bottomAnchor constraintEqualToAnchor:chatScroll.bottomAnchor],
-            [gSideWorkPicker.leadingAnchor constraintEqualToAnchor:gSideWork.leadingAnchor],
-            [gSideWorkPicker.trailingAnchor constraintEqualToAnchor:gSideWork.trailingAnchor],
-            [gSideWorkPicker.topAnchor constraintEqualToAnchor:gSideWork.topAnchor constant:4],
-            [detail.topAnchor constraintEqualToAnchor:gSideWorkPicker.bottomAnchor constant:6],
-            [detail.leadingAnchor constraintEqualToAnchor:gSideWork.leadingAnchor],
-            [detail.trailingAnchor constraintEqualToAnchor:gSideWork.trailingAnchor],
-            [detail.bottomAnchor constraintEqualToAnchor:gSideReview.topAnchor constant:-6],
-            [gSideReview.leadingAnchor constraintEqualToAnchor:gSideWork.leadingAnchor],
-            [gSideReview.bottomAnchor constraintEqualToAnchor:gSideWork.bottomAnchor constant:-4],
-        ]];
-        gChatInput = [[NSTextField alloc] initWithFrame:NSZeroRect];
-        gChatInput.placeholderString = @"Message the agent…";
-        gChatInput.target = gDelegate;
-        gChatInput.action = @selector(chatSend:);
-        gChatInput.delegate = gDelegate;
-        gChatInput.translatesAutoresizingMaskIntoConstraints = NO;
-        [gChatPane addSubview:gChatInput];
-        NSButton *chatSendButton = [NSButton buttonWithTitle:@"Send" target:gDelegate action:@selector(chatSend:)];
-        chatSendButton.bezelStyle = NSBezelStyleTexturedRounded;
-        chatSendButton.translatesAutoresizingMaskIntoConstraints = NO;
-        [gChatPane addSubview:chatSendButton];
-        [NSLayoutConstraint activateConstraints:@[
-            [chatTitle.leadingAnchor constraintEqualToAnchor:gChatPane.leadingAnchor constant:14],
-            [chatTitle.topAnchor constraintEqualToAnchor:gChatPane.topAnchor constant:12],
-            [chatTitle.trailingAnchor constraintLessThanOrEqualToAnchor:gChatSaveButton.leadingAnchor constant:-6],
-            [gChatSaveButton.trailingAnchor constraintEqualToAnchor:gSharePageButton.leadingAnchor constant:-6],
-            [gChatSaveButton.centerYAnchor constraintEqualToAnchor:chatTitle.centerYAnchor],
-            [gChatSaveButton.heightAnchor constraintEqualToConstant:22],
-            [gSharePageButton.trailingAnchor constraintEqualToAnchor:gChatPane.trailingAnchor constant:-10],
-            [gSharePageButton.centerYAnchor constraintEqualToAnchor:chatTitle.centerYAnchor],
-            [gSharePageButton.heightAnchor constraintEqualToConstant:22],
-            [gChatStatus.leadingAnchor constraintEqualToAnchor:gChatPane.leadingAnchor constant:14],
-            [gChatStatus.topAnchor constraintEqualToAnchor:chatTitle.bottomAnchor constant:2],
-            [gChatStatus.trailingAnchor constraintLessThanOrEqualToAnchor:gPageThreadButton.leadingAnchor constant:-6],
-            [gPageThreadButton.trailingAnchor constraintEqualToAnchor:gChatPane.trailingAnchor constant:-10],
-            [gPageThreadButton.centerYAnchor constraintEqualToAnchor:gChatStatus.centerYAnchor],
-            [gPageThreadButton.heightAnchor constraintEqualToConstant:22],
-            [gChatContextStack.leadingAnchor constraintEqualToAnchor:gChatPane.leadingAnchor constant:12],
-            [gChatContextStack.trailingAnchor constraintEqualToAnchor:gChatPane.trailingAnchor constant:-12],
-            [gChatContextStack.topAnchor constraintEqualToAnchor:gChatStatus.bottomAnchor constant:6],
-            [chatScroll.leadingAnchor constraintEqualToAnchor:gChatPane.leadingAnchor],
-            [chatScroll.trailingAnchor constraintEqualToAnchor:gChatPane.trailingAnchor],
-            [chatScroll.topAnchor constraintEqualToAnchor:gWorkSwitcher.bottomAnchor constant:6],
-            [chatScroll.bottomAnchor constraintEqualToAnchor:gChatInput.topAnchor constant:-8],
-            [gChatInput.leadingAnchor constraintEqualToAnchor:gChatPane.leadingAnchor constant:12],
-            [gChatInput.bottomAnchor constraintEqualToAnchor:gChatPane.bottomAnchor constant:-12],
-            [gChatInput.heightAnchor constraintEqualToConstant:30],
-            [chatSendButton.leadingAnchor constraintEqualToAnchor:gChatInput.trailingAnchor constant:8],
-            [chatSendButton.trailingAnchor constraintEqualToAnchor:gChatPane.trailingAnchor constant:-12],
-            [chatSendButton.centerYAnchor constraintEqualToAnchor:gChatInput.centerYAnchor],
-            [chatSendButton.widthAnchor constraintEqualToConstant:58],
-            [chatSendButton.heightAnchor constraintEqualToConstant:30],
-        ]];
-        gChatWidthConstraint = [gChatPane.widthAnchor constraintEqualToConstant:300];
-
-        gProfilePopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 230, 28) pullsDown:NO];
-        gProfilePopup.translatesAutoresizingMaskIntoConstraints = NO;
-        gProfilePopup.target = gDelegate;
-        gProfilePopup.action = @selector(profileChanged:);
-        gProfilePopup.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
-        gProfilePopup.toolTip = @"Switch profile or space";
-        [gProfilePopup setAccessibilityLabel:@"Profile and space"];
-        RebuildProfilePopup();
-        [sidebar addSubview:gProfilePopup];
-        NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 52, 250, 750)];
-        scroll.translatesAutoresizingMaskIntoConstraints = NO;
-        scroll.hasVerticalScroller = YES;
-        scroll.autohidesScrollers = YES;
-        scroll.scrollerStyle = NSScrollerStyleOverlay;
-        scroll.drawsBackground = NO;
-        scroll.contentView.drawsBackground = NO;
-        gTable = [[NSTableView alloc] initWithFrame:scroll.bounds];
-        NSTableColumn *col = [[NSTableColumn alloc] initWithIdentifier:@"tab"];
-        col.width = 250;
-        col.resizingMask = NSTableColumnAutoresizingMask;
-        [gTable addTableColumn:col];
-        gTable.headerView = nil;
-        gTable.rowHeight = 36;
-        gTable.intercellSpacing = NSMakeSize(0, 0);
-        gTable.backgroundColor = NSColor.clearColor;
-        gTable.columnAutoresizingStyle = NSTableViewLastColumnOnlyAutoresizingStyle;
-        gTable.dataSource = gDelegate;
-        gTable.delegate = gDelegate;
-        gTable.selectionHighlightStyle = NSTableViewSelectionHighlightStyleSourceList;
-        [gTable registerForDraggedTypes:@[CrabTabType]];
-        scroll.documentView = gTable;
-        scroll.scrollerStyle = NSScrollerStyleOverlay;
-        scroll.autohidesScrollers = YES;
-        scroll.drawsBackground = NO;
-        scroll.contentView.drawsBackground = NO;
-        gTable.backgroundColor = NSColor.clearColor;
-        gTabMenu = [[NSMenu alloc] initWithTitle:@"Tab"];
-        NSMenuItem *ctxCoopStatus = [[NSMenuItem alloc] initWithTitle:@"Shared with agent" action:nil keyEquivalent:@""];
-        ctxCoopStatus.tag = 900;
-        ctxCoopStatus.hidden = YES;
-        gTabMenu.autoenablesItems = NO;
-        [gTabMenu addItem:ctxCoopStatus];
-        NSMenuItem *ctxThread = [[NSMenuItem alloc] initWithTitle:@"Page Thread…" action:@selector(showPageThread:) keyEquivalent:@""];
-        ctxThread.target = gDelegate;
-        [gTabMenu addItem:ctxThread];
-        NSMenuItem *ctxShareAgent = [[NSMenuItem alloc] initWithTitle:@"Share with Agent Session…" action:@selector(shareTabWithAgent:) keyEquivalent:@""];
-        ctxShareAgent.target = gDelegate;
-        [gTabMenu addItem:ctxShareAgent];
-        NSMenuItem *ctxStopShare = [[NSMenuItem alloc] initWithTitle:@"Stop Sharing" action:@selector(stopSharingTab:) keyEquivalent:@""];
-        ctxStopShare.target = gDelegate;
-        [gTabMenu addItem:ctxStopShare];
-        NSMenuItem *ctxTakeOver = [[NSMenuItem alloc] initWithTitle:@"Take Over Tab" action:@selector(takeOverTab:) keyEquivalent:@""];
-        ctxTakeOver.target = gDelegate;
-        [gTabMenu addItem:ctxTakeOver];
-        NSMenuItem *ctxHandback = [[NSMenuItem alloc] initWithTitle:@"Hand Back Tab with Note…" action:@selector(handbackTabWithNote:) keyEquivalent:@""];
-        ctxHandback.target = gDelegate;
-        [gTabMenu addItem:ctxHandback];
-        NSMenuItem *ctxPause = [[NSMenuItem alloc] initWithTitle:@"Pause / Resume Agent Sharing" action:@selector(togglePauseAgentShares:) keyEquivalent:@""];
-        ctxPause.target = gDelegate;
-        [gTabMenu addItem:ctxPause];
-        NSMenuItem *ctxShare = [[NSMenuItem alloc] initWithTitle:@"Share with This Page's Chat" action:@selector(shareActivePageWithChat:) keyEquivalent:@""];
-        ctxShare.target = gDelegate;
-        [gTabMenu addItem:ctxShare];
-        [gTabMenu addItem:[NSMenuItem separatorItem]];
-        NSMenuItem *ctxSplitRight = [[NSMenuItem alloc] initWithTitle:@"Split Right" action:@selector(splitRight:) keyEquivalent:@""];
-        ctxSplitRight.target = gDelegate;
-        [gTabMenu addItem:ctxSplitRight];
-        NSMenuItem *ctxSplitDown = [[NSMenuItem alloc] initWithTitle:@"Split Down" action:@selector(splitDown:) keyEquivalent:@""];
-        ctxSplitDown.target = gDelegate;
-        [gTabMenu addItem:ctxSplitDown];
-        [gTabMenu addItem:[NSMenuItem separatorItem]];
-        NSMenuItem *ctxRename = [[NSMenuItem alloc] initWithTitle:@"Rename Tab…" action:@selector(renameTab:) keyEquivalent:@""];
-        ctxRename.target = gDelegate;
-        ctxRename.tag = 11;
-        [gTabMenu addItem:ctxRename];
-        NSMenuItem *ctxPin = [[NSMenuItem alloc] initWithTitle:@"Pin Tab" action:@selector(togglePinTab:) keyEquivalent:@""];
-        ctxPin.target = gDelegate;
-        ctxPin.tag = 12;
-        [gTabMenu addItem:ctxPin];
-        [gTabMenu addItem:[NSMenuItem separatorItem]];
-        NSMenuItem *ctxCloseTab = [[NSMenuItem alloc] initWithTitle:@"Close Tab" action:@selector(closeTab:) keyEquivalent:@""];
-        ctxCloseTab.target = gDelegate;
-        [gTabMenu addItem:ctxCloseTab];
-        gTabMenu.delegate = gDelegate;
-        gTable.menu = gTabMenu;
-        [sidebar addSubview:scroll];
-        NSButton *newBtn = [NSButton buttonWithTitle:@"New Tab" target:gDelegate action:@selector(newTab:)];
-        NSButton *closeBtn = [NSButton buttonWithTitle:@"Close" target:gDelegate action:@selector(closeTab:)];
-        gCloseButton = closeBtn;
-        newBtn.bezelStyle = NSBezelStyleTexturedRounded;
-        closeBtn.bezelStyle = NSBezelStyleTexturedRounded;
-        newBtn.toolTip = @"New tab (⌘T)";
-        closeBtn.toolTip = @"Close tab (⌘W)";
-        newBtn.translatesAutoresizingMaskIntoConstraints = NO;
-        closeBtn.translatesAutoresizingMaskIntoConstraints = NO;
-        [newBtn.heightAnchor constraintEqualToConstant:28].active = YES;
-        [closeBtn.heightAnchor constraintEqualToConstant:28].active = YES;
-        [sidebar addSubview:newBtn];
-        [sidebar addSubview:closeBtn];
-        gAgentButton = [NSButton buttonWithTitle:@"" target:gDelegate action:@selector(showAgents:)];
-        gAgentButton.translatesAutoresizingMaskIntoConstraints = NO;
-        gAgentButton.bezelStyle = NSBezelStyleTexturedRounded;
-        gAgentButton.imagePosition = NSImageLeading;
-        gAgentButton.alignment = NSTextAlignmentLeft;
-        gAgentButton.lineBreakMode = NSLineBreakByTruncatingTail;
-        gAgentButton.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
-        [sidebar addSubview:gAgentButton];
-        gWorkAttention = [NSTextField labelWithString:@""];
-        gWorkAttention.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
-        gWorkAttention.textColor = NSColor.secondaryLabelColor;
-        gWorkAttention.hidden = YES;
-        gWorkAttention.translatesAutoresizingMaskIntoConstraints = NO;
-        gWorkAttentionHeight = [gWorkAttention.heightAnchor constraintEqualToConstant:0];
-        [sidebar addSubview:gWorkAttention];
-        CrabSidebarFadeView *fade = [[CrabSidebarFadeView alloc] initWithFrame:NSZeroRect];
-        fade.translatesAutoresizingMaskIntoConstraints = NO;
-        [sidebar addSubview:fade];
-        [fade.leadingAnchor constraintEqualToAnchor:sidebar.leadingAnchor].active = YES;
-        [fade.trailingAnchor constraintEqualToAnchor:sidebar.trailingAnchor].active = YES;
-        [fade.bottomAnchor constraintEqualToAnchor:gWorkAttention.topAnchor constant:-6].active = YES;
-        [fade.heightAnchor constraintEqualToConstant:18].active = YES;
-
-        NSView *bar = [[NSView alloc] initWithFrame:NSMakeRect(0, 816, 1030, 44)];
-        bar.translatesAutoresizingMaskIntoConstraints = NO;
-        NSButton *back = ToolbarIconButton(@"chevron.left", @"Back", gDelegate, @selector(back:));
-        NSButton *forward = ToolbarIconButton(@"chevron.right", @"Forward", gDelegate, @selector(forward:));
-        NSButton *reload = ToolbarIconButton(@"arrow.clockwise", @"Reload", gDelegate, @selector(reload:));
-        NSButton *stop = ToolbarIconButton(@"stop.fill", @"Stop", gDelegate, @selector(stop:));
-        gSiteButton = ToolbarIconButton(@"slider.horizontal.3", @"Site Permissions", gDelegate, @selector(showPermissions:));
-        gBookmarkButton = ToolbarIconButton(@"star", @"Bookmark", gDelegate, @selector(toggleBookmark:));
-        NSButton *zoomOut = ToolbarIconButton(@"minus.magnifyingglass", @"Zoom Out", gDelegate, @selector(zoomOut:));
-        NSButton *zoomIn = ToolbarIconButton(@"plus.magnifyingglass", @"Zoom In", gDelegate, @selector(zoomIn:));
-        gAddress = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 500, 26)];
-        gAddress.placeholderString = @"Enter a URL";
-        gAddress.target = gDelegate;
-        gAddress.action = @selector(navigate:);
-        [gAddress setContentHuggingPriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
-        [gAddress setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
-        gHandoffButton = [NSButton buttonWithTitle:@"Handoff" target:gDelegate action:@selector(handoff:)];
-        NSButton *cookies = [NSButton buttonWithTitle:@"Cookies" target:gDelegate action:@selector(showCookies:)];
-        NSButton *library = [NSButton buttonWithTitle:@"Library" target:gDelegate action:@selector(showLibrary:)];
-        gBackButton = back;
-        gForwardButton = forward;
-        gReloadButton = reload;
-        gStopButton = stop;
-        gZoomOutButton = zoomOut;
-        gZoomInButton = zoomIn;
-        gCookiesButton = cookies;
-        gLibraryButton = library;
-        for (NSButton *b in @[gHandoffButton, cookies, library]) {
-            b.bezelStyle = NSBezelStyleTexturedRounded;
-            b.translatesAutoresizingMaskIntoConstraints = NO;
-            [b.heightAnchor constraintEqualToConstant:28].active = YES;
-        }
-        [gAddress.heightAnchor constraintEqualToConstant:28].active = YES;
-        NSStackView *stack = [NSStackView stackViewWithViews:@[back, forward, reload, stop, gSiteButton, gAddress, gBookmarkButton, zoomOut, zoomIn, gHandoffButton, cookies, library]];
-        stack.orientation = NSUserInterfaceLayoutOrientationHorizontal;
-        stack.alignment = NSLayoutAttributeCenterY;
-        stack.distribution = NSStackViewDistributionFill;
-        stack.spacing = 2;
-        stack.edgeInsets = NSEdgeInsetsMake(6, 8, 6, 8);
-        stack.translatesAutoresizingMaskIntoConstraints = NO;
-        [bar addSubview:stack];
-        gPaneHost = [[CrabDropHostView alloc] initWithFrame:NSMakeRect(0, 0, 1030, 816)];
-        gPaneHost.translatesAutoresizingMaskIntoConstraints = NO;
-        [gPaneHost registerForDraggedTypes:@[CrabTabType]];
-        [content addSubview:bar];
-        [content addSubview:gPaneHost];
-        gStatusBanner = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, 360, 30)];
-        gStatusBanner.material = NSVisualEffectMaterialHUDWindow;
-        gStatusBanner.blendingMode = NSVisualEffectBlendingModeWithinWindow;
-        gStatusBanner.state = NSVisualEffectStateActive;
-        gStatusBanner.wantsLayer = YES;
-        gStatusBanner.layer.cornerRadius = 15;
-        gStatusBanner.layer.masksToBounds = YES;
-        gStatusBanner.translatesAutoresizingMaskIntoConstraints = NO;
-        gStatusBanner.hidden = YES;
-        gStatusSpinner = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(0, 0, 14, 14)];
-        gStatusSpinner.style = NSProgressIndicatorStyleSpinning;
-        gStatusSpinner.controlSize = NSControlSizeSmall;
-        gStatusSpinner.displayedWhenStopped = NO;
-        gStatusSpinner.translatesAutoresizingMaskIntoConstraints = NO;
-        [gStatusSpinner.widthAnchor constraintEqualToConstant:14].active = YES;
-        [gStatusSpinner.heightAnchor constraintEqualToConstant:14].active = YES;
-        gStatusIcon = [[NSImageView alloc] initWithFrame:NSMakeRect(0, 0, 16, 16)];
-        gStatusIcon.image = [NSImage imageWithSystemSymbolName:@"exclamationmark.triangle.fill" accessibilityDescription:@"Error"];
-        gStatusIcon.contentTintColor = NSColor.systemOrangeColor;
-        gStatusIcon.hidden = YES;
-        gStatusIcon.translatesAutoresizingMaskIntoConstraints = NO;
-        [gStatusIcon.widthAnchor constraintEqualToConstant:16].active = YES;
-        [gStatusIcon.heightAnchor constraintEqualToConstant:16].active = YES;
-        gStatusLabel = [NSTextField labelWithString:@""];
-        gStatusLabel.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
-        gStatusLabel.textColor = NSColor.labelColor;
-        gStatusLabel.lineBreakMode = NSLineBreakByTruncatingTail;
-        gStatusLabel.translatesAutoresizingMaskIntoConstraints = NO;
-        NSStackView *statusStack = [NSStackView stackViewWithViews:@[gStatusSpinner, gStatusIcon, gStatusLabel]];
-        statusStack.orientation = NSUserInterfaceLayoutOrientationHorizontal;
-        statusStack.alignment = NSLayoutAttributeCenterY;
-        statusStack.spacing = 6;
-        statusStack.edgeInsets = NSEdgeInsetsMake(7, 12, 7, 14);
-        statusStack.translatesAutoresizingMaskIntoConstraints = NO;
-        [gStatusBanner addSubview:statusStack];
-        [content addSubview:gStatusBanner];
-        gFindBar = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, 360, 36)];
-        gFindBar.material = NSVisualEffectMaterialHUDWindow;
-        gFindBar.blendingMode = NSVisualEffectBlendingModeWithinWindow;
-        gFindBar.state = NSVisualEffectStateActive;
-        gFindBar.wantsLayer = YES;
-        gFindBar.layer.cornerRadius = 18;
-        gFindBar.layer.masksToBounds = YES;
-        gFindBar.translatesAutoresizingMaskIntoConstraints = NO;
-        gFindBar.hidden = YES;
-        gFindField = [[NSSearchField alloc] initWithFrame:NSZeroRect];
-        gFindField.placeholderString = @"Find in page";
-        gFindField.target = gDelegate;
-        gFindField.action = @selector(findNext:);
-        gFindField.translatesAutoresizingMaskIntoConstraints = NO;
-        [gFindField.widthAnchor constraintEqualToConstant:200].active = YES;
-        gFindStatus = [NSTextField labelWithString:@""];
-        gFindStatus.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
-        gFindStatus.textColor = NSColor.secondaryLabelColor;
-        gFindStatus.alignment = NSTextAlignmentCenter;
-        gFindStatus.translatesAutoresizingMaskIntoConstraints = NO;
-        [gFindStatus.widthAnchor constraintEqualToConstant:68].active = YES;
-        NSButton *findPrev = ToolbarIconButton(@"chevron.up", @"Previous Match", gDelegate, @selector(findPrevious:));
-        NSButton *findNext = ToolbarIconButton(@"chevron.down", @"Next Match", gDelegate, @selector(findNext:));
-        NSButton *findClose = ToolbarIconButton(@"xmark", @"Close Find", gDelegate, @selector(closeFind:));
-        NSStackView *findStack = [NSStackView stackViewWithViews:@[gFindField, gFindStatus, findPrev, findNext, findClose]];
-        findStack.orientation = NSUserInterfaceLayoutOrientationHorizontal;
-        findStack.alignment = NSLayoutAttributeCenterY;
-        findStack.spacing = 4;
-        findStack.edgeInsets = NSEdgeInsetsMake(4, 10, 4, 8);
-        findStack.translatesAutoresizingMaskIntoConstraints = NO;
-        [gFindBar addSubview:findStack];
-        [content addSubview:gFindBar];
-        [root addSubview:sidebar];
-        [root addSubview:content];
-        [root addSubview:gChatPane];
-        [root addSubview:gChatDivider];
-        [root addSubview:sidebarDivider];
-        [NSLayoutConstraint activateConstraints:@[
-            [sidebar.leadingAnchor constraintEqualToAnchor:root.leadingAnchor],
-            [sidebar.topAnchor constraintEqualToAnchor:root.topAnchor],
-            [sidebar.bottomAnchor constraintEqualToAnchor:root.bottomAnchor],
-            gSidebarWidthConstraint,
-            [sidebarDivider.trailingAnchor constraintEqualToAnchor:sidebar.trailingAnchor],
-            [sidebarDivider.topAnchor constraintEqualToAnchor:root.topAnchor],
-            [sidebarDivider.bottomAnchor constraintEqualToAnchor:root.bottomAnchor],
-            [sidebarDivider.widthAnchor constraintEqualToConstant:1],
-            gChatWidthConstraint,
-            [gChatPane.trailingAnchor constraintEqualToAnchor:root.trailingAnchor],
-            [gChatPane.topAnchor constraintEqualToAnchor:root.topAnchor],
-            [gChatPane.bottomAnchor constraintEqualToAnchor:root.bottomAnchor],
-            [gChatDivider.trailingAnchor constraintEqualToAnchor:gChatPane.leadingAnchor],
-            [gChatDivider.topAnchor constraintEqualToAnchor:root.topAnchor],
-            [gChatDivider.bottomAnchor constraintEqualToAnchor:root.bottomAnchor],
-            [gChatDivider.widthAnchor constraintEqualToConstant:1],
-            [content.leadingAnchor constraintEqualToAnchor:sidebar.trailingAnchor],
-            [content.trailingAnchor constraintEqualToAnchor:gChatPane.leadingAnchor],
-            [content.topAnchor constraintEqualToAnchor:root.topAnchor],
-            [content.bottomAnchor constraintEqualToAnchor:root.bottomAnchor],
-            [gProfilePopup.leadingAnchor constraintEqualToAnchor:sidebar.leadingAnchor constant:10],
-            [gProfilePopup.trailingAnchor constraintEqualToAnchor:sidebar.trailingAnchor constant:-10],
-            [gProfilePopup.topAnchor constraintEqualToAnchor:sidebar.topAnchor constant:14],
-            [gProfilePopup.heightAnchor constraintEqualToConstant:28],
-            [scroll.leadingAnchor constraintEqualToAnchor:sidebar.leadingAnchor],
-            [scroll.trailingAnchor constraintEqualToAnchor:sidebar.trailingAnchor],
-            [scroll.topAnchor constraintEqualToAnchor:gProfilePopup.bottomAnchor constant:8],
-            [scroll.bottomAnchor constraintEqualToAnchor:gWorkAttention.topAnchor constant:-8],
-            gWorkAttentionHeight,
-            [gWorkAttention.bottomAnchor constraintEqualToAnchor:gAgentButton.topAnchor constant:-2],
-            [gWorkAttention.leadingAnchor constraintEqualToAnchor:sidebar.leadingAnchor constant:16],
-            [gWorkAttention.trailingAnchor constraintEqualToAnchor:sidebar.trailingAnchor constant:-12],
-            [gAgentButton.leadingAnchor constraintEqualToAnchor:sidebar.leadingAnchor constant:10],
-            [gAgentButton.trailingAnchor constraintEqualToAnchor:sidebar.trailingAnchor constant:-10],
-            [gAgentButton.heightAnchor constraintEqualToConstant:34],
-            [gAgentButton.bottomAnchor constraintEqualToAnchor:newBtn.topAnchor constant:-8],
-            [newBtn.leadingAnchor constraintEqualToAnchor:sidebar.leadingAnchor constant:10],
-            [newBtn.bottomAnchor constraintEqualToAnchor:sidebar.bottomAnchor constant:-10],
-            [closeBtn.trailingAnchor constraintEqualToAnchor:sidebar.trailingAnchor constant:-10],
-            [closeBtn.bottomAnchor constraintEqualToAnchor:sidebar.bottomAnchor constant:-10],
-            [bar.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
-            [bar.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
-            [bar.topAnchor constraintEqualToAnchor:content.topAnchor],
-            [bar.heightAnchor constraintEqualToConstant:44],
-            [stack.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor],
-            [stack.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor],
-            [stack.topAnchor constraintEqualToAnchor:bar.topAnchor],
-            [stack.bottomAnchor constraintEqualToAnchor:bar.bottomAnchor],
-            [gPaneHost.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
-            [gPaneHost.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
-            [gPaneHost.topAnchor constraintEqualToAnchor:bar.bottomAnchor],
-            [gPaneHost.bottomAnchor constraintEqualToAnchor:content.bottomAnchor],
-            [statusStack.leadingAnchor constraintEqualToAnchor:gStatusBanner.leadingAnchor],
-            [statusStack.trailingAnchor constraintEqualToAnchor:gStatusBanner.trailingAnchor],
-            [statusStack.topAnchor constraintEqualToAnchor:gStatusBanner.topAnchor],
-            [statusStack.bottomAnchor constraintEqualToAnchor:gStatusBanner.bottomAnchor],
-            [gStatusBanner.centerXAnchor constraintEqualToAnchor:content.centerXAnchor],
-            [gStatusBanner.topAnchor constraintEqualToAnchor:bar.bottomAnchor constant:10],
-            [gStatusBanner.leadingAnchor constraintGreaterThanOrEqualToAnchor:content.leadingAnchor constant:12],
-            [gStatusBanner.trailingAnchor constraintLessThanOrEqualToAnchor:content.trailingAnchor constant:-12],
-            [findStack.leadingAnchor constraintEqualToAnchor:gFindBar.leadingAnchor],
-            [findStack.trailingAnchor constraintEqualToAnchor:gFindBar.trailingAnchor],
-            [findStack.topAnchor constraintEqualToAnchor:gFindBar.topAnchor],
-            [findStack.bottomAnchor constraintEqualToAnchor:gFindBar.bottomAnchor],
-            [gFindBar.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-12],
-            [gFindBar.topAnchor constraintEqualToAnchor:bar.bottomAnchor constant:10],
-        ]];
-        window.contentView = root;
-        [window center];
-        [window makeKeyAndOrderFront:nil];
+        if (!gWindows.count) return 0;
+        CrabWindowController *front = WindowWithID(preferred) ?: gWindows.firstObject;
+        [front->_window makeKeyAndOrderFront:nil];
+        BindWindowCommands(front);
         [NSApp activateIgnoringOtherApps:YES];
-        gWindow = window;
-        BuildPaneHost();
-        [gTable reloadData];
-        NSString *preferred = gSpace[@"active"] ?: state[@"active"] ?: @"";
-        if (preferred.length && TabForId(preferred)) SelectTab(preferred);
-        else if (gTabs.count) SelectTab(gTabs[0][@"id"]);
-        UpdateControlAvailability();
-        UpdateBookmarkState();
-        UpdateProfilePopup();
-        UpdateChatVisibility();
-        RefreshChatPane();
-        RefreshChatContextStrip();
-        UpdateChatSaveButton();
         if ([state[@"shellControl"] boolValue] && gSupportPath.length) StartShellControlServer(gSupportPath);
         if (gSupportPath.length) StartAgentProxyServer(gSupportPath);
-        gCatalogueNames = [NSSet setWithArray:state[@"toolNames"] ?: @[]];
         RegisterAgentWindow(YES);
-        RefreshAgentMode();
         return 1;
     }
 }
@@ -7670,7 +7650,9 @@ void crab_ui_complete(const void *bytes, size_t length) {
     @autoreleasepool {
         gUiRequest = nil;
         id result = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:bytes length:length] options:0 error:nil];
-        PresentWorkResponse([result isKindOfClass:NSDictionary.class] ? result : nil);
+        CrabWindowController *ui = gRequestWindow ?: FrontWindow();
+        gRequestWindow = nil;
+        PresentWorkResponse(ui, [result isKindOfClass:NSDictionary.class] ? result : nil);
     }
 }
 
@@ -7689,17 +7671,20 @@ uint64_t crab_ui_run(void) {
                 NSEvent *event = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:[NSDate dateWithTimeIntervalSinceNow:wait]
                                                          inMode:NSDefaultRunLoopMode dequeue:YES];
                 if (event) [NSApp sendEvent:event];
-                if (gShellListenFd >= 0) ProcessShellControl();
+                if (gClosed) break;
+                if (gShellListenFd >= 0) ProcessShellControl(FrontWindow());
                 if (gAgentProxyListenFd >= 0) ProcessAgentProxy();
                 NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
                 if (now - lastDownloadPoll >= 0.35) {
                     lastDownloadPoll = now;
-                    UpdateSiteButton();
-                    RefreshChatPane();
                     RefreshCooperation();
-                    RefreshAgentMode();
-                    SyncWorkInbox(NO);
-                    ProcessTabDownloads();
+                    for (CrabWindowController *ui in gWindows.copy) {
+                        UpdateSiteButton(ui);
+                        RefreshChatPane(ui);
+                        RefreshAgentMode(ui);
+                        ProcessTabDownloads(ui);
+                    }
+                    SyncWorkInbox(FrontWindow(), NO);
                 }
             }
         }
@@ -7715,7 +7700,14 @@ void crab_ui_stop(void) {
         ShutdownShellControl();
         ShutdownAgentProxy();
         gClosed = YES;
-        if (gWindow) [gWindow close];
+        for (CrabWindowController *ui in gWindows.copy) {
+            ui->_retired = YES;
+            [ui->_window close];
+            for (NSDictionary *space in ui->_spaceChoices) {
+                for (NSDictionary *tab in space[@"tabs"]) ReleaseBrowserTab(ui, tab[@"id"]);
+            }
+        }
+        [gWindows removeAllObjects];
     }
 }
 

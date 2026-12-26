@@ -211,6 +211,7 @@ pub struct ArchiveEntry {
     pub pane_id: crab.protocol.StableId
     pub item: SidebarItem
     pub archived_at: f64
+    pub was_pinned: bool = false
 }
 
 @derive(std.Json, std.Eq, std.Show)

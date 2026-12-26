@@ -6,6 +6,13 @@ The app opens `<support>/shell-control.sock` with `--agent-ui` (or
 thread, in call order, and answered with the shell's state.
 
   shell-control.py --support /tmp/x state
+  shell-control.py --support /tmp/x new_window [url]
+  shell-control.py --support /tmp/x --window <id> focus_window
+  shell-control.py --support /tmp/x --window <id> tear_out [item-id]
+  shell-control.py --support /tmp/x --window <id> move_tab_to_window <target-window> [item-id]
+  shell-control.py --support /tmp/x --window <id> close_window
+  shell-control.py --support /tmp/x reopen_window
+  shell-control.py --support /tmp/x --window <id> reopen_tab
   shell-control.py --support /tmp/x navigate https://example.com
   shell-control.py --support /tmp/x split [row|column]
   shell-control.py --support /tmp/x rotate_panes
@@ -46,14 +53,24 @@ def request(path: Path, payload: dict) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--support", type=Path, required=True)
+    parser.add_argument("--window", help="Browser window ID from state (defaults to the focused window)")
     parser.add_argument("op")
     parser.add_argument("args", nargs="*")
     namespace = parser.parse_args()
     payload = {"op": namespace.op}
+    if namespace.window:
+        payload["window_id"] = namespace.window
     match namespace.op:
-        case "navigate":
-            payload["url"] = namespace.args[0]
-        case "select_tab" | "close_tab" | "focus_page":
+        case "navigate" | "new_window" | "new_tab":
+            if namespace.args:
+                payload["url"] = namespace.args[0]
+        case "move_tab_to_window":
+            if not namespace.args:
+                parser.error("move_tab_to_window needs a target window")
+            payload["target_window"] = namespace.args[0]
+            if len(namespace.args) > 1:
+                payload["item"] = namespace.args[1]
+        case "select_tab" | "close_tab" | "focus_page" | "tear_out":
             if namespace.args:
                 payload["item"] = namespace.args[0]
         case "resize_split":

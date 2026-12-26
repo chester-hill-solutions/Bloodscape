@@ -14,7 +14,7 @@ its README).
 | `crab-state` | `blood/state` | Workspace v7 model, pane layout tree, profiles/spaces/tabs/folders transitions, history, bookmarks, downloads, settings, omnibox, atomic JSON stores. |
 | `crab-agent` | `blood/agent` | Policy engine, grant/session registry, MCP wire serialisation, digest-only audit, reading projections and validation. |
 | `crab-browser` | `blood/browser` | Native WebKit adapter over `kit.call` (`preview_*`): background tabs, navigation/stop, zoom, enriched snapshots/locators, actions, evaluate, capture, bounded page text and history metadata. |
-| `crab-ui` | `blood/ui` | AppKit workspace window host: dark sidebar with drag-reorder tabs, inset selection pill, ellipsis cells, profile/space management menu with session-only private space, tab rename/pin/close context menu, SF-Symbol toolbar with reserved availability, loading/error status pills, bookmark star, Find bar, interactive profile-scoped Library (History/Bookmarks/Downloads/Work/Saved with search/open/restore/remove/clear, live download progress/Cancel/Reveal, work review and session-only Check Result observations), page-chat context strip with Share Page chooser/stale/remove, page-thread panel with unread tab badge and cancel controls, chat Save/Stop Saving with autosaved drafts, site permission sheets and per-profile site memory, shell-control socket with `--agent-ui`, rounded split panes with active-pane outline, Split Right/Down in File menu/context menu, Handoff/Cookies, responsive Agent chat pane, and modal approval prompt. |
+| `crab-ui` | `blood/ui` | AppKit workspace and window controllers: sidebar with drag-reorder tabs, inset selection pill, ellipsis cells, profile/space management menu with session-only private space, tab rename/pin/close context menu, SF-Symbol toolbar with reserved availability, loading/error status pills, bookmark star, Find bar, interactive profile-scoped Library (History/Bookmarks/Downloads/Work/Saved with search/open/restore/remove/clear, live download progress/Cancel/Reveal, work review and session-only Check Result observations), page-chat context strip with Share Page chooser/stale/remove, page-thread panel with unread tab badge and cancel controls, chat Save/Stop Saving with autosaved drafts, site permission sheets and per-profile site memory, shell-control socket with `--agent-ui`, rounded split panes with active-pane outline, Split Right/Down in File menu/context menu, Handoff/Cookies, responsive Agent chat pane, and modal approval prompt. |
 | `crab-app` | `blood/app` | Own-tab provider with all catalogue tools, policy/audit/approval parking, CLI (`crab`), workspace persistence, local MCP transports, browser notifications and diagnostics. |
 | native-kit | `blood/native-kit` | Vendored CrabScape fork of `contract`, `web`, `media`, `registry` and `kit` runtime packages (Objective-C/WebKit host behind Blood FFI). |
 
@@ -341,6 +341,46 @@ and `upload_file` accepts the inbox or the session's own out-dir up to 1 MiB.
 `select_option` matches labels/values and supports multi-select `accumulate`.
 See [RECONCILIATION.md](RECONCILIATION.md) for the full docs/ADRs gap audit.
 
+## Windows and tabs
+
+**File → New Window** (⌘N) opens a regular window in the current profile.
+Each window has its own tabs, active space, address field, sidebar and panes.
+Switching to another profile opens a space in that window. A private space is
+session-only. New Window from a private space opens a blank regular window.
+
+- **⌘T** opens a tab. **⌘W** closes the selected tab; closing a window’s
+  last tab closes the window. **⌘⇧T** reopens a tab in the current regular
+  space. Up to 25 recently closed tabs per space survive a restart.
+- **⌘⇧W** closes one window. **⌘⇧N**, **File → Reopen Closed Window** and Dock
+  reopen bring back a recently closed window during the same run. The browser
+  keeps up to ten such windows, excluding private tabs. Pages reload on reopen.
+- Drag a sidebar tab to another sidebar or pane, drag it out to make a new
+  window, or use **Move Tab to Window** in the tab menu. Moves within a regular
+  profile keep the running WebKit view, tab ID, draft and sharing state. Private,
+  top-app and folder tabs stay in place. Finish any open sheets first.
+- **⌘Q** and closing the last window save the workspace and quit. On launch,
+  the app restores each regular window, position, sidebar, active space and
+  pane tree. Turning off **Restore session on launch** starts on a blank tab.
+  Previous tabs remain in the sidebar, and **Reopen Closed Window** can open
+  the other saved windows on demand. Only visible panes load at launch.
+
+Only one UI process can own a support directory. With `ui --agent-ui`, the
+local person-level shell accepts an optional `window_id` on every request;
+`state` returns the window IDs and focus. For example:
+
+```sh
+uv run --no-project python scripts/shell-control.py --support /tmp/crab-support state
+uv run --no-project python scripts/shell-control.py --support /tmp/crab-support new_window
+uv run --no-project python scripts/shell-control.py --support /tmp/crab-support --window ws_1 tear_out
+```
+
+The socket also accepts `focus_window`, `close_window`, `reopen_window`,
+`move_tab_to_window` (`target_window`, optional `item` and `pane_id`) and
+`reopen_tab`. An unknown window ID is rejected. A shared page’s pending
+approval follows its tab; the first open window presents app-wide approvals.
+No additional agent grant is needed to run the browser or granted by opening
+a new window.
+
 ## Downloads and private spaces
 
 Downloads are routed by native-kit into `~/Downloads` with sanitized unique
@@ -356,8 +396,7 @@ written to the shared stores, and private profiles/spaces are stripped from
 
 - **Documented parity gaps**: [RECONCILIATION.md](RECONCILIATION.md) is the
   authoritative matrix. Major open areas:
-  MCP notifications/SSE,
-  multi-window support, and settings, omnibox and command-palette parity.
+  settings, omnibox and command-palette parity, frame targeting and persistence hardening.
   Agent event delivery stays local to this Mac.
 - **Download resume**: transfers can be canceled and revealed, but pause/resume
   and a persistent live-transfer ledger across relaunch are not implemented yet.

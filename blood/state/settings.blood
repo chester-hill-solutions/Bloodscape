@@ -9,12 +9,22 @@ pub enum SettingsError {
 
 @derive(std.Json, std.Eq, std.Show)
 @std.Json(rename_all: "camelCase")
+pub struct WindowPlacement {
+    pub id: str
+    pub frame: str
+    pub sidebar_collapsed: bool = false
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
 pub struct Settings {
     pub search_template: str = "https://duckduckgo.com/?q=%s"
     pub default_zoom: f64 = 1.0
     @std.Json(omit_empty)
     pub download_dir: Option<str> = .None
     pub restore_session_on_launch: bool = true
+    pub window_placements: Vec<WindowPlacement> = []
+    pub focused_window: str = ""
 }
 
 pub fn Settings.default() -> Settings {

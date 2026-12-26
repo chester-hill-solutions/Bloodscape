@@ -16,6 +16,8 @@ pub fn provider_error(code: str, message: str) -> ProviderError {
 @std.Json(rename_all: "camelCase")
 pub struct ApprovalRequest {
     pub id: u64
+    @std.Json(omit_empty)
+    pub tab_id: Option<str> = .None
     pub tool: str
     pub capability: str
     pub origin: Option<str> = .None
@@ -1342,6 +1344,7 @@ priv fn execute_checked(mut p: LocalProvider, call: CallContext, confirmed: Opti
                 let cap_name = crab.protocol.capability_wire(capability)
                 let req = ApprovalRequest {
                     id,
+                    tab_id: if share.is_some() { Option.Some(tab_id.clone()) } else { Option.None },
                     tool: ecall.tool.clone(),
                     capability: cap_name,
                     origin,

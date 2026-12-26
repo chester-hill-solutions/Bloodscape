@@ -165,7 +165,7 @@ void Popup(BNKTab *parent, NSURL *url) {
     }];
 }
 
-static void Open(NSString *key, Object args, NSString *hook, double timeout, Reply done) {
+static void Open(NSString *key, Object args, NSString *hook, double timeout, BOOL embedded, Reply done) {
     if (tabs[key] || tabs.count >= 32) return done(Failure(@"Duplicate tab or tab limit reached"));
     NSURL *url = [NSURL URLWithString:args[@"url"]];
     NSString *root = args[@"root"];
@@ -218,6 +218,9 @@ static void Open(NSString *key, Object args, NSString *hook, double timeout, Rep
         if (result[@"error"]) { [tab dispose]; return done(result); }
         NSRect rect = NSMakeRect(0,0,[args[@"width"] ?: @1024 doubleValue],[args[@"height"] ?: @768 doubleValue]);
         Configure(tab,config,rect,hook);
+        // The host attaches the view before starting navigation so even a
+        // first-load auth challenge has the right parent window.
+        if (embedded) return done(@{});
         if ([args[@"safari"] boolValue]) tab.web.customUserAgent = @"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
         BOOL offscreen = [args[@"offscreen"] boolValue];
         if (offscreen || [args[@"open"] boolValue]) Present(tab,offscreen);
@@ -242,6 +245,15 @@ static void Open(NSString *key, Object args, NSString *hook, double timeout, Rep
     }];
 }
 
+Object BNKOpenEmbeddedTab(Object args, NSString *hook) {
+    if (!tabs) tabs = [NSMutableDictionary dictionary];
+    NSString *key = args[@"tabId"];
+    if (!key.length || key.length > 128 || args[@"blockAssets"]) return Failure(@"Invalid embedded tab");
+    __block Object result = nil;
+    Open(key, args, hook, 0, YES, ^(Object status) { result = status; });
+    return result;
+}
+
 void WebCall(NSString *name, Object args, NSString *script, Reply done) {
     if (!tabs) tabs = [NSMutableDictionary dictionary];
     NSString *key = args[@"tabId"] ?: @"default";
@@ -256,7 +268,7 @@ void WebCall(NSString *name, Object args, NSString *script, Reply done) {
         ProxySocketPath = socketPath.length ? socketPath : nil;
         return done(@{@"configured": @(ProxySocketPath.length > 0)});
     }
-    if ([name isEqual:@"preview_open"]) return Open(key,args,script,timeout,done);
+    if ([name isEqual:@"preview_open"]) return Open(key,args,script,timeout,NO,done);
     if (ProxySocketPath.length && [ProxyScope[@"tabId"] isEqual:key]) {
         Object forwarded = ProxyForward(name, args, script, ProxyScope);
         return done(forwarded);
