@@ -22,26 +22,31 @@ test "document-scoped tools reject malformed frames and mismatched handles" {
 
 // A real WebKit fixture. No external site or installed server; the two local
 // host names deliberately have different origins. Bound every listener wait.
-priv fn fixture_ready(fd: i32) -> bool needs { std.sys.Poll } {
+priv fn fixture_ready(fd: i32, deadline: u64) -> bool needs { std.sys.Poll, std.sys.Clock } {
     let poll = std.sys.Poll.open() ?? return false
     defer std.sys.Poll.close(mut poll) ?? ()
     if !poll_watch_token(mut poll, fd, 1, std.sys.Interest.of(.Readable)) { return false }
     let ready = Vec.with_capacity(std.sys.POLL_BATCH)
-    (std.sys.Poll.wait(mut poll, mut ready, .Some(5_000_000_000)) ?? 0) > 0
+    let now = std.sys.Clock.now()
+    now < deadline && (std.sys.Poll.wait(mut poll, mut ready, .Some(deadline - now)) ?? 0) > 0
 }
 
-priv fn serve_frame_pages(raw: i32, port: u16) -> bool needs { std.sys.Net, std.sys.Poll } {
+priv fn serve_frame_pages(raw: i32, port: u16) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let listener = std.os.from_raw(raw)
     defer std.sys.Net.close_quiet(move listener)
-    for page in 0..2 {
-        if !fixture_ready(raw) { return false }
-        let client = std.sys.Net.accept_nonblocking(listener) ?? return false
+    // Cold WebKit startup runs concurrently with this listener. Keep one
+    // navigation budget for both documents, including abandoned connections.
+    let deadline = std.sys.Clock.now() + 15_000_000_000
+    let page: u64 = 0
+    while page < 2 {
+        if !fixture_ready(raw, deadline) { return "waiting for connection $page" }
+        let client = std.sys.Net.accept_nonblocking(listener) ?? return "accepting connection $page"
         let fd = std.os.into_raw(move client)
         let conn = std.os.from_raw(fd)
         defer std.sys.Net.close_quiet(move conn)
-        if !fixture_ready(fd) { return false }
+        if !fixture_ready(fd, deadline) { return "waiting for request $page" }
         let rx = std.bytes.Bytes.new()
-        if (std.sys.Net.recv_upto(conn, mut rx, 8192) ?? 0) == 0 { return false }
+        if (std.sys.Net.recv_upto(conn, mut rx, 8192) ?? return "reading request $page") == 0 { continue }
         let body = if page == 0 {
             "<!doctype html><title>Frames</title><input id='value' value='main'><label for='pw'>Password</label><input type='password' autocomplete='current-password' id='pw' required><iframe name='remote' width='520' height='180' src='http://localhost:$port/child'></iframe><iframe name='local' srcdoc='<p>Same origin</p>'></iframe><iframe sandbox='allow-scripts' srcdoc='<p>Sandbox</p>'></iframe>"
         } else {
@@ -49,9 +54,10 @@ priv fn serve_frame_pages(raw: i32, port: u16) -> bool needs { std.sys.Net, std.
         }
         let bytes = std.bytes.Bytes.new()
         bytes.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")
-        if (std.sys.Net.send_from(conn, bytes, 0) ?? 0) != bytes.len() { return false }
+        if (std.sys.Net.send_from(conn, bytes, 0) ?? 0) != bytes.len() { return "writing response $page" }
+        page += 1
     }
-    true
+    ""
 }
 
 priv fn frame_call(mut p: LocalProvider, tool: str, args: str) -> str needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } fails { ProviderError } {
@@ -71,7 +77,9 @@ test "WebKit frame tree reads and trusted actions bind the exact tab document an
         scope {
             let server = fork { serve_frame_pages(fd, port) }
             let result = try p.engine.open_tab(tab, "http://127.0.0.1:$port/", .None)
-            assert std.tasks.Task.join(move server).ok() == .Some(true)
+            let problem = std.tasks.Task.join(move server).ok() ?? "joining listener"
+            if !problem.is_empty() { std.sys.Stdio.eprintln("frame fixture: $problem") }
+            assert problem.is_empty()
             assert result.is_ok()
         }
         defer { let _ = p.engine.close_tab(tab) }
