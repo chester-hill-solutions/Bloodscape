@@ -184,7 +184,7 @@ static void CompleteLink(CrabWindowController *ui, NSDictionary *source, NSStrin
     UpdateNavigationBanner(self);
 }
 - (void)editFailedAddress:(id)sender {
-    if (!BrowserWindowReady(self) || gUiRequest || LibraryOpensInBackground(self)) return;
+    if (!BrowserWindowReady(self) || gUiRequest || BrowserEditInProgress(self)) return;
     CrabWebView *web = _activeTab ? (id)gViews[_activeTab] : nil;
     NSString *address = web.failedAddress;
     if (!LinkSourceActive(self,web) || web.loading || web.blockedLink || web.pageError ||

@@ -4,8 +4,14 @@ static void TestFailedLoad(CrabWindowController *ui, NSWindow *other, CrabWebVie
     NSString *unavailable = [origin stringByAppendingString:@"/not-available?question=example"];
     NSString *original = page.URL.absoluteString;
     NSWindow *window = ui->_window;
+    NSDictionary *edits = BNKEditedDocuments(page.tabID);
+    CHECK(edits.count);
     Choose(window, ^{ [ui openAddress:WebDestination(unavailable)]; });
+    CHECK([confirmation.buttons.firstObject.title isEqual:@"Stay"] &&
+        [confirmation.buttons.lastObject.title isEqual:@"Leave"] && ![confirmation.informativeText containsString:@"not-available"]);
+    FinishPicker(window,window);
     Until(^BOOL{ return !page.loading && !page.activeLoad && page.failedAddress && !ui->_statusBanner.hidden; });
+    CHECK([edits isEqual:BNKEditedDocuments(page.tabID)]);
     CHECK([page.URL.absoluteString isEqual:original] && [ui->_address.stringValue isEqual:original]);
     CHECK([PageString(page,@"document.querySelector('main').textContent") isEqual:@"Latest version"]);
     CHECK(![ui->_statusLabel.stringValue containsString:@"not-available"]);
@@ -896,6 +902,131 @@ static void TestChooserFocus(CrabWindowController *ui) {
     puts("Chooser: Blood ranking, tab search, command palette, address, Find, chat, selection and composition passed.");
 }
 
+// Send a real key directly to this offscreen WebKit responder. The
+// browser window and the desktop never receive a system keyboard event.
+static void TypeOnPage(CrabWebView *page) {
+    NSWindow *window = page.window;
+    Choose(window, ^{
+        CHECK([window makeFirstResponder:page]);
+        for (int up = 0; up < 2; up++) {
+            NSEvent *event = [NSEvent keyEventWithType:up ? NSEventTypeKeyUp : NSEventTypeKeyDown location:NSZeroPoint
+                modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:window.windowNumber
+                context:nil characters:@"a" charactersIgnoringModifiers:@"a" isARepeat:NO keyCode:0];
+            if (up) [page keyUp:event]; else [page keyDown:event];
+        }
+    });
+}
+
+static void TestWebsiteEdits(CrabWindowController *ui) {
+    NSWindow *window = ui->_window;
+    NSString *initial = ui->_activeTab;
+    NewBrowserTab(ui,nil,NO);
+    NSString *tid = ui->_activeTab;
+    CrabWebView *page = ActiveBrowserPage(ui);
+    NSURL *url = [NSURL URLWithString:@"https://edit.example.test/form"];
+    [page loadHTMLString:@"<title>Form</title><form id='notes'><textarea id='memo'></textarea></form>"
+        "<form id='letter'><input id='subject'></form><input type=search id='findme'>"
+        "<input type=password id='login'><input autocomplete='one-time-code' id='otp'>"
+        "<form><input id='username'><input type=password></form>" baseURL:url];
+    Until(^BOOL{ return !page.loading && [page.title isEqual:@"Form"] && BNKMainDocument(tid); });
+    CHECK(!ClosingWork(ui,tid));
+    CHECK([PageString(page,@"memo.focus(); memo.dispatchEvent(new KeyboardEvent('keydown',{bubbles:true}));"
+        "memo.dispatchEvent(new InputEvent('input',{bubbles:true})); document.execCommand('insertText',false,'Site text');memo.value")
+        isEqual:@"Site text"]);
+    for (NSString *field in @[@"findme",@"login",@"otp",@"username"]) {
+        PageString(page,[field stringByAppendingString:@".focus();'ready'"]);
+        TypeOnPage(page);
+        Until(^BOOL{ return [PageString(page,@"String(document.activeElement.value.length)") isEqual:@"1"]; });
+        CHECK(!ClosingWork(ui,tid));
+    }
+    PageString(page,@"memo.focus();memo.setSelectionRange(9,9);'ready'");
+    TypeOnPage(page);
+    Until(^BOOL{ return [PageString(page,@"memo.value") isEqual:@"Site texta"]; });
+    CHECK(!confirmation && ClosingWork(ui,tid) && !ShellMayReplaceTab(ui,tid) && LibraryOpensInBackground(ui));
+    CHECK([PageString(page,@"notes.onsubmit=e=>e.preventDefault();notes.requestSubmit();"
+        "notes.dispatchEvent(new Event('reset',{bubbles:true}));notes.onreset=e=>e.preventDefault();notes.reset();memo.value")
+        isEqual:@"Site texta"]);
+    CHECK(BNKEditedDocuments(tid).count == 1 && !confirmation);
+    CHECK(![Shell(@"quit",ui->_windowId)[@"ok"] boolValue] && !confirmation && !gClosed);
+    Choose(window, ^{ [ui reload:nil]; });
+    CHECK([confirmation.buttons.firstObject.title isEqual:@"Stay"] &&
+        [confirmation.buttons.lastObject.title isEqual:@"Reload"] && !confirmation.buttons.lastObject.keyEquivalent.length);
+    AnswerPicker(window,NSAlertFirstButtonReturn);
+    CHECK(!page.loading && !confirmation && [PageString(page,@"memo.value") isEqual:@"Site texta"]);
+    Choose(window, ^{ [ui reloadFromOrigin:nil]; });
+    CHECK(confirmation && ![confirmation.informativeText containsString:@"Site text"]);
+    NSWindow *other = WindowWithID(@"ws_1")->_window;
+    CHECK(other != window);
+    FinishPicker(window,other);
+    CHECK(!page.loading && !confirmation && BNKEditedDocuments(tid));
+    Choose(window, ^{
+        [ui focusLocation:nil];
+        ui->_address.stringValue = @"an unfinished address";
+        ui->_addressEdited = YES;
+        [ui navigate:nil];
+        CHECK([PendingCommand(@"address")[@"input"] isEqual:@"an unfinished address"]);
+        CompleteCommand(@{@"tab":tid,@"address":@"about:blank"});
+    });
+    CHECK(confirmation && ![confirmation.informativeText containsString:@"unfinished address"]);
+    AnswerPicker(window,NSAlertFirstButtonReturn);
+    CHECK([ui->_address.stringValue isEqual:@"an unfinished address"] && !page.loading);
+    Choose(window, ^{ [ui->_address.currentEditor doCommandBySelector:@selector(cancelOperation:)]; });
+    CHECK(!page.addressDraft && !ui->_address.currentEditor);
+    PageString(page,@"subject.focus();'ready'");
+    TypeOnPage(page);
+    Until(^BOOL{ return [PageString(page,@"subject.value") isEqual:@"a"]; });
+    NSDictionary *both = BNKEditedDocuments(tid);
+    PageString(page,@"letter.reset();'ok'");
+    Until(^BOOL{ return ![both isEqual:BNKEditedDocuments(tid)]; });
+    CHECK(BNKEditedDocuments(tid) && [PageString(page,@"memo.value") isEqual:@"Site texta"]);
+    Choose(window, ^{ [ui closeTab:nil]; });
+    CHECK(confirmation && ![confirmation.informativeText containsString:@"Site text"] && gViews[tid] == page);
+    AnswerPicker(window, NSAlertFirstButtonReturn);
+    CHECK([PageString(page,@"memo.value") isEqual:@"Site texta"]);
+    SelectTab(ui,initial);
+    CHECK(!page.window && SharedPageBusy(page));
+    CHECK(![ShellTab(@"close_tab",ui->_windowId,tid)[@"ok"] boolValue] && !confirmation);
+    CHECK(![Shell(@"state",ui->_windowId).description containsString:@"Site text"]);
+    NSString *wire = [[NSString alloc] initWithData:WorkspacePatch() encoding:NSUTF8StringEncoding];
+    CHECK(wire.length && ![wire containsString:@"Site text"]);
+    SelectTab(ui,tid);
+    PageString(page,@"notes.onreset=null;notes.reset();'ok'");
+    Until(^BOOL{ return !BNKEditedDocuments(tid); });
+    CHECK(!ClosingWork(ui,tid) && ShellMayReplaceTab(ui,tid));
+    PageString(page,@"memo.focus();'ready'");
+    TypeOnPage(page);
+    Until(^BOOL{ return BNKEditedDocuments(tid) != nil; });
+    [page loadHTMLString:@"<title>Replacement</title><iframe id='child' srcdoc='<textarea id=post></textarea>'></iframe>"
+        "<div contenteditable id='edit'></div>" baseURL:url];
+    Until(^BOOL{ return !page.loading && [page.title isEqual:@"Replacement"] && BNKMainDocument(tid); });
+    CHECK(!ClosingWork(ui,tid));
+    PageString(page,@"child.contentDocument.querySelector('textarea').focus();'ready'");
+    TypeOnPage(page);
+    Until(^BOOL{ return [PageString(page,@"child.contentDocument.querySelector('textarea').value") isEqual:@"a"]; });
+    CHECK(ClosingWork(ui,tid));
+    PageString(page,@"child.remove();'done'");
+    Until(^BOOL{ return !ClosingWork(ui,tid); });
+    PageString(page,@"edit.focus();'ready'");
+    TypeOnPage(page);
+    Until(^BOOL{ return [PageString(page,@"edit.textContent") isEqual:@"a"]; });
+    CHECK(ClosingWork(ui,tid));
+    Choose(window, ^{ [ui openAddress:[NSURL URLWithString:@"about:blank"]]; });
+    CHECK(confirmation && !page.loading);
+    PageString(page,@"history.replaceState({},'', '/edited');'ok'");
+    FinishPicker(window,window);
+    CHECK(!confirmation && !page.loading && [window.subtitle containsString:@"changed"]);
+    CHECK([PageString(page,@"edit.textContent") isEqual:@"a"]);
+    Choose(window, ^{ [ui closeTab:nil]; });
+    TypeOnPage(page);
+    Until(^BOOL{ return [PageString(page,@"edit.textContent") isEqual:@"aa"]; });
+    FinishPicker(window,window);
+    CHECK(!confirmation && gViews[tid] == page && [window.subtitle containsString:@"changed"]);
+    Choose(window, ^{ [ui closeTab:nil]; });
+    FinishPicker(window,window);
+    CHECK(!gViews[tid] && [initial isEqual:ui->_activeTab] && !confirmation && !NSApp.active);
+    puts("Website edits: native typing, synthetic input, search, password, cancelled submit, reset, detached tab, frames and stale reviews passed.");
+}
+
 static void TestClosingWork(CrabWindowController *ui) {
     NSWindow *host = ui->_window;
     CrabWindowController *other = WindowWithID(@"ws_1");
@@ -1151,19 +1282,41 @@ static void TestNavigation(CrabWindowController *ui) {
     [page.navigationDelegate webView:page didFinishNavigation:stopped];
     CHECK([page.URL.absoluteString isEqual:dest] && [ui->_address.stringValue isEqual:dest]);
     CHECK(gHistory.count == 1 && [gHistory[0][@"visitCount"] isEqual:@2]);
+    PageString(page,@"document.body.insertAdjacentHTML('beforeend','<textarea id=note></textarea>');note.focus();'ready'");
+    TypeOnPage(page);
+    Until(^BOOL{ return BNKEditedDocuments(tid) != nil; });
     Choose(window, ^{
         CHECK([ui validateMenuItem:revalidate]);
         CHECK([NSApp sendAction:revalidate.action to:revalidate.target from:revalidate]);
     });
+    CHECK([confirmation.buttons.lastObject.title isEqual:@"Reload"]);
+    FinishPicker(window,window);
     Until(^BOOL{ return !server.running && [page.title isEqual:@"Revalidated"] && !page.loading && !page.activeLoad; });
-    CHECK(!server.terminationStatus && [gHistory[0][@"visitCount"] isEqual:@3]);
+    CHECK(!server.terminationStatus && [gHistory[0][@"visitCount"] isEqual:@3] && !BNKEditedDocuments(tid));
     CHECK(gHistory.count == 1 && !confirmation && !NSApp.active);
+    PageString(page,@"document.body.insertAdjacentHTML('beforeend','<textarea id=note></textarea>');note.focus();'ready'");
+    TypeOnPage(page);
+    Until(^BOOL{ return BNKEditedDocuments(tid) != nil; });
+    // Neither a same-document traversal nor just leaving the editor
+    // implies that the site saved the text.
+    NSString *prior = PageString(page,@"JSON.stringify(history.state)");
+    CHECK([PageString(page,@"history.pushState(1,'',location.href);JSON.stringify(history.state)") isEqual:@"1"]);
+    Until(^BOOL{ return page.canGoBack && ui->_backButton.enabled; });
+    Choose(window, ^{ [ui back:nil]; });
+    CHECK([confirmation.buttons.lastObject.title isEqual:@"Leave"]);
+    FinishPicker(window,window);
+    Until(^BOOL{ return !page.loading && page.canGoForward && ui->_forwardButton.enabled; });
+    CHECK(BNKEditedDocuments(tid) && [PageString(page,@"note.value") isEqual:@"a"]);
+    Choose(window, ^{ [ui forward:nil]; });
+    CHECK(confirmation);
+    AnswerPicker(window,NSAlertFirstButtonReturn);
+    CHECK(page.canGoForward && [PageString(page,@"JSON.stringify(history.state)") isEqual:prior] && !confirmation);
     TestFailedLoad(ui,other,page,waiting,stopped);
     // Simulate the public WebKit termination callback without killing a
     // process on the Mac or making WebKit reopen the site automatically.
     NSNumber *version = gTabDocumentVersions[tid];
     [page.navigationDelegate webViewWebContentProcessDidTerminate:page];
-    CHECK(!page.activeLoad && !page.loading && !BNKMainDocument(tid));
+    CHECK(!page.activeLoad && !page.loading && !BNKMainDocument(tid) && !BNKEditedDocuments(tid));
     CHECK(page.pageError && !ui->_statusBanner.hidden && !ui->_dismissNotice.hidden);
     CHECK(![gTabDocumentVersions[tid] isEqual:version] && ui->_reloadButton.enabled);
     CHECK(gHistory.count == 1 && !confirmation && !NSApp.active);

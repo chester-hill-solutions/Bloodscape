@@ -8,7 +8,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
         provide { kit.Native, crab.ui.Ui } { return crab.app.ui_fixture(arg) }
     }
     if !arg.is_empty() { return crab.app.window_fixture(arg) }
-    let hooks: Vec<str> = [kit.embedded_page_hook(), kit.embedded_page_hook("preview_frames")]
+    let hooks: Vec<str> = [kit.embedded_page_hook(), crab.app.browser_frame_hook()]
     std.sys.Stdio.write_out(std.json.encode(hooks)) ?? return 1
     0
 }

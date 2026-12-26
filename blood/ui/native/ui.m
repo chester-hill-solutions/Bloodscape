@@ -2487,9 +2487,21 @@ static NSString *CurrentTabAddress(CrabWindowController *ui) {
     return [url isEqual:@"about:blank"] ? @"" : url ?: @"";
 }
 
-static BOOL LibraryOpensInBackground(CrabWindowController *ui) {
+static NSString *UnfinishedAddress(CrabWindowController *ui, NSString *tab) {
+    if ([ui->_activeTab isEqual:tab] && ui->_addressEdited) {
+        NSString *input = ui->_address.stringValue;
+        return input.length && ![input isEqual:CurrentTabAddress(ui)] ? input : nil;
+    }
+    return ((CrabWebView *)gViews[tab]).addressDraft;
+}
+
+static BOOL BrowserEditInProgress(CrabWindowController *ui) {
     return EditingText(ui->_window) || ui->_chooser || ui->_markup || ui->_pageConsent || ActiveBrowserPage(ui).addressDraft ||
         (ui->_address && ![ui->_address.stringValue isEqual:CurrentTabAddress(ui)]);
+}
+
+static BOOL LibraryOpensInBackground(CrabWindowController *ui) {
+    return BrowserEditInProgress(ui) || (ui->_activeTab && BNKEditedDocuments(ui->_activeTab));
 }
 
 static NSString *DownloadFileIdentity(NSString *path) {
@@ -3534,15 +3546,61 @@ static BOOL NavigationAvailable(CrabWindowController *ui, SEL action) {
     return !web.loading && WebOrigin(web.URL).length > 0;
 }
 
+static WKBackForwardListItem *NavigationItem(WKWebView *web, SEL action) {
+    if (action == @selector(back:)) return web.backForwardList.backItem;
+    if (action == @selector(forward:)) return web.backForwardList.forwardItem;
+    return web.backForwardList.currentItem;
+}
+
+// Only person-initiated browser commands can open this sheet. Do not
+// consume the address draft, cancel a request or clear an edit on Stay.
+// WebKit retires the old document only after a successful navigation.
+static void ReviewPageEdits(CrabWindowController *ui, SEL action, void (^navigate)(void)) {
+    NSString *tab = ui->_activeTab;
+    NSDictionary *edits = BNKEditedDocuments(tab);
+    if (!edits || action == @selector(stop:)) return navigate();
+    NSWindow *window = ui->_window;
+    CrabWebView *web = ActiveBrowserPage(ui);
+    if (!BrowserWindowReady(ui) || ComposingText(window) || web.window != window) return;
+    InteractionCheck same = TrackTab(ui);
+    NSString *address = CommittedAddress(web) ?: @"", *draft = UnfinishedAddress(ui,tab) ?: @"";
+    WKBackForwardListItem *item = NavigationItem(web,action);
+    WKNavigation *load = web.activeLoad;
+    BOOL reload = action == @selector(reload:) || action == @selector(reloadFromOrigin:);
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = reload ? @"Reload this page?" : @"Leave this page?";
+    alert.informativeText = @"You’ve edited this page. You may lose changes the website hasn’t saved.";
+    [alert addButtonWithTitle:@"Stay"];
+    NSButton *leave = [alert addButtonWithTitle:reload ? @"Reload" : @"Leave"];
+    leave.hasDestructiveAction = YES;
+    leave.keyEquivalent = @"";
+    [alert beginSheetModalForWindow:window completionHandler:^(NSModalResponse response) {
+        if (response != NSAlertSecondButtonReturn) return;
+        AfterSheet(ui,window,alert.window,^{
+            if (!same() || !BrowserWindowReady(ui) || ComposingText(window) ||
+                web != ActiveBrowserPage(ui) || web.window != window) return;
+            if (![edits isEqual:BNKEditedDocuments(tab)] || ![address isEqual:CommittedAddress(web) ?: @""] ||
+                ![draft isEqual:UnfinishedAddress(ui,tab) ?: @""] || load != web.activeLoad ||
+                item != NavigationItem(web,action) || (action != @selector(openAddress:) && !NavigationAvailable(ui,action))) {
+                PanelNotice(window,@"The page or your edits changed. Try again.");
+                return;
+            }
+            navigate();
+        });
+    }];
+}
+
 static void NavigatePage(CrabWindowController *ui, SEL action) {
     if (!BrowserWindowReady(ui) || ComposingText(ui->_window) || !NavigationAvailable(ui,action)) return;
     WKWebView *web = gViews[ui->_activeTab];
-    BNKCancelPageRequests(ui->_activeTab);
-    if (action == @selector(back:)) [web goBack];
-    else if (action == @selector(forward:)) [web goForward];
-    else if (action == @selector(reload:)) [web reload];
-    else if (action == @selector(reloadFromOrigin:)) [web reloadFromOrigin];
-    else if (action == @selector(stop:)) [web stopLoading];
+    ReviewPageEdits(ui,action,^{
+        BNKCancelPageRequests(ui->_activeTab);
+        if (action == @selector(back:)) [web goBack];
+        else if (action == @selector(forward:)) [web goForward];
+        else if (action == @selector(reload:)) [web reload];
+        else if (action == @selector(reloadFromOrigin:)) [web reloadFromOrigin];
+        else if (action == @selector(stop:)) [web stopLoading];
+    });
 }
 
 static void UpdateControlAvailability(CrabWindowController *ui) {
@@ -4628,7 +4686,7 @@ static BOOL DraftInUse(CrabWindowController *ui, NSString *tab) {
 // A cleared draft can still count as an edit when restoring a conversation.
 // Protect only actual unsent work when a background action could discard it.
 static BOOL UnsentWork(CrabWindowController *ui, NSString *tab) {
-    return HasChatDraft(ui,tab) || gClipDrafts[tab] ||
+    return HasChatDraft(ui,tab) || gClipDrafts[tab] || BNKEditedDocuments(tab) ||
         ([ui->_setupPanel.sourceTab isEqual:tab] && ui->_setupPanel.question.stringValue.length);
 }
 
@@ -5439,14 +5497,17 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     ResolveNavigation(self,_address.stringValue,YES);
 }
 - (void)openAddress:(NSURL *)url {
-    WKWebView *web = gViews[self->_activeTab];
-    DiscardAddressEdit(self);
-    BNKCancelPageRequests(_activeTab);
-    if (NSApp.active) [self->_window makeFirstResponder:web];
-    self->_address.stringValue = [url.absoluteString isEqual:@"about:blank"] ? @"" : url.absoluteString;
-    [web loadRequest:[NSURLRequest requestWithURL:url]];
-    UpdateNavigationBanner(self);
-    UpdateControlAvailability(self);
+    CrabWebView *web = ActiveBrowserPage(self);
+    if (!web || !url) return;
+    ReviewPageEdits(self,_cmd,^{
+        DiscardAddressEdit(self);
+        BNKCancelPageRequests(self->_activeTab);
+        if (BrowserWindowReady(self)) [self->_window makeFirstResponder:web];
+        self->_address.stringValue = [url.absoluteString isEqual:@"about:blank"] ? @"" : url.absoluteString;
+        [web loadRequest:[NSURLRequest requestWithURL:url]];
+        UpdateNavigationBanner(self);
+        UpdateControlAvailability(self);
+    });
 }
 - (void)newTab:(id)sender { if (!sender || CanUseTabCommands(self)) NewBrowserTab(self,nil,NO); }
 - (void)showTab:(id)sender { ChooseTabAt(self,TabIndex(self,TabForAction(self,sender))); }
@@ -7509,7 +7570,7 @@ static BOOL SharedPageBusy(CrabWebView *web) {
     NSWindow *window = ui->_window;
     return web.window != window || (NSApp.active && NSApp.keyWindow == window) ||
         ui->_reviewSheet || ui->_approvalSheet || ui->_handoff ||
-        [window.firstResponder isKindOfClass:NSTextView.class] || LibraryOpensInBackground(ui);
+        [window.firstResponder isKindOfClass:NSTextView.class] || BrowserEditInProgress(ui);
 }
 
 static void SharedPageCall(NSDictionary *scope, NSString *name, NSDictionary *args, NSString *script, Reply done) {

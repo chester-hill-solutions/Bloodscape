@@ -59,6 +59,11 @@ Fork improvements carried here:
   waits, rendered text and input accept `frameId`. Native input validates
   each embedding and rechecks the leaf document before delivering a click.
   The AppKit host supplies `sharedOrigin` from the live grant.
+- An embedded host can call `setEdited` in the isolated frame hook.
+  `BNKEditedDocuments` returns an in-memory snapshot of revision tokens
+  for affected live documents. It accepts no field names or contents and
+  has no preview tool. A failed provisional navigation keeps the markers;
+  retiring a frame removes its marker.
 - `preview_text`: bounded, UTF-8-byte-limited rendered body text with
   `truncated` and `totalBytes`.
 - `preview_zoom`: set/query WebKit page zoom (0.25 to 4.0); status reports

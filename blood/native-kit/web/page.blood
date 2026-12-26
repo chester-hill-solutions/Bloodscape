@@ -85,9 +85,18 @@ pub fn script(name: str) -> str {
                 const node = refs.get(locator.slice(9))?.node.deref();
                 return node?.isConnected && node.ownerDocument === document ? node : null;
               };
+              // The embedding host can flag an edit without passing the
+              // edited element, its contents or the input event to native.
+              let edited = false;
+              const setEdited = value => {
+                edited = value;
+                if (!id || document !== initialDocument) return;
+                channel.postMessage({id, edited});
+              };
               const start = () => {
                 id = 'fr_' + randomId();
                 channel.postMessage({id});
+                if (edited) setEdited(true); // restored from the back-forward cache
               };
               addEventListener('pagehide', e => {
                 if (!e.isTrusted || !id) return;
@@ -183,7 +192,7 @@ pub fn script(name: str) -> str {
                 const y = box.y + owner.clientTop + parseFloat(style.paddingTop) + point.y;
                 return document.elementFromPoint(x,y) === owner ? {x,y} : null;
               };
-              Object.defineProperty(globalThis,'__bnkFrame',{value:Object.freeze({current, describe, translate, remember, lookup, matches, roleOf, observe, sensitive, editing})});
+              Object.defineProperty(globalThis,'__bnkFrame',{value:Object.freeze({current, describe, translate, remember, lookup, matches, roleOf, observe, sensitive, editing, setEdited})});
               start();
             })();
         "#,

@@ -167,6 +167,7 @@ static void ObserveTraversal(BNKTab *tab, WKNavigation *request, WKBackForwardLi
     self.provisional = nil;
     self.navigationRevision++;
     [self.documents removeAllObjects];
+    self.editedDocuments = nil;
     self.frameRoutes = nil;
     self.mainDocument = nil;
     [NavigationHost(view) bnkContentProcessEnded];

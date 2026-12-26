@@ -347,7 +347,7 @@ Call `ask_user`, `request_permission` and `fill_secret` individually, outside `r
   before proceeding. Edits are refused while CrabScape is active, during
   protected editing or review, and on minimized target windows. Finish any
   address, Settings or agent setup edits first. An unsent chat message,
-  attachment or pending website request protects its tab from navigation,
+  attachment, detected website edit or pending request protects its tab from navigation,
   closure and quit, even after you switch tabs or spaces.
   `move_tab` and `close_tab` can target a background tab without selecting
   or loading it. `navigate` accepts an optional `tab_id` to check that the expected
@@ -387,7 +387,8 @@ Call `ask_user`, `request_permission` and `fill_secret` individually, outside `r
 - **Working beside an agent:** reads can continue while you type. Actions on
   a visible tab return `person_busy` while its window is active or you have
   an editor or review open. Unsent chat messages, attachments and unfinished
-  addresses protect the shared tab even after you switch away.
+  addresses protect the shared tab even after you switch away. The same
+  applies to detected website edits, including edits in a frame.
   A focused web form or selected text also
   blocks editing and navigation. A background tab stays in the background.
   Shared clicks and text entry address elements without taking keyboard
@@ -513,9 +514,17 @@ what could be lost without showing private text. If the work changes,
 close again to review it. A saved conversation needs no warning when its
 exact draft is already on disk.
 
-When a website asks whether to leave, **Stay** is the safe choice.
-WebKit doesn’t guarantee a leave-page question when a tab closes. Save
-important work on the website before leaving it.
+After typing in a website’s text field, text area or editable document,
+CrabScape can also warn before Back, Forward, Reload, opening an address,
+closing or quitting. **Stay** keeps the page open. Opening a Library item
+uses a background tab while you edit. The warning tracks edits in memory
+without copying field values. A completed form reset clears that form’s
+warning. A cancelled submission or failed load leaves the warning in place.
+
+**Save important work on the website.** The browser can’t tell whether a
+site has autosaved. It skips recognized search and credential fields,
+can miss custom editors and leaves the site’s own links and submissions to
+WebKit. WebKit doesn’t guarantee a leave-page question on tab close.
 
 - **⌘T** opens a tab. **⌘W** closes the selected tab; closing a window’s
   last tab closes the window. **⌘⇧T** reopens a tab in the current regular

@@ -3,8 +3,9 @@ namespace crab.app
 // Only the embedded browser installs this channel. An isolated capture
 // listener freezes the actual link before any page handler can change it.
 // It never cancels the event: WebKit still decides whether to navigate.
-priv fn link_hook() -> str {
-    r#"
+pub fn browser_frame_hook() -> str {
+    let hook = kit.embedded_page_hook("preview_frames")
+    hook.push(r#"
         ;(() => {
           const channel = globalThis.webkit.messageHandlers.crabLink;
           const activate = event => {
@@ -16,8 +17,51 @@ priv fn link_hook() -> str {
           };
           addEventListener('click', activate, true);
           addEventListener('auxclick', activate, true);
+
+          // WebKit can also send trusted input for a script insertion.
+          // Require a recent editing gesture on this same control. Keep
+          // neither the key nor any field content in this listener.
+          const gestures = new WeakMap();
+          const forms = new WeakMap();
+          let editedForms = 0, outsideForm = false;
+          const remember = event => {
+            const field = event.composedPath()[0];
+            if (event.isTrusted && field instanceof HTMLElement) gestures.set(field, performance.now());
+          };
+          for (const type of ['keydown','compositionstart','compositionupdate','compositionend','paste','cut','drop'])
+            addEventListener(type, remember, true);
+          addEventListener('input', event => {
+            if (!event.isTrusted) return;
+            const field = event.composedPath()[0], at = gestures.get(field);
+            if (at === undefined || performance.now() - at > 1000) return;
+            gestures.delete(field);
+            if (field.closest('search,[role="search" i]')) return;
+            if (field instanceof HTMLInputElement) {
+              if (globalThis.__bnkFrame.sensitive(field) || !['text','email','tel','url','number'].includes(field.type) ||
+                  field.matches('[name="q" i],[autocomplete~="username" i]') ||
+                  field.form?.querySelector('input[type="password" i]')) return;
+            } else if (!(field instanceof HTMLTextAreaElement) && !field.isContentEditable) return;
+            if (field.form) {
+              if (!forms.has(field.form)) editedForms++;
+              forms.set(field.form, {});
+            } else outsideForm = true;
+            globalThis.__bnkFrame.setEdited(true);
+          }, true);
+          // A submit may be cancelled, fail or target a different frame.
+          // Only a document change or a completed reset retires edits.
+          addEventListener('reset', event => {
+            const form = event.composedPath()[0], edit = forms.get(form);
+            if (!event.isTrusted || !edit) return;
+            setTimeout(() => {
+              if (event.defaultPrevented || forms.get(form) !== edit) return;
+              forms.delete(form);
+              editedForms--;
+              globalThis.__bnkFrame.setEdited(outsideForm || editedForms > 0);
+            }, 0);
+          }, true);
         })();
-    "#
+    "#)
+    hook
 }
 
 // These are native window events and WebKit navigation facts. No page or

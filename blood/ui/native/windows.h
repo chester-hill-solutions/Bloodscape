@@ -137,11 +137,8 @@ static NSDictionary *ClosingWork(CrabWindowController *window, NSString *tab) {
             [scope addObject:@[ui,space[@"id"],profile,ids]];
             for (NSString *tid in ids) {
                 BOOL active = [ui->_activeTab isEqual:tid];
-                CrabWebView *web = (id)gViews[tid];
-                NSString *address = web.addressDraft;
-                if (active && ui->_addressEdited)
-                    address = [ui->_address.stringValue isEqual:CurrentTabAddress(ui)] ? nil : ui->_address.stringValue;
-                if (address.length) protect(@"unfinished addresses",tid,address);
+                protect(@"website edits",tid,BNKEditedDocuments(tid));
+                protect(@"unfinished addresses",tid,UnfinishedAddress(ui,tid));
                 NSString *message = active ? ui->_chatInput.stringValue : gChatDrafts[tid];
                 if (message.length) {
                     // A draft counts as saved only if that exact edit is
@@ -205,7 +202,7 @@ static BOOL ReviewClosingWork(CrabWindowController *ui, NSString *tab, BOOL quit
         downloads.count == 1 ? @"Stop the active download?" :
         [NSString stringWithFormat:@"Stop %lu active downloads?", (unsigned long)downloads.count];
     NSMutableArray *effects = [NSMutableArray array];
-    if (changes.count) [effects addObject:[NSString stringWithFormat:@"You’ll lose %@.",[NSListFormatter localizedStringByJoiningStrings:changes]]];
+    if (changes.count) [effects addObject:[NSString stringWithFormat:@"You may lose %@.",[NSListFormatter localizedStringByJoiningStrings:changes]]];
     if (downloads.count) [effects addObject:@"Unfinished files will be discarded. Choose Cancel to keep downloading."];
     alert.informativeText = [effects componentsJoinedByString:@"\n\n"];
     [alert addButtonWithTitle:@"Cancel"];

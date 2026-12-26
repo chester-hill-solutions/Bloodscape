@@ -4,17 +4,38 @@ static Object MissingFrame(void) {
     return Problem(@"no_such_frame", @"That frame document is no longer available. Call list_frames again.");
 }
 
+static void ForgetFrame(BNKTab *tab, NSString *key) {
+    if ([tab.mainDocument isEqual:key]) {
+        [tab.documents removeAllObjects];
+        tab.editedDocuments = nil;
+        tab.mainDocument = nil;
+    } else {
+        [tab.documents removeObjectForKey:key];
+        [tab.editedDocuments removeObjectForKey:key];
+    }
+}
+
 static void RegisterFrame(BNKTab *tab, WKScriptMessage *message) {
     if (message.webView != tab.web || ![message.body isKindOfClass:NSDictionary.class]) return;
     NSString *key = message.body[@"id"];
     if (![key isKindOfClass:NSString.class] || key.length != 35 || ![key hasPrefix:@"fr_"]) return;
     if ([message.body[@"gone"] boolValue]) {
-        [tab.documents removeObjectForKey:key];
-        if ([tab.mainDocument isEqual:key]) tab.mainDocument = nil;
+        ForgetFrame(tab,key);
+        return;
+    }
+    if (message.body[@"edited"]) {
+        // A replaced frame cannot re-register itself with a late edit.
+        if (!tab.documents[key]) return;
+        if (![message.body[@"edited"] boolValue]) {
+            [tab.editedDocuments removeObjectForKey:key];
+            return;
+        }
+        if (!tab.editedDocuments) tab.editedDocuments = [NSMutableDictionary dictionary];
+        tab.editedDocuments[key] = [NSObject new];
         return;
     }
     if (message.frameInfo.isMainFrame) {
-        if (tab.mainDocument && ![tab.mainDocument isEqual:key]) [tab.documents removeAllObjects];
+        if (tab.mainDocument && ![tab.mainDocument isEqual:key]) ForgetFrame(tab,tab.mainDocument);
         tab.mainDocument = key;
         tab.framesDropped = NO;
     } else if (tab.documents.count >= 256) {
@@ -72,7 +93,7 @@ static void ReadFrameTree(BNKTab *tab, Object args, Reply done) {
                 if (byPath[path]) partial = YES;
                 else byPath[path] = @{@"id":key, @"info":info, @"origin":FrameOrigin(frame,info[@"origin"])};
             } else if (tab.documents[key] == frame) {
-                if (error.code == WKErrorJavaScriptInvalidFrameTarget || !info) [tab.documents removeObjectForKey:key];
+                if (error.code == WKErrorJavaScriptInvalidFrameTarget || (!error && !info)) ForgetFrame(tab,key);
                 partial = YES;
             }
             if (--remaining) return;

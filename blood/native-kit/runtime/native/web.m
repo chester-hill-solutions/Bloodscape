@@ -18,6 +18,10 @@ uint64_t bnk_host_has_events(const void *bytes, size_t len) {
 static NSString *ProxySocketPath;
 static NSDictionary *ProxyScope;
 NSView *BNKView(NSString *tab) { return tabs[tab ?: @"default"].web; }
+NSDictionary *BNKEditedDocuments(NSString *key) {
+    NSDictionary *edits = tabs[key].editedDocuments;
+    return edits.count ? edits.copy : nil;
+}
 NSString *BNKMainDocument(NSString *key) {
     BNKTab *tab = tabs[key];
     NSString *document = tab.mainDocument;
@@ -134,6 +138,7 @@ static Object ProxyForward(NSString *name, Object args, NSString *script, Object
     BNKCancelTransfers(self);
     [_web stopLoading];
     [_documents removeAllObjects];
+    _editedDocuments = nil;
     _mainDocument = nil;
     _frameRoutes = nil;
     [_web.configuration.userContentController removeAllScriptMessageHandlers];

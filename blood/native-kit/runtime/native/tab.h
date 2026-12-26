@@ -10,6 +10,7 @@ extern id<WKURLSchemeHandler> Assets(NSString *path);
 @property(strong) NSString *key;
 @property(copy) NSString *frameHook, *mainDocument;
 @property(strong) NSMutableDictionary<NSString *, WKFrameInfo *> *documents;
+@property(strong) NSMutableDictionary<NSString *, NSObject *> *editedDocuments;
 @property(copy) NSDictionary<NSString *, NSDictionary *> *frameRoutes;
 @property BOOL framesDropped;
 @property(strong) NSURL *origin;
