@@ -177,6 +177,30 @@ pub fn write_text_atomic(path: str, text: str) -> bool needs { std.sys.Fs } fail
     true
 }
 
+pub fn private_file(st: std.sys.Stat) -> bool {
+    st.kind == .File && (st.mode & 0o077) == 0 && st.nlink == 1
+}
+
+// The native UI and separate providers append to the same JSONL streams.
+// Keep O_APPEND for atomic placement. Blood's Append does not have a
+// no-follow variant, so verify the descriptor against the open private file
+// before sending it any bytes. Never rewrite an interrupted previous row.
+pub fn append_private_line(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let name = std.path.OsPath.from_str(path)
+    let file = std.sys.Fs.open_mode_os(name, .ReadWriteCreateNoFollow, 0o600)?
+    defer std.sys.Fs.close_quiet(move file)
+    let st = std.sys.Fs.stat_fd(file)?
+    let invalid = std.sys.IoError { kind: .Invalid, path: path.clone() }
+    if !private_file(st) || st.file_id().is_none() { fail invalid }
+    let fd = std.sys.Fs.open_mode_os(name, .Append, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let dest = std.sys.Fs.stat_fd(fd)?
+    if !private_file(dest) || dest.file_id() != st.file_id() { fail invalid }
+    let incomplete = st.len > 0 && std.sys.Fs.read_exact_at(file, st.len - 1, 1)?[0] != '\n'
+    let payload = if incomplete { "\n$line\n" } else { "$line\n" }
+    std.sys.Fs.write_all(fd, std.bytes.of_str(payload))?
+}
+
 // Open the final component once. A broken link, directory, short read or
 // inaccessible file is a store error. Only ENOENT starts an empty store.
 pub fn read_store_bytes(path: str, private_copy: bool = false) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -185,7 +209,7 @@ pub fn read_store_bytes(path: str, private_copy: bool = false) -> Option<Vec<u8>
     }
     defer std.sys.Fs.close_quiet(move fd)
     let st = std.sys.Fs.stat_fd(fd)?
-    if st.kind != .File || st.len > 67108864 || (private_copy && ((st.mode & 0o077) != 0 || st.nlink != 1)) {
+    if st.kind != .File || st.len > 67108864 || (private_copy && !private_file(st)) {
         fail std.sys.IoError { kind: .Invalid, path: path.clone() }
     }
     let buf = std.bytes.Bytes.with_capacity(st.len)

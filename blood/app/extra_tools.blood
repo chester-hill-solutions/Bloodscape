@@ -490,9 +490,7 @@ priv fn append_chat_event(support: str, role: str, text: str, extra_json: str) n
 }
 
 priv fn append_line_file(path: str, line: str) needs { std.sys.Fs } {
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 384) ?? return
-    defer std.sys.Fs.close_quiet(move fd)
-    std.sys.Fs.write_all(fd, std.bytes.of_str("$line\n")) ?? ()
+    crab.state.append_private_line(path, line) ?? ()
 }
 
 priv fn step_keep_fields(entry: std.json.Value) -> Result<Vec<str>, ProviderError> {
@@ -690,6 +688,7 @@ priv fn run_steps(mut p: LocalProvider, call: CallContext, args: Map<str, std.js
     if timed_out { out.push(",\"timed_out\":true") }
     out.push("}")
     let outcome = if status == "ok" { "allowed" } else { status.clone() }
+    record_audit(mut p, call, if status == "ok" { .Allowed } else { .Failed })
     crab.agent.append_entry(p.support_dir, call.session_id, call.tool, call.call_id, "{}", outcome, timer.elapsed_ms().to_f64(), "", attempts)
     let note = if status == "ok" { "Steps executed in order." } else if status == "timed_out" { "Run stopped when its time budget ran out." } else { "Run stopped at the first failed step." }
     return .Ok(.Some(extra_result(call, out, note, .PageContent)))

@@ -144,46 +144,16 @@ pub fn AuditLog.memory(limit: u64) -> AuditLog {
     AuditLog { path: .None, limit, entries: [] }
 }
 
-pub fn AuditLog.open(path: str, limit: u64) -> AuditLog needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    let entries: Vec<AuditEntry> = []
-    if std.sys.Fs.exists(path.clone())? {
-        let text = std.sys.Fs.read_text(path.clone())?
-        for line in text.lines() {
-            if line.trim().is_empty() { continue }
-            let decoded: Option<AuditEntry> = try { .Some(std.json.decode<AuditEntry>(line.clone())?) } catch { std.json.Bad { .. } => .None }
-            match decoded {
-                .Some(e) => entries.push(e)
-                .None => {}
-            }
-        }
-    }
-    if entries.len() > limit {
-        let start = entries.len() - limit
-        let tail = entries.slice(start, entries.len())
-        AuditLog { path: .Some(path.clone()), limit, entries: tail }
-    } else {
-        AuditLog { path: .Some(path.clone()), limit, entries }
-    }
+pub fn AuditLog.open(path: str, limit: u64) -> AuditLog needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = recent_rows<AuditEntry>(path, limit)?
+    AuditLog { path: .Some(path.clone()), limit, entries }
 }
 
 pub fn AuditLog.record(mut log: AuditLog, entry: AuditEntry) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     if !audit_tool_known(entry.tool.clone()) { return false }
-    match log.path {
-        .Some(path) => {
-            let line = std.json.encode(entry.clone())
-            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 384)?
-            defer std.sys.Fs.close_quiet(move fd)
-            let payload = line
-            payload.push("\n")
-            let bytes = std.bytes.of_str(payload)
-            std.sys.Fs.write_all(fd, bytes)?
-        }
-        .None => {}
-    }
-    let next: Vec<AuditEntry> = [entry.clone()]
-    for e in log.entries.clone() { next.push(e.clone()) }
-    log.entries = next
-    if log.entries.len() > log.limit { log.entries = log.entries.slice(0, log.limit) }
+    if log.path is .Some(path) { crab.state.append_private_line(path, std.json.encode(entry))? }
+    log.entries.insert(0, entry.clone()) ?? return false
+    if log.entries.len() > log.limit { let _ = log.entries.pop() ?? return false }
     true
 }
 

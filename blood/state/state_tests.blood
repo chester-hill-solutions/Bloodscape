@@ -690,6 +690,28 @@ test "suggestion ties decay and local targets take precedence" {
     assert s.order(1209610.0) == [3,2]
 }
 
+test "private line appends preserve prior bytes, separate partial rows and refuse redirected logs" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("crab-private-lines")?
+        defer std.test.TempDir.close_quiet(move t)
+        let log = std.path.join(t.path(), "chat.jsonl")
+        append_private_line(log, "\"first\"")?
+        append_private_line(log, "\"second\"")?
+        assert std.sys.Fs.read_text(log)? == "\"first\"\n\"second\"\n"
+        assert private_file(std.sys.Fs.stat(log)?)
+        assert write_text_atomic(log, "\"first\"\n{partial")?
+        append_private_line(log, "\"third\"")?
+        assert std.sys.Fs.read_text(log)? == "\"first\"\n{partial\n\"third\"\n"
+        let link = std.path.join(t.path(), "redirect")
+        std.sys.Fs.symlink(log, link)?
+        assert (try append_private_line(link, "\"redirected\"")).is_err()
+        assert !std.sys.Fs.read_text(log)?.contains("redirected")
+        std.sys.Fs.remove(log)?
+        assert (try append_private_line(link, "\"redirected\"")).is_err()
+        assert !std.sys.Fs.exists(log)?
+    }
+}
+
 test "store refuses redirected reads and refuses to overwrite an unreadable workspace" {
     provide { std.sys.Host } {
         let t = std.test.TempDir.with_prefix("crab-refuse")?

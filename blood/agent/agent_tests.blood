@@ -117,6 +117,36 @@ test "audit digest vectors and redaction" {
     }
 }
 
+test "audit reopens newest first and keeps reading after a torn write" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("crab-audit-order")?
+        defer std.test.TempDir.close_quiet(move t)
+        let path = std.path.join(t.path(), "audit.jsonl")
+        let log = AuditLog.open(path, 3)?
+        for n in 1..=5 {
+            assert log.record(AuditEntry { timestamp:"t$n", transport:.Stdio, tool:"list_tabs", arguments_digest:"d", outcome:.Allowed })?
+        }
+        let loaded = AuditLog.open(path, 3)?
+        assert loaded.recent(3) == log.recent(3)
+        assert loaded.recent(1)[0].timestamp == "t5"
+        let saved = std.sys.Fs.read(path)?
+        saved.push('{')
+        saved.push(0xf0)
+        std.sys.Fs.write(path, saved)?
+        let after = AuditLog.open(path, 3)?
+        assert after.recent(3) == log.recent(3)
+        assert after.record(AuditEntry { timestamp:"t6", transport:.Person, tool:"person_turn", arguments_digest:"d", outcome:.Allowed, initiator:.Person })?
+        let relaunched = AuditLog.open(path, 3)?
+        assert relaunched.recent(3) == after.recent(3)
+        assert relaunched.recent(1)[0].initiator is .Person
+        assert std.sys.Fs.read(path)?.slice(0, saved.len()) == saved
+        let link = std.path.join(t.path(), "linked.jsonl")
+        std.sys.Fs.symlink(path, link)?
+        let linked: Option<AuditLog> = try AuditLog.open(link, 3)
+        assert linked.is_none()
+    }
+}
+
 test "wire revision gates" {
     let newest = tools_list_json("2025-11-25")
     assert newest.contains("\"tools\"")

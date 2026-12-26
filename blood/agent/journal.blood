@@ -267,15 +267,11 @@ priv fn private_journal_dir(dir: str, create: bool = false) -> bool needs { std.
     st.kind == .Dir && (st.mode & 0o077) == 0
 }
 
-priv fn journal_file(st: std.sys.Stat) -> bool {
-    st.kind == .File && (st.mode & 0o077) == 0 && st.nlink == 1
-}
-
 // Read only whole JSONL rows. The first byte could be inside a UTF-8
 // character in an older oversized file; the last write may be incomplete.
-priv fn journal_tail(fd: std.os.Fd, size: u64, budget: u64) -> Option<str> needs { std.sys.Fs } {
+priv fn log_tail(fd: std.os.Fd, size: u64, budget: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
     let offset = if size > budget { size - budget - 1 } else { 0 }
-    let bytes = std.sys.Fs.read_exact_at(fd, offset, size - offset) ?? return .None
+    let bytes = std.sys.Fs.read_exact_at(fd, offset, size - offset)?
     let start: u64 = 0
     if size > budget {
         while start < bytes.len() {
@@ -285,7 +281,31 @@ priv fn journal_tail(fd: std.os.Fd, size: u64, budget: u64) -> Option<str> needs
     }
     let end = bytes.len()
     while end > start && bytes[end - 1] != '\n' { end -= 1 }
-    .Some(std.text.from_utf8_slice(bytes.slice_mut(start, end)) ?? return .None)
+    if start == 0 && end == bytes.len() { return bytes }
+    bytes.slice(start, end)
+}
+
+// Both logs load newest first. Split on bytes before decoding so a torn
+// UTF-8 sequence in an older row cannot conceal subsequent decisions.
+priv fn recent_rows<T: std.Json>(path: str, limit: u64) -> Vec<T> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? } catch {
+        e => { if e.kind is .NotFound { return [] }; fail e }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    if !crab.state.private_file(st) { fail std.sys.IoError { kind: .Invalid, path: path.clone() } }
+    let bytes = log_tail(fd, st.len, JOURNAL_LIMIT)?
+    let rows: Vec<T> = []
+    let start = bytes.len()
+    while start > 0 && rows.len() < limit {
+        let end = start - 1
+        start = end
+        while start > 0 && bytes[start - 1] != '\n' { start -= 1 }
+        if start == end { continue }
+        let line = std.text.from_utf8_slice(bytes.slice_mut(start, end)) ?? continue
+        rows.push(std.json.decode<T>(line) ?? continue)
+    }
+    rows
 }
 
 priv fn append_journal_row(path: str, line: str) needs { std.sys.Fs } {
@@ -294,7 +314,7 @@ priv fn append_journal_row(path: str, line: str) needs { std.sys.Fs } {
     defer std.sys.Fs.close_quiet(move fd)
     std.sys.Fs.lock(fd, .ExclusiveNonBlocking) ?? return
     let st = std.sys.Fs.stat_fd(fd) ?? return
-    if !journal_file(st) { return }
+    if !crab.state.private_file(st) { return }
     if st.len <= JOURNAL_LIMIT - line.len() {
         let complete = st.len == 0 || (std.sys.Fs.read_exact_at(fd, st.len - 1, 1) ?? return)[0] == '\n'
         if complete {
@@ -305,7 +325,7 @@ priv fn append_journal_row(path: str, line: str) needs { std.sys.Fs } {
     // Leave room for subsequent appends. A failed compaction must leave
     // the prior file intact, including when the disk runs out of space.
     let keep = std.num.min(JOURNAL_LIMIT - line.len(), JOURNAL_LIMIT * 3 / 4)
-    let tail = journal_tail(fd, st.len, keep) ?? return
+    let tail = std.text.from_utf8(log_tail(fd, st.len, keep) ?? return) ?? return
     tail.push(line)
     let _ = crab.state.write_text_atomic(path, tail) ?? false
 }
@@ -341,18 +361,11 @@ pub fn append_entry(support: str, session_id: str, tool: str, call_id: str, args
 
 pub fn read_entries(support: str, session_id: str, limit: u64) -> Vec<JournalEntry> needs { std.sys.Fs } {
     if support.is_empty() || !private_journal_dir(journal_dir(support)) { return [] }
-    let fd = std.sys.Fs.open(journal_path(support, session_id), .ReadNonBlockNoFollow) ?? return []
-    defer std.sys.Fs.close_quiet(move fd)
-    let st = std.sys.Fs.stat_fd(fd) ?? return []
-    if !journal_file(st) { return [] }
-    let text = journal_tail(fd, st.len, JOURNAL_LIMIT) ?? return []
-    let lines = text.lines()
     let cap = if limit == 0 { 20 } else { std.num.min(limit, 50) }
-    let recent: Vec<JournalEntry> = []
-    for i in 0..lines.len() {
-        let line = lines[lines.len() - i - 1]
-        if line.is_empty() { continue }
-        let e = std.json.decode<JournalEntry>(line) ?? continue
+    let recent = recent_rows<JournalEntry>(journal_path(support, session_id), cap) ?? return []
+    let out: Vec<JournalEntry> = []
+    while !recent.is_empty() {
+        let e = recent.pop() ?? break
         // Earlier files may contain live replies and unmasked option,
         // keystroke or dialog arguments. Preserve existing input byte counts.
         let content = journal_content(e.tool)
@@ -365,11 +378,8 @@ pub fn read_entries(support: str, session_id: str, limit: u64) -> Vec<JournalEnt
                 step.arguments = redact_arguments(step.tool, step.arguments, true)
             }
         }
-        recent.push(e)
-        if recent.len() == cap { break }
+        out.push(e)
     }
-    let out: Vec<JournalEntry> = []
-    while !recent.is_empty() { out.push(recent.pop() ?? break) }
     out
 }
 
@@ -387,7 +397,7 @@ pub fn prune(support: str) needs { std.sys.Fs, std.sys.Clock } {
         let path = std.path.join(dir, e.name)
         if path != journal_path(support, sid) { continue }
         let st = std.sys.Fs.lstat(path) ?? continue
-        if !journal_file(st) { continue }
+        if !crab.state.private_file(st) { continue }
         let modified = st.modified.ns
         if modified < now - week_ns {
             let _ = try { std.sys.Fs.remove(path.clone())? } catch { _ => () }

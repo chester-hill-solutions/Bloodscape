@@ -561,6 +561,9 @@ test "run steps stop at failure and enforce policy" {
         assert rows[4].steps[0].tool == "list_tabs"
         for row in rows { assert row.tool == "run" && row.result_preview.is_empty() }
         assert p.audit.recent(2)[1].call_id == .Some("run4:step0")
+        let runs = p.audit.entries.filter { item => item.tool == "run" }
+        assert runs.len() == 5 && runs[0].outcome is .Allowed
+        for i in 1..runs.len() { assert runs[i].outcome is .Failed }
     }
 }
 
@@ -1581,6 +1584,19 @@ test "cooperation invalidates parked approvals, resume reads and stale reshares"
         assert crab.state.save_cooperation(path, c)
         match p.resolve_approval(3, .AllowOnce) { .Err(e) => assert e.code == "foreign_item", _ => assert false }
         assert p.parked.is_empty()
+        let journal = crab.agent.read_entries(t.path(), "writer", 50)
+        let expected = ["confirmation_required", "denied", "denied", "confirmation_required", "denied", "denied", "confirmation_required", "denied"]
+        assert journal.len() == expected.len()
+        assert journal[1].result_preview == "fresh_read_required" && journal[5].result_preview == "stale_approval"
+        assert journal[7].result_preview == "foreign_item"
+        assert p.audit.entries.len() == expected.len()
+        for i in 0..expected.len() {
+            assert journal[i].outcome == expected[i] && journal[i].call_id == "sensitive"
+            let audit = p.audit.entries[expected.len() - 1 - i]
+            assert audit.call_id == .Some("sensitive")
+            if expected[i] == "denied" { assert audit.outcome is .Denied }
+            else { assert audit.outcome is .Requested }
+        }
         std.sys.write_text(path, "{broken")?
         let broken = crab.state.load_cooperation(path)
         assert broken.paused && !crab.state.save_cooperation(path, broken)

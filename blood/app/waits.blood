@@ -220,8 +220,7 @@ priv fn poll_page_wait(mut p: LocalProvider, mut state: McpState, coop: crab.sta
     let body = match outcome {
         .Ok(r) => crab.agent.success_json(finish_tool(mut p, w.call, r, w.started_ms), state.revision)
         .Err(e) => {
-            record_audit(mut p, w.call, .Failed)
-            journal_call(p, w.call, "failed", w.started_ms, e.message)
+            record_failure(mut p, w.call, e, w.started_ms)
             failure_envelope(e.message, e.code, w.call.tool, e.retryable, e.target)
         }
     }
