@@ -33,6 +33,15 @@ BOOL BNKReadStore(NSString *path, NSUInteger limit, NSData **out);
 BOOL BNKPreserveStore(NSString *path, NSData *data);
 BOOL BNKWritePrivateData(NSString *path, NSData *data);
 
+// Embedded views receive the actual top-level navigation, including its final
+// destination after redirects. A handled action cancels the original request.
+@class WKNavigation, WKNavigationAction;
+@protocol BNKNavigationHost <NSObject>
+- (BOOL)bnkHandleNavigation:(WKNavigationAction *)action permitted:(BOOL)permitted;
+- (void)bnkStartedNavigation:(WKNavigation *)navigation;
+- (void)bnkFinishedNavigation:(WKNavigation *)navigation atURL:(NSURL *)url success:(BOOL)success;
+@end
+
 // Host-only access. Never register these as agent or page tools.
 Object BNKOpenEmbeddedTab(Object args, NSString *hook, Class viewClass);
 uint64_t bnk_host_process_start(uint64_t pid);

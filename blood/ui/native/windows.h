@@ -219,6 +219,7 @@ static CrabWindowController *NewBrowserWindow(CrabWindowController *from, NSStri
     NSDictionary *profile = ProfileForId(from->_space[@"profileId"]);
     // Command-N always opens a regular window. Never copy a private URL.
     if ([profile[@"isIncognito"] boolValue]) {
+        if (url.length) return nil;
         profile = nil;
         for (NSDictionary *candidate in gProfiles) if (![candidate[@"isIncognito"] boolValue]) { profile = candidate; break; }
     }
@@ -233,8 +234,7 @@ static CrabWindowController *NewBrowserWindow(CrabWindowController *from, NSStri
     if (tab.length) {
         if (!MoveBrowserTab(from, tab, ui, nil, -1)) { [ui->_window performClose:nil]; return nil; }
     } else {
-        ui->_newTabPendingURL = url;
-        [ui newTab:nil];
+        NewBrowserTab(ui,url,NO);
     }
     return ui;
 }

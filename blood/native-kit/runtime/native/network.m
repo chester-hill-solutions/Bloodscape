@@ -13,17 +13,33 @@ BOOL Permitted(NSURL *url, NSURL *origin, BOOL local) {
         && origin.port.integerValue == url.port.integerValue;
 }
 
+static id<BNKNavigationHost> NavigationHost(WKWebView *view) {
+    return [view conformsToProtocol:@protocol(BNKNavigationHost)] ? (id)view : nil;
+}
+
 @implementation BNKTab (Network)
 - (void)webView:(WKWebView *)view decidePolicyForNavigationAction:(WKNavigationAction *)action
         decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
     BOOL inlineFrame = action.targetFrame && !action.targetFrame.isMainFrame && [action.request.URL.absoluteString isEqual:@"about:srcdoc"];
     BOOL safe = inlineFrame || Permitted(action.request.URL,self.origin,self.local);
     if (safe && action.shouldPerformDownload && self.downloadDirectory) return decide(WKNavigationActionPolicyDownload);
-    if (!action.targetFrame && safe && [action.request.HTTPMethod isEqual:@"GET"]) Popup(self,action.request.URL);
+    id<BNKNavigationHost> host = NavigationHost(view);
+    if (host) {
+        if ([host bnkHandleNavigation:action permitted:safe] || !action.targetFrame) return decide(WKNavigationActionPolicyCancel);
+    } else if (!action.targetFrame && safe && [action.request.HTTPMethod isEqual:@"GET"]) {
+        Popup(self,action.request.URL);
+    }
     BOOL allow = action.targetFrame && !action.shouldPerformDownload && safe;
     if (!allow && action.targetFrame.isMainFrame)
         [self event:@"navigation.failed" data:@{@"blocked":@YES}];
     decide(allow ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel);
+}
+// window.open can come directly to the UI delegate, without a navigation
+// policy callback. A script never receives an unmanaged WebKit window.
+- (WKWebView *)webView:(WKWebView *)view createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
+        forNavigationAction:(WKNavigationAction *)action windowFeatures:(WKWindowFeatures *)features {
+    [NavigationHost(view) bnkHandleNavigation:action permitted:Permitted(action.request.URL,self.origin,self.local)];
+    return nil;
 }
 - (void)webView:(WKWebView *)view decidePolicyForNavigationResponse:(WKNavigationResponse *)response
         decisionHandler:(void (^)(WKNavigationResponsePolicy))decide {
@@ -62,6 +78,7 @@ BOOL Permitted(NSURL *url, NSURL *origin, BOOL local) {
     self.provisional = nav;
     self.navigationRevision++;
     [self resetPermissionRequest];
+    [NavigationHost(view) bnkStartedNavigation:nav];
     [self event:@"navigation.started" data:@{@"url":view.URL.absoluteString ?: @""}];
 }
 - (void)webView:(WKWebView *)view didCommitNavigation:(WKNavigation *)nav {
@@ -70,6 +87,7 @@ BOOL Permitted(NSURL *url, NSURL *origin, BOOL local) {
 }
 - (void)webView:(WKWebView *)view didFinishNavigation:(WKNavigation *)nav {
     if (self.provisional == nav) self.provisional = nil;
+    [NavigationHost(view) bnkFinishedNavigation:nav atURL:view.URL success:YES];
     [self event:@"navigation.finished" data:self.status];
     if (!self.pending || self.pending != nav) return;
     self.pending = nil;
@@ -82,6 +100,7 @@ BOOL Permitted(NSURL *url, NSURL *origin, BOOL local) {
         !([error.domain isEqual:@"WebKitErrorDomain"] && error.code == 102)) {
         NSURL *failed = error.userInfo[NSURLErrorFailingURLErrorKey];
         BOOL safe = [failed isKindOfClass:NSURL.class] && Permitted(failed, self.origin, self.local);
+        [NavigationHost(view) bnkFinishedNavigation:nav atURL:safe ? failed : nil success:NO];
         [self event:@"navigation.failed" data:safe ? @{@"blocked":@NO, @"url":failed.absoluteString} : @{@"blocked":@NO}];
     }
     if (!self.pending || nav != self.pending) return;

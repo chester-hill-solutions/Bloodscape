@@ -687,12 +687,7 @@ static CrabPointRead *ReadPoint(CrabWindowController *ui, WKWebView *web, NSDict
         if (!click.destination || !CaptureCurrent(ui,click.source,self,intent) || ui->_window.attachedSheet) {
             NSBeep(); return;
         }
-        if (window) {
-            if (!ActiveProfileIncognito(ui)) NewBrowserWindow(ui,nil,click.destination.absoluteString);
-        } else {
-            ui->_newTabPendingURL = click.destination.absoluteString;
-            [ui newTab:nil];
-        }
+        RequestLink(self,click.destination,window ? @"menu_window" : @"menu_tab",@"GET",nil);
     };
     if (read.finished) open(read.result);
     else read.ready = open;

@@ -838,6 +838,13 @@ is `CRAB_BUNDLE=dist/CrabScape.app ./scripts/native-surfaces-smoke.sh`, which pr
 file chooser and an HTTP auth challenge are visible, blocking and cancellable without supplying a file
 or credential.
 
+**New windows in Blood/WebKit.** Only a person can open a link in a new browser tab or
+window. The host matches the input in that window to a trusted link activation and
+the exact GET destination. A script requesting a pop-up on a button click can ask
+for a separate native review. A page action, including an agent click on a shared tab,
+cannot approve a pop-up. A new destination has no opener and no inherited agent grant.
+The person must explicitly share that tab, and the recipient must read it before acting.
+
 **Frames: `list_frames` and `frame_id` in Blood/WebKit.** `list_frames` (`read:page`) returns
 a parent-first list with `frame_id`, `parent_frame_id`, `is_main`, `name`, `url`, `origin`,
 `relation`, `is_same_origin_as_top` and `accessible`. The default limit is 32, maximum 128.

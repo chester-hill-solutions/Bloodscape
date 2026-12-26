@@ -1,0 +1,59 @@
+namespace crab.app
+
+test "a person can open the exact activated link without moving private links to regular windows" {
+    let url = "https://example.org/one?x=1&y=2#three"
+    let r = LinkRequest { via: "link", url: url.clone(), method: "GET", activation: .Some(url.clone()), incognito: false }
+    assert link_disposition(r) == "tab"
+    r.command = true
+    assert link_disposition(r) == "background"
+    r.shift = true
+    assert link_disposition(r) == "tab"
+    r.command = false
+    assert link_disposition(r) == "window"
+    r.incognito = true
+    assert link_disposition(r) == "tab"
+    r.shift = false
+    r.middle = true
+    assert link_disposition(r) == "background"
+    r.activation = .None
+    r.via = "menu_window"
+    assert link_disposition(r) == "blocked"
+    r.incognito = false
+    assert link_disposition(r) == "window"
+    r.via = "menu_tab"
+    assert link_disposition(r) == "tab"
+}
+
+test "popup requests need the original link or separate person review and cannot replay forms" {
+    let r = LinkRequest { via: "link", url: "https://example.org/one", method: "GET", incognito: false }
+    assert link_disposition(r) == "blocked"
+    r.activation = .Some("https://example.org/two")
+    assert link_disposition(r) == "blocked"
+    r.activation = .Some("")
+    assert link_disposition(r) == "blocked"
+    r.via = "script"
+    assert link_disposition(r) == "review"
+    r.activation = .None
+    assert link_disposition(r) == "blocked"
+    for via in ["form", "script", "link", "menu_tab", "menu_window"] {
+        r.via = via.clone()
+        r.url = "https://example.org/one"
+        r.method = "POST"
+        r.activation = .Some(r.url.clone())
+        assert link_disposition(r) == "blocked"
+        r.method = "GET"
+        for unsafe in ["about:blank", "data:text/html,hi", "file:///tmp/local", "javascript:void(0)", "mailto:hello@example.org", "https://user:password@example.org", "https://example.org/\n"] {
+            r.url = unsafe.clone()
+            r.activation = .Some(unsafe.clone())
+            assert link_disposition(r) == "blocked"
+        }
+    }
+    assert link_response("{}") == "{\"link\":\"blocked\"}"
+}
+
+test "native link policy requires typed modifier flags and keeps the complete destination" {
+    let native = r#"{"method":"GET","activation":"http:\/\/127.0.0.1:59394\/blank?x=1&y=2#three","middle":false,"via":"link","incognito":false,"kind":"link","command":false,"shift":false,"url":"http:\/\/127.0.0.1:59394\/blank?x=1&y=2#three"}"#
+    assert link_response(native) == "{\"link\":\"tab\"}"
+    assert link_response(native.replace("\"middle\":false", "\"middle\":true")) == "{\"link\":\"background\"}"
+    assert link_response(native.replace("\"command\":false", "\"command\":0")) == "{\"link\":\"blocked\"}"
+}

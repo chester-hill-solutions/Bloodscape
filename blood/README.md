@@ -388,6 +388,25 @@ session-only. New Window from a private space opens a blank regular window.
   Previous tabs remain in the sidebar, and **Reopen Closed Window** can open
   the other saved windows on demand. Only visible panes load at launch.
 
+### Links and pop-ups
+
+Clicking a link that requests a new window opens a tab in the same profile.
+⌘-click and middle-click leave the current page in front. These background
+tabs first load when you select them. Add Shift to bring the new tab forward.
+Shift-click alone opens a window in a regular space or a tab in a private
+space. The page menu also offers explicit link actions.
+
+If a button tries to open a web address in a script, choose **Review…** in
+the **Pop-up blocked** notice to check it. **Open in New Tab** allows just
+that request. Changing the source page invalidates the review. Automatic
+windows, form replays, non-web destinations and links with embedded passwords
+are blocked. WebKit can suppress automatic requests before an alert is possible.
+These tabs have no opener and inherit no agent access.
+
+History records a completed visit at its final address, including ordinary
+links and redirects. Automatic session restoration, private tabs, cancelled
+loads, downloads and failed requests do not add visits.
+
 Only one UI process can own a support directory. With `ui --agent-ui`, the
 local person-level shell accepts an optional `window_id` on every request;
 `state` returns the window IDs and focus. For example:
@@ -549,7 +568,7 @@ written to the shared stores, and private profiles/spaces are stripped from
 
 - **Documented parity gaps**: [RECONCILIATION.md](RECONCILIATION.md) is the
   authoritative matrix. Major open areas:
-  popup routing, native control parity and longer browsing sessions.
+  native control parity and longer browsing sessions.
   Agent event delivery stays local to this Mac.
 - **Download resume**: transfers can be canceled and revealed, but pause/resume
   and a persistent live-transfer ledger across relaunch are not implemented yet.

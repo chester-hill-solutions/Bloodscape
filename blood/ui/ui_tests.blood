@@ -1,19 +1,35 @@
 namespace crab.ui
 
-priv extern service SnipCheck {
+priv extern service UiCheck {
+    fn link(mut bytes: [u8]) -> u64 = "crab_ui_check_link";
     fn pixels(scale: u64) -> u64 = "crab_ui_check_snip";
     fn proxy() -> u64 = "crab_ui_check_proxy";
 }
 
 test "agent proxy sends a full image beyond the local socket buffer" {
-    provide { SnipCheck } {
-        assert SnipCheck.proxy() == 1
+    provide { UiCheck } {
+        assert UiCheck.proxy() == 1
     }
 }
 
 test "flattened WebKit crops keep ink and opaque redactions at both display scales" {
-    provide { SnipCheck } {
-        assert SnipCheck.pixels(1) == 1
-        assert SnipCheck.pixels(2) == 1
+    provide { UiCheck } {
+        assert UiCheck.pixels(1) == 1
+        assert UiCheck.pixels(2) == 1
+    }
+}
+
+test "AppKit passes boolean link modifiers and the exact activated address to Blood" {
+    provide { UiCheck } {
+        let bytes = std.bytes.Bytes.zeroed(512)
+        let size = UiCheck.link(mut bytes.slice_mut(0, 512))
+        assert size > 0 && size <= 512
+        let packet = std.json.decode<std.json.Value>(std.text.from_utf8_slice(bytes.slice_mut(0, size))?)?
+        assert packet.get("shift")?.as_bool() == .Some(true)
+        assert packet.get("middle")?.as_bool() == .Some(true)
+        assert packet.get("command")?.as_bool() == .Some(false)
+        assert packet.get("incognito")?.as_bool() == .Some(false)
+        assert packet.get("activation")?.as_str() == .Some("https://example.org/report#here")
+        assert packet.get("url")?.as_str() == packet.get("activation")?.as_str()
     }
 }

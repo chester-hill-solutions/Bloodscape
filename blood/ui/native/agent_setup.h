@@ -191,8 +191,7 @@ static NSStackView *SetupRow(NSArray *views) {
     if (![guide hasPrefix:@"https://"]) return;
     [self cancelRead];
     [self orderOut:nil];
-    ui->_newTabPendingURL = guide;
-    [ui newTab:nil];
+    NewBrowserTab(ui,guide,NO);
     [ui->_window makeKeyAndOrderFront:nil];
 }
 - (void)changeRecipient:(id)sender {

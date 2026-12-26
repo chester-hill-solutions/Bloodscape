@@ -22,6 +22,13 @@ Fork improvements carried here:
   The embedded view class comes from the AppKit host, so the browser can
   extend the native WebKit menu without exposing menu actions to callers.
 
+- `BNKNavigationHost` lets the embedded view handle link actions received
+  through either WebKit delegate. The browser decides whether to create a
+  managed destination. WebKit gets no unmanaged child view. The host tracks
+  top-level `WKNavigation` objects to distinguish successful redirects from
+  failed, cancelled, superseded and download-only requests. This channel
+  does not consume the provider's navigation event queue.
+
 - Host-only helpers report Unix peer identity and process start times, and
   pump offscreen WebKit between requests. Main-frame navigation events
   distinguish a policy block from a load error; title changes are observed

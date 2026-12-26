@@ -777,6 +777,7 @@ priv fn ui_response(mut inbox: WorkInbox, support: str, input: str) -> str needs
     if kind == .Some("agent_tabs") || kind == .Some("keep_agent_tab") {
         return agent_tab_request(support, input, kind == .Some("keep_agent_tab"))
     }
+    if kind == .Some("link") { return link_response(input) }
     if kind == .Some("address") {
         let tab = (c.opt_str("tab") ?? .None) ?? ""
         let address = (c.opt_str("input") ?? .None) ?? ""
@@ -871,7 +872,9 @@ priv fn run_workspace_ui(support: str, url_override: str, shell_control: bool) -
     state_json.push(",\"pageHook\":")
     state_json.push(std.json.encode(kit.embedded_page_hook()))
     state_json.push(",\"frameHook\":")
-    state_json.push(std.json.encode(kit.embedded_page_hook("preview_frames")))
+    let hook = kit.embedded_page_hook("preview_frames")
+    hook.push(link_hook())
+    state_json.push(std.json.encode(hook))
     state_json.push(",\"sharePoint\":")
     state_json.push(std.json.encode(crab.browser.share_point_script()))
     state_json.push(",\"findCount\":")

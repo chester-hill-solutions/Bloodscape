@@ -24,7 +24,16 @@ static NSString * const CrabTabType = @"com.crabscape.tab";
 @property (nonatomic) NSTimeInterval mediaDue;
 @property (nonatomic) NSUInteger mediaRequest;
 @property (nonatomic) BOOL muted, changingPlayback;
+@property (nonatomic, strong) WKNavigation *activeLoad, *restoredLoad;
+@property (nonatomic, copy) NSString *failedAddress;
+@property (nonatomic, strong) NSEvent *linkEvent;
+@property (nonatomic, copy) NSString *activatedLink;
+@property (nonatomic, copy) NSDictionary *blockedLink;
 @end
+@interface CrabWebView (Navigation) <BNKNavigationHost, WKScriptMessageHandler>
+- (void)clearLinkInput;
+@end
+static void RequestLink(CrabWebView *web, NSURL *url, NSString *via, NSString *method, NSEvent *event);
 @class CrabClipDraft;
 static NSMutableDictionary<NSString *, CrabClipDraft *> *gClipDrafts;
 static NSMutableDictionary<NSString *, NSDictionary *> *gSentSnips;
@@ -39,6 +48,7 @@ static BOOL ReviewClips(CrabWindowController *ui, NSString *note);
 static NSString *RequestSummary(NSDictionary *turn);
 
 static NSMutableArray<CrabWindowController *> *gWindows;
+static BOOL gRestoringWindows;
 static __weak CrabWindowController *gFocusedWindow;
 static CrabWindowController *gRequestWindow;
 static NSMutableOrderedSet<NSString *> *gClosedWindows;
@@ -51,6 +61,7 @@ static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace);
 static BOOL RequestQuit(void);
 static BOOL MoveBrowserTab(CrabWindowController *from, NSString *tab, CrabWindowController *to, NSString *pane, NSInteger position);
 static BOOL CanMoveBrowserTab(CrabWindowController *from, NSString *tid, CrabWindowController *to);
+static void NewBrowserTab(CrabWindowController *ui, NSString *address, BOOL background);
 static CrabWindowController *NewBrowserWindow(CrabWindowController *from, NSString *tab, NSString *url);
 static CrabWindowController *ReopenBrowserWindow(void);
 
@@ -128,8 +139,6 @@ static NSString *gAgentProxySocketPath = nil;
 static NSString *gAgentProxyTokenPath = nil;
 static NSString *gAgentProxyToken = nil;
 static NSMutableDictionary<NSNumber *, NSMutableData *> *gAgentProxyClients = nil;
-static NSMutableDictionary<NSString *, NSString *> *gPendingURLs = nil;
-static NSMutableDictionary<NSString *, NSString *> *gTabErrors = nil;
 static NSMutableDictionary<NSString *, id> *gWebObservers = nil;
 static char CrabWebKVO;
 
@@ -2675,18 +2684,6 @@ static void HandleDownloadEvent(CrabWindowController *ui, NSString *tid, NSStrin
     if ([data[@"totalBytes"] isKindOfClass:NSNumber.class]) row[@"totalBytes"] = data[@"totalBytes"];
     if ([data[@"error"] isKindOfClass:NSString.class]) row[@"_error"] = data[@"error"];
     row[@"state"] = state;
-    if (tid.length) {
-        NSString *pending = gPendingURLs[tid];
-        NSString *source = row[@"sourceURL"] ?: @"";
-        if (pending.length && ([type isEqual:@"download.started"] || (source.length && [source isEqual:pending]))) {
-            [gPendingURLs removeObjectForKey:tid];
-            [gTabErrors removeObjectForKey:tid];
-            if ([ui->_activeTab isEqual:tid]) {
-                UpdateNavigationBanner(ui);
-                UpdateControlAvailability(ui);
-            }
-        }
-    }
     if ([state isEqual:@"receiving"]) {
         if (tid.length) row[@"_tabId"] = tid;
     } else {
@@ -2933,9 +2930,11 @@ static BOOL DropOnPane(CrabWindowController *ui, NSString *pid, id<NSDraggingInf
 // Let WebKit receive that same event after selecting the owning pane.
 @interface CrabBrowserWindow : NSWindow
 @end
+static void RememberLinkInput(CrabBrowserWindow *window, NSEvent *event);
 @implementation CrabBrowserWindow
 - (void)sendEvent:(NSEvent *)event {
-    if (event.type == NSEventTypeLeftMouseDown || event.type == NSEventTypeRightMouseDown) {
+    if (event.type == NSEventTypeLeftMouseDown || event.type == NSEventTypeRightMouseDown ||
+        (event.type == NSEventTypeOtherMouseDown && event.buttonNumber == 2)) {
         CrabWindowController *ui = (id)self.delegate;
         BOOL hit = ui && !ui->_retired && ChooserContainsClick(ui,event);
         if (!hit && ui && !ui->_retired && ui->_paneViews.count > 1 && !self.attachedSheet) {
@@ -2948,6 +2947,7 @@ static BOOL DropOnPane(CrabWindowController *ui, NSString *pid, id<NSDraggingInf
             }
         }
     }
+    RememberLinkInput(self,event);
     [super sendEvent:event];
 }
 @end
@@ -3014,6 +3014,7 @@ static WKWebView *EmbeddedView(CrabWindowController *ui, NSDictionary *tab, NSSt
         return nil;
     }
     web.tabID = tid;
+    [web.configuration.userContentController addScriptMessageHandler:web contentWorld:WKContentWorld.defaultClientWorld name:@"crabLink"];
     gViews[tid] = web;
     TrackWebView(ui, tid, web);
     ApplyDefaultZoom(web);
@@ -3043,7 +3044,8 @@ static void AttachPaneItems(CrabWindowController *ui) {
             }
             if (fresh) {
                 NSURL *url = [NSURL URLWithString:tab[@"url"] ?: @"about:blank"];
-                [web loadRequest:[NSURLRequest requestWithURL:url]];
+                WKNavigation *load = [web loadRequest:[NSURLRequest requestWithURL:url]];
+                if (gRestoringWindows && [tab[@"existing"] boolValue]) ((CrabWebView *)web).restoredLoad = load;
             }
             UpdateStartView(ui,web,web.URL.absoluteString ?: tab[@"url"]);
         } else {
@@ -3119,28 +3121,9 @@ static NSString *HostLabel(NSString *raw) {
     return host;
 }
 
-static BOOL SamePageURL(NSString *a, NSString *b) {
-    if (!a.length || !b.length) return NO;
-    if ([a isEqualToString:b]) return YES;
-    NSURL *ua = [NSURL URLWithString:a];
-    NSURL *ub = [NSURL URLWithString:b];
-    if (!ua || !ub) return NO;
-    NSString *sa = ua.scheme.lowercaseString ?: @"";
-    NSString *sb = ub.scheme.lowercaseString ?: @"";
-    if (![sa isEqualToString:sb]) return NO;
-    if (![ua.host.lowercaseString isEqualToString:ub.host.lowercaseString]) return NO;
-    NSNumber *pa = ua.port ?: ([sa isEqual:@"https"] ? @443 : @80);
-    NSNumber *pb = ub.port ?: ([sb isEqual:@"https"] ? @443 : @80);
-    if (![pa isEqual:pb]) return NO;
-    NSString *pathA = ua.path.length ? ua.path : @"/";
-    NSString *pathB = ub.path.length ? ub.path : @"/";
-    if (![pathA isEqualToString:pathB]) return NO;
-    return [(ua.query ?: @"") isEqualToString:(ub.query ?: @"")];
-}
-
 static void UpdateNavigationBanner(CrabWindowController *ui);
 static void UpdateControlAvailability(CrabWindowController *ui);
-static void CheckPendingNavigation(CrabWindowController *ui, NSString *tabId);
+static void SyncWebViewState(CrabWindowController *ui, NSString *tabId);
 
 @interface CrabWebWatcher : NSObject
 @property (nonatomic, weak) WKWebView *web;
@@ -3160,6 +3143,11 @@ static void CheckPendingNavigation(CrabWindowController *ui, NSString *tabId);
     dispatch_async(dispatch_get_main_queue(), ^{
         CrabWindowController *ui = ControllerForTab(tab);
         if (!ui || gViews[tab] != self.web) return;
+        if (([key isEqual:@"loading"] && nowLoading) || [key isEqual:@"URL"]) {
+            CrabWebView *page = (CrabWebView *)self.web;
+            [page clearLinkInput];
+            page.blockedLink = nil;
+        }
         if ([key isEqualToString:@"loading"] && nowLoading) {
             PageClipsChanged(tab);
             if ([ui->_activeTab isEqual:tab] && !ui->_findBar.hidden) [ui closeFind:nil];
@@ -3175,7 +3163,7 @@ static void CheckPendingNavigation(CrabWindowController *ui, NSString *tabId);
             NSDictionary *share = ShareInRoot(LoadCooperationRoot(), tab);
             if (share && ![WebOrigin(gViews[tab].URL) isEqual:share[@"origin"]]) StopSharingTab(tab);
         }
-        CheckPendingNavigation(ui, tab);
+        SyncWebViewState(ui, tab);
     });
 }
 @end
@@ -3196,7 +3184,7 @@ static void TrackWebView(CrabWindowController *ui, NSString *tid, WKWebView *web
     [web addObserver:watcher forKeyPath:@"title" options:NSKeyValueObservingOptionNew context:&CrabWebKVO];
 }
 
-static void CheckPendingNavigation(CrabWindowController *ui, NSString *tabId) {
+static void SyncWebViewState(CrabWindowController *ui, NSString *tabId) {
     if (!tabId.length || !gViews) return;
     WKWebView *web = gViews[tabId];
     if (!web) return;
@@ -3212,20 +3200,6 @@ static void CheckPendingNavigation(CrabWindowController *ui, NSString *tabId) {
     if ([ui->_activeTab isEqual:tabId]) {
         if (!ui->_address.currentEditor || [ui->_address.stringValue isEqual:previous]) UpdateAddress(ui);
         UpdateWindowTitle(ui);
-    }
-    NSString *pending = gPendingURLs[tabId];
-    if (pending.length && !web.loading) {
-        NSString *current = web.URL.absoluteString ?: @"";
-        if (SamePageURL(current, pending)) {
-            RecordHistoryVisit(tabId, current, web.title ?: @"");
-            [gPendingURLs removeObjectForKey:tabId];
-            [gTabErrors removeObjectForKey:tabId];
-        } else {
-            gTabErrors[tabId] = pending;
-            [gPendingURLs removeObjectForKey:tabId];
-        }
-    }
-    if ([ui->_activeTab isEqual:tabId]) {
         UpdateNavigationBanner(ui);
         UpdateControlAvailability(ui);
     }
@@ -3234,19 +3208,28 @@ static void CheckPendingNavigation(CrabWindowController *ui, NSString *tabId) {
 
 static void UpdateNavigationBanner(CrabWindowController *ui) {
     if (!ui->_statusBanner || !ui->_statusLabel) return;
-    WKWebView *web = ui->_activeTab ? gViews[ui->_activeTab] : nil;
-    NSString *errorURL = ui->_activeTab.length ? gTabErrors[ui->_activeTab] : nil;
-    NSString *pending = ui->_activeTab.length ? gPendingURLs[ui->_activeTab] : nil;
-    if (errorURL.length) {
+    CrabWebView *web = ui->_activeTab ? (CrabWebView *)gViews[ui->_activeTab] : nil;
+    NSString *errorURL = web.failedAddress;
+    NSDictionary *blocked = web.blockedLink;
+    ui->_reviewPopup.hidden = YES;
+    ui->_dismissPopup.hidden = YES;
+    if (blocked) {
+        ui->_statusSpinner.hidden = YES;
+        [ui->_statusSpinner stopAnimation:nil];
+        ui->_statusIcon.hidden = YES;
+        ui->_statusLabel.stringValue = @"Pop-up blocked";
+        ui->_reviewPopup.hidden = !blocked[@"destination"];
+        ui->_dismissPopup.hidden = NO;
+    } else if (errorURL.length) {
         ui->_statusSpinner.hidden = YES;
         [ui->_statusSpinner stopAnimation:nil];
         ui->_statusIcon.hidden = NO;
         ui->_statusLabel.stringValue = [NSString stringWithFormat:@"Can't reach %@ — check the address and try again.", HostLabel(errorURL)];
-    } else if (web.loading || pending.length) {
+    } else if (web.loading) {
         ui->_statusIcon.hidden = YES;
         ui->_statusSpinner.hidden = NO;
         [ui->_statusSpinner startAnimation:nil];
-        NSString *target = pending.length ? pending : (web.URL.absoluteString.length ? web.URL.absoluteString : @"page");
+        NSString *target = web.URL.absoluteString ?: @"page";
         ui->_statusLabel.stringValue = [NSString stringWithFormat:@"Loading %@…", HostLabel(target)];
     } else {
         ui->_statusSpinner.hidden = YES;
@@ -4203,8 +4186,6 @@ static void ReleaseBrowserTab(CrabWindowController *ui, NSString *tid) {
         }
         [gWebObservers removeObjectForKey:tid];
     }
-    [gPendingURLs removeObjectForKey:tid];
-    [gTabErrors removeObjectForKey:tid];
     [gViews[tid] removeFromSuperview];
     [gViews removeObjectForKey:tid];
     WebCall(@"preview_close", @{@"tabId":tid}, @"", ^(Object result) { (void)result; });
@@ -4214,9 +4195,39 @@ static NSMutableDictionary *BlankTab(NSString *url) {
     return [@{@"id":UniqueUIId(@"tab"), @"title":@"New Tab", @"url":url, @"pinned":@NO, @"existing":@NO} mutableCopy];
 }
 
+// A link already has a resolved, reviewed URL. Load it exactly once when its
+// pane first appears, using the same lazy view path as session restoration.
+static void NewBrowserTab(CrabWindowController *ui, NSString *address, BOOL background) {
+    if (!ui || ui->_retired || ui->_window.attachedSheet) return;
+    NSURL *url = address.length ? [NSURL URLWithString:address] : nil;
+    BOOL web = WebOrigin(url).length && !url.user && !url.password;
+    NSMutableDictionary *tab = BlankTab(web ? url.absoluteString : @"about:blank");
+    if (web) tab[@"title"] = HostLabel(address);
+    [ui->_tabs addObject:tab];
+    [ui->_table reloadData];
+    [ui->_table scrollRowToVisible:ui->_tabs.count-1];
+    if (background) {
+        NSAccessibilityPostNotificationWithUserInfo(ui->_table, NSAccessibilityAnnouncementRequestedNotification,
+            @{NSAccessibilityAnnouncementKey:@"Link opened in a background tab", NSAccessibilityPriorityKey:@(NSAccessibilityPriorityMedium)});
+        return;
+    }
+    SelectTab(ui,tab[@"id"]);
+    if (web) {
+        [ui->_window makeFirstResponder:gViews[tab[@"id"]]];
+    } else if (address.length && ![address isEqual:@"about:blank"]) {
+        // Raw input from shell control uses the address bar's Blood resolver.
+        ui->_address.stringValue = address;
+        [ui navigate:nil];
+    } else {
+        [ui->_window makeFirstResponder:ui->_address];
+        [ui->_address selectText:nil];
+    }
+}
+
 #import "chooser.h"
 #import "windows.h"
 #import "agent_tabs.h"
+#import "popups.h"
 
 @implementation CrabWindowController
 - (void)showCommands:(id)sender {
@@ -4671,7 +4682,10 @@ static NSMutableDictionary *BlankTab(NSString *url) {
     if (!MoveBrowserTab(self, self->_activeTab, WindowWithID(wid), nil, -1)) NSBeep();
 }
 - (void)windowDidResignKey:(NSNotification *)note {
-    if (note.object == self->_window) DismissChooser(self,YES);
+    if (note.object != self->_window) return;
+    DismissChooser(self,YES);
+    CrabWebView *web = self->_activeTab ? (CrabWebView *)gViews[self->_activeTab] : nil;
+    [web clearLinkInput];
 }
 - (void)windowDidEndSheet:(NSNotification *)note {
     if (note.object != self->_window) return;
@@ -4734,33 +4748,11 @@ static NSMutableDictionary *BlankTab(NSString *url) {
     }
     self->_address.stringValue = [url.absoluteString isEqual:@"about:blank"] ? @"" : url.absoluteString;
     [self->_window makeFirstResponder:web];
-    NSString *tid = self->_activeTab;
-    gPendingURLs[tid] = url.absoluteString;
-    [gTabErrors removeObjectForKey:tid];
-    UpdateNavigationBanner(self);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        CrabWindowController *owner = ControllerForTab(tid);
-        if (owner) CheckPendingNavigation(owner, tid);
-    });
     [web loadRequest:[NSURLRequest requestWithURL:url]];
+    UpdateNavigationBanner(self);
     UpdateControlAvailability(self);
 }
-- (void)newTab:(id)sender {
-    if (self->_retired || self->_window.attachedSheet) return;
-    NSString *target = self->_newTabPendingURL;
-    self->_newTabPendingURL = nil;
-    NSMutableDictionary *tab = BlankTab(@"about:blank");
-    [self->_tabs addObject:tab];
-    [self->_table reloadData];
-    SelectTab(self, tab[@"id"]);
-    if (target.length) {
-        self->_address.stringValue = target;
-        [self navigate:nil];
-    } else {
-        [self->_window makeFirstResponder:self->_address];
-        [self->_address selectText:nil];
-    }
-}
+- (void)newTab:(id)sender { NewBrowserTab(self,nil,NO); }
 - (void)closeTab:(id)sender {
     if (!self->_activeTab.length || self->_window.attachedSheet) return;
     NSString *tid = self->_activeTab;
@@ -5014,8 +5006,7 @@ static NSMutableDictionary *BlankTab(NSString *url) {
         self->_address.stringValue = url;
         [self navigate:nil];
     } else {
-        self->_newTabPendingURL = url;
-        [self newTab:nil];
+        NewBrowserTab(self,url,NO);
     }
 }
 - (void)libraryRemoveSelected:(id)sender {
@@ -6266,6 +6257,7 @@ static void SelectTab(CrabWindowController *ui, NSString *tabId) {
         FitChatDraft(ui);
     }
     if (![ui->_activeTab isEqual:tabId]) {
+        if (ui->_activeTab) [(CrabWebView *)gViews[ui->_activeTab] clearLinkInput];
         StopMarkup(ui);
         [ui->_pageConsent close];
         ui->_chatRaw = nil;
@@ -6739,6 +6731,8 @@ static void ProcessAgentProxy(void) {
             AgentProxySendAndClose(cfd, stale);
             continue;
         }
+        // A page action must never borrow a person's unconsumed click.
+        if ([name isEqual:@"preview_act"]) [(CrabWebView *)gViews[tid] clearLinkInput];
         // The provider cannot broaden a personal share to a third-party iframe.
         NSMutableDictionary *scopedArgs = [args mutableCopy];
         scopedArgs[@"sharedOrigin"] = WebOrigin(gViews[tid].URL) ?: @"";
@@ -6940,8 +6934,7 @@ static NSString *HandleShellControlRequest(CrabWindowController *ui, NSString *l
     }
     if ([op isEqualToString:@"new_tab"]) {
         NSString *url = ShellArgString(req, @[@"url"]);
-        if (url.length) ui->_newTabPendingURL = url;
-        [ui newTab:nil];
+        NewBrowserTab(ui,url,NO);
         return ShellSnapshotJSON(ui, op, YES, @"new tab opening");
     }
     if ([op isEqual:@"reopen_tab"]) {
@@ -7750,7 +7743,13 @@ static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace) {
         ui->_statusLabel.textColor = NSColor.labelColor;
         ui->_statusLabel.lineBreakMode = NSLineBreakByTruncatingTail;
         ui->_statusLabel.translatesAutoresizingMaskIntoConstraints = NO;
-        NSStackView *statusStack = [NSStackView stackViewWithViews:@[ui->_statusSpinner, ui->_statusIcon, ui->_statusLabel]];
+        ui->_reviewPopup = [NSButton buttonWithTitle:@"Review…" target:ui action:@selector(reviewPopup:)];
+        ui->_reviewPopup.accessibilityLabel = @"Review blocked pop-up";
+        ui->_reviewPopup.bezelStyle = NSBezelStyleInline;
+        ui->_dismissPopup = ShareIcon(@"xmark.circle.fill", @"Dismiss blocked pop-up", ui, @selector(dismissPopup:));
+        ui->_reviewPopup.hidden = ui->_dismissPopup.hidden = YES;
+        NSStackView *statusStack = [NSStackView stackViewWithViews:@[ui->_statusSpinner, ui->_statusIcon, ui->_statusLabel,
+            ui->_reviewPopup, ui->_dismissPopup]];
         statusStack.orientation = NSUserInterfaceLayoutOrientationHorizontal;
         statusStack.alignment = NSLayoutAttributeCenterY;
         statusStack.spacing = 6;
@@ -7905,8 +7904,6 @@ uint64_t crab_ui_open_workspace(const void *stateBytes, size_t stateLen) {
         [NSApp setDelegate:gApplicationDelegate];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
         gViews = [NSMutableDictionary dictionary];
-        gPendingURLs = [NSMutableDictionary dictionary];
-        gTabErrors = [NSMutableDictionary dictionary];
         gWebObservers = [NSMutableDictionary dictionary];
         gProfiles = [NSMutableArray array];
         gPatchPath = state[@"patch"] ?: @"";
@@ -7948,6 +7945,7 @@ uint64_t crab_ui_open_workspace(const void *stateBytes, size_t stateLen) {
         }
         BOOL restore = !gSettings[@"restoreSessionOnLaunch"] || [gSettings[@"restoreSessionOnLaunch"] boolValue];
         NSString *preferred = scene[@"focusedWindow"];
+        gRestoringWindows = YES;
         for (NSDictionary *row in scene[@"windows"]) {
             if (!restore && ![row[@"id"] isEqual:preferred]) {
                 // Leave unopened windows on disk. Reopen Window can still
@@ -7965,8 +7963,9 @@ uint64_t crab_ui_open_workspace(const void *stateBytes, size_t stateLen) {
             }
             CrabWindowController *ui = [CrabWindowController new];
             ui->_windowId = row[@"id"];
-            if (!OpenBrowserWindow(ui, row[@"activeSpace"])) return 0;
+            if (!OpenBrowserWindow(ui, row[@"activeSpace"])) { gRestoringWindows = NO; return 0; }
         }
+        gRestoringWindows = NO;
         if (!gWindows.count) return 0;
         CrabWindowController *front = WindowWithID(preferred) ?: gWindows.firstObject;
         [front->_window makeKeyAndOrderFront:nil];
@@ -7991,7 +7990,9 @@ void crab_ui_complete(const void *bytes, size_t length) {
         id result = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:bytes length:length] options:0 error:nil];
         CrabWindowController *ui = gRequestWindow ?: FrontWindow();
         gRequestWindow = nil;
-        if ([result isKindOfClass:NSDictionary.class] && [result[@"order"] isKindOfClass:NSArray.class]) {
+        if (gLinkSource) {
+            CompleteLink(ui, [result isKindOfClass:NSDictionary.class] ? result[@"link"] : nil);
+        } else if ([result isKindOfClass:NSDictionary.class] && [result[@"order"] isKindOfClass:NSArray.class]) {
             if (ui && !ui->_retired) [ui->_chooser showOrder:result[@"order"]];
         } else if ([result isKindOfClass:NSDictionary.class] && [result[@"agentTabs"] isKindOfClass:NSArray.class]) {
             ShowAgentResults(ui, result);

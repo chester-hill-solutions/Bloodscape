@@ -1,0 +1,56 @@
+namespace crab.app
+
+// Only the embedded browser installs this channel. An isolated capture
+// listener freezes the actual link before any page handler can change it.
+// It never cancels the event: WebKit still decides whether to navigate.
+priv fn link_hook() -> str {
+    r#"
+        ;(() => {
+          const channel = globalThis.webkit.messageHandlers.crabLink;
+          const activate = event => {
+            if (!event.isTrusted || event.button > 1) return;
+            const link = event.composedPath().find(node =>
+              node instanceof HTMLAnchorElement || node instanceof HTMLAreaElement);
+            const href = link?.hasAttribute('href') ? link.href : '';
+            if (href.length <= 8192) channel.postMessage(href);
+          };
+          addEventListener('click', activate, true);
+          addEventListener('auxclick', activate, true);
+        })();
+    "#
+}
+
+// These are native window events and WebKit navigation facts. No page or
+// agent can submit a link command to the person-only UI response loop.
+@derive(std.Json)
+priv struct LinkRequest {
+    via: str
+    url: str
+    method: str
+    activation: Option<str> = .None
+    command: bool = false
+    shift: bool = false
+    middle: bool = false
+    incognito: bool
+}
+
+priv fn link_disposition(r: LinkRequest) -> str {
+    if r.method != "GET" || !crab.state.safe_result_url(r.url) { return "blocked" }
+    match r.via {
+        "menu_tab" => return "tab"
+        "menu_window" => return if r.incognito { "blocked" } else { "window" }
+        // A script can request a window during a button click. Show the
+        // address for a separate person decision, without an opener.
+        "script" if r.activation == .Some("") => return "review"
+        "link" if r.activation == .Some(r.url.clone()) => {}
+        _ => return "blocked"
+    }
+    if r.command || r.middle { return if r.shift { "tab" } else { "background" } }
+    if r.shift && !r.incognito { return "window" }
+    "tab"
+}
+
+priv fn link_response(input: str) -> str {
+    let request = std.json.decode<LinkRequest>(input) ?? return "{\"link\":\"blocked\"}"
+    "{\"link\":${std.json.encode(link_disposition(request))}}"
+}
