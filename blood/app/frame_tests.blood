@@ -56,6 +56,15 @@ priv struct FixtureConnection {
     scan: u64 = 0
 }
 
+// Net.accept_nonblocking also configures the accepted socket. On Darwin
+// a reset before TCP_NODELAY or SO_NOSIGPIPE can surface as EINVAL. Blood
+// closes that client. Bound retries so a broken listener still fails fast.
+priv fn fixture_lost_peer(kind: std.sys.IoKind, skipped: u64) -> bool {
+    if skipped >= 8 { return false }
+    kind == std.sys.io_of(std.os.ECONNABORTED, "").kind || kind == std.sys.io_of(std.os.ECONNRESET, "").kind ||
+        (std.os.target() is .MacOs && kind == .Invalid)
+}
+
 // WebKit may abandon a speculative connection or send the request on a
 // second socket. Wait for the HTTP request, not the first accepted client.
 priv fn serve_fixture(raw: i32, pages: Vec<FixturePage>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
@@ -75,6 +84,7 @@ priv fn serve_fixture(raw: i32, pages: Vec<FixturePage>) -> str needs { std.sys.
     }
     let ready = Vec.with_capacity(std.sys.POLL_BATCH)
     let serial: u64 = 0
+    let skipped: u64 = 0
     let deadline = std.sys.Clock.now() + 15_000_000_000
     let page: u64 = 0
     while page < pages.len() {
@@ -86,11 +96,13 @@ priv fn serve_fixture(raw: i32, pages: Vec<FixturePage>) -> str needs { std.sys.
             if key == POLL_LISTENER {
                 let client = try { std.sys.Net.accept_nonblocking(listener)? } catch {
                     e => {
-                        if e.kind == .WouldBlock || e.kind == std.sys.io_of(std.os.ECONNABORTED, "").kind { continue }
+                        if e.kind == .WouldBlock { continue }
+                        if fixture_lost_peer(e.kind, skipped) { skipped += 1; continue }
                         return "accepting connection $page: ${e.kind}"
                     }
                 }
                 let fd = std.os.into_raw(move client)
+                skipped = 0
                 serial += 1
                 if clients.len() >= 8 || !poll_watch_token(mut poll, fd, serial, read) {
                     poll_close_fd(fd)
@@ -152,6 +164,10 @@ priv fn fixture_with_idle_peer(wire: str) -> str needs { std.sys.Net, std.sys.Po
 
 test "the WebKit fixture skips idle sockets but rejects incomplete requests and leaked cookies" {
     provide { std.sys.Host } {
+        assert fixture_lost_peer(.Invalid, 0) == (std.os.target() is .MacOs)
+        assert fixture_lost_peer(std.sys.io_of(std.os.ECONNRESET, "").kind, 1)
+        assert !fixture_lost_peer(.Invalid, 8)
+        assert !fixture_lost_peer(.Denied, 0)
         let get = "GET /ready HTTP/1.1\r\nHost: localhost\r\n"
         assert fixture_with_idle_peer("$get\r\n")?.is_empty()
         assert fixture_with_idle_peer(get)? == "truncated request 0"
