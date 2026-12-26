@@ -800,6 +800,7 @@ int main(int argc, char **argv) {
         TestDelayedCommands();
         TestNamingSheets();
         TestHistoryReview();
+        TestLibraryActions();
         TestSavedConversations([NSString stringWithUTF8String:argv[2]]);
         TestSettingsPanels();
         @autoreleasepool { TestPageActions(); }

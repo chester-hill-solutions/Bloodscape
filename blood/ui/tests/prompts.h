@@ -185,6 +185,166 @@ static void TestHistoryReview(void) {
     puts("History: wrong panel, stale review, filter, profile, later visits and confirmed deletion passed.");
 }
 
+// Intercept the final load so a successful Library action cannot leave the
+// fixture. Use real table selections, field editors and browser controls.
+@interface TestLibraryPage : CrabWebView
+@property(nonatomic,copy) NSURLRequest *opened;
+@end
+@implementation TestLibraryPage
+- (WKNavigation *)loadRequest:(NSURLRequest *)request {
+    CHECK(!_opened);
+    _opened = request;
+    return nil;
+}
+@end
+
+static void TestLibraryActions(void) {
+    CrabWindowController *ui = WindowWithID(@"one");
+    NSWindow *window = ui->_window, *other = WindowWithID(@"two")->_window;
+    NSString *tab = ui->_activeTab, *kind = ui->_libraryKind, *query = ui->_libraryQuery;
+    WKWebView *original = gViews[tab];
+    NSMutableArray *bookmarks = gBookmarks, *downloads = gDownloads, *ops = gOps;
+    NSUInteger count = ui->_tabs.count;
+    WKWebViewConfiguration *config = [WKWebViewConfiguration new];
+    config.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
+    TestLibraryPage *page = [[TestLibraryPage alloc] initWithFrame:NSMakeRect(0,0,440,320) configuration:config];
+    page.tabID = tab;
+    NSURL *before = [NSURL URLWithString:@"https://reading.example.test/current"];
+    [page loadHTMLString:@"<title>Reading</title>" baseURL:before];
+    Until(^BOOL{ return !page.loading && [page.URL isEqual:before]; });
+    gViews[tab] = page;
+    [window.contentView addSubview:page];
+    CHECK([window makeFirstResponder:page]);
+    UpdateAddress(ui);
+    [ui buildLibraryPanel];
+    NSPanel *real = ui->_libraryPanel;
+    TestWorkPanel *panel = [TestWorkPanel new];
+    panel.contentView = real.contentView;
+    ui->_libraryPanel = panel;
+    NSDictionary *profile = @{@"rawValue":@"sample"};
+    NSString *target = @"https://library.example.test/read?a=one%20two#part";
+    NSDictionary *a = @{@"id":@"b-1", @"url":@"https://older.example.test", @"profileID":profile};
+    NSDictionary *b = @{@"id":@"b-1", @"url":target, @"profileID":profile};
+    gBookmarks = [@[a,b] mutableCopy];
+    gOps = [NSMutableArray array];
+    ui->_libraryQuery = @"";
+    void (^select)(NSUInteger) = ^(NSUInteger index) {
+        [ui->_libraryTable selectRowIndexes:[NSIndexSet indexSetWithIndex:index] byExtendingSelection:NO];
+        CHECK(ui->_libraryTable.selectedRow == (NSInteger)index);
+    };
+    void (^open)(void) = ^{ [ui libraryOpenSelected:ui->_libraryOpenButton]; };
+    Choose(panel, ^{ [ui showBookmarks:nil]; });
+    CHECK(ui->_libraryRows.count == 2 && !ui->_libraryOpenButton.enabled);
+    ui->_librarySearch.stringValue = @"missing";
+    Choose(panel, ^{ [ui librarySearchChanged:nil]; });
+    CHECK(!ui->_libraryRows.count && !ui->_libraryNotice.hidden && [ui->_libraryNotice.stringValue containsString:@"No matches"]);
+    ui->_librarySearch.stringValue = @"";
+    Choose(panel, ^{ [ui librarySearchChanged:nil]; });
+    CHECK(ui->_libraryNotice.hidden);
+    select(1);
+    RefreshLibraryTable(ui);
+    CHECK(ui->_libraryTable.selectedRow == 1 && ui->_libraryOpenButton.enabled);
+    Choose(other, ^{ [ui showHistory:nil]; [ui navigate:nil]; [ui toggleBookmark:nil]; open(); [ui libraryRemoveSelected:nil]; });
+    minimized = window;
+    Choose(panel, open);
+    minimized = nil;
+    Choose(panel, ^{ [ui libraryOpenSelected:ui->_libraryTable]; });
+    CHECK(!page.opened && !panel.dismissed && !gUiRequest && !gOps.count && [ui->_libraryKind isEqual:@"bookmarks"]);
+    [gBookmarks removeObjectIdenticalTo:b];
+    Choose(panel, open);
+    CHECK(!page.opened && !panel.dismissed && ui->_libraryTable.selectedRow == -1);
+    CHECK([panel.subtitle containsString:@"changed"] && !gUiRequest);
+    [gBookmarks addObject:b];
+    RefreshLibraryTable(ui);
+    select(1);
+    NSString *pid = ui->_space[@"profileId"];
+    ui->_space[@"profileId"] = @"another";
+    Choose(panel, ^{ [ui libraryRemoveSelected:nil]; });
+    ui->_space[@"profileId"] = pid;
+    CHECK(gBookmarks.count == 2 && !gOps.count);
+    for (NSString *invalid in @[@"text for a search", @"file:///private", @"https://guest@example.test/",
+                                @"https://review.example.test/oauth?code=example"]) {
+        [gBookmarks addObject:@{@"id":@"invalid", @"profileID":profile, @"url":invalid}];
+        RefreshLibraryTable(ui);
+        select(2);
+        Choose(panel, open);
+        CHECK(!page.opened && !gUiRequest && !panel.dismissed && [ui->_address.stringValue isEqual:before.absoluteString]);
+        [gBookmarks removeLastObject];
+    }
+    RefreshLibraryTable(ui);
+    select(1);
+    CHECK(QueueUIRequest(Encoded(@{@"kind":@"agent_tabs"}), ^(NSDictionary *reply) { (void)reply; }));
+    Choose(panel, open);
+    CHECK(!page.opened && !panel.dismissed && [panel.subtitle containsString:@"in progress"]);
+    CompleteCommand(@{});
+
+    CHECK([window makeFirstResponder:ui->_address]);
+    NSTextView *editor = (id)ui->_address.currentEditor;
+    editor.string = @"Unsubmitted search";
+    OpenChooser(ui,ChoiceAddress);
+    NSEvent *click = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:NSMakePoint(-10,-10)
+        modifierFlags:0 timestamp:0 windowNumber:window.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1];
+    CHECK(!ChooserContainsClick(ui,click) && !ui->_chooser && editor == window.firstResponder);
+    [editor setMarkedText:@"かな" selectedRange:NSMakeRange(1,0) replacementRange:NSMakeRange(2,2)];
+    NSString *draft = [editor.string copy];
+    NSRange mark = editor.markedRange, selection = editor.selectedRange;
+    UpdateLibraryButtons(ui);
+    CHECK([ui->_libraryOpenButton.title containsString:@"Background"]);
+    Choose(panel, open);
+    NSDictionary *background = ui->_tabs.lastObject;
+    CHECK(!page.opened && !gUiRequest && !panel.dismissed && ui->_tabs.count == count+1);
+    CHECK([ui->_activeTab isEqual:tab] && [background[@"url"] isEqual:target] && !gViews[background[@"id"]]);
+    CHECK(editor == window.firstResponder && [editor.string isEqual:draft] && editor.hasMarkedText);
+    CHECK(NSEqualRanges(editor.markedRange,mark) && NSEqualRanges(editor.selectedRange,selection));
+    [editor unmarkText];
+    CHECK([window makeFirstResponder:page]);
+    ui->_address.stringValue = @"Unsubmitted search";
+    CHECK([Shell(@"state", @"one")[@"address"] isEqual:before.absoluteString]);
+    [ui->_tabs removeLastObject];
+    [ui->_table noteNumberOfRowsChanged];
+    UpdateAddress(ui);
+    CHECK(page.window == window);
+    CHECK(!EditingText(window) && !ui->_chooser);
+    CHECK(!LibraryOpensInBackground(ui));
+    CHECK(ui->_libraryTable.selectedRow == 1 && ui->_libraryRows[1] == b);
+    expectedHandoff = window;
+    Choose(panel, open);
+    CHECK(!expectedHandoff);
+    CHECK(panel.dismissed);
+    CHECK([page.opened.URL.absoluteString isEqual:target]);
+    CHECK([ui->_address.stringValue isEqual:target] && !gUiRequest && [ui->_activeTab isEqual:tab]);
+    panel.dismissed = NO;
+    NSString *file = CooperationFilePath();
+    CHECK([NSFileManager.defaultManager fileExistsAtPath:file]);
+    NSMutableDictionary *record = [@{@"profileID":profile, @"id":@"d", @"state":@"receiving",
+        @"destination":[NSURL fileURLWithPath:file].path} mutableCopy];
+    gDownloads = [NSMutableArray arrayWithObject:record];
+    Choose(panel, ^{ [ui showDownloads:nil]; });
+    select(0);
+    CHECK(!ui->_libraryOpenButton.enabled && !ui->_libraryRemoveButton.enabled);
+    Choose(panel, ^{ [ui libraryRemoveSelected:nil]; });
+    CHECK(gDownloads.count == 1 && !gOps.count && !RevealableDownload(record));
+    record[@"state"] = @"canceled";
+    CHECK(!RevealableDownload(record));
+    record[@"state"] = @"completed";
+    CHECK(RevealableDownload(record));
+    NSView *root = panel.contentView;
+    panel.contentView = nil;
+    real.contentView = root;
+    ui->_libraryPanel = real;
+    ui->_libraryKind = kind;
+    ui->_libraryQuery = query;
+    gBookmarks = bookmarks;
+    gDownloads = downloads;
+    gOps = ops;
+    gViews[tab] = original;
+    [page removeFromSuperview];
+    CHECK([window makeFirstResponder:original]);
+    UpdateAddress(ui);
+    RefreshLibraryTable(ui);
+    puts("Library: exact selection, profile, duplicate IDs, IME, background tab, explicit open and finished files passed.");
+}
+
 static void TestSavedConversations(NSString *executable) {
     CrabWindowController *ui = WindowWithID(@"one"), *other = WindowWithID(@"two");
     NSString *support = gSupportPath, *kind = ui->_libraryKind, *query = ui->_libraryQuery;

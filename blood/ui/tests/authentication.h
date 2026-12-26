@@ -157,7 +157,12 @@ static void TestProfileDeletion(CrabWindowController *ui) {
     [gProfiles addObject:profile];
     NSMutableDictionary *space = [ui makeEmptySpaceForProfile:profile title:@"Temporary"];
     RefreshProfileMenus();
+    [ui buildLibraryPanel];
+    ui->_libraryQuery = ui->_librarySearch.stringValue = @"original profile";
+    ui->_libraryPanel.subtitle = @"old notice";
     SwitchToSpace(ui, space);
+    CHECK(!ui->_librarySearch.stringValue.length && !ui->_libraryQuery.length && !ui->_libraryPanel.subtitle.length);
+    CHECK(!ui->_libraryRows.count && ui->_libraryTable.selectedRow == -1);
     expectedAccount = AccountScope(ui);
     linkReply = @{@"accounts":@[]};
     void (^review)(void) = ^{

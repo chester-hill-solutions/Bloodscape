@@ -557,6 +557,12 @@ keys select a suggestion. Return with no selection uses the typed address
 or sends an encoded query to your chosen search provider. Escape restores
 the page address. **⇧⌘O** searches just the tabs in this space.
 
+**Library → History** and **Bookmarks** open the selected website in the
+window that opened Library. If you’re editing an address or a message,
+**Open in Background** adds a tab without disturbing your draft or selection.
+The page loads when you select the tab. Switching profiles closes Library
+and clears its search. The shell never receives an unsubmitted address.
+
 **⌘K** opens the command palette for the current window. Search by command
 or menu name. For equally good matches, frequently used commands rise, with
 their weight halving every two weeks. `command-usage.json` stores action
@@ -663,9 +669,11 @@ bookmarks, open tabs and website data are unaffected.
 
 ## Downloads and private spaces
 
-Downloads are routed by native-kit into `~/Downloads` with sanitized unique
-filenames. The Library Downloads tab shows live progress, Cancel and Reveal in
-Finder; terminal rows (`completed`/`failed`/`canceled`) persist to
+Native Kit saves downloads with unique, sanitized filenames in the chosen
+folder (by default `~/Downloads`). **Library → Downloads** shows progress.
+Use **Cancel** to stop an active transfer. **Remove** clears a finished entry
+from the list and leaves its file alone. **Reveal** selects a completed file
+in Finder if it still exists. Terminal rows (`completed`/`failed`/`canceled`) persist to
 `downloads.json` for the profile and feed `list_downloads`. **New Private
 Space…** in the sidebar switcher menu opens a session-only `isIncognito` profile
 whose WebKit data store is ephemeral; private history/bookmarks/downloads are not

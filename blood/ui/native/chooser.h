@@ -191,7 +191,9 @@ static BOOL ChooserContainsClick(CrabWindowController *ui, NSEvent *event) {
     NSPoint p = event.locationInWindow;
     if ((!chooser.hidden && NSPointInRect([chooser convertPoint:p fromView:nil],chooser.bounds)) ||
         NSPointInRect([chooser.input convertPoint:p fromView:nil],chooser.input.bounds)) return YES;
-    DismissChooser(ui,YES);
+    // A click outside address suggestions belongs to the clicked control.
+    // Escape is the explicit request to discard the address edit.
+    DismissChooser(ui,chooser.mode != ChoiceAddress);
     return NO;
 }
 @implementation CrabChooser

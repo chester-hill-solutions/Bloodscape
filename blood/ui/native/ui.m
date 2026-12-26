@@ -114,7 +114,6 @@ static NSMutableArray *gDownloads = nil;
 static NSMutableArray *gWorkItems = nil;
 static NSDictionary *gSettings = nil;
 static NSString *gDownloadsDirectory = nil;
-static NSMutableSet<NSString *> *gSuppressedDownloadIds = nil;
 static NSString *gSupportPath = nil;
 static NSMutableArray<NSDictionary *> *gOps = nil;
 static NSString *NativeProfileUUID(NSString *storageId) {
@@ -1736,6 +1735,12 @@ static NSString *WebOrigin(NSURL *url) {
     return origin;
 }
 
+static NSURL *WebDestination(NSString *address) {
+    if (![address isKindOfClass:NSString.class] || !address.length) return nil;
+    NSURL *url = [NSURL URLWithString:address];
+    return WebOrigin(url).length && !url.user && !url.password ? url : nil;
+}
+
 static NSDictionary *ReadJSONFile(NSString *path) {
     NSData *data;
     if (!BNKReadStore(path, 16 * 1024 * 1024, &data)) return nil;
@@ -2213,7 +2218,6 @@ static void UpdateBookmarkState(CrabWindowController *ui) {
     if (!ui->_bookmarkButton) return;
     WKWebView *web = ui->_activeTab ? gViews[ui->_activeTab] : nil;
     NSString *url = web.URL.absoluteString;
-    if (!url.length) url = ui->_address ? ui->_address.stringValue : @"";
     NSString *pid = ui->_space[@"profileId"] ?: @"";
     BOOL marked = ProfileHasBookmark(url, pid);
     ui->_bookmarkButton.image = SymbolImage(marked ? @"star.fill" : @"star",
@@ -2225,6 +2229,17 @@ static void UpdateBookmarkState(CrabWindowController *ui) {
 }
 
 static NSArray *ScopedWork(CrabWindowController *ui);
+static NSArray<NSString *> *LibraryKinds(void) {
+    return @[@"history", @"bookmarks", @"downloads", @"work", @"saved"];
+}
+
+static NSMutableArray *LibrarySource(NSString *kind) {
+    if ([kind isEqual:@"history"]) return gHistory;
+    if ([kind isEqual:@"bookmarks"]) return gBookmarks;
+    if ([kind isEqual:@"downloads"]) return gDownloads;
+    return nil;
+}
+
 static NSArray *LibraryRowsForKind(CrabWindowController *ui, NSString *kind) {
     NSMutableArray *out = [NSMutableArray array];
     NSString *pid = ui->_space[@"profileId"] ?: @"";
@@ -2251,13 +2266,11 @@ static NSArray *LibraryRowsForKind(CrabWindowController *ui, NSString *kind) {
         }
         return out;
     }
-    NSArray *source = [kind isEqual:@"history"] ? gHistory : ([kind isEqual:@"bookmarks"] ? gBookmarks : gDownloads);
-    for (NSDictionary *row in source) {
+    for (NSDictionary *row in LibrarySource(kind)) {
         if (![RowProfileId(row) isEqual:pid]) continue;
         if (q.length) {
             NSString *hay = @"";
-            if ([kind isEqual:@"history"]) hay = [NSString stringWithFormat:@"%@ %@", row[@"title"] ?: @"", row[@"url"] ?: @""];
-            else if ([kind isEqual:@"bookmarks"]) hay = [NSString stringWithFormat:@"%@ %@", row[@"title"] ?: @"", row[@"url"] ?: @""];
+            if ([kind isEqual:@"history"] || [kind isEqual:@"bookmarks"]) hay = [NSString stringWithFormat:@"%@ %@", row[@"title"] ?: @"", row[@"url"] ?: @""];
             else hay = [NSString stringWithFormat:@"%@ %@", row[@"fileName"] ?: @"", row[@"sourceURL"] ?: @""];
             if ([hay rangeOfString:q options:NSCaseInsensitiveSearch].location == NSNotFound) continue;
         }
@@ -2345,6 +2358,26 @@ static void UpdateWorkDetail(CrabWindowController *ui) {
     ui->_workDetailId = item[@"id"];
 }
 
+static NSString *CurrentTabAddress(CrabWindowController *ui) {
+    if (!ui->_activeTab.length) return @"";
+    NSString *url = gViews[ui->_activeTab].URL.absoluteString;
+    if (!url.length) url = TabForId(ui, ui->_activeTab)[@"url"];
+    return [url isEqual:@"about:blank"] ? @"" : url ?: @"";
+}
+
+static BOOL LibraryOpensInBackground(CrabWindowController *ui) {
+    return EditingText(ui->_window) || ui->_chooser || ui->_markup || ui->_pageConsent ||
+        (ui->_address && ![ui->_address.stringValue isEqual:CurrentTabAddress(ui)]);
+}
+
+static NSURL *RevealableDownload(NSDictionary *row) {
+    NSString *path = ConversationString(row, @"destination");
+    if (![row[@"state"] isEqual:@"completed"] || !path.isAbsolutePath) return nil;
+    BOOL directory = NO;
+    return [NSFileManager.defaultManager fileExistsAtPath:path isDirectory:&directory] && !directory ?
+        [NSURL fileURLWithPath:path isDirectory:NO] : nil;
+}
+
 static void UpdateLibraryButtons(CrabWindowController *ui) {
     NSInteger selected = ui->_libraryTable ? ui->_libraryTable.selectedRow : -1;
     BOOL has = selected >= 0 && (NSUInteger)selected < ui->_libraryRows.count;
@@ -2354,16 +2387,12 @@ static void UpdateLibraryButtons(CrabWindowController *ui) {
     if (ui->_libraryOpenButton) {
         ui->_libraryOpenButton.hidden = workKind;
         ui->_libraryOpenButton.enabled = has;
-        [ui->_libraryOpenButton setTitle:downloadsKind ? @"Reveal" : (savedKind ? @"Restore" : @"Open")];
-        if (downloadsKind && has) {
-            NSDictionary *item = ui->_libraryRows[(NSUInteger)selected];
-            NSString *destination = item[@"destination"] ?: @"";
-            BOOL terminal = [item[@"state"] isEqual:@"completed"] || [item[@"state"] isEqual:@"failed"] || [item[@"state"] isEqual:@"canceled"];
-            ui->_libraryOpenButton.enabled = terminal && destination.length && [NSFileManager.defaultManager fileExistsAtPath:destination];
-        }
+        ui->_libraryOpenButton.title = downloadsKind ? @"Reveal" : savedKind ? @"Restore" :
+            LibraryOpensInBackground(ui) ? @"Open in Background" : @"Open";
+        if (downloadsKind && has) ui->_libraryOpenButton.enabled = RevealableDownload(ui->_libraryRows[(NSUInteger)selected]) != nil;
     }
     if (ui->_libraryRemoveButton) {
-        ui->_libraryRemoveButton.enabled = has;
+        ui->_libraryRemoveButton.enabled = has && !(downloadsKind && [ui->_libraryRows[(NSUInteger)selected][@"state"] isEqual:@"receiving"]);
         ui->_libraryRemoveButton.hidden = workKind;
         ui->_libraryRemoveButton.title = savedKind ? @"Stop Saving" : @"Remove";
     }
@@ -2380,10 +2409,19 @@ static void UpdateLibraryButtons(CrabWindowController *ui) {
         ui->_workCheckButton.enabled = workKind && has && ![DisplayedWork(ui)[@"isPrivate"] boolValue];
     }
     if (ui->_libraryClearButton) ui->_libraryClearButton.hidden = !gHistory || ActiveProfileIncognito(ui) || ![ui->_libraryKind isEqual:@"history"];
-    NSString *problem = savedKind ? gConversationsArchiveError : nil;
-    if (!gHistory && [ui->_libraryKind isEqual:@"history"]) problem = @"History is unavailable. Check access to history.json and reopen CrabScape.";
-    ui->_libraryNotice.hidden = !problem.length;
-    ui->_libraryNotice.stringValue = problem ?: @"";
+    NSString *notice = savedKind ? gConversationsArchiveError : nil;
+    if (!gHistory && [ui->_libraryKind isEqual:@"history"]) notice = @"History is unavailable. Check access to history.json and reopen CrabScape.";
+    if (!notice.length && !workKind && !ui->_libraryRows.count) {
+        if (ui->_libraryQuery.length) notice = @"No matches. Try a different search.";
+        else if (downloadsKind) notice = @"Downloads for this profile will appear here.";
+        else if (ActiveProfileIncognito(ui) && savedKind) notice = @"Private conversations can’t be saved.";
+        else if (savedKind) notice = @"Choose Save in a page conversation to find it here.";
+        else if ([ui->_libraryKind isEqual:@"bookmarks"]) notice = @"Press ⌘D on a page to bookmark it.";
+        else if ([ui->_libraryKind isEqual:@"history"])
+            notice = ActiveProfileIncognito(ui) ? @"Private browsing doesn’t record visits." : @"No pages visited in this profile yet.";
+    }
+    ui->_libraryNotice.hidden = !notice.length;
+    ui->_libraryNotice.stringValue = notice ?: @"";
     NSString *state = @"";
     if (workKind && has) state = ui->_libraryRows[(NSUInteger)selected][@"state"] ?: @"";
     if (ui->_workApproveButton) { ui->_workApproveButton.hidden = !workKind; ui->_workApproveButton.enabled = workKind && has && [state isEqual:@"readyForReview"]; }
@@ -2392,29 +2430,27 @@ static void UpdateLibraryButtons(CrabWindowController *ui) {
     if (ui->_workDoneButton) { ui->_workDoneButton.hidden = !workKind; ui->_workDoneButton.enabled = workKind && has && ([state isEqual:@"approved"] || [state isEqual:@"changesRequested"] || [state isEqual:@"discarded"]); }
     if (ui->_librarySearch && !ui->_librarySearch.currentEditor) ui->_librarySearch.stringValue = ui->_libraryQuery ?: @"";
     if (ui->_libraryTabs) {
-        NSInteger idx = [ui->_libraryKind isEqual:@"bookmarks"] ? 1 : ([ui->_libraryKind isEqual:@"downloads"] ? 2 : ([ui->_libraryKind isEqual:@"work"] ? 3 : ([ui->_libraryKind isEqual:@"saved"] ? 4 : 0)));
-        ui->_libraryTabs.selectedSegment = idx;
+        NSUInteger idx = [LibraryKinds() indexOfObject:ui->_libraryKind ?: @"history"];
+        ui->_libraryTabs.selectedSegment = idx == NSNotFound ? 0 : (NSInteger)idx;
     }
 }
 
 static void RefreshLibraryTable(CrabWindowController *ui) {
-    NSString *selectedId = nil;
+    NSDictionary *selected = nil;
     NSInteger prevRow = ui->_libraryTable ? ui->_libraryTable.selectedRow : -1;
     if (prevRow >= 0 && (NSUInteger)prevRow < ui->_libraryRows.count) {
-        selectedId = [ui->_libraryRows[(NSUInteger)prevRow][@"id"] copy];
+        selected = ui->_libraryRows[(NSUInteger)prevRow];
     }
     ui->_libraryRows = LibraryRowsForKind(ui, ui->_libraryKind ?: @"history");
     if (ui->_libraryTable) {
         ui->_updating = YES;
         [ui->_libraryTable reloadData];
-        if (selectedId.length) {
-            NSUInteger next = NSNotFound;
-            for (NSUInteger i = 0; i < ui->_libraryRows.count; i++) {
-                if ([ui->_libraryRows[i][@"id"] isEqual:selectedId]) {
-                    next = i;
-                    break;
-                }
-            }
+        if (selected) {
+            // Local rows retain identity. Older bookmarks can share an ID
+            // when created in the same second. Work and Saved reload from disk.
+            NSUInteger next = [ui->_libraryRows indexOfObjectIdenticalTo:selected];
+            if (next == NSNotFound && selected[@"id"] && ([ui->_libraryKind isEqual:@"work"] || [ui->_libraryKind isEqual:@"saved"]))
+                next = [[ui->_libraryRows valueForKey:@"id"] indexOfObject:selected[@"id"]];
             if (next == NSNotFound) [ui->_libraryTable deselectAll:nil];
             else if ((NSInteger)next != ui->_libraryTable.selectedRow)
                 [ui->_libraryTable selectRowIndexes:[NSIndexSet indexSetWithIndex:next] byExtendingSelection:NO];
@@ -2558,10 +2594,6 @@ static void HandleDownloadEvent(CrabWindowController *ui, NSString *tid, NSStrin
     else if ([type isEqual:@"download.failed"]) state = @"failed";
     else if ([type isEqual:@"download.canceled"]) state = @"canceled";
     NSNumber *now = @([[NSDate date] timeIntervalSince1970]);
-    if (!row && rid.length && [gSuppressedDownloadIds containsObject:rid]) {
-        if (![state isEqual:@"receiving"]) [gSuppressedDownloadIds removeObject:rid];
-        return;
-    }
     if (!row) {
         row = [NSMutableDictionary dictionary];
         row[@"id"] = rid.length ? rid : UniqueUIId(@"d");
@@ -2649,39 +2681,18 @@ static void ProcessTabDownloads(CrabWindowController *ui) {
 }
 
 static void LibraryRemoveRow(CrabWindowController *ui, NSDictionary *row, NSString *kind) {
-    if (!row) return;
-    NSString *pid = ui->_space[@"profileId"] ?: @"";
-    if ([kind isEqual:@"history"]) {
-        NSString *rid = row[@"id"] ?: @"";
-        for (NSInteger i = (NSInteger)gHistory.count - 1; i >= 0; i--) {
-            NSDictionary *entry = gHistory[(NSUInteger)i];
-            if ([RowProfileId(entry) isEqual:pid] && [entry[@"id"] isEqual:rid]) [gHistory removeObjectAtIndex:(NSUInteger)i];
-        }
-        AppendOp(@{@"kind": @"history_remove", @"id": rid, @"url": row[@"url"] ?: @"", @"profile_id": pid});
-    } else if ([kind isEqual:@"bookmarks"]) {
-        NSString *rid = row[@"id"] ?: @"";
-        NSString *url = row[@"url"] ?: @"";
-        for (NSInteger i = (NSInteger)gBookmarks.count - 1; i >= 0; i--) {
-            NSDictionary *entry = gBookmarks[(NSUInteger)i];
-            if ([RowProfileId(entry) isEqual:pid] && [entry[@"url"] isEqual:url]) {
-                [gBookmarks removeObjectAtIndex:(NSUInteger)i];
-            }
-        }
-        AppendOp(@{@"kind": @"bookmark_remove", @"id": rid, @"url": url, @"profile_id": pid});
-        UpdateBookmarkState(ui);
+    NSString *pid = ui->_space[@"profileId"];
+    NSString *rid = ConversationString(row, @"id");
+    if (!pid.length || !rid.length) return;
+    // LibrarySelection already checked the live object and the profile.
+    [LibrarySource(kind) removeObjectIdenticalTo:row];
+    if ([kind isEqual:@"downloads"]) {
+        AppendOp(@{@"kind":@"downloads_remove", @"id":rid, @"profile_id":pid});
     } else {
-        NSString *rid = row[@"id"] ?: @"";
-        if ([row[@"state"] isEqual:@"receiving"]) {
-            CancelDownloadRow(row);
-            if (rid.length) {
-                if (!gSuppressedDownloadIds) gSuppressedDownloadIds = [NSMutableSet set];
-                [gSuppressedDownloadIds addObject:rid];
-            }
-        }
-        for (NSInteger i = (NSInteger)gDownloads.count - 1; i >= 0; i--) {
-            if ([gDownloads[(NSUInteger)i][@"id"] isEqual:rid]) [gDownloads removeObjectAtIndex:(NSUInteger)i];
-        }
-        AppendOp(@{@"kind": @"downloads_remove", @"id": rid, @"profile_id": pid});
+        BOOL bookmark = [kind isEqual:@"bookmarks"];
+        AppendOp(@{@"kind":bookmark ? @"bookmark_remove" : @"history_remove", @"id":rid,
+                   @"url":row[@"url"] ?: @"", @"profile_id":pid});
+        if (bookmark) UpdateBookmarkState(ui);
     }
 }
 
@@ -3015,14 +3026,7 @@ static void AttachPaneItems(CrabWindowController *ui) {
 }
 
 static void UpdateAddress(CrabWindowController *ui) {
-    if (!ui->_address) return;
-    WKWebView *web = ui->_activeTab ? gViews[ui->_activeTab] : nil;
-    NSString *url = web.URL.absoluteString;
-    if (!url.length) {
-        NSDictionary *tab = TabForId(ui, ui->_activeTab);
-        if (tab) url = tab[@"url"];
-    }
-    ui->_address.stringValue = [url isEqual:@"about:blank"] ? @"" : url ?: @"";
+    ui->_address.stringValue = CurrentTabAddress(ui);
 }
 
 static void UpdateWindowTitle(CrabWindowController *ui) {
@@ -4204,10 +4208,9 @@ static NSMutableDictionary *BlankTab(NSString *url) {
 // pane first appears, using the same lazy view path as session restoration.
 static void NewBrowserTab(CrabWindowController *ui, NSString *address, BOOL background) {
     if (!ui || ui->_retired || ui->_window.attachedSheet) return;
-    NSURL *url = address.length ? [NSURL URLWithString:address] : nil;
-    BOOL web = WebOrigin(url).length && !url.user && !url.password;
-    NSMutableDictionary *tab = BlankTab(web ? url.absoluteString : @"about:blank");
-    if (web) tab[@"title"] = HostLabel(address);
+    NSURL *url = WebDestination(address);
+    NSMutableDictionary *tab = BlankTab(url.absoluteString ?: @"about:blank");
+    if (url) tab[@"title"] = HostLabel(address);
     [ui->_tabs addObject:tab];
     [ui->_table noteNumberOfRowsChanged];
     if (background) {
@@ -4217,7 +4220,7 @@ static void NewBrowserTab(CrabWindowController *ui, NSString *address, BOOL back
     }
     [ui->_table scrollRowToVisible:ui->_tabs.count-1];
     SelectTab(ui,tab[@"id"]);
-    if (web) {
+    if (url) {
         [ui->_window makeFirstResponder:gViews[tab[@"id"]]];
     } else if (address.length && ![address isEqual:@"about:blank"]) {
         // Raw input from shell control uses the address bar's Blood resolver.
@@ -4237,7 +4240,24 @@ static void NewBrowserTab(CrabWindowController *ui, NSString *address, BOOL back
 #import "popups.h"
 
 static BOOL LibraryReady(CrabWindowController *ui) {
-    return ui && PanelReady(ui, ui->_libraryPanel);
+    return ui && PanelReady(ui, ui->_libraryPanel) && ![(NSTextView *)ui->_librarySearch.currentEditor hasMarkedText];
+}
+
+static NSDictionary *LibrarySelection(CrabWindowController *ui, id sender) {
+    if (!LibraryReady(ui) || !ui->_libraryTable) return nil;
+    NSInteger row = ui->_libraryTable.selectedRow;
+    if (row < 0 || (NSUInteger)row >= ui->_libraryRows.count ||
+        (sender == ui->_libraryTable && row != ui->_libraryTable.clickedRow)) return nil;
+    NSDictionary *item = ui->_libraryRows[(NSUInteger)row];
+    if ([ui->_libraryKind isEqual:@"work"] || [ui->_libraryKind isEqual:@"saved"]) return item;
+    NSArray *source = LibrarySource(ui->_libraryKind);
+    if (!source || ![RowProfileId(item) isEqual:ui->_space[@"profileId"]] ||
+        [source indexOfObjectIdenticalTo:item] == NSNotFound) {
+        RefreshLibraryTable(ui);
+        PanelNotice(ui->_libraryPanel, @"This list changed. Choose an item again.");
+        return nil;
+    }
+    return item;
 }
 
 // The archive remains readable when the source tab is gone, the person is
@@ -4980,7 +5000,7 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     UpdateControlAvailability(self);
 }
 - (void)navigate:(id)sender {
-    if (_retired || gLocked || [(NSTextView *)_address.currentEditor hasMarkedText]) return;
+    if (_retired || gLocked || (NSApp.active && !ChosenWindow(_window)) || [(NSTextView *)_address.currentEditor hasMarkedText]) return;
     DismissChooser(self,NO);
     WKWebView *web = self->_activeTab ? gViews[self->_activeTab] : nil;
     if (!web || !self->_address) return;
@@ -4998,17 +5018,15 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
         if (!current() || ![input isEqual:self->_address.stringValue] || web != gViews[self->_activeTab] ||
             [(NSTextView *)self->_address.currentEditor hasMarkedText]) return;
         if (foreground ? !BrowserWindowReady(self) : !ShellMayEdit() || self->_window.miniaturized) return;
-        [self openResolvedAddress:result];
+        if (![result[@"tab"] isEqual:self->_activeTab]) return;
+        NSString *address = ConversationString(result, @"address");
+        NSURL *url = [address isEqual:@"about:blank"] ? [NSURL URLWithString:address] : WebDestination(address);
+        if (url) [self openAddress:url];
+        else PanelNotice(self->_window, @"Enter an HTTP or HTTPS address, or type words to search.");
     });
 }
-- (void)openResolvedAddress:(NSDictionary *)reply {
-    if (self->_retired || ![reply[@"tab"] isEqual:self->_activeTab]) return;
+- (void)openAddress:(NSURL *)url {
     WKWebView *web = gViews[self->_activeTab];
-    NSURL *url = [NSURL URLWithString:reply[@"address"]];
-    if (!web || url.user || url.password || (!WebOrigin(url).length && ![url.absoluteString isEqual:@"about:blank"])) {
-        PanelNotice(_window, @"Enter an HTTP or HTTPS address, or type words to search.");
-        return;
-    }
     self->_address.stringValue = [url.absoluteString isEqual:@"about:blank"] ? @"" : url.absoluteString;
     BNKCancelPageRequests(_activeTab);
     if (NSApp.active) [self->_window makeFirstResponder:web];
@@ -5079,11 +5097,10 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     SelectTab(self, self->_activeTab);
 }
 - (void)toggleBookmark:(id)sender {
-    if (!self->_activeTab.length) return;
+    if (!BrowserWindowReady(self) || !self->_activeTab.length) return;
     WKWebView *web = gViews[self->_activeTab];
     NSString *url = web.URL.absoluteString;
-    if (!url.length) url = self->_address.stringValue;
-    if (!CanSaveWebURL(url)) return;
+    if (web.window != _window || !CanSaveWebURL(url)) return;
     NSDictionary *tab = TabForId(self, self->_activeTab);
     NSString *title = WebTitle(web, tab[@"title"] ?: url);
     NSString *pid = self->_space[@"profileId"] ?: @"";
@@ -5103,14 +5120,7 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     UpdateBookmarkState(self);
     RefreshLibraryTable(self);
 }
-- (void)openLibraryKind:(NSString *)kind {
-    self->_libraryKind = kind ?: @"history";
-    self->_libraryPanel.subtitle = @"";
-    if ([self->_libraryKind isEqual:@"work"] && !ActiveProfileIncognito(self)) SyncWorkInbox(self, YES);
-    if ([self->_libraryKind isEqual:@"saved"]) {
-        LoadSavedConversationsFromDisk();
-        UpdateChatSaveButton(self);
-    }
+- (void)buildLibraryPanel {
     if (!self->_libraryPanel) {
         self->_libraryPanel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 640, 460)
             styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable)
@@ -5141,6 +5151,7 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
         col.resizingMask = NSTableColumnAutoresizingMask;
         [self->_libraryTable addTableColumn:col];
         self->_libraryTable.headerView = nil;
+        self->_libraryTable.accessibilityLabel = @"Library results";
         self->_libraryTable.rowHeight = 30;
         self->_libraryTable.dataSource = self;
         self->_libraryTable.delegate = self;
@@ -5225,30 +5236,39 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
             [self->_workCheckButton.bottomAnchor constraintEqualToAnchor:root.bottomAnchor constant:-12],
         ]];
     }
-    RefreshLibraryTable(self);
-    [self->_libraryPanel center];
-    ShowWithoutActivation(self->_libraryPanel);
 }
-- (void)libraryKindChanged:(id)sender {
-    self->_libraryPanel.subtitle = @"";
-    NSInteger idx = self->_libraryTabs.selectedSegment;
-    if (idx == 3 && !ActiveProfileIncognito(self)) SyncWorkInbox(self, YES);
-    self->_libraryKind = idx == 1 ? @"bookmarks" : (idx == 2 ? @"downloads" : (idx == 3 ? @"work" : (idx == 4 ? @"saved" : @"history")));
-    if ([self->_libraryKind isEqual:@"saved"]) {
+- (void)openLibraryKind:(NSString *)kind {
+    if (_retired || _libraryPanel.attachedSheet) return;
+    if ([_window.firstResponder isKindOfClass:NSTextView.class] && [(NSTextView *)_window.firstResponder hasMarkedText]) return;
+    if (ChosenWindow(_window) && _chooser && _chooser.mode == ChoiceAddress) DismissChooser(self, NO);
+    if (!BrowserWindowReady(self) && !LibraryReady(self)) return;
+    [self buildLibraryPanel];
+    _libraryKind = kind ?: @"history";
+    _libraryPanel.subtitle = @"";
+    if ([_libraryKind isEqual:@"work"] && !ActiveProfileIncognito(self)) SyncWorkInbox(self, YES);
+    if ([_libraryKind isEqual:@"saved"]) {
         LoadSavedConversationsFromDisk();
         UpdateChatSaveButton(self);
     }
     RefreshLibraryTable(self);
+    if (!_libraryPanel.visible) [_libraryPanel center];
+    if (!ChosenWindow(_libraryPanel)) ShowWithoutActivation(_libraryPanel);
+}
+- (void)libraryKindChanged:(id)sender {
+    if (!LibraryReady(self)) return;
+    NSArray *kinds = LibraryKinds();
+    NSInteger idx = _libraryTabs.selectedSegment;
+    if (idx >= 0 && (NSUInteger)idx < kinds.count) [self openLibraryKind:kinds[(NSUInteger)idx]];
 }
 - (void)librarySearchChanged:(id)sender {
+    if (!LibraryReady(self)) return;
+    _libraryPanel.subtitle = @"";
     self->_libraryQuery = [self->_librarySearch.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     RefreshLibraryTable(self);
 }
 - (void)libraryOpenSelected:(id)sender {
-    if (!LibraryReady(self)) return;
-    NSInteger row = self->_libraryTable.selectedRow;
-    if (row < 0 || (NSUInteger)row >= self->_libraryRows.count) return;
-    NSDictionary *item = self->_libraryRows[(NSUInteger)row];
+    NSDictionary *item = LibrarySelection(self, sender);
+    if (!item) return;
     if ([self->_libraryKind isEqual:@"saved"]) {
         OpenSavedThread(self, item);
         return;
@@ -5258,27 +5278,37 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
         return;
     }
     if ([self->_libraryKind isEqual:@"downloads"]) {
-        NSString *destination = item[@"destination"] ?: @"";
-        if (!destination.length || ![[NSFileManager defaultManager] fileExistsAtPath:destination]) return;
-        [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:destination]]];
+        NSURL *destination = RevealableDownload(item);
+        if (!destination) { PanelNotice(_libraryPanel, @"No completed file is available here."); return; }
+        [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[destination]];
         [self->_libraryPanel orderOut:nil];
         return;
     }
-    NSString *url = item[@"url"] ?: item[@"sourceURL"] ?: @"";
-    if (!url.length) return;
-    [self->_libraryPanel orderOut:nil];
-    if (self->_activeTab.length && gViews[self->_activeTab]) {
-        self->_address.stringValue = url;
-        [self navigate:nil];
-    } else {
-        NewBrowserTab(self,url,NO);
+    // Stored destinations are already absolute. Never copy one into a
+    // draft or send a malformed library row to the search provider.
+    NSURL *url = WebDestination(item[@"url"]);
+    if (!url || !CanSaveWebURL(url.absoluteString)) {
+        PanelNotice(_libraryPanel, @"This saved address can’t be opened.");
+        return;
     }
+    if (gUiRequest) { PanelNotice(_libraryPanel, @"Another browser update is in progress. Try again."); return; }
+    if (_activeTab.length && LibraryOpensInBackground(self)) {
+        NewBrowserTab(self, url.absoluteString, YES);
+        PanelNotice(_libraryPanel, @"Opened in a background tab. Your edit is unchanged.");
+        return;
+    }
+    InteractionCheck same = TrackTab(self);
+    WKWebView *web = _activeTab.length ? gViews[_activeTab] : nil;
+    ShowWithoutActivation(_window);
+    if (!same() || !BrowserWindowReady(self) || LibraryOpensInBackground(self) ||
+        (web && (web != gViews[_activeTab] || web.window != _window))) return;
+    [_libraryPanel orderOut:nil];
+    if (web) [self openAddress:url];
+    else NewBrowserTab(self, url.absoluteString, NO);
 }
 - (void)libraryRemoveSelected:(id)sender {
-    if (!LibraryReady(self)) return;
-    NSInteger row = self->_libraryTable.selectedRow;
-    if (row < 0 || (NSUInteger)row >= self->_libraryRows.count) return;
-    NSDictionary *item = self->_libraryRows[(NSUInteger)row];
+    NSDictionary *item = LibrarySelection(self, sender);
+    if (!item || [_libraryKind isEqual:@"work"] || [item[@"state"] isEqual:@"receiving"]) return;
     if ([self->_libraryKind isEqual:@"saved"]) {
         if (ActiveProfileIncognito(self) || ![item[@"profileId"] isEqual:_space[@"profileId"]]) return;
         NSString *error = EditConversation(item, nil);
@@ -5291,10 +5321,9 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     RefreshLibraryTable(self);
 }
 - (void)libraryCancelSelected:(id)sender {
-    if (!LibraryReady(self) || ![self->_libraryKind isEqual:@"downloads"]) return;
-    NSInteger row = self->_libraryTable.selectedRow;
-    if (row < 0 || (NSUInteger)row >= self->_libraryRows.count) return;
-    CancelDownloadRow(self->_libraryRows[(NSUInteger)row]);
+    if (![_libraryKind isEqual:@"downloads"]) return;
+    NSDictionary *item = LibrarySelection(self, sender);
+    if ([item[@"state"] isEqual:@"receiving"]) CancelDownloadRow(item);
 }
 - (void)libraryClearHistory:(id)sender {
     ReviewHistory(self);
@@ -5357,7 +5386,8 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     ++gInputRevision;
     if (notification.object == self->_findField) { [self findAfterTyping]; return; }
     if (notification.object == self->_address) {
-        if (!self->_address.stringValue.length) DismissChooser(self,NO);
+        if (!ChosenWindow(_window) || [(NSTextView *)_address.currentEditor hasMarkedText] ||
+            !self->_address.stringValue.length) DismissChooser(self,NO);
         else if (self->_chooser && self->_chooser.mode==ChoiceAddress) [self->_chooser filter];
         else OpenChooser(self,ChoiceAddress);
         return;
@@ -6007,6 +6037,7 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
     [self->_settingsPanel makeFirstResponder:self->_settingsSearchField];
 }
 - (void)showLibrary:(id)sender {
+    if (!BrowserWindowReady(self)) return;
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Library"];
     NSMenuItem *h = [[NSMenuItem alloc] initWithTitle:@"History" action:@selector(showHistory:) keyEquivalent:@""];
     h.target = self;
@@ -6066,6 +6097,7 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
         label:[option.title stringByReplacingOccurrencesOfString:@"…" withString:@""] window:self->_window];
 }
 - (void)openSideClaim:(id)sender {
+    if (!BrowserWindowReady(self)) return;
     NSString *wid = [self->_sideWorkPicker.selectedItem.representedObject objectForKey:@"id"];
     self->_libraryQuery = @"";
     [self showWork:nil];
@@ -6614,9 +6646,20 @@ static void SwitchToSpace(CrabWindowController *ui, NSMutableDictionary *space) 
         gChatDrafts[ui->_activeTab] = ui->_chatInput.stringValue ?: @"";
     }
     ClearPagePresentation(ui);
+    if (![ui->_space[@"profileId"] isEqual:space[@"profileId"]] && ui->_libraryPanel) {
+        NSPanel *panel = ui->_libraryPanel;
+        if (panel.attachedSheet) [panel endSheet:panel.attachedSheet returnCode:NSModalResponseCancel];
+        [panel orderOut:nil];
+        panel.subtitle = @"";
+        [ui->_librarySearch abortEditing];
+        ui->_libraryQuery = ui->_librarySearch.stringValue = @"";
+        ui->_libraryRows = @[];
+        [ui->_libraryTable deselectAll:nil];
+        [ui->_libraryTable reloadData];
+        UpdateLibraryButtons(ui);
+    }
     if (ActiveProfileIncognito(ui) && [ui->_libraryKind isEqual:@"work"]) {
-        ui->_libraryQuery = @"";
-        ui->_librarySearch.stringValue = @"";
+        ui->_libraryQuery = ui->_librarySearch.stringValue = @"";
         if (ui->_reviewSheet) [ui->_reviewSheet.window.sheetParent endSheet:ui->_reviewSheet.window returnCode:NSAlertSecondButtonReturn];
     }
     ui->_space = space;
@@ -7148,7 +7191,9 @@ static NSString *ShellSnapshotJSON(CrabWindowController *ui, NSString *op, BOOL 
     NSString *url = web.URL.absoluteString ?: (tab[@"url"] ?: @"");
     BOOL transient = TransientAddress(url);
     out[@"url"] = transient ? @"" : (url ?: @"");
-    out[@"address"] = transient || ui->_address.currentEditor || TransientAddress(ui->_address.stringValue) ? @"" : (ui->_address.stringValue ?: @"");
+    // A resigned field editor can leave an unsubmitted address in the
+    // control. The shell gets only the document's committed address.
+    out[@"address"] = transient || ui->_address.currentEditor ? @"" : CurrentTabAddress(ui);
     out[@"title"] = transient ? @"Sign in" : WebTitle(web, tab[@"title"]);
     out[@"space_id"] = ui->_space[@"id"] ?: @"";
     out[@"space_title"] = ui->_space[@"title"] ?: @"";
@@ -8278,7 +8323,6 @@ uint64_t crab_ui_open_workspace(const void *stateBytes, size_t stateLen, Metadat
         gAgentPermissionScope = state[@"agentPermissionScope"];
         gSettings = [state[@"settings"] isKindOfClass:NSDictionary.class] ? state[@"settings"] : @{};
         gDownloadsDirectory = nil;
-        if (!gSuppressedDownloadIds) gSuppressedDownloadIds = [NSMutableSet set];
         gCatalogueNames = [NSSet setWithArray:state[@"toolNames"] ?: @[]];
         NSDictionary *scene = state[@"scene"];
         gAgentProfileName = scene[@"agentProfileName"];
