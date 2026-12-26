@@ -237,7 +237,7 @@ test "sign-in addresses are omitted from journal arguments and result previews" 
         let file = std.sys.Fs.read_text(journal_path(tmp.path(), "s"))?
         assert !file.contains("one-use") && file.contains("state=NY#chapter-1")
         assert redact_arguments("fill_secret", r#"{"tab_id":"si_agent","username":"test-user"}"#) == "{}"
-        let steps = redact_steps("run", r#"{"steps":[{"tool":"fill_secret","arguments":{"username":"test-user"}}]}"#)
+        let steps = redact_steps("run", [JournalStep { tool: "fill_secret", arguments: r#"{"username":"test-user"}"# }])
         assert steps.len() == 1 && steps[0].arguments == "{}"
         assert !redact_shapes("From https://example.test/#access_token=first,one-use").contains("one-use")
     }
@@ -248,7 +248,7 @@ test "journal keeps targets without form values, prompt responses or quoted jour
         let t = std.test.TempDir.with_prefix("crab-journal-input")?
         defer std.test.TempDir.close_quiet(move t)
         let dir = t.path()
-        let values = r#"{"tab_id":"si_agent","handle":"eh_1","text":"draft-one","value":"draft-two","characters":"draft-three","label":"draft-four","key":"draft-five","prompt_text":"draft-six","checked":true,"extra":{"token":"draft-seven"}}"#
+        let values = r#"{"tab_id":"si_agent","handle":"eh_1","text":"draft-one","value":"draft-two","characters":"draft-three","label":"draft-four","key":"draft-five","prompt_text":"draft-six","checked":true,"extra":{"token":"draft-seven"},"note":"draft-eight"}"#
         let echoed = r#"{"result":{"value":"draft-two"},"diff":{"after":"draft-one"},"characters":"draft-three"}"#
         for tool in ["type_text","set_field","fill","get_field","check","select_option","press_key","handle_dialog"] {
             append_entry(dir,"s",tool,tool,values,"allowed",1.0,echoed)
@@ -265,7 +265,10 @@ test "journal keeps targets without form values, prompt responses or quoted jour
             assert e.result_preview.is_empty() && !e.arguments.contains("true")
             if i < 8 { assert e.arguments.contains("eh_1") && e.arguments.contains("si_agent") }
         }
-        let steps = redact_steps("run",r#"{"steps":[{"tool":"handle_dialog","arguments":{"prompt_text":"draft-a"}},{"tool":"select_option","arguments":{"label":"draft-b"}}]}"#)
+        let steps = redact_steps("run", [
+            JournalStep { tool: "handle_dialog", arguments: r#"{"prompt_text":"draft-a"}"# },
+            JournalStep { tool: "select_option", arguments: r#"{"label":"draft-b"}"# },
+        ])
         assert steps.len() == 2 && !std.json.encode(steps).contains("draft-")
     }
 }
@@ -285,9 +288,14 @@ test "journal reads omit older field replies and prompt arguments without changi
         row.tool = "run"
         row.steps = [JournalStep { tool:"handle_dialog", arguments:r#"{"prompt_text":"old-private-prompt"}"# }]
         old.push("\n${std.json.encode(row)}\n")
+        row.tool = "fill"
+        row.arguments = r#"{"handle":"eh_1","text":"<18 characters>","note":"old-private-note"}"#
+        row.steps = []
+        old.push("${std.json.encode(row)}\n")
         assert crab.state.write_text_atomic(path,old)?
-        let rows = read_entries(dir,"s",2)
-        assert rows.len() == 2 && rows[0].arguments.contains("si_agent")
+        let rows = read_entries(dir,"s",3)
+        assert rows.len() == 3 && rows[0].arguments.contains("si_agent")
+        assert rows[2].arguments.contains("<18 characters>") && rows[2].arguments.contains("eh_1")
         assert !std.json.encode(rows).contains("old-private")
         assert std.sys.Fs.read_text(path)? == old
     }
@@ -348,20 +356,35 @@ test "journal pruning counts only session files and leaves unrelated data alone"
     }
 }
 
+test "journal limits UTF-8 previews even when replacing many short matches" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("crab-journal-size")?
+        defer std.test.TempDir.close_quiet(move t)
+        let large = ""
+        for _ in 0..6000 { large.push("sk-a 🦉") }
+        let args = "{\"query\":${std.json.encode(large)}}"
+        append_entry(t.path(),"bound","search_history","test",args,"allowed",1.0,large)
+        let row = read_entries(t.path(),"bound",1)[0].clone()
+        assert row.result_preview.len() <= 2048 && row.result_preview.contains("🦉")
+        assert !row.result_preview.contains("sk-a") && !row.arguments.contains("sk-a")
+        assert std.json.decode<Map<str,str>>(row.arguments)?.get("query")?.len() <= 8192
+    }
+}
+
 test "journal redacts secrets and reads own bounded order" {
     provide { std.sys.Host } {
         let t = std.test.TempDir.with_prefix("crab-journal")?
         defer std.test.TempDir.close_quiet(move t)
         let support = t.path()
         let args = "{\"password\":\"hunter2\",\"url\":\"https://user:pass@example.test/a\",\"header\":\"Bearer abc123\",\"token\":\"sk-live-secret\",\"jwt\":\"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig\",\"note\":\"hello world\"}"
-        append_entry(support.clone(), "s1", "fill", "c1", args, "allowed", 2.5, "ok")
+        append_entry(support.clone(), "s1", "get_tab", "c1", args, "allowed", 2.5, "ok")
         let text_args = "{\"tab_id\":\"si_agent\",\"text\":\"super secret typed\"}"
         append_entry(support.clone(), "s1", "type_text", "c2", text_args, "allowed", 1.0, "typed")
-        let run_args = "{\"steps\":\"[{\\\"tool\\\":\\\"type_text\\\",\\\"arguments\\\":{\\\"tab_id\\\":\\\"si_agent\\\",\\\"text\\\":\\\"hidden\\\"}}]\"}"
-        append_entry(support.clone(), "s1", "run", "c3", run_args, "allowed", 3.0, "done")
+        let steps: Vec<JournalStep> = [JournalStep { tool: "type_text", arguments: r#"{"tab_id":"si_agent","text":"hidden"}"# }]
+        append_entry(support, "s1", "run", "c3", "{}", "allowed", 3.0, "done", steps)
         let entries = read_entries(support.clone(), "s1", 20)
         assert entries.len() == 3
-        assert entries[0].tool == "fill" && entries[2].tool == "run"
+        assert entries[0].tool == "get_tab" && entries[2].tool == "run"
         let file = std.sys.Fs.read_text(journal_path(support.clone(), "s1")) ?? ""
         assert !file.contains("hunter2")
         assert !file.contains("pass@")

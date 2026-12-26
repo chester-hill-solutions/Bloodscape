@@ -115,9 +115,11 @@ priv fn owned_tab_context(provider: LocalProvider, own_pid: str, tab_id: str) ->
 }
 
 priv fn journal_call(p: LocalProvider, call: CallContext, outcome: str, started_ms: f64, preview: str) needs { std.sys.Fs, std.sys.Clock } {
-    if p.support_dir.is_empty() { return () }
+    // run_steps writes one entry for the attempted steps. Each still has
+    // its own audit digest, including any later approval decision.
+    if p.support_dir.is_empty() || call.batch_step { return }
     let duration = now_ms() - started_ms
-    if p.private_selections.contains(call.session_id) {
+    if call.private_at_start || p.private_selections.contains(call.session_id) {
         crab.agent.append_entry(p.support_dir, call.session_id, call.tool, call.call_id, "{}", outcome, duration, "")
         return
     }
@@ -130,6 +132,8 @@ pub struct CallContext {
     pub call_id: str
     pub tool: str
     pub arguments: str
+    batch_step: bool = false
+    private_at_start: bool = false
 }
 
 pub struct LocalProvider {
@@ -1218,7 +1222,7 @@ priv fn execute_checked(mut p: LocalProvider, call: CallContext, confirmed: Opti
         .None => {
             let tool_name = call.tool.clone()
             let msg = "Unknown tool: $tool_name"
-            journal_call(p.clone(), call.clone(), "denied", started_ms, msg.clone())
+            journal_call(p, call, "denied", started_ms, "")
             return .Err(provider_error("unknown_tool", msg))
         }
     }
@@ -1231,7 +1235,9 @@ priv fn execute_checked(mut p: LocalProvider, call: CallContext, confirmed: Opti
         }
     }
     let grant = effective_grant(p.clone(), call.session_id.clone(), call.grant.clone())
-    let ecall = CallContext { session_id: call.session_id.clone(), grant: grant.clone(), call_id: call.call_id.clone(), tool: call.tool.clone(), arguments: call.arguments.clone() }
+    let ecall = call.clone()
+    ecall.grant = grant.clone()
+    ecall.private_at_start = call.private_at_start || p.private_selections.contains(call.session_id)
     let target_profile: Option<crab.protocol.StableId> = match arg_str(args_map.clone(), "profile_id") {
         .Some(s) => .Some(crab.protocol.id(s))
         .None => .None
@@ -1490,7 +1496,7 @@ priv fn finish_tool(mut p: LocalProvider, ecall: CallContext, tr: crab.protocol.
         }
     }
     record_audit(mut p, ecall, .Allowed)
-    journal_call(p, ecall, "allowed", started_ms, out.data)
+    if ecall.tool != "run" { journal_call(p, ecall, "allowed", started_ms, out.data) }
     out
 }
 
@@ -1527,6 +1533,8 @@ pub fn approval_id_from_target(target: Option<str>) -> Option<u64> {
 pub fn LocalProvider.resolve_approval(mut p: LocalProvider, id: u64, decision: ApprovalDecision) -> Result<Option<crab.protocol.ToolResult>, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
     let idx: u64 = match find_parked(p.parked.clone(), id) { .Some(i) => i, .None => return .Err(provider_error("unknown_approval", "No pending approval with that id.")) }
     let parked = p.parked[idx].clone()
+    // The original batch has already returned. This is a separate decision.
+    parked.call.batch_step = false
     let _ = p.parked.try_remove(idx)
     if parked.request.expires_at > 0.0 && now_seconds() >= parked.request.expires_at {
         record_audit(mut p, parked.call.clone(), .Failed)

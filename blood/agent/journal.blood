@@ -41,7 +41,7 @@ pub fn journal_path(support: str, session_id: str) -> str {
     std.path.join(journal_dir(support), name)
 }
 
-priv fn truncate_chars(raw: str, max: u64) -> str {
+priv fn truncate_bytes(raw: str, max: u64) -> str {
     if max == 0 { return "" }
     if raw.len() <= max { return raw.clone() }
     let cut = raw.floor_char_boundary(max)
@@ -67,12 +67,12 @@ priv fn matches_at(hay: str, at: u64, needle: str) -> bool {
 
 priv fn redact_prefixed(input: str, prefix: str, keep_prefix: bool) -> str {
     if input.is_empty() { return "" }
-    let lower = crab.state.lower_ascii(input.clone())
+    let lower = crab.state.lower_ascii(input)
     let out = std.bytes.Bytes.new()
     let plen = prefix.len()
     let i = 0
     while i < input.len() {
-        if matches_at(lower.clone(), i, prefix.clone()) {
+        if matches_at(lower, i, prefix) {
             if keep_prefix {
                 for k in 0..plen { out.push_byte(input.byte(i + k)) }
             }
@@ -90,11 +90,11 @@ priv fn redact_prefixed(input: str, prefix: str, keep_prefix: bool) -> str {
 
 priv fn redact_jwt(input: str) -> str {
     if input.is_empty() { return "" }
-    let lower = crab.state.lower_ascii(input.clone())
+    let lower = crab.state.lower_ascii(input)
     let out = std.bytes.Bytes.new()
     let i = 0
     while i < input.len() {
-        if matches_at(lower.clone(), i, "eyj") {
+        if matches_at(lower, i, "eyj") {
             let j = i
             let dots: u64 = 0
             while j < input.len() && !is_delim(input.byte(j)) {
@@ -131,22 +131,21 @@ priv fn redact_sign_in_urls(input: str) -> str {
 
 priv fn find_sub(hay: str, needle: str, from: u64) -> Option<u64> {
     if needle.is_empty() || from >= hay.len() { return .None }
-    let res: Option<u64> = try { .Some(hay.find_from(needle.clone(), from)?) } catch { NotFound { .. } => .None }
-    res
+    (try hay.find_from(needle, from)).ok()
 }
 
 priv fn redact_pem(input: str) -> str {
-    let lower = crab.state.lower_ascii(input.clone())
+    let lower = crab.state.lower_ascii(input)
     let out = std.bytes.Bytes.new()
     let i = 0
     while i < input.len() {
-        match find_sub(lower.clone(), "-----begin", i) {
+        match find_sub(lower, "-----begin", i) {
             .Some(start) => {
                 for k in i..start { out.push_byte(input.byte(k)) }
                 let end_needle = "-----end"
-                match find_sub(lower.clone(), end_needle.clone(), start) {
+                match find_sub(lower, end_needle, start) {
                     .Some(end_start) => {
-                        let end = find_sub(lower.clone(), "-----", end_start + end_needle.len())
+                        let end = find_sub(lower, "-----", end_start + end_needle.len())
                         let stop = match end { .Some(v) => v + 5, .None => input.len() }
                         let bounded = if stop > input.len() { input.len() } else { stop }
                         out.push_str("[redacted pem]")
@@ -168,20 +167,20 @@ priv fn redact_pem(input: str) -> str {
 }
 
 pub fn redact_shapes(raw: str) -> str {
-    let text = truncate_chars(raw, 8192)
+    let text = truncate_bytes(raw, 8192)
     let text = redact_pem(text)
     let text = redact_sign_in_urls(text)
     let text = redact_jwt(text)
-    let text = redact_prefixed(text.clone(), "bearer ", true)
-    let text = redact_prefixed(text.clone(), "sk-", false)
-    let text = redact_prefixed(text.clone(), "sk_", false)
-    let text = redact_prefixed(text.clone(), "api_", false)
-    let text = redact_prefixed(text.clone(), "ghp_", false)
-    let text = redact_prefixed(text.clone(), "gho_", false)
-    let text = redact_prefixed(text.clone(), "xoxb-", false)
-    let text = redact_prefixed(text.clone(), "akia", false)
-    let text = redact_prefixed(text.clone(), "tsk_", false)
-    text
+    let text = redact_prefixed(text, "bearer ", true)
+    let text = redact_prefixed(text, "sk-", false)
+    let text = redact_prefixed(text, "sk_", false)
+    let text = redact_prefixed(text, "api_", false)
+    let text = redact_prefixed(text, "ghp_", false)
+    let text = redact_prefixed(text, "gho_", false)
+    let text = redact_prefixed(text, "xoxb-", false)
+    let text = redact_prefixed(text, "akia", false)
+    let text = redact_prefixed(text, "tsk_", false)
+    truncate_bytes(text, 8192)
 }
 
 // A live field reply can repeat a value in characters, result.value,
@@ -192,13 +191,27 @@ priv enum JournalContent { Preview, TextInput, Form, Metadata }
 priv fn journal_content(tool: str) -> JournalContent {
     match tool {
         "type_text" | "set_field" | "fill" => .TextInput
-        "get_field" | "check" | "select_option" | "press_key" | "handle_dialog" => .Form
-        "run" | "get_journal" | "answer_turn" | "get_person_turns" | "select_page_session" | "ask_user" | "fill_secret" => .Metadata
+        "get_field" | "check" | "select_option" | "press_key" | "handle_dialog" | "get_dialog" => .Form
+        "run" | "get_journal" | "answer_turn" | "get_person_turns" | "select_page_session" | "ask_user" | "fill_secret" | "unknown_tool" => .Metadata
         _ => .Preview
     }
 }
 
-pub fn redact_arguments(tool: str, args_json: str) -> str {
+priv fn input_size(raw: str, stored: bool) -> str {
+    // Legacy entries called the byte length "characters". Preserve the
+    // original count on read only when the whole marker has that form.
+    if stored && raw.starts_with("<") {
+        for suffix in [" characters>", " bytes>"] {
+            if raw.ends_with(suffix) {
+                let size = std.num.parse_u64(raw[1..raw.len() - suffix.len()]) ?? break
+                return "<$size$suffix"
+            }
+        }
+    }
+    "<${raw.len()} bytes>"
+}
+
+pub fn redact_arguments(tool: str, args_json: str, stored: bool = false) -> str {
     // A batch already has individually redacted steps. Never store its raw
     // JSON again as a string, or reproduce conversation text in nested steps.
     let content = journal_content(tool)
@@ -215,66 +228,33 @@ pub fn redact_arguments(tool: str, args_json: str) -> str {
         // stringify arbitrary nested arguments past the secret-name filter.
         if v.is_object() || v.is_array() { continue }
         let input = key == "text" || key == "value" || key == "characters"
-        if !(content is .Preview) {
-            if key == "key" || key == "prompt_text" || key == "label" || key == "checked" { continue }
-            if input && content is .Form { continue }
-        }
+        let target = key == "tab_id" || key == "frame_id" || key == "handle" || key == "selector" || key == "dialog_id"
+        if !(content is .Preview) && !target && !(input && content is .TextInput) { continue }
         if count > 0 { out.push(",") }
         count += 1
         out.push(std.json.encode(key))
         out.push(":")
         let raw = v.as_str() ?? std.json.encode(v)
         if input && content is .TextInput {
-            out.push(std.json.encode("<${raw.len()} bytes>"))
+            out.push(std.json.encode(input_size(raw, stored)))
         } else {
-            let clean = redact_shapes(raw)
-            out.push(std.json.encode(truncate_chars(clean, 8192)))
+            out.push(std.json.encode(redact_shapes(raw)))
         }
     }
     out.push("}")
     out
 }
 
-pub fn redact_steps(tool: str, args_json: str) -> Vec<JournalStep> {
+// The caller supplies only attempted steps. Never reconstruct these from
+// the original request: it includes skipped steps and can span conversations.
+priv fn redact_steps(tool: str, attempted: Vec<JournalStep>) -> Vec<JournalStep> {
     let out: Vec<JournalStep> = []
     if tool != "run" { return out }
-    let map = std.json.decode<Map<str, std.json.Value>>(args_json) ?? return out
-    let steps_val = map.lookup("steps") ?? return out
-    let steps_text = if steps_val.is_str() { steps_val.as_str() ?? "" } else { std.json.encode(steps_val) }
-    let arr: Option<std.json.Value> = try { .Some(std.json.decode<std.json.Value>(steps_text)?) } catch { _ => .None }
-    match arr {
-        .Some(.List { items }) => {
-            let view = std.buf.view_of(items)
-            for i in 0..view.len() {
-                let item = std.json.decode<std.json.Value>(std.json.encode(view[i])) ?? std.json.Value.Null
-                let tool_name = match obj_get_journal(item, "tool") { .Some(v) => (v.as_str() ?? "").trim(), .None => "" }
-                let raw_args = match obj_get_journal(item, "arguments") {
-                    .Some(v) => if v.is_str() { v.as_str() ?? "{}" } else { std.json.encode(v) }
-                    .None => "{}"
-                }
-                out.push(JournalStep { tool: tool_name.clone(), arguments: redact_arguments(tool_name.clone(), raw_args) })
-            }
-        }
-        _ => {}
+    for step in attempted {
+        if crab.protocol.capability_for_tool(step.tool).is_none() { continue }
+        out.push(JournalStep { tool: step.tool.clone(), arguments: redact_arguments(step.tool, step.arguments) })
     }
     out
-}
-
-priv fn obj_get_journal(v: std.json.Value, key: str) -> Option<std.json.Value> {
-    match v {
-        .Object { keys, values } => {
-            let ks = std.buf.view_of(keys)
-            let vs = std.buf.view_of(values)
-            for i in 0..ks.len() {
-                if ks[i] == key {
-                    let copy: Option<std.json.Value> = try { .Some(std.json.decode<std.json.Value>(std.json.encode(vs[i]))?) } catch { _ => .None }
-                    return copy
-                }
-            }
-            .None
-        }
-        _ => .None
-    }
 }
 
 priv const JOURNAL_LIMIT: u64 = 512 * 1024
@@ -330,20 +310,22 @@ priv fn append_journal_row(path: str, line: str) needs { std.sys.Fs } {
     let _ = crab.state.write_text_atomic(path, tail) ?? false
 }
 
-pub fn append_entry(support: str, session_id: str, tool: str, call_id: str, args_json: str, outcome: str, duration_ms: f64, preview_raw: str) needs { std.sys.Fs, std.sys.Clock } {
+pub fn append_entry(support: str, session_id: str, tool: str, call_id: str, args_json: str, outcome: str, duration_ms: f64, preview_raw: str, attempted: Vec<JournalStep> = []) needs { std.sys.Fs, std.sys.Clock } {
     if support.is_empty() { return }
     let dir = journal_dir(support)
     if !private_journal_dir(dir, true) { return }
     let path = journal_path(support, session_id)
+    // A rejected tool name is arbitrary input, even in a private session.
+    let name = if crab.protocol.capability_for_tool(tool).is_some() { tool.clone() } else { "unknown_tool" }
     let entry = JournalEntry {
         timestamp: std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() }),
-        tool: tool.clone(),
+        tool: name.clone(),
         call_id: call_id.clone(),
-        arguments: redact_arguments(tool, args_json),
+        arguments: redact_arguments(name, args_json),
         outcome: outcome.clone(),
         duration_ms: duration_ms,
-        result_preview: if journal_content(tool) is .Preview { redact_shapes(truncate_chars(preview_raw, 2048)) } else { "" },
-        steps: redact_steps(tool, args_json),
+        result_preview: if journal_content(name) is .Preview { truncate_bytes(redact_shapes(preview_raw), 2048) } else { "" },
+        steps: redact_steps(name, attempted),
     }
     let line = std.json.encode(entry)
     if line.len() >= JOURNAL_LIMIT {
@@ -374,13 +356,13 @@ pub fn read_entries(support: str, session_id: str, limit: u64) -> Vec<JournalEnt
         // Earlier files may contain live replies and unmasked option,
         // keystroke or dialog arguments. Preserve existing input byte counts.
         let content = journal_content(e.tool)
-        if !(content is .Preview) { e.result_preview = "" }
-        if content is .Form | .Metadata {
-            e.arguments = redact_arguments(e.tool, e.arguments)
+        if !(content is .Preview) {
+            e.result_preview = ""
+            e.arguments = redact_arguments(e.tool, e.arguments, true)
         }
         for step in mut e.steps {
-            if journal_content(step.tool) is .Form | .Metadata {
-                step.arguments = redact_arguments(step.tool, step.arguments)
+            if !(journal_content(step.tool) is .Preview) {
+                step.arguments = redact_arguments(step.tool, step.arguments, true)
             }
         }
         recent.push(e)

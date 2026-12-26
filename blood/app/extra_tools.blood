@@ -596,6 +596,7 @@ priv fn run_steps(mut p: LocalProvider, call: CallContext, args: Map<str, std.js
     }
     let timer = std.time.Timer.start()
     let out = "{\"steps\":["
+    let attempts: Vec<crab.agent.JournalStep> = []
     let count: u64 = 0
     let failed_step: Option<u64> = .None
     let failed_tool: Option<str> = .None
@@ -621,7 +622,14 @@ priv fn run_steps(mut p: LocalProvider, call: CallContext, args: Map<str, std.js
         let step_id = call.call_id.clone()
         step_id.push(":step")
         std.text.push_u64(mut step_id, i)
-        let step_call = CallContext { session_id: call.session_id.clone(), grant: grant.clone(), call_id: step_id, tool: tool.clone(), arguments: args_json }
+        let step_call = CallContext { session_id: call.session_id.clone(), grant: grant.clone(), call_id: step_id,
+            tool: tool.clone(), arguments: args_json, batch_step: true, private_at_start: call.private_at_start }
+        // A later select_page_session can change privacy. Decide what this
+        // step may retain now, before the call can switch conversations.
+        if !p.support_dir.is_empty() {
+            let private = call.private_at_start || p.private_selections.contains(call.session_id)
+            attempts.push(crab.agent.JournalStep { tool: tool.clone(), arguments: if private { "{}" } else { step_call.arguments.clone() } })
+        }
         let res = p.execute(step_call)
         if count > 0 { out.push(",") }
         count += 1
@@ -681,6 +689,8 @@ priv fn run_steps(mut p: LocalProvider, call: CallContext, args: Map<str, std.js
     }
     if timed_out { out.push(",\"timed_out\":true") }
     out.push("}")
+    let outcome = if status == "ok" { "allowed" } else { status.clone() }
+    crab.agent.append_entry(p.support_dir, call.session_id, call.tool, call.call_id, "{}", outcome, timer.elapsed_ms().to_f64(), "", attempts)
     let note = if status == "ok" { "Steps executed in order." } else if status == "timed_out" { "Run stopped when its time budget ran out." } else { "Run stopped at the first failed step." }
     return .Ok(.Some(extra_result(call, out, note, .PageContent)))
 }

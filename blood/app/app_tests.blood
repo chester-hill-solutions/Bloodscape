@@ -500,7 +500,10 @@ test "catalog tools over native WebKit" {
 
 test "run steps stop at failure and enforce policy" {
     provide { std.sys.Host, kit.Native } {
+        let t = std.test.TempDir.with_prefix("crab-run-journal")?
+        defer std.test.TempDir.close_quiet(move t)
         let p = LocalProvider.new(test_workspace())
+        p.support_dir = t.path()
         let steps = "[{\"tool\":\"list_windows\"},{\"tool\":\"get_tab\",\"arguments\":{\"tab_id\":\"si_nope\"}},{\"tool\":\"list_profiles\"}]"
         let secret_steps = r#"{"steps":"[{\"tool\":\"list_tabs\"},{\"tool\":\"fill_secret\",\"arguments\":{\"username\":\"test\"}}]"}"#
         let .Err(rejected) = call(mut p, "run", secret_steps, "batch") else { assert false; return }
@@ -547,6 +550,52 @@ test "run steps stop at failure and enforce policy" {
             }
             .Err(e) => fail e
         }
+        let rows = crab.agent.read_entries(t.path(), "test", 50)
+        assert rows.len() == 5
+        assert rows[0].steps.is_empty() && rows[3].steps.is_empty()
+        assert rows[1].outcome == "failed" && rows[1].steps.len() == 2
+        assert rows[1].steps[0].tool == "list_windows" && rows[1].steps[1].tool == "get_tab"
+        assert rows[1].steps[1].arguments.contains("si_nope")
+        assert rows[2].outcome == "failed" && rows[2].steps.len() == 1
+        assert rows[4].outcome == "allowed" && rows[4].steps.len() == 1
+        assert rows[4].steps[0].tool == "list_tabs"
+        for row in rows { assert row.tool == "run" && row.result_preview.is_empty() }
+        assert p.audit.recent(2)[1].call_id == .Some("run4:step0")
+    }
+}
+
+test "journal keeps private steps private across a conversation switch and a delayed approval" {
+    provide { std.sys.Host, kit.Native } {
+        let t = std.test.TempDir.with_prefix("crab-private-journal")?
+        defer std.test.TempDir.close_quiet(move t)
+        let ws = test_workspace()
+        let _ = crab.state.update_tab_url(mut ws, pid("si_agent"), .Some("https://mail.google.com/inbox"))?
+        let p = LocalProvider.new(ws)
+        p.support_dir = t.path()
+        let _ = p.private_selections.insert("test")
+        let blocked = call(mut p,"click",r#"{"tab_id":"si_agent","handle":"private-handle"}"#,"late")
+        assert blocked is .Err(_) && p.pending_approvals().len() == 1
+        let steps = r#"[{"tool":"search_history","arguments":{"query":"private-query"}},{"tool":"select_page_session","arguments":{"tab_id":"si_agent"}}]"#
+        let batch = call(mut p, "run", "{\"steps\":${std.json.encode(steps)}}", "switch")
+        let .Ok(tr) = batch else { assert false; return }
+        assert tr.data.contains("\"status\":\"ok\"") && !p.private_selections.contains("test")
+        let _ = p.resolve_approval(1, .Deny)
+        let file = std.sys.Fs.read_text(crab.agent.journal_path(t.path(), "test"))?
+        assert !file.contains("private-query") && !file.contains("private-handle")
+        let rows = crab.agent.read_entries(t.path(), "test", 50)
+        assert rows.len() == 3 && rows[2].outcome == "denied"
+        assert rows[1].steps.len() == 2 && rows[1].steps[0].arguments == "{}"
+        let _ = p.private_selections.insert("test")
+        let awaiting = r#"[{"tool":"select_page_session","arguments":{"tab_id":"si_agent"}},{"tool":"click","arguments":{"tab_id":"si_agent","handle":"private-click"}},{"tool":"search_history","arguments":{"query":"skipped"}}]"#
+        let .Ok(paused) = call(mut p, "run", "{\"steps\":${std.json.encode(awaiting)}}", "await") else { assert false; return }
+        assert paused.data.contains("confirmation_required") && p.pending_approvals().len() == 1
+        let _ = p.resolve_approval(2, .Deny)
+        let _ = call(mut p, "private-unknown", r#"{"text":"private-argument"}"#, "invalid")
+        let last = crab.agent.read_entries(t.path(), "test", 3)
+        assert last.len() == 3 && last[0].steps.len() == 2 && last[1].call_id == "await:step1"
+        assert last[1].outcome == "denied" && last[2].tool == "unknown_tool"
+        let saved = std.sys.Fs.read_text(crab.agent.journal_path(t.path(), "test"))?
+        assert !saved.contains("private-") && !saved.contains("skipped")
     }
 }
 
@@ -1038,13 +1087,13 @@ test "native page dialogs are readable, answerable and not cancellable" {
         let p = LocalProvider.new(ws)
         p.support_dir = t.path()
         let _ = p.engine.open_tab("si_dlg", "about:blank", .None)?
-        let _ = p.engine.evaluate_value("si_dlg", "(() => { setTimeout(() => { window.__dialogsAnswer = window.prompt('Name?', 'default'); }, 30); return 1; })()")?
+        let _ = p.engine.evaluate_value("si_dlg", "(() => { setTimeout(() => { window.__dialogsAnswer = window.prompt('Name?', 'prompt-prefill'); }, 30); return 1; })()")?
         let _pump1 = p.execute(CallContext { session_id: "dlg", grant: local_agent_grant(), call_id: "dp1", tool: "wait_for_selector", arguments: "{\"tab_id\":\"si_dlg\",\"selector\":\"#never\",\"timeout_ms\":180}" })
         let got = p.execute(CallContext { session_id: "dlg", grant: local_agent_grant(), call_id: "d1", tool: "get_dialog", arguments: "{\"tab_id\":\"si_dlg\"}" })
         let dialog_id = ""
         match got {
             .Ok(tr) => {
-                assert tr.data.contains("Name?")
+                assert tr.data.contains("Name?") && tr.data.contains("prompt-prefill")
                 assert tr.data.contains("\"kind\":\"prompt\"")
                 let parsed: Option<std.json.Value> = try { .Some(std.json.decode<std.json.Value>(tr.data.clone())?) } catch { _ => .None }
                 match parsed {
@@ -1099,6 +1148,8 @@ test "native page dialogs are readable, answerable and not cancellable" {
         assert answer.as_str() == .Some("Avery")
         let stale = p.execute(CallContext { session_id: "dlg", grant: local_agent_grant(), call_id: "d6", tool: "handle_dialog", arguments: ans })
         match stale { .Ok(_) => assert false, .Err(e) => assert e.code == "stale_dialog" }
+        let file = std.sys.Fs.read_text(crab.agent.journal_path(t.path(), "dlg"))?
+        assert !file.contains("prompt-prefill") && !file.contains("Avery")
     }
 }
 

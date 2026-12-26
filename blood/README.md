@@ -495,10 +495,13 @@ origins force per-action approval even with `act:page`), 120 s approval expiry a
 live tab origin/title in approval requests. `get_journal` reads a separate
 `journal/<session>.jsonl` (0600 in 0700, 512 KiB per session, pruned on
 startup after seven days or beyond 50 sessions). Field edits keep their
-target and input byte count. The journal omits form results, prompt answers,
-individual keys and selections. `run` records redacted steps. Reading an
-older journal hides these result previews without rewriting the file.
-Other tools can still record short previews of page content.
+target and input byte count. The journal omits form results, dialog contents,
+individual keys and selections. `run` records one row with the steps it
+attempted, including the step that stopped it. The audit keeps a separate
+digest for each step. Changing conversations while a decision is pending
+keeps the original request’s privacy restrictions in place. Reading an
+older journal hides sensitive previews without rewriting the file.
+Other tools can still record up to 2 KiB of page content per preview.
 
 Page-content results carry
 `injection_signal` and envelopes carry `provenanceClasses`. File output from
