@@ -117,11 +117,11 @@ priv fn owned_tab_context(provider: LocalProvider, own_pid: str, tab_id: str) ->
 priv fn journal_call(p: LocalProvider, call: CallContext, outcome: str, started_ms: f64, preview: str) needs { std.sys.Fs, std.sys.Clock } {
     if p.support_dir.is_empty() { return () }
     let duration = now_ms() - started_ms
-    if p.private_selections.contains(call.session_id) || call.tool == "select_page_session" || call.tool == "get_person_turns" || call.tool == "answer_turn" || call.tool == "ask_user" || call.tool == "fill_secret" {
+    if p.private_selections.contains(call.session_id) {
         crab.agent.append_entry(p.support_dir, call.session_id, call.tool, call.call_id, "{}", outcome, duration, "")
         return
     }
-    crab.agent.append_entry(p.support_dir.clone(), call.session_id.clone(), call.tool.clone(), call.call_id.clone(), call.arguments.clone(), outcome.clone(), duration, preview.clone())
+    crab.agent.append_entry(p.support_dir, call.session_id, call.tool, call.call_id, call.arguments, outcome, duration, preview)
 }
 
 pub struct CallContext {

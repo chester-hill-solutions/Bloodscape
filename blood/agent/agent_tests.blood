@@ -243,6 +243,111 @@ test "sign-in addresses are omitted from journal arguments and result previews" 
     }
 }
 
+test "journal keeps targets without form values, prompt responses or quoted journal rows" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("crab-journal-input")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let values = r#"{"tab_id":"si_agent","handle":"eh_1","text":"draft-one","value":"draft-two","characters":"draft-three","label":"draft-four","key":"draft-five","prompt_text":"draft-six","checked":true,"extra":{"token":"draft-seven"}}"#
+        let echoed = r#"{"result":{"value":"draft-two"},"diff":{"after":"draft-one"},"characters":"draft-three"}"#
+        for tool in ["type_text","set_field","fill","get_field","check","select_option","press_key","handle_dialog"] {
+            append_entry(dir,"s",tool,tool,values,"allowed",1.0,echoed)
+        }
+        for tool in ["get_journal","fill_secret","ask_user","answer_turn","get_person_turns","select_page_session"] {
+            append_entry(dir,"s",tool,tool,"{}","failed",1.0,echoed)
+        }
+        let file = std.sys.Fs.read_text(journal_path(dir,"s"))?
+        assert !file.contains("draft-")
+        let entries = read_entries(dir,"s",50)
+        assert entries.len() == 14
+        for i in 0..entries.len() {
+            let e = entries[i]
+            assert e.result_preview.is_empty() && !e.arguments.contains("true")
+            if i < 8 { assert e.arguments.contains("eh_1") && e.arguments.contains("si_agent") }
+        }
+        let steps = redact_steps("run",r#"{"steps":[{"tool":"handle_dialog","arguments":{"prompt_text":"draft-a"}},{"tool":"select_option","arguments":{"label":"draft-b"}}]}"#)
+        assert steps.len() == 2 && !std.json.encode(steps).contains("draft-")
+    }
+}
+
+test "journal reads omit older field replies and prompt arguments without changing the file" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("crab-journal-old")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let path = journal_path(dir,"s")
+        append_entry(dir,"s","get_tab","first","{}","allowed",1.0,"ok")
+        let row = read_entries(dir,"s",1)[0].clone()
+        row.tool = "select_option"
+        row.arguments = r#"{"tab_id":"si_agent","value":"old-private-option"}"#
+        row.result_preview = "old-private-result"
+        let old = std.json.encode(row)
+        row.tool = "run"
+        row.steps = [JournalStep { tool:"handle_dialog", arguments:r#"{"prompt_text":"old-private-prompt"}"# }]
+        old.push("\n${std.json.encode(row)}\n")
+        assert crab.state.write_text_atomic(path,old)?
+        let rows = read_entries(dir,"s",2)
+        assert rows.len() == 2 && rows[0].arguments.contains("si_agent")
+        assert !std.json.encode(rows).contains("old-private")
+        assert std.sys.Fs.read_text(path)? == old
+    }
+}
+
+test "journal rotation keeps a bounded tail of complete Unicode rows and recovers after a partial write" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("crab-journal-rotation")?
+        defer std.test.TempDir.close_quiet(move t)
+        let support = t.path()
+        let path = journal_path(support,"s")
+        append_entry(support,"s","get_tab","seed","{}","allowed",1.0,"ok")
+        assert (std.sys.Fs.stat(journal_dir(support))?.mode & 0o777) == 0o700
+        let row = read_entries(support,"s",1)[0].clone()
+        let large = ""
+        for _ in 0..512 { large.push("🦉") }
+        row.result_preview = large.clone()
+        let initial = ""
+        for n in 0..275 {
+            row.call_id = "read-$n"
+            initial.push(std.json.encode(row))
+            initial.push("\n")
+        }
+        assert initial.len() > 524288 && crab.state.write_text_atomic(path,initial)?
+        append_entry(support,"s","get_tab","latest","{}","allowed",1.0,"ok")
+        let st = std.sys.Fs.stat(path)?
+        assert st.len <= 524288 && (st.mode & 0o777) == 0o600
+        let saved = std.sys.Fs.read_text(path)?
+        for line in saved.lines() {
+            if !line.is_empty() { let _ = std.json.decode<JournalEntry>(line)? }
+        }
+        let rows = read_entries(support,"s",51)
+        assert rows.len() == 50 && rows[48].call_id == "read-274" && rows[49].call_id == "latest"
+        assert rows[0].result_preview == large && !saved.contains("\"read-0\"")
+        let broken = std.bytes.of_str(saved)
+        broken.push(0xf0)
+        broken.push(0x9f)
+        std.sys.Fs.write(path,broken)?
+        assert read_entries(support,"s",1)[0].call_id == "latest"
+        append_entry(support,"s","get_tab","recovered","{}","allowed",1.0,"ok")
+        let recovered = read_entries(support,"s",2)
+        assert recovered.len() == 2 && recovered[0].call_id == "latest" && recovered[1].call_id == "recovered"
+    }
+}
+
+test "journal pruning counts only session files and leaves unrelated data alone" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("crab-journal-prune")?
+        defer std.test.TempDir.close_quiet(move t)
+        let support = t.path()
+        let dir = journal_dir(support)
+        std.sys.Fs.create_dir_mode(dir,0o700)?
+        let other = std.path.join(dir,"notes.txt")
+        assert crab.state.write_text_atomic(other,"keep")?
+        for n in 0..52 { append_entry(support,"s$n","get_tab","read","{}","allowed",1.0,"ok") }
+        prune(support)
+        assert std.sys.Fs.list(dir)?.len() == 51 && std.sys.Fs.read_text(other)? == "keep"
+    }
+}
+
 test "journal redacts secrets and reads own bounded order" {
     provide { std.sys.Host } {
         let t = std.test.TempDir.with_prefix("crab-journal")?
@@ -265,7 +370,7 @@ test "journal redacts secrets and reads own bounded order" {
         assert !file.contains("eyJhbGci")
         assert !file.contains("super secret typed")
         assert file.contains("hello world")
-        assert entries[1].arguments.contains("characters")
+        assert entries[1].arguments.contains("<18 bytes>")
         assert entries[2].steps.len() == 1 && entries[2].steps[0].tool == "type_text" && !entries[2].steps[0].arguments.contains("hidden")
         let limited = read_entries(support.clone(), "s1", 2)
         assert limited.len() == 2 && limited[0].tool == "type_text" && limited[1].tool == "run"

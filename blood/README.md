@@ -493,8 +493,14 @@ CLI/MCP grant omits `ask:user` and `use:secret`; `--person` opts in for
 Authorisations now include the sensitive-site gate (banking/government/webmail
 origins force per-action approval even with `act:page`), 120 s approval expiry and
 live tab origin/title in approval requests. `get_journal` reads a separate
-`journal/<session>.jsonl` (0600 in 0700, redacted arguments/previews, bounded
-result preview, `run` steps, 7-day/50-session pruning); page-content results carry
+`journal/<session>.jsonl` (0600 in 0700, 512 KiB per session, pruned on
+startup after seven days or beyond 50 sessions). Field edits keep their
+target and input byte count. The journal omits form results, prompt answers,
+individual keys and selections. `run` records redacted steps. Reading an
+older journal hides these result previews without rewriting the file.
+Other tools can still record short previews of page content.
+
+Page-content results carry
 `injection_signal` and envelopes carry `provenanceClasses`. File output from
 `screenshot`/`grep_page` goes to `<support>/agent-out/<session>/` (0700/0600)
 and `upload_file` accepts the inbox or the session's own out-dir up to 1 MiB.

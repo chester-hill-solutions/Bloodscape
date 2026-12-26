@@ -113,7 +113,10 @@ test "provider capabilities and reads with policy" {
 
 test "provider page tools over native WebKit" {
     provide { std.sys.Host, kit.Native } {
+        let tmp = std.test.TempDir.with_prefix("crab-page-journal")?
+        defer std.test.TempDir.close_quiet(move tmp)
         let p = LocalProvider.new(test_workspace())
+        p.support_dir = tmp.path()
         let open_args = "{\"url\":\"about:blank\"}"
         let opened = call(mut p, "open_tab", open_args, "o1")
         let tab_id = match opened {
@@ -160,6 +163,8 @@ test "provider page tools over native WebKit" {
             .Ok(tr) => assert tr.data.contains("\"character_count\":5")
             .Err(e) => fail e
         }
+        let logged = std.sys.Fs.read_text(crab.agent.journal_path(tmp.path(), "test"))?
+        assert logged.contains("f1") && logged.contains(input_handle) && !logged.contains("hello")
         let bad_fill = "{\"tab_id\":"
         bad_fill.push(std.json.encode(tab_id.clone()))
         bad_fill.push(",\"handle\":")
@@ -415,6 +420,16 @@ test "catalog tools over native WebKit" {
             .Ok(tr) => assert tr.data.contains("\"value\":\"Bob\"")
             .Err(e) => fail e
         }
+        let calls = crab.agent.read_entries(support, "test", 50)
+        let checked: u64 = 0
+        for row in calls {
+            if row.call_id == "tt1" || row.call_id == "gf2" || row.call_id == "sf1" {
+                checked += 1
+                assert row.result_preview.is_empty()
+                assert !row.arguments.contains(" more") && !row.arguments.contains("Bob")
+            }
+        }
+        assert checked == 3
         let pin_args = "{\"tab_id\":"
         pin_args.push(std.json.encode(tab_id.clone()))
         pin_args.push(",\"pinned\":true}")
