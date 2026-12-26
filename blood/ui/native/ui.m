@@ -26,6 +26,7 @@ static NSString * const CrabTabType = @"com.crabscape.tab";
 @property (nonatomic) BOOL muted, changingPlayback;
 @property (nonatomic, strong) WKNavigation *activeLoad, *restoredLoad;
 @property (nonatomic, copy) NSString *failedAddress;
+@property (nonatomic) BNKNavigationResult loadResult;
 @property (nonatomic, copy) NSString *pageError;
 @property (nonatomic, strong) NSEvent *linkEvent;
 @property (nonatomic, copy) NSString *activatedLink;
@@ -937,6 +938,13 @@ static BOOL TransientAddress(NSString *url) {
 static NSString *PageTitle(NSString *title) {
     if (![title isKindOfClass:NSString.class]) return @"";
     return TransientMetadata(title, YES) ? @"Sign in" : title;
+}
+
+// WebKit publishes the destination in URL before a server responds. The
+// current history item still identifies the displayed document then.
+static NSString *CommittedAddress(WKWebView *web) {
+    NSURL *url = web.loading ? web.backForwardList.currentItem.URL : web.URL;
+    return url.absoluteString;
 }
 
 // A site can change its URL and title independently. Filter the live title
@@ -2276,7 +2284,7 @@ static BOOL ProfileHasBookmark(NSString *url, NSString *pid) {
 static void UpdateBookmarkState(CrabWindowController *ui) {
     if (!ui->_bookmarkButton) return;
     WKWebView *web = ui->_activeTab ? gViews[ui->_activeTab] : nil;
-    NSString *url = web.URL.absoluteString;
+    NSString *url = CommittedAddress(web);
     NSString *pid = ui->_space[@"profileId"] ?: @"";
     BOOL marked = ProfileHasBookmark(url, pid);
     ui->_bookmarkButton.image = SymbolImage(marked ? @"star.fill" : @"star",
@@ -2284,7 +2292,7 @@ static void UpdateBookmarkState(CrabWindowController *ui) {
         marked ? NSColor.systemYellowColor : NSColor.controlTextColor);
     ui->_bookmarkButton.toolTip = marked ? @"Remove Bookmark" : @"Bookmark";
     [ui->_bookmarkButton setAccessibilityLabel:ui->_bookmarkButton.toolTip];
-    ui->_bookmarkButton.enabled = (ui->_activeTab.length > 0 && CanSaveWebURL(url));
+    ui->_bookmarkButton.enabled = !web.loading && CanSaveWebURL(url);
 }
 
 static NSArray *ScopedWork(CrabWindowController *ui);
@@ -2419,7 +2427,7 @@ static void UpdateWorkDetail(CrabWindowController *ui) {
 
 static NSString *CurrentTabAddress(CrabWindowController *ui) {
     if (!ui->_activeTab.length) return @"";
-    NSString *url = gViews[ui->_activeTab].URL.absoluteString;
+    NSString *url = CommittedAddress(gViews[ui->_activeTab]);
     if (!url.length) url = TabForId(ui, ui->_activeTab)[@"url"];
     return [url isEqual:@"about:blank"] ? @"" : url ?: @"";
 }
@@ -2900,7 +2908,8 @@ static void SaveActiveSpaceState(CrabWindowController *ui) {
     for (NSMutableDictionary *tab in ui->_tabs) {
         NSString *tid = tab[@"id"];
         WKWebView *web = gViews[tid];
-        if (web.URL.absoluteString.length) tab[@"url"] = web.URL.absoluteString;
+        NSString *address = CommittedAddress(web);
+        if (address.length) tab[@"url"] = address;
         if (![tab[@"renamed"] boolValue]) tab[@"title"] = WebTitle(web, tab[@"title"]);
     }
 }
@@ -2924,7 +2933,7 @@ static NSDictionary *SavedProfile(NSDictionary *profile) {
             if (!tabs) continue;
             for (NSUInteger i=0; i<tabs.count; ++i) {
                 NSMutableDictionary *tab = [tabs[i] mutableCopy];
-                NSString *url = [key isEqual:@"tabs"] ? gViews[tab[@"id"]].URL.absoluteString : nil;
+                NSString *url = [key isEqual:@"tabs"] ? CommittedAddress(gViews[tab[@"id"]]) : nil;
                 if (!url.length) url = tab[@"url"];
                 tab[@"url"] = !url.length || TransientAddress(url) ? @"about:blank" : url;
                 tab[@"title"] = [tab[@"renamed"] boolValue] ? PageTitle(tab[@"title"]) : @"";
@@ -3297,6 +3306,19 @@ static void SyncWebViewState(CrabWindowController *ui, NSString *tabId);
 @property (nonatomic, weak) WKWebView *web;
 @property (nonatomic, copy) NSString *tabId;
 @end
+
+static NSArray<NSString *> *WebProperties(void) {
+    return @[@"loading", @"URL", @"title", @"canGoBack", @"canGoForward"];
+}
+
+static void DocumentChanged(CrabWindowController *ui, NSString *tab) {
+    PageClipsChanged(tab);
+    if (!gTabDocumentVersions) gTabDocumentVersions = [NSMutableDictionary dictionary];
+    gTabDocumentVersions[tab] = @([gTabDocumentVersions[tab] integerValue] + 1);
+    MarkObservationsForTabChanged(tab, @"The page changed after the check.");
+    MarkSharedContextsStaleForTab(ui, tab, @"navigation");
+}
+
 @implementation CrabWebWatcher
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
     if (context != &CrabWebKVO) {
@@ -3311,6 +3333,12 @@ static void SyncWebViewState(CrabWindowController *ui, NSString *tabId);
     dispatch_async(dispatch_get_main_queue(), ^{
         CrabWindowController *ui = ControllerForTab(tab);
         if (!ui || gViews[tab] != self.web) return;
+        // pushState can add another entry with exactly the same URL and
+        // title. Do not refresh the address editor for a button change.
+        if ([key isEqual:@"canGoBack"] || [key isEqual:@"canGoForward"]) {
+            if ([ui->_activeTab isEqual:tab]) UpdateControlAvailability(ui);
+            return;
+        }
         if (([key isEqual:@"loading"] && nowLoading) || [key isEqual:@"URL"]) {
             CrabWebView *page = (CrabWebView *)self.web;
             [page clearLinkInput];
@@ -3318,13 +3346,8 @@ static void SyncWebViewState(CrabWindowController *ui, NSString *tabId);
             page.pageError = nil;
         }
         if ([key isEqualToString:@"loading"] && nowLoading) {
-            PageClipsChanged(tab);
+            DocumentChanged(ui,tab);
             if ([ui->_activeTab isEqual:tab] && !ui->_findBar.hidden) [ui closeFind:nil];
-            if (!gTabDocumentVersions) gTabDocumentVersions = [NSMutableDictionary dictionary];
-            NSInteger version = [gTabDocumentVersions[tab] integerValue] + 1;
-            gTabDocumentVersions[tab] = @(version);
-            MarkObservationsForTabChanged(tab, @"Page started loading after the check.");
-            MarkSharedContextsStaleForTab(ui, tab, @"navigation");
         } else if ([key isEqualToString:@"URL"]) {
             PageClipsChanged(tab);
             MarkObservationsForTabChanged(tab, @"Page address changed after the check.");
@@ -3353,9 +3376,8 @@ static void TrackWebView(CrabWindowController *ui, NSString *tid, WKWebView *web
     watcher.web = web;
     watcher.tabId = tid;
     gWebObservers[tid] = watcher;
-    [web addObserver:watcher forKeyPath:@"loading" options:NSKeyValueObservingOptionNew context:&CrabWebKVO];
-    [web addObserver:watcher forKeyPath:@"URL" options:NSKeyValueObservingOptionNew|NSKeyValueObservingOptionOld context:&CrabWebKVO];
-    [web addObserver:watcher forKeyPath:@"title" options:NSKeyValueObservingOptionNew context:&CrabWebKVO];
+    for (NSString *key in WebProperties())
+        [web addObserver:watcher forKeyPath:key options:NSKeyValueObservingOptionNew|NSKeyValueObservingOptionOld context:&CrabWebKVO];
 }
 
 static void SyncWebViewState(CrabWindowController *ui, NSString *tabId) {
@@ -3365,7 +3387,7 @@ static void SyncWebViewState(CrabWindowController *ui, NSString *tabId) {
     NSDictionary *owner = FindTabOwner(tabId);
     NSMutableDictionary *row = owner[@"tab"];
     NSString *previous = row[@"url"];
-    NSString *address = web.URL.absoluteString;
+    NSString *address = CommittedAddress(web);
     if (address.length && TabForId(ui,tabId)) UpdateStartView(ui,web,address);
     if (address.length && ![address isEqual:previous]) {
         row[@"url"] = address;
@@ -3392,20 +3414,29 @@ static void UpdateNavigationBanner(CrabWindowController *ui) {
     NSString *errorURL = web.failedAddress;
     NSDictionary *blocked = web.blockedLink;
     ui->_reviewPopup.hidden = YES;
+    ui->_editFailedAddress.hidden = YES;
     ui->_dismissNotice.hidden = YES;
-    if (blocked || web.pageError) {
+    if (blocked || web.pageError || errorURL.length) {
         ui->_statusSpinner.hidden = YES;
         [ui->_statusSpinner stopAnimation:nil];
         ui->_statusIcon.hidden = blocked != nil;
-        ui->_statusLabel.stringValue = blocked ? @"Pop-up blocked" : web.pageError;
+        if (blocked) ui->_statusLabel.stringValue = @"Pop-up blocked";
+        else if (web.pageError) ui->_statusLabel.stringValue = web.pageError;
+        else {
+            NSString *host = WebDestination(errorURL) ? HostLabel(errorURL) : @"this page";
+            NSString *message;
+            switch (web.loadResult) {
+                case BNKNavigationFailedTrust: message = [NSString stringWithFormat:@"Couldn’t connect securely to %@.",host]; break;
+                case BNKNavigationOffline: message = @"You’re offline. Check your connection and try again."; break;
+                case BNKNavigationTimedOut: message = [NSString stringWithFormat:@"Loading %@ timed out.",host]; break;
+                default: message = [NSString stringWithFormat:@"Couldn’t reach %@.",host]; break;
+            }
+            ui->_statusLabel.stringValue = message;
+            ui->_editFailedAddress.hidden = !WebDestination(errorURL);
+        }
         ui->_reviewPopup.hidden = !blocked[@"destination"];
         ui->_dismissNotice.accessibilityLabel = ui->_dismissNotice.toolTip = blocked ? @"Dismiss blocked pop-up" : @"Dismiss error";
         ui->_dismissNotice.hidden = NO;
-    } else if (errorURL.length) {
-        ui->_statusSpinner.hidden = YES;
-        [ui->_statusSpinner stopAnimation:nil];
-        ui->_statusIcon.hidden = NO;
-        ui->_statusLabel.stringValue = [NSString stringWithFormat:@"Can't reach %@ — check the address and try again.", HostLabel(errorURL)];
     } else if (web.loading) {
         ui->_statusIcon.hidden = YES;
         ui->_statusSpinner.hidden = NO;
@@ -3455,6 +3486,30 @@ static void UpdateSiteButton(CrabWindowController *ui) {
     ui->_siteButton.accessibilityLabel = ui->_siteButton.toolTip = label;
 }
 
+// The toolbar reflects the attached page even when its window is inactive.
+// Recheck the actual window and page on dispatch, including palette actions.
+static BOOL NavigationAvailable(CrabWindowController *ui, SEL action) {
+    WKWebView *web = ui->_activeTab ? gViews[ui->_activeTab] : nil;
+    if (!web || web.window != ui->_window) return NO;
+    if (action == @selector(back:)) return web.canGoBack;
+    if (action == @selector(forward:)) return web.canGoForward;
+    if (action == @selector(stop:)) return web.loading || BNKPageRequests(ui->_activeTab).count;
+    return !web.loading && WebOrigin(web.URL).length > 0;
+}
+
+static void NavigatePage(CrabWindowController *ui, SEL action) {
+    if (!BrowserWindowReady(ui) || !NavigationAvailable(ui,action)) return;
+    NSResponder *responder = ui->_window.firstResponder;
+    if ([responder isKindOfClass:NSTextView.class] && [(NSTextView *)responder hasMarkedText]) return;
+    WKWebView *web = gViews[ui->_activeTab];
+    BNKCancelPageRequests(ui->_activeTab);
+    if (action == @selector(back:)) [web goBack];
+    else if (action == @selector(forward:)) [web goForward];
+    else if (action == @selector(reload:)) [web reload];
+    else if (action == @selector(reloadFromOrigin:)) [web reloadFromOrigin];
+    else if (action == @selector(stop:)) [web stopLoading];
+}
+
 static void UpdateControlAvailability(CrabWindowController *ui) {
     RefreshSiteRequests(ui);
     UpdateSiteButton(ui);
@@ -3462,10 +3517,10 @@ static void UpdateControlAvailability(CrabWindowController *ui) {
     BOOL hasTab = (ui->_activeTab.length > 0 && web != nil);
     if (ui->_closeButton) ui->_closeButton.enabled = ui->_activeTab.length > 0;
     if (ui->_snipButton) ui->_snipButton.enabled = hasTab && !web.loading && WebOrigin(web.URL).length > 0 && !TransientAddress(web.URL.absoluteString);
-    if (ui->_backButton) ui->_backButton.enabled = hasTab && web.canGoBack;
-    if (ui->_forwardButton) ui->_forwardButton.enabled = hasTab && web.canGoForward;
-    if (ui->_reloadButton) ui->_reloadButton.enabled = hasTab;
-    if (ui->_stopButton) ui->_stopButton.enabled = hasTab && (web.loading || BNKPageRequests(ui->_activeTab).count);
+    ui->_backButton.enabled = NavigationAvailable(ui,@selector(back:));
+    ui->_forwardButton.enabled = NavigationAvailable(ui,@selector(forward:));
+    ui->_reloadButton.enabled = NavigationAvailable(ui,@selector(reload:));
+    ui->_stopButton.enabled = NavigationAvailable(ui,@selector(stop:));
     if (ui->_zoomOutButton) ui->_zoomOutButton.enabled = hasTab && web.pageZoom > 0.26;
     if (ui->_zoomInButton) ui->_zoomInButton.enabled = hasTab && web.pageZoom < 3.99;
     if (ui->_handoffButton) ui->_handoffButton.enabled = hasTab && RegularProfile(ui) && WebOrigin(web.URL).length;
@@ -4430,15 +4485,9 @@ static void ReleaseBrowserTab(CrabWindowController *ui, NSString *tid) {
     [gTabDocumentVersions removeObjectForKey:tid];
     RevokeShare(ShareInRoot(LoadCooperationRoot(), tid));
     if (gWebObservers[tid]) {
-        WKWebView *web = gViews[tid];
-        if (web) {
-            @try { [web removeObserver:gWebObservers[tid] forKeyPath:@"loading"]; }
-            @catch (NSException *exception) { (void)exception; }
-            @try { [web removeObserver:gWebObservers[tid] forKeyPath:@"title"]; }
-            @catch (NSException *exception) { (void)exception; }
-            @try { [web removeObserver:gWebObservers[tid] forKeyPath:@"URL"]; }
-            @catch (NSException *exception) { (void)exception; }
-        }
+        CrabWebWatcher *watcher = gWebObservers[tid];
+        for (NSString *key in WebProperties())
+            [watcher.web removeObserver:watcher forKeyPath:key context:&CrabWebKVO];
         [gWebObservers removeObjectForKey:tid];
     }
     ForgetPrivateStore(gViews[tid]);
@@ -5160,18 +5209,17 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     if (action == @selector(openSiteExternally:)) return SiteHome(self) != nil;
     if (action == @selector(printPage:) || action == @selector(exportPDF:))
         return LoadedWebPage(self) != nil;
-    if (action == @selector(back:)) return web.canGoBack;
-    if (action == @selector(forward:)) return web.canGoForward;
-    if (action == @selector(stop:)) return web.loading || (_activeTab && BNKPageRequests(_activeTab).count);
+    if (action == @selector(back:) || action == @selector(forward:) || action == @selector(stop:) ||
+        action == @selector(reload:) || action == @selector(reloadFromOrigin:))
+        return ChosenWindow(_window) && NavigationAvailable(self,action);
     if (action == @selector(toggleMute:)) {
         CrabWebView *view = (CrabWebView *)web;
         item.title = MediaCommand(view);
         return view && !view.changingPlayback;
     }
-    if (action == @selector(reload:)) return web.URL && ![web.URL.absoluteString isEqual:@"about:blank"];
     if (action == @selector(handoff:)) return self->_handoffButton.enabled;
     if (action == @selector(toggleBookmark:)) {
-        item.title = ProfileHasBookmark(web.URL.absoluteString,self->_space[@"profileId"]) ? @"Remove Bookmark" : @"Bookmark This Page";
+        item.title = ProfileHasBookmark(CommittedAddress(web),self->_space[@"profileId"]) ? @"Remove Bookmark" : @"Bookmark This Page";
         return self->_bookmarkButton.enabled;
     }
     if (action == @selector(togglePinTab:)) {
@@ -5220,22 +5268,11 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     LayoutPanes(self);
     UpdateChatVisibility(self);
 }
-- (void)back:(id)sender {
-    WKWebView *web = self->_activeTab ? gViews[self->_activeTab] : nil;
-    if (web.canGoBack) { BNKCancelPageRequests(_activeTab); [web goBack]; }
-}
-- (void)forward:(id)sender {
-    WKWebView *web = self->_activeTab ? gViews[self->_activeTab] : nil;
-    if (web.canGoForward) { BNKCancelPageRequests(_activeTab); [web goForward]; }
-}
-- (void)reload:(id)sender {
-    WKWebView *web = self->_activeTab ? gViews[self->_activeTab] : nil;
-    if (web) { BNKCancelPageRequests(_activeTab); [web reload]; }
-}
-- (void)stop:(id)sender {
-    WKWebView *web = self->_activeTab ? gViews[self->_activeTab] : nil;
-    if (web) { BNKCancelPageRequests(_activeTab); [web stopLoading]; }
-}
+- (void)back:(id)sender { NavigatePage(self,_cmd); }
+- (void)forward:(id)sender { NavigatePage(self,_cmd); }
+- (void)reload:(id)sender { NavigatePage(self,_cmd); }
+- (void)reloadFromOrigin:(id)sender { NavigatePage(self,_cmd); }
+- (void)stop:(id)sender { NavigatePage(self,_cmd); }
 - (void)zoomOut:(id)sender {
     WKWebView *web = self->_activeTab ? gViews[self->_activeTab] : nil;
     if (web) web.pageZoom = MAX(0.25, web.pageZoom / 1.2);
@@ -5348,7 +5385,7 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     if (!BrowserWindowReady(self) || !self->_activeTab.length) return;
     WKWebView *web = gViews[self->_activeTab];
     NSString *url = web.URL.absoluteString;
-    if (web.window != _window || !CanSaveWebURL(url)) return;
+    if (web.window != _window || web.loading || !CanSaveWebURL(url)) return;
     NSDictionary *tab = TabForId(self, self->_activeTab);
     NSString *title = WebTitle(web, tab[@"title"] ?: url);
     NSString *pid = self->_space[@"profileId"] ?: @"";
@@ -7579,7 +7616,7 @@ static NSString *ShellSnapshotJSON(CrabWindowController *ui, NSString *op, BOOL 
     out[@"active_tab"] = ui->_activeTab ?: @"";
     WKWebView *web = ui->_activeTab.length ? gViews[ui->_activeTab] : nil;
     NSDictionary *tab = ui->_activeTab.length ? TabForId(ui, ui->_activeTab) : nil;
-    NSString *url = web.URL.absoluteString ?: (tab[@"url"] ?: @"");
+    NSString *url = CommittedAddress(web) ?: (tab[@"url"] ?: @"");
     BOOL transient = TransientAddress(url);
     out[@"url"] = transient ? @"" : (url ?: @"");
     // A resigned field editor can leave an unsubmitted address in the
@@ -8023,6 +8060,7 @@ static void InstallBrowserMenus(CrabWindowController *ui) {
     [viewMenu addItemWithTitle:@"Back" action:@selector(back:) keyEquivalent:@"["].target = ui;
     [viewMenu addItemWithTitle:@"Forward" action:@selector(forward:) keyEquivalent:@"]"].target = ui;
     [viewMenu addItemWithTitle:@"Reload Page" action:@selector(reload:) keyEquivalent:@"r"].target = ui;
+    [viewMenu addItemWithTitle:@"Reload from Origin" action:@selector(reloadFromOrigin:) keyEquivalent:@"R"].target = ui;
     [viewMenu addItemWithTitle:@"Stop Loading" action:@selector(stop:) keyEquivalent:@"."].target = ui;
     [viewMenu addItem:NSMenuItem.separatorItem];
     [viewMenu addItemWithTitle:@"Actual Size" action:@selector(actualSize:) keyEquivalent:@"0"].target = ui;
@@ -8524,10 +8562,12 @@ static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace) {
         ui->_reviewPopup = [NSButton buttonWithTitle:@"Review…" target:ui action:@selector(reviewPopup:)];
         ui->_reviewPopup.accessibilityLabel = @"Review blocked pop-up";
         ui->_reviewPopup.bezelStyle = NSBezelStyleInline;
+        ui->_editFailedAddress = [NSButton buttonWithTitle:@"Edit Address" target:ui action:@selector(editFailedAddress:)];
+        ui->_editFailedAddress.bezelStyle = NSBezelStyleInline;
         ui->_dismissNotice = ShareIcon(@"xmark.circle.fill", @"Dismiss blocked pop-up", ui, @selector(dismissNotice:));
-        ui->_reviewPopup.hidden = ui->_dismissNotice.hidden = YES;
+        ui->_reviewPopup.hidden = ui->_editFailedAddress.hidden = ui->_dismissNotice.hidden = YES;
         NSStackView *statusStack = [NSStackView stackViewWithViews:@[ui->_statusSpinner, ui->_statusIcon, ui->_statusLabel,
-            ui->_reviewPopup, ui->_dismissNotice]];
+            ui->_reviewPopup, ui->_editFailedAddress, ui->_dismissNotice]];
         statusStack.orientation = NSUserInterfaceLayoutOrientationHorizontal;
         statusStack.alignment = NSLayoutAttributeCenterY;
         statusStack.spacing = 6;

@@ -512,6 +512,18 @@ unsupported address, the tab opens on the start page with a notice.
 The 32-view limit on automated browsing doesn’t limit your browser tabs.
 Selecting a new tab leaves the other pages and their unsent edits in memory.
 
+**Back** (⌘[) and **Forward** (⌘]) follow WebKit’s history, including
+changes within a page that leave the address unchanged. **Reload Page**
+(⌘R) reloads normally. **Reload from Origin** (⇧⌘R) asks WebKit to
+revalidate with the server. **Stop Loading** (⌘.) also cancels pending
+page requests for that tab.
+
+If a new site hasn’t responded, the workspace and shell keep the displayed
+page’s address. Stopping the load or losing the connection adds no visit.
+After a failure, **Edit Address** selects the failed link so you can correct
+it and press Return. Sign-in links stay out of this control. Dismissing an
+error leaves the previous page open.
+
 ### Links and pop-ups
 
 Clicking a link that requests a new window opens a tab in the same profile.

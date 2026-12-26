@@ -1102,28 +1102,22 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext, confirmed: Option<Park
         return run_wait(mut p, w, deferred)
     }
     if call.tool == "go_back" || call.tool == "go_forward" || call.tool == "reload" {
-        let tab_id_raw = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
-        let item_id = try { resolve_tab(p.clone(), grant.clone(), tab_id_raw.clone())? } catch { e => return .Err(e) }
-        ensure_engine_tab(mut p, item_id.clone())
-        let page_res: Result<crab.browser.TabState, ProviderError> = if call.tool == "go_back" {
-            try { .Ok(crab.browser.Engine.go_back(mut p.engine, item_id.clone())?) } catch { e => .Err(map_engine_error(e)) }
-        } else if call.tool == "go_forward" {
-            try { .Ok(crab.browser.Engine.go_forward(mut p.engine, item_id.clone())?) } catch { e => .Err(map_engine_error(e)) }
-        } else {
-            try { .Ok(crab.browser.Engine.reload(mut p.engine, item_id.clone())?) } catch { e => .Err(map_engine_error(e)) }
-        }
-        match page_res {
-            .Err(e) => return .Err(e)
-            .Ok(page) => {
-                sync_url(mut p, item_id.clone(), page.url.clone())
-                let out = "{\"tab_id\":"
-                out.push(std.json.encode(item_id.clone()))
-                out.push(",\"url\":")
-                out.push(std.json.encode(page.url.clone()))
-                out.push("}")
-                return .Ok(crab.protocol.ToolResult { tool: call.tool.clone(), provenance: .AppState, data: out, note: .Some("Navigation history updated."), call_id: .None })
+        let raw = match required_str(args, "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let item = try { resolve_tab(p, grant, raw)? } catch { e => return .Err(e) }
+        let from_origin = if call.tool == "reload" && args.lookup("ignore_cache") is .Some(value) {
+            value.as_bool() ?? return .Err(provider_error("invalid_argument", "Send ignore_cache as true or false."))
+        } else { false }
+        ensure_engine_tab(mut p, item)
+        let page = try {
+            match call.tool {
+                "go_back" => p.engine.go_back(item)?
+                "go_forward" => p.engine.go_forward(item)?
+                _ => p.engine.reload(item, from_origin)?
             }
-        }
+        } catch { e => return .Err(map_engine_error(e)) }
+        sync_url(mut p, item, page.url)
+        let out = "{\"tab_id\":${std.json.encode(item)},\"url\":${std.json.encode(page.url)}}"
+        return .Ok(extra_result(call, out, "Navigation history updated.", .AppState))
     }
     if call.tool == "stop" {
         let tab_id_raw = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }

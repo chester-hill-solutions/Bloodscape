@@ -134,7 +134,7 @@
     NSProgressIndicator *_statusSpinner;
     NSImageView *_statusIcon;
     NSTextField *_statusLabel;
-    NSButton *_reviewPopup, *_dismissNotice;
+    NSButton *_reviewPopup, *_editFailedAddress, *_dismissNotice;
     NSArray *_approvalRows;
     NSPanel *_agentPanel;
     NSButton *_agentButton, *_agentPause, *_agentEnd, *_reviewButton;
@@ -164,6 +164,7 @@
 - (void)back:(id)sender;
 - (void)forward:(id)sender;
 - (void)reload:(id)sender;
+- (void)reloadFromOrigin:(id)sender;
 - (void)stop:(id)sender;
 - (void)zoomOut:(id)sender;
 - (void)zoomIn:(id)sender;

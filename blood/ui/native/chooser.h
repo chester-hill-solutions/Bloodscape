@@ -98,7 +98,8 @@ static NSString *CommandSymbol(NSString *key, NSMenuItem *item) {
         @"printPage:":@"printer", @"exportPDF:":@"doc.richtext", @"showFind:":@"magnifyingglass",
         @"findNext:":@"chevron.down", @"findPrevious:":@"chevron.up", @"focusLocation:":@"globe",
         @"showTabs:":@"macwindow.on.rectangle", @"toggleSidebar:":@"sidebar.leading",
-        @"back:":@"arrow.left", @"forward:":@"arrow.right", @"reload:":@"arrow.clockwise", @"stop:":@"xmark",
+        @"back:":@"arrow.left", @"forward:":@"arrow.right", @"reload:":@"arrow.clockwise",
+        @"reloadFromOrigin:":@"arrow.clockwise.circle", @"stop:":@"xmark",
         @"actualSize:":@"1.magnifyingglass", @"zoomIn:":@"plus.magnifyingglass", @"zoomOut:":@"minus.magnifyingglass",
         @"renameTab:":@"pencil", @"togglePinTab:":@"pin", @"toggleMute:":@"speaker.slash",
         @"toggleBookmark:":@"star", @"showPermissions:":@"lock", @"showCookies:":@"internaldrive",
@@ -133,7 +134,7 @@ static NSArray *ChoiceRows(CrabWindowController *ui, CrabChoiceMode mode) {
     for (NSDictionary *tab in ui->_tabs) {
         NSString *tid = tab[@"id"];
         WKWebView *web = gViews[tid];
-        NSString *url = web.URL.absoluteString ?: tab[@"url"] ?: @"";
+        NSString *url = CommittedAddress(web) ?: tab[@"url"] ?: @"";
         NSString *title = [tab[@"renamed"] boolValue] ? tab[@"title"] : WebTitle(web, tab[@"title"]);
         if ([tid isEqual:ui->_activeTab] && mode == ChoiceAddress) continue;
         if (TransientAddress(url)) { url = @""; title = @"Sign in"; }

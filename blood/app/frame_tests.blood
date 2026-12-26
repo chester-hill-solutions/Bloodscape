@@ -20,137 +20,6 @@ test "document-scoped tools reject malformed frames and mismatched handles" {
     assert frame_approval("https://example.com", .ActPage).is_none()
 }
 
-priv struct FixturePage {
-    path: str
-    html: str = ""
-    post: str = ""
-    cookie: str = ""
-    redirect: str = ""
-    delay_ms: i64 = 0
-    set_cookie: str = ""
-    attachment: str = ""
-}
-
-// Use the same HTTP framing as the local MCP server. WebKit can send the
-// form body separately from its headers. Never echo it in a failed test.
-priv fn fixture_response(rx: [u8], req: http.WireRequest, page: FixturePage) -> Option<std.bytes.Bytes> {
-    if req.wire_len() != rx.len() || req.head.chunked || http.target(rx, req.head) != page.path { return .None }
-    if req.head.method != (if page.post.is_empty() { http.Method.Get } else { http.Method.Post }) { return .None }
-    let body = http.text(rx, req.body.off.to_u64(), rx.len()) ?? return .None
-    if body != page.post { return .None }
-    let cookie = http.header(rx, req.head, "Cookie") ?? std.bytes.Span { off: 0, len: 0 }
-    let start = cookie.off.to_u64()
-    if (http.text(rx, start, start + cookie.len.to_u64()) ?? return .None) != page.cookie { return .None }
-    let tx = std.bytes.Bytes.new()
-    let reply = http.begin_response(mut tx, if page.redirect.is_empty() { 200 } else { 303 }, "")
-    http.push_header_lines(mut tx, reply, "Connection: close\r\nCache-Control: no-store\r\nContent-Type: text/html; charset=utf-8\r\n")
-    if !page.redirect.is_empty() { let _ = http.push_header(mut tx, reply, "Location", page.redirect) }
-    if !page.set_cookie.is_empty() { let _ = http.push_header(mut tx, reply, "Set-Cookie", page.set_cookie) }
-    if !page.attachment.is_empty() { let _ = http.push_header(mut tx, reply, "Content-Disposition", "attachment; filename=\"${page.attachment}\"") }
-    let _ = http.push_header(mut tx, reply, "Content-Length", std.text.show(page.html.len()))
-    http.finish_headers(mut tx, move reply)
-    tx.push_str(page.html)
-    .Some(tx)
-}
-
-priv struct FixtureConnection {
-    fd: i32
-    rx: std.bytes.Bytes = std.bytes.Bytes.new()
-    scan: u64 = 0
-}
-
-// Net.accept_nonblocking also configures the accepted socket. On Darwin
-// a reset before TCP_NODELAY or SO_NOSIGPIPE can surface as EINVAL. Blood
-// closes that client. Bound retries so a broken listener still fails fast.
-priv fn fixture_lost_peer(kind: std.sys.IoKind, skipped: u64) -> bool {
-    if skipped >= 8 { return false }
-    kind == std.sys.io_of(std.os.ECONNABORTED, "").kind || kind == std.sys.io_of(std.os.ECONNRESET, "").kind ||
-        (std.os.target() is .MacOs && kind == .Invalid)
-}
-
-// WebKit may abandon a speculative connection or send the request on a
-// second socket. Wait for the HTTP request, not the first accepted client.
-priv fn serve_fixture(raw: i32, pages: Vec<FixturePage>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let listener = std.os.from_raw(raw)
-    defer std.sys.Net.close_quiet(move listener)
-    std.sys.Net.set_nonblocking(listener, true) ?? return "configuring listener"
-    let poll = std.sys.Poll.open() ?? return "opening poller"
-    defer std.sys.Poll.close(mut poll) ?? ()
-    let read = std.sys.Interest.of(.Readable)
-    if !poll_watch_token(mut poll, raw, POLL_LISTENER, read) { return "watching listener" }
-    let clients: Map<u64, FixtureConnection> = Map.new()
-    defer {
-        for key in clients.keys_view() {
-            let client = clients.get_view(key) ?? continue
-            poll_close_fd(client.fd)
-        }
-    }
-    let ready = Vec.with_capacity(std.sys.POLL_BATCH)
-    let serial: u64 = 0
-    let skipped: u64 = 0
-    let deadline = std.sys.Clock.now() + 15_000_000_000
-    let page: u64 = 0
-    while page < pages.len() {
-        let now = std.sys.Clock.now()
-        if now >= deadline { return "waiting for request $page" }
-        let count = std.sys.Poll.wait(mut poll, mut ready, .Some(deadline - now)) ?? return "polling request $page"
-        for i in 0..count {
-            let key = ready[i].token.raw
-            if key == POLL_LISTENER {
-                let client = try { std.sys.Net.accept_nonblocking(listener)? } catch {
-                    e => {
-                        if e.kind == .WouldBlock { continue }
-                        if fixture_lost_peer(e.kind, skipped) { skipped += 1; continue }
-                        return "accepting connection $page: ${e.kind}"
-                    }
-                }
-                let fd = std.os.into_raw(move client)
-                skipped = 0
-                serial += 1
-                if clients.len() >= 8 || !poll_watch_token(mut poll, fd, serial, read) {
-                    poll_close_fd(fd)
-                    return "watching connection $page"
-                }
-                clients.insert(serial, FixtureConnection { fd })
-                continue
-            }
-            let c = clients.remove(key) ?? continue
-            let fd = c.fd
-            let conn = std.os.from_raw(fd)
-            defer {
-                if clients.contains(key) { let _ = std.os.into_raw(move conn) }
-                else {
-                    std.sys.Poll.deregister(mut poll, fd) ?? ()
-                    std.sys.Net.close_quiet(move conn)
-                }
-            }
-            let received = try { std.sys.Net.recv_upto(conn, mut c.rx, 8192)? } catch {
-                e => {
-                    if e.kind == .WouldBlock { clients.insert(key, c); continue }
-                    if c.rx.is_empty() && (e.kind == std.sys.io_of(std.os.ECONNRESET, "").kind ||
-                        e.kind == std.sys.io_of(std.os.ENOTCONN, "").kind) { continue }
-                    return "reading request $page: ${e.kind}"
-                }
-            }
-            if received == 0 {
-                if c.rx.is_empty() { continue }
-                return "truncated request $page"
-            }
-            let req = match http.next_request_with_limits(c.rx.view_of(), mut c.scan, http.ConnLimits { max_head: 16384, max_headers: 64, max_body: 4096 }) {
-                .More => { clients.insert(key, c); continue }
-                .Refused { .. } => return "invalid HTTP request $page"
-                .Whole { req } => req
-            }
-            let bytes = fixture_response(c.rx.view_of(), req, pages[page]) ?? return "unexpected method, path, form or cookie on request $page"
-            if pages[page].delay_ms > 0 { std.time.sleep(std.time.millis(pages[page].delay_ms)) }
-            if (std.sys.Net.send_from(conn, bytes, 0) ?? 0) != bytes.len() { return "writing response $page" }
-            page += 1
-            if page == pages.len() { break }
-        }
-    }
-    ""
-}
-
 priv fn fixture_with_idle_peer(wire: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
     errdefer std.sys.Net.close_quiet(move listener)
@@ -234,6 +103,65 @@ priv fn frame_call(mut p: LocalProvider, tool: str, args: str) -> str needs { st
     match call(mut p, tool, args, "frame-test") {
         .Ok(reply) => reply.data.clone()
         .Err(e) => fail e
+    }
+}
+
+test "WebKit history controls follow same-document entries in an Agent tab" {
+    provide { std.sys.Host, kit.Native, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let p = LocalProvider.new(test_workspace())
+        let tab = "si_agent"
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        let url = "http://127.0.0.1:${std.sys.Net.local_port(listener) ?? 0}/history"
+        let fd = std.os.into_raw(move listener)
+        scope {
+            let server = fork { serve_fixture(fd, [FixturePage { path: "/history", html: "<p>Report</p>" }]) }
+            let opened = try p.engine.open_tab(tab, url, .None)
+            let problem = std.tasks.Task.join(move server).ok() ?? "joining listener"
+            assert problem.is_empty() && opened.is_ok()
+        }
+        defer { let _ = p.engine.close_tab(tab) }
+        let args = r#"{"tab_id":"si_agent"}"#
+        for number in 1..=3 {
+            let _ = p.engine.evaluate_value(tab, "(history.pushState({part:$number}, '', location.href), true)")?
+        }
+        assert p.engine.status(tab)?.can_go_back
+        // The two middle entries also have identical toolbar flags.
+        let path: Vec<(str, u64)> = [
+            ("go_back", 2), ("go_back", 1), ("go_back", 0),
+            ("go_forward", 1), ("go_forward", 2), ("go_forward", 3)
+        ]
+        for (tool, part) in path {
+            let response = std.json.Value.parse(frame_call(mut p, tool, args)?)?
+            assert response.get("url")?.as_str() == .Some(url.clone())
+            assert p.engine.evaluate_value(tab, "history.state?.part ?? 0")?.as_u64() == .Some(part)
+            let state = p.engine.status(tab)?
+            assert state.can_go_back == (part > 0) && state.can_go_forward == (part < 3)
+        }
+        assert call(mut p, "go_forward", args, "end").is_err()
+    }
+}
+
+test "Agent reload checks the requested cache policy before touching the tab" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let tab = "si_agent"
+        let _ = p.engine.open_tab(tab, "about:blank", .None)?
+        defer { let _ = p.engine.close_tab(tab) }
+        let _ = p.engine.evaluate_value(tab, "document.body.textContent = 'Original'")?
+        for invalid in ["1", "null", "\"true\""] {
+            let args = "{\"tab_id\":\"si_agent\",\"ignore_cache\":$invalid}"
+            let .Err(issue) = call(mut p, "reload", args, "invalid") else { assert false; return }
+            assert issue.code == "invalid_argument"
+        }
+        assert p.engine.page_text(tab)?.text.contains("Original")
+        let invalid = kit.call("preview_reload", r#"{"tabId":"si_agent","fromOrigin":1}"#)
+        assert invalid.contains("invalid_arguments")
+        for args in [r#"{"tab_id":"si_agent"}"#, r#"{"tab_id":"si_agent","ignore_cache":true}"#] {
+            let _ = p.engine.evaluate_value(tab, "document.body.textContent = 'Reload me'")?
+            let value = std.json.Value.parse(frame_call(mut p, "reload", args)?)?
+            assert value.get("url")?.as_str() == .Some("about:blank")
+            assert p.engine.page_text(tab)?.text.is_empty()
+        }
     }
 }
 

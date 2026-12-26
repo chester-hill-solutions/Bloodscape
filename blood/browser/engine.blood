@@ -500,55 +500,24 @@ pub fn Engine.navigate(mut e: Engine, tab_id: str, url: str) -> TabState needs {
     apply_status(mut e, meta.item_id.clone(), status, "navigate")?
 }
 
+priv fn history_action(mut e: Engine, tab_id: str, action: str, from_origin: bool = false) -> TabState needs { kit.Native } fails { EngineError } {
+    let meta = tab_by_id(e, tab_id) ?? fail .NoSuchTab { id: tab_id.clone() }
+    let policy = if from_origin { ",\"fromOrigin\":true" } else { "" }
+    let resp = kit.call("preview_$action", "{\"tabId\":${quoted(meta.item_id)}$policy}")
+    if map_error(resp, action, "") is .Some(issue) { fail issue }
+    apply_status(mut e, meta.item_id, decode_status(resp)?, action)?
+}
+
 pub fn Engine.go_back(mut e: Engine, tab_id: str) -> TabState needs { kit.Native } fails { EngineError } {
-    let meta = match tab_by_id(e.clone(), tab_id.clone()) {
-        .Some(t) => t
-        .None => fail .NoSuchTab { id: tab_id.clone() }
-    }
-    let args = "{\"tabId\":"
-    args.push(quoted(meta.item_id.clone()))
-    args.push("}")
-    let resp = kit.call("preview_back", args)
-    match map_error(resp.clone(), "back", "") {
-        .Some(err) => fail err
-        .None => {}
-    }
-    let status = decode_status(resp)?
-    apply_status(mut e, meta.item_id.clone(), status, "back")?
+    history_action(mut e, tab_id, "back")?
 }
 
 pub fn Engine.go_forward(mut e: Engine, tab_id: str) -> TabState needs { kit.Native } fails { EngineError } {
-    let meta = match tab_by_id(e.clone(), tab_id.clone()) {
-        .Some(t) => t
-        .None => fail .NoSuchTab { id: tab_id.clone() }
-    }
-    let args = "{\"tabId\":"
-    args.push(quoted(meta.item_id.clone()))
-    args.push("}")
-    let resp = kit.call("preview_forward", args)
-    match map_error(resp.clone(), "forward", "") {
-        .Some(err) => fail err
-        .None => {}
-    }
-    let status = decode_status(resp)?
-    apply_status(mut e, meta.item_id.clone(), status, "forward")?
+    history_action(mut e, tab_id, "forward")?
 }
 
-pub fn Engine.reload(mut e: Engine, tab_id: str) -> TabState needs { kit.Native } fails { EngineError } {
-    let meta = match tab_by_id(e.clone(), tab_id.clone()) {
-        .Some(t) => t
-        .None => fail .NoSuchTab { id: tab_id.clone() }
-    }
-    let args = "{\"tabId\":"
-    args.push(quoted(meta.item_id.clone()))
-    args.push("}")
-    let resp = kit.call("preview_reload", args)
-    match map_error(resp.clone(), "reload", "") {
-        .Some(err) => fail err
-        .None => {}
-    }
-    let status = decode_status(resp)?
-    apply_status(mut e, meta.item_id.clone(), status, "reload")?
+pub fn Engine.reload(mut e: Engine, tab_id: str, ignore_cache: bool = false) -> TabState needs { kit.Native } fails { EngineError } {
+    history_action(mut e, tab_id, "reload", ignore_cache)?
 }
 
 pub fn Engine.close_tab(mut e: Engine, tab_id: str) -> bool needs { kit.Native } {

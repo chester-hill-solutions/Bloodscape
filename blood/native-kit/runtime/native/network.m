@@ -17,8 +17,42 @@ static id<BNKNavigationHost> NavigationHost(WKWebView *view) {
     return [view conformsToProtocol:@protocol(BNKNavigationHost)] ? (id)view : nil;
 }
 
+// Do not forward localized error strings to the browser chrome. They can
+// include the entire failing URL, including a sign-in callback.
+static BNKNavigationResult NavigationFailure(NSError *error) {
+    if ([error.domain isEqual:@"WebKitErrorDomain"] && error.code == 102) return BNKNavigationCancelled;
+    if (![error.domain isEqual:NSURLErrorDomain]) return BNKNavigationFailed;
+    switch (error.code) {
+        case NSURLErrorCancelled: return BNKNavigationCancelled;
+        case NSURLErrorNotConnectedToInternet: return BNKNavigationOffline;
+        case NSURLErrorTimedOut: return BNKNavigationTimedOut;
+        case NSURLErrorSecureConnectionFailed:
+        case NSURLErrorServerCertificateHasBadDate:
+        case NSURLErrorServerCertificateUntrusted:
+        case NSURLErrorServerCertificateHasUnknownRoot:
+        case NSURLErrorServerCertificateNotYetValid: return BNKNavigationFailedTrust;
+        default: return BNKNavigationFailed;
+    }
+}
+
 static BOOL CanDownload(BNKTab *tab) {
     return !tab.pageLocked && (tab.downloadDirectory || [tab.web conformsToProtocol:@protocol(BNKDownloadHost)]);
+}
+
+// Traversing a pushState entry may produce no navigation delegate calls,
+// no URL change and no change in canGoBack/Forward. Check the actual list
+// item only until a document load takes over or the usual deadline fires.
+static void ObserveTraversal(BNKTab *tab, WKNavigation *request, WKBackForwardListItem *target, NSUInteger revision) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,16*NSEC_PER_MSEC),dispatch_get_main_queue(), ^{
+        if (tab.pending != request || tab.navigationRevision != revision || tab.web.navigationDelegate != tab) return;
+        if (tab.web.loading || tab.provisional || tab.web.backForwardList.currentItem != target)
+            return ObserveTraversal(tab,request,target,revision);
+        tab.pending = nil;
+        tab.navigationRevision++;
+        Object status = tab.status;
+        [tab event:@"navigation.finished" data:status];
+        tab.navigation(status);
+    });
 }
 
 @implementation BNKTab (Network)
@@ -58,10 +92,16 @@ static BOOL CanDownload(BNKTab *tab) {
         [self event:@"navigation.failed" data:@{@"blocked":@YES}];
     decide(allow ? WKNavigationResponsePolicyAllow : WKNavigationResponsePolicyCancel);
 }
-- (void)navigate:(NSString *)name url:(NSURL *)url timeout:(double)timeout done:(Reply)done {
-    if ([name isEqual:@"preview_back"]) self.pending = [self.web goBack];
-    else if ([name isEqual:@"preview_forward"]) self.pending = [self.web goForward];
-    else if ([name isEqual:@"preview_reload"]) self.pending = [self.web reload];
+- (void)navigate:(NSString *)name url:(NSURL *)url fromOrigin:(BOOL)fromOrigin timeout:(double)timeout done:(Reply)done {
+    if (self.navigation) return done(Problem(@"busy",@"A navigation is already in progress"));
+    WKBackForwardListItem *target = nil;
+    NSUInteger revision = self.navigationRevision;
+    if ([name isEqual:@"preview_back"] || [name isEqual:@"preview_forward"]) {
+        BOOL back = [name isEqual:@"preview_back"];
+        target = back ? self.web.backForwardList.backItem : self.web.backForwardList.forwardItem;
+        if (!target) return done(Failure(@"No history entry in that direction"));
+        self.pending = back ? [self.web goBack] : [self.web goForward];
+    } else if ([name isEqual:@"preview_reload"]) self.pending = fromOrigin ? [self.web reloadFromOrigin] : [self.web reload];
     else {
         if (!Permitted(url,self.origin,self.local)) {
             [self event:@"navigation.failed" data:@{@"blocked":@YES}];
@@ -77,10 +117,15 @@ static BOOL CanDownload(BNKTab *tab) {
         if (stop) [self.web stopLoading];
         done(result);
     });
+    if (target) ObserveTraversal(self,self.pending,target,revision);
 }
 - (void)webView:(WKWebView *)view didStartProvisionalNavigation:(WKNavigation *)nav {
     self.provisional = nav;
     self.navigationRevision++;
+    if (self.pending && self.pending != nav) {
+        self.pending = nil;
+        self.navigation(Problem(@"navigation_failed",@"Another navigation replaced this request"));
+    }
     [self resetPageRequests];
     [NavigationHost(view) bnkStartedNavigation:nav];
     [self event:@"navigation.started" data:@{@"url":view.URL.absoluteString ?: @""}];
@@ -93,7 +138,7 @@ static BOOL CanDownload(BNKTab *tab) {
 }
 - (void)webView:(WKWebView *)view didFinishNavigation:(WKNavigation *)nav {
     if (self.provisional == nav) self.provisional = nil;
-    [NavigationHost(view) bnkFinishedNavigation:nav atURL:view.URL success:YES];
+    [NavigationHost(view) bnkFinishedNavigation:nav atURL:view.URL result:BNKNavigationFinished];
     [self event:@"navigation.finished" data:self.status];
     if (!self.pending || self.pending != nav) return;
     self.pending = nil;
@@ -101,12 +146,13 @@ static BOOL CanDownload(BNKTab *tab) {
 }
 - (void)webView:(WKWebView *)view didFailNavigation:(WKNavigation *)nav withError:(NSError *)error {
     if (self.provisional == nav) self.provisional = nil;
-    // A policy cancellation or a download conversion is handled at its source.
-    if (!([error.domain isEqual:NSURLErrorDomain] && error.code == NSURLErrorCancelled) &&
-        !([error.domain isEqual:@"WebKitErrorDomain"] && error.code == 102)) {
-        NSURL *failed = error.userInfo[NSURLErrorFailingURLErrorKey];
-        BOOL safe = [failed isKindOfClass:NSURL.class] && Permitted(failed, self.origin, self.local);
-        [NavigationHost(view) bnkFinishedNavigation:nav atURL:safe ? failed : nil success:NO];
+    BNKNavigationResult result = NavigationFailure(error);
+    NSURL *failed = error.userInfo[NSURLErrorFailingURLErrorKey];
+    BOOL safe = [failed isKindOfClass:NSURL.class] && Permitted(failed, self.origin, self.local);
+    [NavigationHost(view) bnkFinishedNavigation:nav atURL:safe ? failed : nil result:result];
+    // A cancellation or download conversion closes the host's pending
+    // navigation but is not a site failure.
+    if (result != BNKNavigationCancelled) {
         [self event:@"navigation.failed" data:safe ? @{@"blocked":@NO, @"url":failed.absoluteString} : @{@"blocked":@NO}];
     }
     if (!self.pending || nav != self.pending) return;
@@ -123,6 +169,7 @@ static BOOL CanDownload(BNKTab *tab) {
     [self.documents removeAllObjects];
     self.frameRoutes = nil;
     self.mainDocument = nil;
+    [NavigationHost(view) bnkContentProcessEnded];
     [self event:@"process.terminated" data:@{}];
     if (self.navigation) self.navigation(Failure(@"Web content process terminated"));
 }

@@ -51,7 +51,7 @@ extern id<WKURLSchemeHandler> Assets(NSString *path);
 @end
 @interface BNKTab (Network) <WKNavigationDelegate>
 - (void)cookies:(id)values done:(Reply)done;
-- (void)navigate:(NSString *)name url:(NSURL *)url timeout:(double)timeout done:(Reply)done;
+- (void)navigate:(NSString *)name url:(NSURL *)url fromOrigin:(BOOL)fromOrigin timeout:(double)timeout done:(Reply)done;
 @end
 @interface BNKTab (Files) <WKUIDelegate,WKDownloadDelegate>
 - (void)cancelTransfers;

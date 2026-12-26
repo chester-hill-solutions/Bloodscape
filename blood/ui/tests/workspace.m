@@ -392,6 +392,7 @@ static NSString *PageString(WKWebView *page, NSString *script) {
 #import "cooperation.h"
 #import "capture.h"
 #import "downloads.h"
+#import "navigation.h"
 
 static void PutCookie(WKWebsiteDataStore *store, NSString *domain) {
     NSHTTPCookie *cookie = [NSHTTPCookie cookieWithProperties:@{
@@ -968,6 +969,7 @@ static void TestInterruptedLaunch(NSString *support, BOOL recovered) {
     CHECK([first->_tabs[2][@"url"] isEqual:@"https://read.example.test/later"] && !gViews[first->_tabs[2][@"id"]]);
     CHECK([first->_tabs[3][@"url"] isEqual:@"about:blank"] && !gViews[first->_tabs[3][@"id"]]);
     CHECK(!gUiRequest && !confirmation && !NSApp.active);
+    TestNavigation(FrontWindow());
     TestUnsupportedTab(first);
     TestBrowserTabCapacity(first);
     RegisterAgentWindow(NO);

@@ -15,6 +15,8 @@ Fork improvements carried here:
 - `preview_status` can query WebKit playback and reports live progress, back
   and forward availability and zoom. `preview_mute` uses the public media
   suspension API. The native contract type-checks both boolean arguments.
+  `preview_reload` accepts `fromOrigin` for WebKit’s end-to-end cache
+  revalidation. The browser and Agent `ignore_cache` option use the same API.
 
 - The host can create a tab with the same WebKit configuration, profile and
   script as `preview_open`, attach its view to a browser pane and then start
@@ -28,8 +30,10 @@ Fork improvements carried here:
   through either WebKit delegate. The browser decides whether to create a
   managed destination. WebKit gets no unmanaged child view. The host tracks
   top-level `WKNavigation` objects to distinguish successful redirects from
-  failed, cancelled, superseded and download-only requests. This channel
-  does not consume the provider's navigation event queue.
+  failed, cancelled, superseded and download-only requests. Cancellations
+  retire the matching load quietly. The host receives a failure category or
+  a content process termination notice without consuming the provider’s
+  navigation event queue.
 
 - Host-only helpers report Unix peer identity and process start times, and
   pump offscreen WebKit between requests. Main-frame navigation events

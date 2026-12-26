@@ -328,6 +328,7 @@ static void LockWorkspace(void) {
         [view clearLinkInput];
         view.blockedLink = nil;
         view.pageError = nil;
+        view.failedAddress = nil;
         BNKSetPageLocked(tid, YES);
     }
     [gSentSnips removeAllObjects];

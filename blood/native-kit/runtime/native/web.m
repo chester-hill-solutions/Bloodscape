@@ -200,7 +200,7 @@ void Popup(BNKTab *parent, NSURL *url) {
     NSString *hook = config.userContentController.userScripts.firstObject.source;
     config.userContentController = [WKUserContentController new];
     Configure(child,config,parent.web.bounds,hook,Nil);
-    [child navigate:@"preview_navigate" url:url timeout:15 done:^(Object status) {
+    [child navigate:@"preview_navigate" url:url fromOrigin:NO timeout:15 done:^(Object status) {
         if (status[@"error"] || tabs[parent.key] != parent) [child dispose];
         [parent event:status[@"error"] ? @"popup.failed" : @"popup.opened" data:status];
     }];
@@ -268,7 +268,7 @@ static void Open(NSString *key, Object args, NSString *hook, double timeout, Cla
         if ([args[@"safari"] boolValue]) tab.web.customUserAgent = @"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
         BOOL offscreen = [args[@"offscreen"] boolValue];
         if (offscreen || [args[@"open"] boolValue]) Present(tab,offscreen);
-        [tab navigate:@"preview_open" url:url timeout:timeout done:^(Object status) {
+        [tab navigate:@"preview_open" url:url fromOrigin:NO timeout:timeout done:^(Object status) {
             if (status[@"error"]) [tab dispose];
             done(status);
         }];
@@ -398,7 +398,7 @@ void WebCall(NSString *name, Object args, NSString *script, Reply done) {
     }
     if ([@[@"preview_navigate",@"preview_back",@"preview_forward",@"preview_reload"] containsObject:name]) {
         NSURL *url = args[@"url"] ? [NSURL URLWithString:args[@"url"]] : nil;
-        return [tab navigate:name url:url timeout:timeout done:done];
+        return [tab navigate:name url:url fromOrigin:[args[@"fromOrigin"] boolValue] timeout:timeout done:done];
     }
     if ([name isEqual:@"preview_zoom"]) {
         double zoom = [args[@"level"] doubleValue];

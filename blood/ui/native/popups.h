@@ -99,14 +99,33 @@ static void RequestLink(CrabWebView *web, NSURL *url, NSString *via, NSString *m
     self.activeLoad = navigation;
     if (self.restoredLoad != navigation) self.restoredLoad = nil;
 }
-- (void)bnkFinishedNavigation:(WKNavigation *)navigation atURL:(NSURL *)url success:(BOOL)success {
+- (void)bnkFinishedNavigation:(WKNavigation *)navigation atURL:(NSURL *)url result:(BNKNavigationResult)result {
     if (!navigation || self.activeLoad != navigation || gViews[self.tabID] != self) return;
     self.activeLoad = nil;
-    if (!success) self.failedAddress = url.absoluteString ?: @"page";
-    else if (self.restoredLoad != navigation) RecordHistoryVisit(self.tabID,url.absoluteString,WebTitle(self, nil));
+    self.loadResult = result;
+    if (result != BNKNavigationFinished && result != BNKNavigationCancelled && !gLocked)
+        self.failedAddress = CanSaveWebURL(url.absoluteString) ? url.absoluteString : @"page";
+    if (result == BNKNavigationFinished && self.restoredLoad != navigation)
+        RecordHistoryVisit(self.tabID,url.absoluteString,WebTitle(self, nil));
     self.restoredLoad = nil;
     CrabWindowController *ui = ControllerForTab(self.tabID);
     if (ui && [self.tabID isEqual:ui->_activeTab]) UpdateNavigationBanner(ui);
+}
+- (void)bnkContentProcessEnded {
+    if (gViews[self.tabID] != self) return;
+    self.activeLoad = self.restoredLoad = nil;
+    self.failedAddress = nil;
+    self.blockedLink = nil;
+    [self clearLinkInput];
+    InvalidateSharedRead(self);
+    CrabWindowController *ui = ControllerForTab(self.tabID);
+    if (!ui) return;
+    DocumentChanged(ui,self.tabID);
+    self.pageError = @"The page stopped responding. Reload it to continue.";
+    if ([ui->_activeTab isEqual:self.tabID]) {
+        UpdateNavigationBanner(ui);
+        UpdateControlAvailability(ui);
+    }
 }
 - (void)userContentController:(WKUserContentController *)controller didReceiveScriptMessage:(WKScriptMessage *)message {
     if (message.webView != self || !self.linkEvent || self.activatedLink || ![message.name isEqual:@"crabLink"] ||
@@ -160,8 +179,21 @@ static void CompleteLink(CrabWindowController *ui, NSDictionary *source, NSStrin
     if (!ChosenWindow(self->_window)) return;
     CrabWebView *web = self->_activeTab ? (CrabWebView *)gViews[self->_activeTab] : nil;
     if (web.blockedLink) web.blockedLink = nil;
-    else web.pageError = nil;
+    else if (web.pageError) web.pageError = nil;
+    else web.failedAddress = nil;
     UpdateNavigationBanner(self);
+}
+- (void)editFailedAddress:(id)sender {
+    if (!BrowserWindowReady(self) || gUiRequest || LibraryOpensInBackground(self)) return;
+    CrabWebView *web = _activeTab ? (id)gViews[_activeTab] : nil;
+    NSString *address = web.failedAddress;
+    if (!LinkSourceActive(self,web) || web.loading || web.blockedLink || web.pageError ||
+        !WebDestination(address) || !CanSaveWebURL(address)) return;
+    // Do not replay a form or follow a redirect. Only Return submits.
+    if (![_window makeFirstResponder:_address]) return;
+    _address.stringValue = address;
+    [_address selectText:nil];
+    [self dismissNotice:nil];
 }
 - (void)reviewPopup:(id)sender {
     CrabWebView *web = self->_activeTab ? (CrabWebView *)gViews[self->_activeTab] : nil;

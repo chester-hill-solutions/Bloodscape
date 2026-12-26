@@ -36,10 +36,15 @@ BOOL BNKWritePrivateData(NSString *path, NSData *data);
 // Embedded views receive the actual top-level navigation, including its final
 // destination after redirects. A handled action cancels the original request.
 @class WKNavigation, WKNavigationAction;
+typedef NS_ENUM(NSInteger, BNKNavigationResult) {
+    BNKNavigationFinished, BNKNavigationCancelled, BNKNavigationFailed,
+    BNKNavigationOffline, BNKNavigationTimedOut, BNKNavigationFailedTrust
+};
 @protocol BNKNavigationHost <NSObject>
 - (BOOL)bnkHandleNavigation:(WKNavigationAction *)action permitted:(BOOL)permitted;
 - (void)bnkStartedNavigation:(WKNavigation *)navigation;
-- (void)bnkFinishedNavigation:(WKNavigation *)navigation atURL:(NSURL *)url success:(BOOL)success;
+- (void)bnkFinishedNavigation:(WKNavigation *)navigation atURL:(NSURL *)url result:(BNKNavigationResult)result;
+- (void)bnkContentProcessEnded;
 @end
 
 // Browser-owned files never enter a page or agent's event queue. Resolve
