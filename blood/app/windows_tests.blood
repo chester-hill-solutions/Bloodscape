@@ -212,6 +212,29 @@ test "bad pending UI files stay in place and older finished saves are preserved 
     }
 }
 
+test "Library opens only the reviewed saved conversation and distinguishes a transcript from restore" {
+    provide { std.sys.Host, kit.Native, crab.ui.Ui } {
+        let t = std.test.TempDir.with_prefix("crab-saved-command")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let archive = std.path.join(dir, "conversations.json")
+        let pages = std.path.join(dir, "page-sessions.json")
+        let inbox = WorkInbox {}
+        let google = GoogleLink {}
+        let thread = r#"{"id":"ps_one","profileId":"sample","tabId":"one","draft":"keep 🦀","requests":[{"id":"question","question":"When?","state":"received","createdAt":1}]}"#
+        assert crab.state.write_text_atomic(archive, "{\"schemaVersion\":1,\"threads\":[$thread]}")?
+        let view = "{\"kind\":\"conversation_open\",\"restore\":false,\"thread\":$thread}".replace("received", "disconnected")
+        let restore = view.replace("false", "true")
+        assert ui_response(mut inbox, mut google, dir, view) == r#"{"opened":true}"# && !std.sys.Fs.exists(pages)?
+        for bad in [restore.replace("sample", "other"), restore.replace("keep", "older"), restore.replace("restore", "overwrite")] {
+            assert ui_response(mut inbox, mut google, dir, bad) == "{}" && !std.sys.Fs.exists(pages)?
+        }
+        assert ui_response(mut inbox, mut google, dir, restore) == r#"{"opened":true}"#
+        let snap = crab.state.load_page_sessions(pages, 0)?
+        assert snap.sessions[0].turns[0].state == "disconnected" && snap.sessions[0].profile_id == "sample"
+    }
+}
+
 test "history review clears only the confirmed profile immediately and refuses intervening visits" {
     provide { std.sys.Host, kit.Native, crab.ui.Ui } {
         let t = std.test.TempDir.with_prefix("crab-review-history")?

@@ -172,7 +172,7 @@ static void CompleteLink(CrabWindowController *ui, NSDictionary *source, NSStrin
     NSAlert *sheet = [NSAlert new];
     sheet.messageText = @"Open this pop-up in a new tab?";
     sheet.informativeText = @"Check the address before continuing. This allows only this request.";
-    sheet.accessoryView = SharePreview(address,@"Pop-up address",NSMakeRect(0,0,380,72));
+    sheet.accessoryView = ReadOnlyPreview(address,@"Pop-up address",NSMakeRect(0,0,380,72));
     [sheet addButtonWithTitle:@"Cancel"];
     [sheet addButtonWithTitle:@"Open in New Tab"];
     [sheet beginSheetModalForWindow:self->_window completionHandler:^(NSModalResponse response) {

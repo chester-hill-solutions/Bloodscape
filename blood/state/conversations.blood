@@ -95,7 +95,8 @@ pub fn normalize_conversations(snap: ConversationsFile) -> ConversationsFile {
         let requests: Vec<ConversationRequest> = []
         for r in rec.requests.clone() {
             let rr = r.clone()
-            if rr.state == "pending" || rr.state == "received" { rr.state = "disconnected" }
+            if rr.state.is_empty() || rr.state == "pending" || rr.state == "received" { rr.state = "disconnected" }
+            if rr.answer_mode.is_empty() { rr.answer_mode = "full_answer" }
             requests.push(rr)
         }
         rec.requests = requests
@@ -108,15 +109,17 @@ pub fn conversations_within_bounds(snap: ConversationsFile, max_bytes: u64) -> b
     if snap.schema_version != 1 { return false }
     if snap.threads.len() > conversation_max_threads() { return false }
     let request_count: u64 = 0
-    for t in snap.threads.clone() {
-        if t.is_private { return false }
-        for r in t.requests.clone() {
+    let ids: Set<str> = Set.new()
+    for t in snap.threads {
+        if t.is_private || t.id.is_empty() || t.tab_id.is_empty() || t.profile_id.is_empty() || !ids.insert(t.id.clone()) { return false }
+        let turns: Set<str> = Set.new()
+        for r in t.requests {
             request_count += 1
-            if r.question.len() > conversation_max_question_bytes() { return false }
+            if r.id.is_empty() || !turns.insert(r.id.clone()) || r.question.len() > conversation_max_question_bytes() { return false }
         }
     }
     if request_count > conversation_max_requests() { return false }
-    let encoded = std.json.encode(snap.clone())
+    let encoded = std.json.encode(snap)
     if max_bytes > 0 && encoded.len() > max_bytes { return false }
     true
 }
@@ -151,7 +154,7 @@ pub fn save_conversations(path: str, snap: ConversationsFile, max_bytes: u64) ->
 }
 
 pub fn find_conversation(c: ConversationsFile, id: str) -> Option<SavedConversation> {
-    for t in c.threads.clone() {
+    for t in c.threads {
         if t.id == id { return .Some(t.clone()) }
     }
     .None
@@ -165,4 +168,84 @@ pub fn remove_conversation(mut c: ConversationsFile, id: str) -> bool {
     }
     c.threads = kept
     mut_removed
+}
+
+// A historical excerpt carries no renderer identity, live recipient, shared
+// pages or delivery rights. Even a recently saved question is disconnected.
+priv fn historical_turn(r: ConversationRequest) -> PageTurn {
+    let c = r.context
+    PageTurn {
+        id: r.id.clone(), question: r.question.clone(), answer: r.answer.clone(),
+        state: if r.state == "answered" || r.state == "cancelled" || r.state == "expired" { r.state.clone() } else { "disconnected" },
+        context: PageTurnContext { url: c.url.clone(), title: c.title.clone(), text: c.text.clone(), selected_text: c.selected_text.clone() },
+        answer_mode: r.answer_mode.clone(), revision_of: r.revision_of.clone(), target_quote: r.target_quote.clone(),
+        start_utf16: r.start_utf16, length_utf16: r.length_utf16, source_quotes: r.source_quotes.clone(),
+        created_at: r.created_at, updated_at: r.updated_at, answered_at: r.answered_at,
+    }
+}
+
+// Only fill gaps. A live question must keep its recipient and state even
+// when the archive calls it disconnected. Never evict a different page.
+priv fn merge_conversation(path: str, thread: SavedConversation, now: f64) -> bool needs { std.sys.Fs } {
+    let snap = match read_optional_text(path) ?? return false {
+        .Some(raw) => std.json.decode<PageSessionsFile>(raw) ?? return false
+        .None => PageSessionsFile { sessions: [] }
+    }
+    let target = snap.sessions.len()
+    let live: Map<str, str> = Map.new()
+    let elsewhere: Set<str> = Set.new()
+    for i in 0..snap.sessions.len() {
+        let page = snap.sessions[i]
+        if page.is_private || page.turns.len() > 100 { return false }
+        if page.id == thread.id || page.tab_id == thread.tab_id {
+            if target != snap.sessions.len() || page.id != thread.id || page.tab_id != thread.tab_id || page.profile_id != thread.profile_id { return false }
+            target = i
+            for t in page.turns {
+                if live.contains(t.id) { return false }
+                live.insert(t.id.clone(), t.question.clone())
+            }
+        } else {
+            for t in page.turns { let _ = elsewhere.insert(t.id.clone()) }
+        }
+    }
+    let past: Vec<PageTurn> = []
+    for r in thread.requests {
+        if elsewhere.contains(r.id) { return false }
+        if live.lookup(r.id) is .Some(question) {
+            if question != r.question { return false }
+        } else { past.push(historical_turn(r)) }
+    }
+    if past.is_empty() { return true }
+    if target == snap.sessions.len() {
+        snap.sessions.push(PageSessionRecord { id: thread.id.clone(), tab_id: thread.tab_id.clone(), profile_id: thread.profile_id.clone(),
+            title: thread.title.clone(), url: thread.url.clone(), last_active_at: now, turns: past })
+    } else {
+        for t in snap.sessions[target].turns { past.push(t.clone()) }
+        snap.sessions[target].turns = past
+    }
+    save_page_sessions(path, snap) ?? false
+}
+
+@derive(std.Json)
+pub struct ConversationOpen {
+    pub thread: SavedConversation
+    pub restore: bool
+}
+
+// The Library can stay open through autosaves, a CLI stop or a new reply.
+// Check the exact displayed thread under the archive lock before touching
+// the page file. Opening a transcript needs no page access at all.
+pub fn ConversationOpen.open(review: ConversationOpen, support: str, now: f64) -> bool needs { std.sys.Fs } {
+    let thread = review.thread
+    if thread.is_private || thread.profile_id.is_empty() || thread.tab_id.is_empty() || thread.id != page_session_id_for_tab(thread.tab_id) { return false }
+    let archive = std.path.join(support, "conversations.json")
+    std.sys.Fs.with_lock("$archive.lock", .SharedNonBlocking, || -> bool {
+        let saved = load_conversations(archive, conversation_max_bytes())
+        if saved.status != .Loaded { return false }
+        let displayed = find_conversation(saved.snap, thread.id) ?? return false
+        if displayed != thread { return false }
+        if !review.restore { return true }
+        let pages = std.path.join(support, "page-sessions.json")
+        std.sys.Fs.with_lock("$pages.lock", .ExclusiveNonBlocking, || -> bool { merge_conversation(pages, thread, now) }) ?? false
+    }) ?? false
 }

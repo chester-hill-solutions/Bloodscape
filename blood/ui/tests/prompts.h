@@ -184,3 +184,141 @@ static void TestHistoryReview(void) {
     RefreshLibraryTable(ui);
     puts("History: wrong panel, stale review, filter, profile, later visits and confirmed deletion passed.");
 }
+
+static void TestSavedConversations(NSString *executable) {
+    CrabWindowController *ui = WindowWithID(@"one"), *other = WindowWithID(@"two");
+    NSString *support = gSupportPath, *kind = ui->_libraryKind, *query = ui->_libraryQuery;
+    NSString *active = ui->_activeTab, *draft = ui->_chatInput.stringValue, *error = gConversationsArchiveError;
+    NSString *tab = @"open";
+    CHECK(TabForId(ui, tab) && draft.length);
+    NSPanel *previous = ui->_libraryPanel;
+    TestWorkPanel *panel = [TestWorkPanel new];
+    ui->_libraryPanel = panel;
+    ui->_libraryKind = @"saved";
+    ui->_libraryQuery = @"";
+    NSMutableArray *saved = gSavedConversations;
+    NSMutableDictionary *drafts = gChatDrafts, *questions = gDraftQuestions;
+    NSMutableSet *edited = gChatDraftEdited;
+    gChatDrafts = [NSMutableDictionary dictionary];
+    gDraftQuestions = [NSMutableDictionary dictionary];
+    gChatDraftEdited = [NSMutableSet set];
+    gSupportPath = [support stringByAppendingPathComponent:@"saved-test"];
+    CHECK([NSFileManager.defaultManager createDirectoryAtPath:gSupportPath withIntermediateDirectories:NO attributes:nil error:nil]);
+    gPageStamp = nil;
+    NSString *longAnswer = [[@"" stringByPaddingToLength:9200 withString:@"passage " startingAtIndex:0] stringByAppendingString:@"end 🦀"];
+    NSDictionary *(^make)(NSString *, NSString *) = ^NSDictionary *(NSString *tid, NSString *text) {
+        return @{@"id":[@"ps_" stringByAppendingString:tid], @"tabId":tid, @"profileId":@"sample", @"draft":text,
+            @"requests":@[@{@"id":[@"pt_" stringByAppendingString:tid], @"question":@"Can I read it?",
+                @"answer":longAnswer, @"state":@"answered", @"context":@{@"text":@"Snapshot"}}]};
+    };
+    CHECK(!WriteConversationsRoot([@{@"schemaVersion":@1, @"threads":@[make(active,@"Archived draft"), make(tab,@"京都"), make(@"closed",@"Closed")]} mutableCopy]));
+    RefreshLibraryTable(ui);
+    CHECK(ui->_libraryRows.count == 3);
+    NSDictionary *archived = ui->_libraryRows[0], *target = ui->_libraryRows[1], *closed = ui->_libraryRows[2];
+    NSDictionary *success = @{@"opened":@YES};
+    void (^open)(NSDictionary *, BOOL) = ^(NSDictionary *row, BOOL restore) {
+        Choose(panel, ^{
+            OpenSavedThread(ui, row);
+            NSDictionary *packet = PendingCommand(@"conversation_open");
+            CHECK([packet[@"thread"] isEqual:row] && [packet[@"restore"] boolValue] == restore);
+        });
+    };
+    Choose(other->_window, ^{ OpenSavedThread(ui, target); [ui toggleSaveConversation:nil]; });
+    minimized = ui->_window;
+    Choose(panel, ^{ OpenSavedThread(ui, target); });
+    minimized = nil;
+    CHECK(!gUiRequest && !confirmation && !gChatDraftEdited.count);
+    open(closed, NO);
+    Choose(other->_window, ^{ CompleteCommand(success); });
+    CHECK(!confirmation && !panel.dismissed);
+    for (NSDictionary *row in @[closed,archived]) {
+        open(row, NO);
+        Choose(panel, ^{ CompleteCommand(success); });
+        NSScrollView *scroll = (id)confirmation.accessoryView;
+        NSTextView *text = scroll.documentView;
+        CHECK(scroll.hasVerticalScroller && text.selectable && !text.editable && text.accessibilityLabel.length);
+        CHECK([text.string containsString:@"end 🦀"] && [text.string containsString:row[@"draft"]]);
+        CHECK([ui->_activeTab isEqual:active] && [ui->_chatInput.stringValue isEqual:draft]);
+        AnswerPicker(panel, NSAlertFirstButtonReturn);
+    }
+    open(target, YES);
+    Choose(panel, ^{ CompleteCommand(@{}); });
+    CHECK(!gChatDrafts[tab] && !panel.dismissed && [panel.subtitle containsString:@"Couldn’t"]);
+    open(target, YES);
+    gTabDocumentVersions[tab] = @([gTabDocumentVersions[tab] unsignedLongLongValue]+1);
+    Choose(panel, ^{
+        CHECK(!gUiMaySend());
+        CompleteCommand(success);
+    });
+    CHECK(!gChatDrafts[tab]);
+    open(target, YES);
+    gChatDrafts[tab] = @"Started typing";
+    Choose(panel, ^{ CompleteCommand(success); });
+    CHECK([gChatDrafts[tab] isEqual:@"Started typing"]);
+    [gChatDrafts removeObjectForKey:tab];
+    open(target, YES);
+    Choose(panel, ^{ CompleteCommand(success); });
+    CHECK([gChatDrafts[tab] isEqual:@"京都"] && [gDraftQuestions[tab] isEqual:@""]);
+    CHECK([ui->_activeTab isEqual:active] && [ui->_chatInput.stringValue isEqual:draft] && !panel.dismissed);
+    CHECK(![NSFileManager.defaultManager fileExistsAtPath:ChatLogPath()]);
+    // Saving a later draft must retain archived requests absent from the page
+    // store. Two debounced edits in the same window both reach the archive.
+    gChatDrafts[active] = draft;
+    [gChatDraftEdited addObjectsFromArray:@[active,tab]];
+    gChatDrafts[tab] = @"Newer draft";
+    ScheduleSavedConversationSync(ui, active);
+    ScheduleSavedConversationSync(ui, tab);
+    CHECK(ui->_savedSyncs.count == 2);
+    Until(^BOOL{ return !ui->_savedSyncs.count; });
+    LoadSavedConversationsFromDisk();
+    CHECK([gSavedConversations[0][@"draft"] isEqual:draft] && [gSavedConversations[1][@"draft"] isEqual:@"Newer draft"]);
+    CHECK([gSavedConversations[1][@"requests"] isEqual:target[@"requests"]]);
+    CHECK(EditConversation(target, nil).length && gSavedConversations.count == 3);
+    NSDictionary *fresh = gSavedConversations[1];
+    gChatDrafts[tab] = @"Last edit just before Stop Saving";
+    ScheduleSavedConversationSync(ui, tab);
+    CHECK([RunCLI(executable, (@[@"conversations", @"stop", fresh[@"id"]]))[@"removed"] boolValue]);
+    Until(^BOOL{ return !ui->_savedSyncs.count; });
+    LoadSavedConversationsFromDisk();
+    CHECK(gSavedConversations.count == 2 && !FindSavedThreadInArchive(gSavedConversations, fresh[@"id"], @"sample"));
+    CHECK([gSavedConversations[0][@"requests"][0][@"answer"] isEqual:longAnswer]);
+    Choose(ui->_window, ^{ [ui toggleSaveConversation:nil]; });
+    CHECK(gSavedConversations.count == 1 && [ui->_chatInput.stringValue isEqual:draft]);
+    Choose(ui->_window, ^{ [ui toggleSaveConversation:nil]; });
+    CHECK(gSavedConversations.count == 2 && [gSavedConversations.lastObject[@"draft"] isEqual:draft]);
+    // Simulate the stored reply returned from Blood. It belongs to this
+    // page only, with no new chat log records or delivery target.
+    NSDictionary *past = @{@"id":@"pt_old", @"question":@"Only here", @"answer":@"Past reply", @"state":@"answered"};
+    NSDictionary *session = @{@"id":[@"ps_" stringByAppendingString:active], @"tabId":active,
+        @"profileId":@"sample", @"turns":@[past]};
+    CHECK(WritePrivateJSON(PageSessionsPath(), @{@"sessions":@[session]}));
+    RefreshLibraryTable(ui);
+    ui->_chatInput.stringValue = @"";
+    [gChatDrafts removeObjectForKey:active];
+    [gChatDraftEdited removeObject:active];
+    open(gSavedConversations.lastObject, YES);
+    Choose(panel, ^{ CompleteCommand(success); });
+    CHECK([ui->_chatInput.stringValue isEqual:draft] && [gDraftQuestions[active] isEqual:@""]);
+    CHECK([ui->_chatText.string containsString:@"Past reply"] && [ui->_chatText.string containsString:@"Only here"]);
+    CHECK(![NSFileManager.defaultManager fileExistsAtPath:ChatLogPath()]);
+    SelectTab(ui, tab);
+    CHECK(![ui->_chatText.string containsString:@"Only here"]);
+    SelectTab(ui, active);
+    [ui->_savedSyncs removeAllObjects];
+    CHECK([NSFileManager.defaultManager removeItemAtPath:gSupportPath error:nil]);
+    gSupportPath = support;
+    gPageStamp = nil;
+    gSavedConversations = saved;
+    gConversationsArchiveError = error;
+    gChatDrafts = drafts;
+    gDraftQuestions = questions;
+    gChatDraftEdited = edited;
+    ui->_chatRaw = nil;
+    RefreshChatPane(ui);
+    ui->_libraryPanel = previous;
+    ui->_libraryKind = kind;
+    ui->_libraryQuery = query;
+    RefreshLibraryTable(ui);
+    UpdateChatSaveButton(ui);
+    puts("Saved: complete transcript, draft protection, delayed restore, per-tab autosave and stale deletion passed.");
+}

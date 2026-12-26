@@ -87,6 +87,7 @@ typedef BOOL (^InteractionCheck)(void);
 static InteractionCheck TrackTab(CrabWindowController *ui);
 static InteractionCheck TrackInteraction(CrabWindowController *ui, NSWindow *host, NSTextField *submitted);
 static BOOL BrowserWindowReady(CrabWindowController *ui);
+static void PanelNotice(NSWindow *host, NSString *message);
 static void AfterSheet(CrabWindowController *ui, NSWindow *host, NSWindow *sheet, void (^confirmed)(void));
 static NSURL *SiteHome(CrabWindowController *ui);
 static void CloseSecurityFor(CrabWindowController *ui);
@@ -657,13 +658,28 @@ static void RefreshChatPane(CrabWindowController *ui) {
         id obj = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
         NSString *page = ConversationString(obj, @"page_session_id");
         if (page.length && ![page isEqual:currentPage]) continue;
+        if (!page.length && [obj isKindOfClass:NSDictionary.class] && obj[@"restored"]) continue;
         if ([obj isKindOfClass:NSDictionary.class]) [events addObject:obj];
     }
+    // Render restored turns from this page only. Do not copy a historical
+    // question into the global chat log or duplicate an existing answer.
+    NSMutableArray *history = [NSMutableArray array];
+    NSMutableSet *questions = [NSMutableSet set], *answers = [NSMutableSet set];
+    for (NSDictionary *event in events) {
+        NSString *turn = ConversationString(event, @"turn_id");
+        if (!turn.length) continue;
+        if ([event[@"role"] isEqual:@"person"]) [questions addObject:turn];
+        if ([event[@"role"] isEqual:@"agent"]) [answers addObject:turn];
+    }
+    for (NSDictionary *turn in PageSessionRecordForTab(ui->_activeTab)[@"turns"]) {
+        if (!private && ConversationString(turn, @"recipientSessionID").length) continue;
+        NSString *tid = ConversationString(turn, @"id");
+        if (![questions containsObject:tid]) [history addObject:@{@"role":@"person", @"text":RequestSummary(turn)}];
+        if ([turn[@"state"] isEqual:@"answered"] && ![answers containsObject:tid])
+            [history addObject:@{@"role":@"agent", @"text":ConversationString(turn, @"answer")}];
+    }
+    if (history.count) { [history addObjectsFromArray:events]; events = history; }
     if (private) {
-        for (NSDictionary *turn in PageSessionRecordForTab(ui->_activeTab)[@"turns"]) {
-            [events addObject:@{@"role":@"person", @"text":RequestSummary(turn)}];
-            if ([turn[@"state"] isEqual:@"answered"]) [events addObject:@{@"role":@"agent", @"text":turn[@"answer"] ?: @""}];
-        }
         for (NSDictionary *event in gPrivateQuestions.allValues) {
             if ([event[@"page_session_id"] isEqual:currentPage] && !event[@"reply"]) [events addObject:event];
         }
@@ -1377,6 +1393,7 @@ static NSMutableArray<NSMutableDictionary *> *NormalizeSavedThreads(NSArray *raw
             [requests addObject:rm];
         }
         tm[@"requests"] = requests;
+        if (!ConversationNumber(tm, @"revision").unsignedIntegerValue) tm[@"revision"] = @1;
         if (![tm[@"draft"] isKindOfClass:NSString.class]) tm[@"draft"] = @"";
         if (![tm[@"context"] isKindOfClass:NSDictionary.class]) tm[@"context"] = @{};
         [out addObject:tm];
@@ -1490,7 +1507,7 @@ static NSDictionary *PageSessionForTab(NSString *psid) {
     return nil;
 }
 
-static NSMutableDictionary *BuildSavedConversationForTab(CrabWindowController *ui, NSString *tabId, NSDictionary *existing) {
+static NSMutableDictionary *BuildSavedConversationForTab(NSString *tabId, NSDictionary *existing) {
     if (!tabId.length) return nil;
     NSDictionary *owner = FindTabOwner(tabId);
     if (!owner || [owner[@"isIncognito"] boolValue]) return nil;
@@ -1501,17 +1518,33 @@ static NSMutableDictionary *BuildSavedConversationForTab(CrabWindowController *u
     if (gChatDraftEdited && [gChatDraftEdited containsObject:tabId]) draft = gChatDrafts[tabId];
     if (![draft isKindOfClass:NSString.class]) draft = ConversationString(existing, @"draft");
     if (![draft isKindOfClass:NSString.class]) draft = @"";
-    NSDictionary *session = PageSessionForTab(psid);
+    NSDictionary *root = LoadPageSessionsRoot(), *session = nil;
+    if (!root) return nil;
+    for (NSDictionary *page in root[@"sessions"]) {
+        if (![page[@"id"] isEqual:psid] && ![page[@"tabId"] isEqual:tabId]) continue;
+        if (session || ![page[@"id"] isEqual:psid] || ![page[@"tabId"] isEqual:tabId] || ![page[@"profileId"] isEqual:profileId]) return nil;
+        session = page;
+    }
     NSArray *turns = [session[@"turns"] isKindOfClass:NSArray.class] ? session[@"turns"] : @[];
     NSMutableArray *requests = [NSMutableArray array];
-    NSDictionary *lastContext = nil;
+    // An evicted page or turn cannot erase its archived history on autosave.
+    NSSet *live = [NSSet setWithArray:[turns valueForKey:@"id"]];
+    for (NSDictionary *request in existing[@"requests"])
+        if (![live containsObject:request[@"id"]]) [requests addObject:request];
+    NSDictionary *lastContext = requests.lastObject[@"context"];
     for (id item in turns) {
         if (![item isKindOfClass:NSDictionary.class]) continue;
-        [requests addObject:SavedRequestFromTurn(item, tabId)];
-        if ([item[@"context"] isKindOfClass:NSDictionary.class]) lastContext = item[@"context"];
+        NSDictionary *request = SavedRequestFromTurn(item, tabId);
+        if (!ConversationString(item, @"recipientSessionID").length) {
+            for (NSDictionary *archived in existing[@"requests"]) {
+                if ([archived[@"id"] isEqual:item[@"id"]]) { request = archived; break; }
+            }
+        }
+        [requests addObject:request];
+        lastContext = request[@"context"];
     }
     WKWebView *web = gViews[tabId];
-    NSDictionary *tab = TabForId(ui, tabId);
+    NSDictionary *tab = owner[@"tab"];
     NSString *liveTitle = WebTitle(web, tab[@"title"] ?: @"");
     NSString *liveUrl = web.URL.absoluteString ?: (tab[@"url"] ?: @"");
     NSString *title = liveTitle.length ? liveTitle : ConversationString(existing, @"title");
@@ -1524,8 +1557,7 @@ static NSMutableDictionary *BuildSavedConversationForTab(CrabWindowController *u
     }
     NSNumber *now = @([[NSDate date] timeIntervalSince1970]);
     NSNumber *savedAt = existing && [existing[@"savedAt"] isKindOfClass:NSNumber.class] ? existing[@"savedAt"] : now;
-    NSInteger revision = existing ? [existing[@"revision"] integerValue] + 1 : 1;
-    if (revision < 1) revision = 1;
+    NSUInteger revision = ConversationNumber(existing, @"revision").unsignedIntegerValue;
     NSMutableDictionary *thread = [@{
         @"id": psid,
         @"tabId": tabId,
@@ -1536,12 +1568,16 @@ static NSMutableDictionary *BuildSavedConversationForTab(CrabWindowController *u
         @"context": context,
         @"requests": requests,
         @"savedAt": savedAt,
-        @"updatedAt": now,
+        @"updatedAt": existing[@"updatedAt"] ?: now,
         @"revision": @(revision),
         @"isPrivate": @NO
     } mutableCopy];
     OmitSignInMetadata(thread);
     OmitSignInMetadata(context);
+    if (![thread isEqual:existing]) {
+        thread[@"revision"] = @(revision + 1);
+        thread[@"updatedAt"] = now;
+    }
     return thread;
 }
 
@@ -1551,14 +1587,23 @@ static NSString *ValidateConversationsRoot(NSDictionary *root) {
     if (!threads) return @"The saved conversation archive is malformed.";
     if (threads.count > kSavedMaxThreads) return @"Saved conversations are limited to 100 threads.";
     NSUInteger requestCount = 0;
+    NSMutableSet *ids = [NSMutableSet set];
     for (id item in threads) {
         if (![item isKindOfClass:NSDictionary.class]) return @"The saved conversation archive is malformed.";
         NSDictionary *thread = item;
+        NSString *tid = ConversationString(thread, @"id");
+        if (!tid.length || !ConversationString(thread, @"profileId").length || !ConversationString(thread, @"tabId").length ||
+            [ids containsObject:tid]) return @"The saved conversation archive has missing or duplicate identifiers.";
+        [ids addObject:tid];
         if (thread[@"isPrivate"] && ![thread[@"isPrivate"] isEqual:@NO]) return @"Private conversations are not saved.";
         id reqs = thread[@"requests"];
         if (reqs && ![reqs isKindOfClass:NSArray.class]) return @"The saved conversation archive is malformed.";
+        NSMutableSet *turns = [NSMutableSet set];
         for (id ri in reqs ?: @[]) {
             if (![ri isKindOfClass:NSDictionary.class]) return @"The saved conversation archive is malformed.";
+            NSString *turn = ConversationString(ri, @"id");
+            if (!turn.length || [turns containsObject:turn]) return @"A saved question has a missing or duplicate identifier.";
+            [turns addObject:turn];
             requestCount += 1;
             if (requestCount > kSavedMaxRequests) return @"Saved conversations are limited to 100 requests.";
             NSString *question = ConversationString(ri, @"question");
@@ -1587,7 +1632,8 @@ static NSString *WriteConversationsRoot(NSMutableDictionary *root) {
 
 // Re-read inside the same per-file lock used by the CLI. A background
 // update must not recreate a thread the person stopped saving elsewhere.
-static NSString *EditConversation(NSString *tid, NSDictionary *thread, BOOL explicitSave) {
+static NSString *EditConversation(NSDictionary *prior, NSDictionary *thread) {
+    NSString *tid = ConversationString(prior ?: thread, @"id");
     if (!tid.length) return @"The conversation has no identifier.";
     __block NSString *error;
     BOOL acquired = BNKWithStoreLock(ConversationsPath(), ^BOOL{
@@ -1598,8 +1644,9 @@ static NSString *EditConversation(NSString *tid, NSDictionary *thread, BOOL expl
         NSUInteger i = [threads indexOfObjectPassingTest:^BOOL(NSDictionary *row, __unused NSUInteger idx, __unused BOOL *stop) {
             return [ConversationString(row, @"id") isEqual:tid];
         }];
-        if (i == NSNotFound && (!thread || !explicitSave)) {
-            gSavedConversations = NormalizeSavedThreads(threads);
+        gSavedConversations = NormalizeSavedThreads(threads);
+        if (i == NSNotFound ? prior != nil : ![gSavedConversations[i] isEqual:prior]) {
+            error = @"Saved conversations changed. Review the latest version and try again.";
             return YES;
         }
         if (!thread) [threads removeObjectAtIndex:i];
@@ -1618,25 +1665,32 @@ static void SyncSavedConversationForTabIfSaved(CrabWindowController *ui, NSStrin
 
 static void ScheduleSavedConversationSync(CrabWindowController *ui, NSString *tabId) {
     if (!tabId.length || !gSupportPath.length) return;
-    ui->_savedSyncSequence += 1;
-    NSInteger token = ui->_savedSyncSequence;
+    if (!FindSavedThreadInArchive(gSavedConversations, [@"ps_" stringByAppendingString:tabId], FindTabOwner(tabId)[@"profileId"])) return;
+    if (!ui->_savedSyncs) ui->_savedSyncs = [NSMutableDictionary dictionary];
+    NSObject *token = [NSObject new];
+    ui->_savedSyncs[tabId] = token;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if (token != ui->_savedSyncSequence) return;
+        if (gClosed || ui->_retired || token != ui->_savedSyncs[tabId]) return;
         SyncSavedConversationForTabIfSaved(ui, tabId);
     });
 }
 
+static void UpdateChatSaveButton(CrabWindowController *ui);
+
 static void SyncSavedConversationForTabIfSaved(CrabWindowController *ui, NSString *tabId) {
     if (!tabId.length || !gSupportPath.length) return;
+    [ui->_savedSyncs removeObjectForKey:tabId];
     NSDictionary *owner = FindTabOwner(tabId);
     if (!owner || [owner[@"isIncognito"] boolValue]) return;
     NSString *profileId = owner[@"profileId"] ?: @"";
     NSString *psid = [@"ps_" stringByAppendingString:tabId];
-    if (!FindSavedThreadInArchive(gSavedConversations, psid, profileId)) return;
     NSDictionary *existing = FindSavedThreadInArchive(gSavedConversations, psid, profileId);
-    NSMutableDictionary *thread = BuildSavedConversationForTab(ui, tabId, existing);
-    if (!thread) return;
-    EditConversation(psid, thread, NO);
+    if (!existing) return;
+    NSDictionary *thread = BuildSavedConversationForTab(tabId, existing);
+    if ([thread isEqual:existing]) return;
+    if (thread) EditConversation(existing, thread);
+    else gConversationsArchiveError = @"Couldn’t read this page’s conversation. Your archive is unchanged.";
+    UpdateChatSaveButton(ui);
 }
 
 static void UpdateChatSaveButton(CrabWindowController *ui) {
@@ -1656,192 +1710,10 @@ static void UpdateChatSaveButton(CrabWindowController *ui) {
     NSString *psid = [@"ps_" stringByAppendingString:tabId];
     BOOL saved = FindSavedThreadInArchive(gSavedConversations, psid, profileId) != nil;
     ui->_chatSaveButton.enabled = YES;
-    ui->_chatSaveButton.title = gConversationsArchiveError.length ? @"Save Failed" : saved ? @"Stop Saving" : @"Save";
+    ui->_chatSaveButton.title = saved ? @"Stop Saving" : @"Save";
+    ui->_chatSaveButton.contentTintColor = gConversationsArchiveError.length ? NSColor.systemOrangeColor : nil;
     ui->_chatSaveButton.toolTip = gConversationsArchiveError ?: (saved ? @"Saved on this Mac — click to stop saving" : @"Save this conversation on this Mac");
     [ui->_chatSaveButton setAccessibilityLabel:saved ? @"Stop saving conversation" : @"Save conversation"];
-}
-
-static NSDictionary *ConversationTurnFromSavedRequest(NSDictionary *req) {
-    NSString *state = ConversationString(req, @"state");
-    if (!state.length || [state isEqualToString:@"pending"] || [state isEqualToString:@"received"]) state = @"disconnected";
-    NSDictionary *context = SourceFromConversationContext(req[@"context"], ConversationString(req, @"tabId"));
-    NSString *answerMode = ConversationString(req, @"answerMode");
-    if (!answerMode.length) answerMode = @"full_answer";
-    NSMutableDictionary *turn = [@{
-        @"id": ConversationString(req, @"id"),
-        @"question": ConversationString(req, @"question"),
-        @"context": @{
-            @"url": ConversationString(context, @"url"),
-            @"title": ConversationString(context, @"title"),
-            @"text": ConversationString(context, @"text"),
-            @"selectedText": ConversationString(context, @"selectedText"),
-            @"documentVersion": ConversationNumber(context, @"documentVersion")
-        },
-        @"answerMode": answerMode,
-        @"state": state,
-        @"answer": ConversationString(req, @"answer"),
-        @"startUTF16": ConversationNumber(req, @"startUTF16"),
-        @"lengthUTF16": ConversationNumber(req, @"lengthUTF16"),
-        @"sourceQuotes": [req[@"sourceQuotes"] isKindOfClass:NSArray.class] ? req[@"sourceQuotes"] : @[],
-        @"createdAt": ConversationNumber(req, @"createdAt"),
-        @"updatedAt": ConversationNumber(req, @"updatedAt"),
-        @"answeredAt": ConversationNumber(req, @"answeredAt")
-    } mutableCopy];
-    NSString *revisionOf = ConversationString(req, @"revisionOf");
-    if (revisionOf.length) turn[@"revisionOf"] = revisionOf;
-    NSString *targetQuote = ConversationString(req, @"targetQuote");
-    if (targetQuote.length) turn[@"targetQuote"] = targetQuote;
-    return turn;
-}
-
-static void AppendRestoredChatEvents(CrabWindowController *ui, NSArray *requests, NSString *psid) {
-    if (!requests.count) return;
-    NSMutableSet *seen = [NSMutableSet set];
-    NSString *chatPath = ChatLogPath();
-    if (chatPath.length) {
-        NSString *raw = [NSString stringWithContentsOfFile:chatPath encoding:NSUTF8StringEncoding error:nil] ?: @"";
-        for (NSString *line in [raw componentsSeparatedByString:@"\n"]) {
-            NSString *trim = [line stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-            if (!trim.length) continue;
-            id obj = [NSJSONSerialization JSONObjectWithData:[trim dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
-            if (![obj isKindOfClass:NSDictionary.class]) continue;
-            NSString *turnId = ConversationString(obj, @"turn_id");
-            NSString *role = ConversationString(obj, @"role");
-            if (turnId.length && role.length) [seen addObject:[NSString stringWithFormat:@"%@|%@", role, turnId]];
-        }
-    }
-    for (NSDictionary *req in requests) {
-        NSString *rid = ConversationString(req, @"id");
-        if (!rid.length) continue;
-        NSString *question = ConversationString(req, @"question");
-        NSString *personKey = [NSString stringWithFormat:@"person|%@", rid];
-        if (![seen containsObject:personKey]) {
-            AppendChatLine(ui, @{@"role": @"person", @"text": question, @"turn_id": rid, @"restored": @YES});
-            [seen addObject:personKey];
-        }
-        NSString *answer = ConversationString(req, @"answer");
-        NSString *agentKey = [NSString stringWithFormat:@"agent|%@", rid];
-        if (answer.length && ![seen containsObject:agentKey]) {
-            AppendChatLine(ui, @{@"role": @"agent", @"text": answer, @"turn_id": rid, @"page_session_id": psid ?: @"", @"restored": @YES});
-            [seen addObject:agentKey];
-        }
-    }
-}
-
-static void ShowSavedConversationTranscript(NSDictionary *thread) {
-    if (!thread) return;
-    NSMutableString *out = [NSMutableString string];
-    NSString *title = ConversationString(thread, @"title");
-    NSString *url = ConversationString(thread, @"url");
-    [out appendFormat:@"%@\n%@\nSaved %@ · %lu archived request(s)\n", title.length ? title : @"Saved conversation", url.length ? url : @"(no address)", FormatWhen(thread[@"updatedAt"] ?: thread[@"savedAt"]), (unsigned long)([thread[@"requests"] isKindOfClass:NSArray.class] ? [(NSArray *)thread[@"requests"] count] : 0)];
-    NSString *draft = ConversationString(thread, @"draft");
-    if (draft.length) [out appendFormat:@"\nDraft:\n%@\n", draft];
-    NSArray *requests = [thread[@"requests"] isKindOfClass:NSArray.class] ? thread[@"requests"] : @[];
-    for (NSDictionary *req in requests) {
-        if (![req isKindOfClass:NSDictionary.class]) continue;
-        NSString *question = ConversationString(req, @"question");
-        NSString *answer = ConversationString(req, @"answer");
-        if (question.length) [out appendFormat:@"\nQuestion:\n%@\n", question];
-        if (answer.length) [out appendFormat:@"\nReply:\n%@\n", answer];
-    }
-    NSAlert *alert = [[NSAlert alloc] init];
-    alert.messageText = @"Saved Conversation";
-    alert.informativeText = TruncateText(out, 8000);
-    [alert addButtonWithTitle:@"Close"];
-    [alert runModal];
-}
-
-static void RestoreSavedConversationThread(CrabWindowController *ui, NSDictionary *thread) {
-    if (!thread) return;
-    NSString *tabId = ConversationString(thread, @"tabId");
-    NSString *profileId = ConversationString(thread, @"profileId");
-    NSString *currentProfile = ui->_space[@"profileId"] ?: @"";
-    if (profileId.length && ![profileId isEqualToString:currentProfile]) {
-        ShowError(@"That saved conversation belongs to another profile. Switch to that profile first.");
-        return;
-    }
-    if (!tabId.length || !TabForId(ui, tabId)) {
-        ShowSavedConversationTranscript(thread);
-        return;
-    }
-    SelectTab(ui, tabId);
-    if (!gChatDrafts) gChatDrafts = [NSMutableDictionary dictionary];
-    if (!gChatDraftEdited) gChatDraftEdited = [NSMutableSet set];
-    NSString *draft = ConversationString(thread, @"draft");
-    gChatDrafts[tabId] = draft;
-    gDraftQuestions[tabId] = draft.length ? @"" : nil;
-    [gChatDraftEdited removeObject:tabId];
-    if (ui->_chatInput) ui->_chatInput.stringValue = draft;
-    FitChatDraft(ui);
-    NSString *psid = ConversationString(thread, @"id");
-    if (!psid.length) psid = [@"ps_" stringByAppendingString:tabId];
-    NSMutableDictionary *root = LoadPageSessionsRoot();
-    NSMutableArray *sessions = [root[@"sessions"] isKindOfClass:NSArray.class] ? [root[@"sessions"] mutableCopy] : [NSMutableArray array];
-    NSMutableDictionary *session = nil;
-    NSUInteger found = NSNotFound;
-    for (NSUInteger i = 0; i < sessions.count; i++) {
-        if ([sessions[i] isKindOfClass:NSDictionary.class] && [ConversationString(sessions[i], @"id") isEqualToString:psid]) {
-            session = [sessions[i] mutableCopy];
-            found = i;
-            break;
-        }
-    }
-    if (!session) {
-        session = [NSMutableDictionary dictionaryWithDictionary:@{
-            @"id": psid,
-            @"tabId": tabId,
-            @"profileId": currentProfile,
-            @"title": ConversationString(thread, @"title"),
-            @"url": ConversationString(thread, @"url"),
-            @"isPrivate": @NO,
-            @"turns": [NSMutableArray array],
-            @"sharedContexts": [NSMutableArray array],
-            @"lastActiveAt": @0
-        }];
-    }
-    NSMutableArray *turns = [session[@"turns"] isKindOfClass:NSArray.class] ? [session[@"turns"] mutableCopy] : [NSMutableArray array];
-    NSMutableDictionary<NSString *, NSNumber *> *turnIndexes = [NSMutableDictionary dictionary];
-    for (NSUInteger i = 0; i < turns.count; i++) {
-        NSDictionary *turn = turns[i];
-        if (![turn isKindOfClass:NSDictionary.class]) continue;
-        NSString *tid = ConversationString(turn, @"id");
-        if (tid.length) turnIndexes[tid] = @(i);
-    }
-    NSMutableArray *added = [NSMutableArray array];
-    NSArray *requests = [thread[@"requests"] isKindOfClass:NSArray.class] ? thread[@"requests"] : @[];
-    for (NSDictionary *req in requests) {
-        if (![req isKindOfClass:NSDictionary.class]) continue;
-        NSString *rid = ConversationString(req, @"id");
-        if (!rid.length) continue;
-        NSDictionary *restoredTurn = ConversationTurnFromSavedRequest(req);
-        NSNumber *idxNumber = turnIndexes[rid];
-        if (idxNumber) {
-            NSUInteger idx = idxNumber.unsignedIntegerValue;
-            NSDictionary *liveTurn = [turns[idx] isKindOfClass:NSDictionary.class] ? turns[idx] : @{};
-            NSString *liveState = ConversationString(liveTurn, @"state");
-            NSString *archivedState = ConversationString(restoredTurn, @"state");
-            BOOL liveTerminal = [liveState isEqualToString:@"answered"] || [liveState isEqualToString:@"cancelled"] || [liveState isEqualToString:@"expired"];
-            BOOL archivedTerminal = [archivedState isEqualToString:@"answered"] || [archivedState isEqualToString:@"cancelled"] || [archivedState isEqualToString:@"expired"];
-            double liveUpdated = ConversationNumber(liveTurn, @"updatedAt").doubleValue;
-            double archivedUpdated = ConversationNumber(restoredTurn, @"updatedAt").doubleValue;
-            if (liveTerminal && (!archivedTerminal || liveUpdated >= archivedUpdated)) continue;
-            turns[idx] = restoredTurn;
-            [added addObject:req];
-        } else {
-            [turns addObject:restoredTurn];
-            turnIndexes[rid] = @(turns.count - 1);
-            [added addObject:req];
-        }
-    }
-    session[@"turns"] = turns;
-    session[@"lastActiveAt"] = @([[NSDate date] timeIntervalSince1970]);
-    if (found != NSNotFound) sessions[found] = session; else [sessions addObject:session];
-    if (sessions.count > 100) [sessions removeObjectsInRange:NSMakeRange(0, sessions.count - 100)];
-    root[@"sessions"] = sessions;
-    if (!SavePageSessionsRoot(root)) { ShowError(@"The thread changed while opening the saved conversation. Try again."); return; }
-    AppendRestoredChatEvents(ui, added, psid);
-    UpdateChatSaveButton(ui);
-    RefreshChatContextStrip(ui);
 }
 
 static NSString *CooperationFilePath(void) {
@@ -2515,6 +2387,7 @@ static void UpdateLibraryButtons(CrabWindowController *ui) {
     if (ui->_libraryRemoveButton) {
         ui->_libraryRemoveButton.enabled = has;
         ui->_libraryRemoveButton.hidden = workKind;
+        ui->_libraryRemoveButton.title = savedKind ? @"Stop Saving" : @"Remove";
     }
     if (ui->_libraryCancelButton) {
         ui->_libraryCancelButton.hidden = !downloadsKind;
@@ -2895,6 +2768,7 @@ static BOOL SavePatch(void) {
     for (CrabWindowController *ui in gWindows) {
         SaveActiveSpaceState(ui);
         if (ui->_activeTab.length) SyncSavedConversationForTabIfSaved(ui, ui->_activeTab);
+        for (NSString *tab in ui->_savedSyncs.allKeys) SyncSavedConversationForTabIfSaved(ui, tab);
         NSString *sid = ui->_lastPublicSpace;
         if (!sid.length) return NO;
         [windows addObject:@{@"id":ui->_windowId, @"activeSpace":sid}];
@@ -3985,7 +3859,7 @@ static void RefreshAgentFeed(CrabWindowController *ui, BOOL paused) {
     feed.selectedRange = NSMakeRange(0,0);
 }
 
-static void RefreshPageRequests(CrabWindowController *ui, BOOL sessionsChanged) {
+static void RefreshPageRequests(BOOL sessionsChanged) {
     static NSDictionary *lastSnapshot;
     NSMutableDictionary *root = LoadPageSessionsRoot();
     BOOL changed = lastSnapshot != gPageSnapshot;
@@ -4041,7 +3915,8 @@ static void RefreshPageRequests(CrabWindowController *ui, BOOL sessionsChanged) 
     if (changed) {
         for (NSUInteger i = 0; i < diskCount; i++) {
             NSString *tab = ConversationString(sessions[i], @"tabId");
-            if (tab.length) ScheduleSavedConversationSync(ui, tab);
+            CrabWindowController *owner = ControllerForTab(tab);
+            if (owner) ScheduleSavedConversationSync(owner, tab);
         }
         PageRequestsChanged();
     }
@@ -4056,7 +3931,7 @@ static void RefreshAgentMode(CrabWindowController *ui) {
     ui->_sessionRows = sessions;
     if (changed && ui->_workSwitcher.selectedSegment == 1) UpdateSideWork(ui);
     if (gPrivateQuestions.count) ExpirePrivatePrompts(ui, [NSSet setWithArray:[sessions valueForKey:@"id"]]);
-    RefreshPageRequests(ui, changed);
+    RefreshPageRequests(changed);
     if (ui->_setupPanel.visible) [ui->_setupPanel refresh];
     if (ui->_pageConsent) [(CrabShareEditor *)ui->_pageConsent.contentViewController refreshRecipient:changed];
     ui->_approvalRows = paused ? @[] : LiveApprovalRows(ui, sessions, ReadJSONFile(AgentApprovalPath()));
@@ -4373,6 +4248,88 @@ static void NewBrowserTab(CrabWindowController *ui, NSString *address, BOOL back
 
 static BOOL LibraryReady(CrabWindowController *ui) {
     return ui && !ui->_retired && !ui->_window.miniaturized && ChosenWindow(ui->_libraryPanel);
+}
+
+// The archive remains readable when the source tab is gone, the person is
+// editing a different draft, or restoring would replace live work.
+static void ShowSavedConversationTranscript(NSPanel *host, NSDictionary *thread, BOOL draftConflict) {
+    NSMutableString *out = [NSMutableString string];
+    NSString *title = ConversationString(thread, @"title");
+    NSString *url = ConversationString(thread, @"url");
+    if (title.length) [out appendFormat:@"%@\n", title];
+    if (url.length) [out appendFormat:@"%@\n", url];
+    [out appendFormat:@"Saved %@\n", FormatWhen(thread[@"updatedAt"] ?: thread[@"savedAt"])];
+    NSString *draft = ConversationString(thread, @"draft");
+    if (draft.length) [out appendFormat:@"\nDraft\n%@\n", draft];
+    for (NSDictionary *req in thread[@"requests"]) {
+        NSString *question = ConversationString(req, @"question");
+        NSString *answer = ConversationString(req, @"answer");
+        if (question.length) [out appendFormat:@"\nYou\n%@\n", question];
+        if (answer.length) [out appendFormat:@"\nReply\n%@\n", answer];
+    }
+    NSAlert *sheet = [NSAlert new];
+    sheet.messageText = @"Saved Conversation";
+    sheet.informativeText = draftConflict ? @"Your current draft is unchanged. You can copy text from the saved conversation." :
+        @"This tab isn’t open in this space. You can read and copy the conversation here.";
+    sheet.accessoryView = ReadOnlyPreview(out, @"Saved conversation transcript", NSMakeRect(0,0,456,286));
+    [sheet addButtonWithTitle:@"Done"];
+    [sheet beginSheetModalForWindow:host completionHandler:^(__unused NSModalResponse result) {}];
+}
+
+static BOOL DraftInUse(CrabWindowController *ui, NSString *tab) {
+    return [gChatDraftEdited containsObject:tab] || gDraftQuestions[tab] || gChatDrafts[tab].length ||
+        ([ui->_activeTab isEqual:tab] && (ui->_chatInput.stringValue.length || ui->_chatInput.currentEditor));
+}
+
+static void OpenSavedThread(CrabWindowController *ui, NSDictionary *thread) {
+    if (!LibraryReady(ui) || ![ui->_libraryKind isEqual:@"saved"] || ActiveProfileIncognito(ui)) return;
+    NSPanel *host = ui->_libraryPanel;
+    NSString *tab = ConversationString(thread, @"tabId"), *profile = ui->_space[@"profileId"];
+    if (!tab.length || ![thread[@"profileId"] isEqual:profile] || ![thread[@"id"] isEqual:[@"ps_" stringByAppendingString:tab]]) return;
+    if (gUiRequest) { PanelNotice(host, @"Another browser update is in progress. Try again."); return; }
+    NSDictionary *target = TabForId(ui, tab);
+    NSString *draft = ConversationString(thread, @"draft");
+    BOOL fill = target && draft.length && !DraftInUse(ui, tab);
+    BOOL conflict = target && draft.length && !fill &&
+        ![draft isEqual:[ui->_activeTab isEqual:tab] ? ui->_chatInput.stringValue : gChatDrafts[tab]];
+    BOOL restore = target && !conflict;
+    WKWebView *page = gViews[tab];
+    NSNumber *version = gTabDocumentVersions[tab] ?: @0;
+    InteractionCheck original = TrackInteraction(ui, host, nil);
+    InteractionCheck current = ^BOOL{
+        return original() && LibraryReady(ui) && host == ui->_libraryPanel && [ui->_libraryKind isEqual:@"saved"] &&
+            [ui->_libraryRows containsObject:thread] && target == TabForId(ui, tab) && page == gViews[tab] &&
+            [version isEqual:gTabDocumentVersions[tab] ?: @0] && (!fill || !DraftInUse(ui, tab));
+    };
+    host.subtitle = @"";
+    NSDictionary *request = @{@"kind":@"conversation_open", @"restore":@(restore), @"thread":thread};
+    NSData *data = [NSJSONSerialization dataWithJSONObject:request options:0 error:nil];
+    if (QueueUIRequest(data, ^(NSDictionary *reply) {
+        if (!current()) return;
+        if (![reply[@"opened"] boolValue]) {
+            LoadSavedConversationsFromDisk();
+            UpdateChatSaveButton(ui);
+            RefreshLibraryTable(ui);
+            PanelNotice(host, gConversationsArchiveError ?: @"Couldn’t open the conversation. Review Saved and try again.");
+            return;
+        }
+        if (!restore) { ShowSavedConversationTranscript(host, thread, conflict); return; }
+        if (fill) {
+            gChatDrafts[tab] = draft;
+            gDraftQuestions[tab] = @"";
+            if ([ui->_activeTab isEqual:tab]) {
+                ui->_chatInput.stringValue = draft;
+                FitChatDraft(ui);
+            }
+        }
+        gPageStamp = nil;
+        if ([ui->_activeTab isEqual:tab]) {
+            ui->_chatRaw = nil;
+            RefreshChatPane(ui);
+            RefreshChatContextStrip(ui);
+        }
+        PanelNotice(host, @"Conversation restored to its tab.");
+    })) gUiMaySend = current;
 }
 
 // A visit in a second window can change the review without touching the
@@ -5300,7 +5257,7 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     if (row < 0 || (NSUInteger)row >= self->_libraryRows.count) return;
     NSDictionary *item = self->_libraryRows[(NSUInteger)row];
     if ([self->_libraryKind isEqual:@"saved"]) {
-        [self openSavedConversation:item];
+        OpenSavedThread(self, item);
         return;
     }
     if ([self->_libraryKind isEqual:@"work"]) {
@@ -5330,8 +5287,9 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     if (row < 0 || (NSUInteger)row >= self->_libraryRows.count) return;
     NSDictionary *item = self->_libraryRows[(NSUInteger)row];
     if ([self->_libraryKind isEqual:@"saved"]) {
-        NSString *error = EditConversation(ConversationString(item, @"id"), nil, NO);
-        if (error.length) ShowError(error);
+        if (ActiveProfileIncognito(self) || ![item[@"profileId"] isEqual:_space[@"profileId"]]) return;
+        NSString *error = EditConversation(item, nil);
+        PanelNotice(_libraryPanel, error ?: @"Stopped saving. Your live conversation is unchanged.");
         UpdateChatSaveButton(self);
         RefreshLibraryTable(self);
         return;
@@ -5423,6 +5381,7 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     ScheduleSavedConversationSync(self, self->_activeTab);
 }
 - (void)toggleSaveConversation:(id)sender {
+    if (!BrowserWindowReady(self) || [(NSTextView *)_chatInput.currentEditor hasMarkedText]) return;
     NSString *tabId = self->_activeTab ?: @"";
     if (!tabId.length) return;
     if (!gChatDrafts) gChatDrafts = [NSMutableDictionary dictionary];
@@ -5433,21 +5392,17 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     }
     NSDictionary *owner = FindTabOwner(tabId);
     if (!owner || [owner[@"isIncognito"] boolValue]) {
-        ShowError(@"Private conversations are not saved.");
+        PanelNotice(_window, @"Private conversations are not saved.");
         return;
     }
     NSString *profileId = owner[@"profileId"] ?: @"";
     NSString *psid = [@"ps_" stringByAppendingString:tabId];
     NSDictionary *existing = FindSavedThreadInArchive(gSavedConversations, psid, profileId);
-    if (existing) {
-        NSString *error = EditConversation(psid, nil, NO);
-        if (error.length) { ShowError(error); return; }
-    } else {
-        NSMutableDictionary *thread = BuildSavedConversationForTab(self, tabId, nil);
-        if (!thread) { ShowError(@"This conversation cannot be saved."); return; }
-        NSString *error = EditConversation(psid, thread, YES);
-        if (error.length) { ShowError(error); return; }
-    }
+    NSDictionary *thread = existing ? nil : BuildSavedConversationForTab(tabId, nil);
+    if (!existing && !thread) { PanelNotice(_window, @"This conversation cannot be saved."); return; }
+    NSString *error = EditConversation(existing, thread);
+    if (error) PanelNotice(_window, error);
+    else [_savedSyncs removeObjectForKey:tabId];
     UpdateChatSaveButton(self);
     if (self->_libraryPanel.visible && [self->_libraryKind isEqual:@"saved"]) RefreshLibraryTable(self);
 }
@@ -6036,11 +5991,6 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
 - (void)showDownloads:(id)sender { [self openLibraryKind:@"downloads"]; }
 - (void)showWork:(id)sender { [self openLibraryKind:@"work"]; }
 - (void)showSaved:(id)sender { [self openLibraryKind:@"saved"]; }
-- (void)openSavedConversation:(NSDictionary *)thread {
-    if (!thread) return;
-    [self->_libraryPanel orderOut:nil];
-    RestoreSavedConversationThread(self, thread);
-}
 - (void)switchAgentView:(id)sender {
     BOOL work = self->_workSwitcher.selectedSegment == 1;
     self->_chatScroll.hidden = work;

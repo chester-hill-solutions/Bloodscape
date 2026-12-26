@@ -669,6 +669,7 @@ int main(int argc, char **argv) {
         TestDelayedCommands();
         TestNamingSheets();
         TestHistoryReview();
+        TestSavedConversations([NSString stringWithUTF8String:argv[2]]);
         @autoreleasepool { TestPageActions(); }
         TestWorkReplies();
         id activity = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep

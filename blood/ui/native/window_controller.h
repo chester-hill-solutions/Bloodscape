@@ -122,7 +122,7 @@
     NSRange _latestAnswerRange;
     NSDictionary *_latestAnswer;
     NSString *_pageThreadTabId;
-    NSInteger _savedSyncSequence;
+    NSMutableDictionary<NSString *, NSObject *> *_savedSyncs;
     NSView *_sidebarView;
     NSView *_sidebarDividerView;
     NSLayoutConstraint *_sidebarWidthConstraint;
@@ -229,7 +229,6 @@
 - (void)showBookmarks:(id)sender;
 - (void)showDownloads:(id)sender;
 - (void)showSaved:(id)sender;
-- (void)openSavedConversation:(NSDictionary *)thread;
 - (void)splitRight:(id)sender;
 - (void)splitDown:(id)sender;
 - (void)profileChanged:(id)sender;

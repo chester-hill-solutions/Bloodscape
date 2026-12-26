@@ -200,7 +200,7 @@ static CrabClipDraft *DraftForPage(NSDictionary *source) {
 - (void)present;
 @end
 
-static NSScrollView *SharePreview(NSString *text, NSString *label, NSRect frame) {
+static NSScrollView *ReadOnlyPreview(NSString *text, NSString *label, NSRect frame) {
     NSScrollView *scroll = [NSTextView scrollableTextView];
     scroll.frame = frame;
     scroll.borderType = NSNoBorder;
@@ -218,7 +218,7 @@ static NSScrollView *SharePreview(NSString *text, NSString *label, NSRect frame)
     view.textContainerInset = NSMakeSize(3, 4);
     view.accessibilityLabel = label;
     view.string = text;
-    [view.layoutManager ensureLayoutForTextContainer:view.textContainer];
+    view.layoutManager.allowsNonContiguousLayout = YES;
     [view setSelectedRange:NSMakeRange(0, 0)];
     [view scrollRangeToVisible:NSMakeRange(0, 0)];
     return scroll;
@@ -486,7 +486,7 @@ static NSScrollView *SharePreview(NSString *text, NSString *label, NSRect frame)
             gutter.frame = NSMakeRect(6,h-23,18,17);
             [block addSubview:gutter];
             NSString *label = [NSString stringWithFormat:@"%@ %lu", kind, (unsigned long)i+1];
-            [block addSubview:SharePreview(quote, label, NSMakeRect(22,2,line-47,h-4))];
+            [block addSubview:ReadOnlyPreview(quote, label, NSMakeRect(22,2,line-47,h-4))];
             NSButton *remove = ShareIcon(@"xmark.circle.fill", [@"Remove " stringByAppendingString:label.lowercaseString], self, @selector(remove:));
             remove.frame = NSMakeRect(line-26,h/2-12,24,24);
             remove.tag = i;
@@ -507,7 +507,7 @@ static NSScrollView *SharePreview(NSString *text, NSString *label, NSRect frame)
         for (NSDictionary *source in _attachments) {
             [text appendFormat:@"\n\nAttached page\n%@\n%@\n\n%@", source[@"title"], source[@"url"], source[@"text"]];
         }
-        [previews addObject:SharePreview(text, @"Question and exact excerpts to send", NSMakeRect(0,0,line,104))];
+        [previews addObject:ReadOnlyPreview(text, @"Question and exact excerpts to send", NSMakeRect(0,0,line,104))];
     }
     CGFloat height = 120;
     for (NSView *preview in previews) height += NSHeight(preview.frame) + 5;

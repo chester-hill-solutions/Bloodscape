@@ -297,12 +297,12 @@ Call `ask_user`, `request_permission` and `fill_secret` individually, outside `r
   (100 threads / 100 requests / 16 MiB encoded, 0600 atomic writes). The chat
   **Save** button archives the active nonprivate page thread; **Stop Saving**
   removes its archive entry while keeping the live thread and draft. Draft edits
-  and new turns/answers autosave; Library → **Saved** lists archive rows and
-  **Restore** (or double-click) restores drafts, historical source snapshots,
-  answers, source quotes and revision metadata into the open page thread while
-  waiting requests become `disconnected` (never redelivered, selected or
-  answered; no consent, delivery or page authority is restored). Closed-tab
-  archives show a read-only transcript. Private profiles/conversations are
+  and new replies autosave independently for each tab. In Library → **Saved**,
+  **Restore** (or double-click) fills in missing history and an unused draft
+  without switching tabs. A closed tab or a conflicting draft opens the full,
+  selectable transcript. Restoring leaves live requests alone. Archived
+  questions have no recipient or page access, and waiting questions return as
+  `disconnected`. Private profiles and conversations are
   never saved. Corrupt or newer-schema archives are preserved byte-for-byte as
   `conversations.recovery-<n>.json` (0600) and never overwritten.
   `crab conversations [list|show ID|stop ID]` inspects or stops saving entries.

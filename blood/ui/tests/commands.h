@@ -52,6 +52,20 @@ static void FinishPicker(NSWindow *parent, NSWindow *next) {
     });
 }
 
+// The fixtures use commands with a short status response.
+static NSDictionary *RunCLI(NSString *executable, NSArray *args) {
+    NSTask *task = [NSTask new];
+    task.executableURL = [NSURL fileURLWithPath:executable];
+    task.arguments = [@[@"--support",gSupportPath] arrayByAddingObjectsFromArray:args];
+    NSPipe *pipe = [NSPipe pipe];
+    task.standardOutput = pipe;
+    CHECK([task launchAndReturnError:nil]);
+    Until(^BOOL{ return !task.running; });
+    CHECK(!task.terminationStatus);
+    NSData *data = [pipe.fileHandleForReading readDataToEndOfFile];
+    return data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+}
+
 // Cross the real process boundary: Blood parks a call, AppKit reads and
 // decides it, and the same stdio client receives the original RPC id.
 static void TestApprovalBridge(NSString *executable) {
@@ -123,16 +137,7 @@ static void TestApprovalBridge(NSString *executable) {
     NSDictionary *writer = TabWriters().firstObject;
     CHECK(writer && [writer[@"pid"] intValue] == agent.processIdentifier);
     NSDictionary *(^cli)(NSArray *) = ^NSDictionary *(NSArray *args) {
-        NSTask *task = [NSTask new];
-        task.executableURL = agent.executableURL;
-        task.arguments = [@[@"--support",gSupportPath] arrayByAddingObjectsFromArray:args];
-        NSPipe *pipe = [NSPipe pipe];
-        task.standardOutput = pipe;
-        CHECK([task launchAndReturnError:nil]);
-        Until(^BOOL{ return !task.running; });
-        CHECK(!task.terminationStatus);
-        NSData *data = [pipe.fileHandleForReading readDataToEndOfFile];
-        return [args[0] isEqual:@"cooperate"] ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        return RunCLI(executable, args);
     };
     cli(@[@"navigate", @"https://review.example.test/only-in-workspace?article=3"]);
     NSDictionary *share = cli(@[@"cooperate", @"share", @"si_personal", writer[@"id"]]);

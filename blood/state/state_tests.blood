@@ -380,6 +380,63 @@ test "cooperation shares preserve generation, handback note and pause" {
     }
 }
 
+test "saved conversation restoration is exact, non-evicting and preserves live delivery" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("crab-restoring")?
+        defer std.test.TempDir.close_quiet(move t)
+        let support = t.path()
+        let path = std.path.join(support, "conversations.json")
+        let pages = std.path.join(support, "page-sessions.json")
+        let excerpt = ConversationSource { tab_id: "tab", document_version: 9, text: "Frozen source", url: "https://example.test" }
+        let req = ConversationRequest { id: "old", question: "Earlier", state: "answered", context: excerpt, answer: "Reply",
+            revision_of: .Some("parent"), target_quote: .Some("passage"), length_utf16: 7, source_quotes: ["Frozen"] }
+        let pending = ConversationRequest { id: "waiting", question: "Later", state: "received" }
+        let thread = SavedConversation { id: "ps_tab", tab_id: "tab", profile_id: "personal", requests: [req, pending], draft: "京都" }
+        let saved = ConversationsFile { schema_version: 1, threads: [thread] }
+        assert save_conversations(path, saved, conversation_max_bytes())?
+        let review = ConversationOpen { thread: load_conversations(path, conversation_max_bytes()).snap.threads[0].clone(), restore: false }
+        assert review.open(support, 1.0) && !std.sys.Fs.exists(pages)?
+        review.restore = true
+        let changed = review.clone()
+        changed.thread.requests[0].answer = "Different"
+        assert !changed.open(support, 2.0) && !std.sys.Fs.exists(pages)?
+        assert std.sys.Fs.with_lock("$path.lock", .Exclusive, || -> bool { !review.open(support, 2.0) })?
+        assert std.sys.Fs.with_lock("$pages.lock", .Exclusive, || -> bool { !review.open(support, 2.0) })?
+        assert review.open(support, 3.0)
+        let restored = load_page_sessions(pages, 0)?
+        let first = restored.sessions[0].turns[0]
+        assert first.answer == "Reply" && first.recipient_session_id.is_empty() && first.shared_contexts.is_empty()
+        assert first.length_utf16 == 7 && first.revision_of == .Some("parent") && first.source_quotes == ["Frozen"]
+        assert first.context.tab_id.is_empty() && first.context.document_version == 0 && first.context.text == "Frozen source"
+        assert restored.sessions[0].turns[1].state == "disconnected"
+        let live = PageTurn { id: "waiting", question: "Later", recipient_session_id: "person-picked", state: "received", created_at: 3.0 }
+        let row = PageSessionRecord { id: "ps_tab", tab_id: "tab", profile_id: "personal", turns: [live.clone()] }
+        let existing = PageSessionsFile { sessions: [row.clone()] }
+        assert save_page_sessions(pages, existing)?
+        assert review.open(support, 4.0)
+        let merged = load_page_sessions(pages, 0)?
+        assert merged.sessions[0].turns.len() == 2 && merged.sessions[0].turns[1] == live
+        assert review.open(support, 5.0) && load_page_sessions(pages, 0)? == merged
+        let foreign = row.clone()
+        foreign.profile_id = "other"
+        let collision = row.clone()
+        collision.tab_id = "elsewhere"
+        collision.id = "ps_elsewhere"
+        let full = PageSessionsFile { sessions: [] }
+        for i in 0..100 { full.sessions.push(PageSessionRecord { id: "ps_other$i", tab_id: "other$i", profile_id: "personal" }) }
+        for snap in [PageSessionsFile { sessions: [foreign] }, PageSessionsFile { sessions: [collision] },
+            PageSessionsFile { sessions: [row.clone(), row] }, full] {
+            assert save_page_sessions(pages, snap)?
+            assert !review.open(support, 6.0) && load_page_sessions(pages, 0)? == snap
+        }
+        assert write_text_atomic(pages, "{broken")?
+        assert !review.open(support, 7.0) && std.sys.Fs.read_text(pages)? == "{broken"
+        assert save_conversations(path, ConversationsFile { schema_version: 1, threads: [] }, conversation_max_bytes())?
+        review.restore = false
+        assert !review.open(support, 8.0)
+    }
+}
+
 test "saved conversations archive restores passively, bounds and preserves future files" {
     provide { std.sys.Host } {
         let t = std.test.TempDir.with_prefix("crab-conversations")?
@@ -431,9 +488,13 @@ test "saved conversations archive restores passively, bounds and preserves futur
         assert std.sys.Fs.read_text(corrupt_path)? == "{broken"
         // request bound is enforced
         let many: Vec<ConversationRequest> = []
-        for i in 0..101 { many.push(ConversationRequest { id: "pt_many", question: "q" }) }
+        for i in 0..101 { many.push(ConversationRequest { id: "pt_many$i", question: "q" }) }
         let bounded = ConversationsFile { schema_version: 1, threads: [SavedConversation { id: "ps_many", tab_id: "si_many", profile_id: "pf_personal", requests: many }] }
         assert !conversations_within_bounds(bounded, conversation_max_bytes())
+        assert !conversations_within_bounds(ConversationsFile { schema_version: 1, threads: [thread.clone(), thread.clone()] }, conversation_max_bytes())
+        let duplicate = snap.clone()
+        duplicate.threads[0].requests.push(thread.requests[0].clone())
+        assert !conversations_within_bounds(duplicate, conversation_max_bytes())
     }
 }
 
