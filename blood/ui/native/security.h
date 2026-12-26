@@ -55,12 +55,12 @@ static NSString *OwnerMethod(void) {
 
 // A fresh context for each decision. Never retry a failed check with a
 // weaker app-supplied prompt or accept a callback from a previous panel.
-static void CheckOwner(NSString *reason, void (^reply)(BOOL, NSString *)) {
-    CancelOwnerCheck();
-    if (!NSApp.active || !NSApp.keyWindow) {
+static void CheckOwner(NSWindow *window, NSString *reason, void (^reply)(BOOL, NSString *)) {
+    if (!NSApp.active || NSApp.keyWindow != window || window.attachedSheet) {
         reply(NO, @"Choose this window and try again.");
         return;
     }
+    CancelOwnerCheck();
     LAContext *context = [LAContext new];
     if (![context canEvaluatePolicy:LAPolicyDeviceOwnerAuthentication error:nil]) {
         reply(NO, @"Mac authentication is unavailable. Check your login password in System Settings.");
@@ -117,10 +117,10 @@ static NSStackView *SecurityStack(NSView *content, NSArray<NSView *> *views, CGF
     return self;
 }
 - (void)unlock:(id)sender {
-    if (!_unlock.enabled || !gLocked) return;
+    if (gLockWindow != self || !_unlock.enabled || _finished || !gLocked) return;
     _unlock.enabled = NO;
     _note.stringValue = @"Waiting for macOS…";
-    CheckOwner(@"unlock CrabScape on this Mac", ^(BOOL ok, NSString *message) {
+    CheckOwner(self, @"unlock CrabScape on this Mac", ^(BOOL ok, NSString *message) {
         if (gLockWindow != self || !gLocked || self.finished) return;
         if (ok && TakeBrowserAccess(NO)) { self.finished = YES; return; }
         self.note.stringValue = ok ? @"Couldn’t open the browser lock. Check the support folder permissions." : message;
@@ -246,11 +246,12 @@ static NSBox *SecurityDivider(void) {
     _note.stringValue = [NSString stringWithFormat:@"Use %@ at launch and after sleep. Locking hides every window and ends agent sessions.",OwnerMethod()];
 }
 - (void)changeLock:(id)sender {
+    if (self != gSecurity || gLocked || !self.sheetParent || !_protect.enabled) return;
     BOOL enable = gAccessFD < 0;
     _protect.state = enable ? NSControlStateValueOff : NSControlStateValueOn;
     _protect.enabled = _lockNow.enabled = NO;
     _note.stringValue = @"Waiting for macOS…";
-    CheckOwner(enable ? @"turn on the CrabScape browser lock" : @"turn off the CrabScape browser lock",
+    CheckOwner(self, enable ? @"turn on the CrabScape browser lock" : @"turn off the CrabScape browser lock",
         ^(BOOL ok, NSString *message) {
             if (self != gSecurity || gLocked || !self.sheetParent) return;
             BOOL saved = NO;

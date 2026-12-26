@@ -1,11 +1,23 @@
 // Standalone test only: run the production window, delegate and shell paths.
 // No test switches in the app, IPC protocol or web content.
+#import <LocalAuthentication/LocalAuthentication.h>
+
+// The app compiled into this fixture can never present a real Mac login.
+@interface TestOwnerContext : NSObject
+@property(nonatomic, readonly) LABiometryType biometryType;
+- (BOOL)canEvaluatePolicy:(LAPolicy)policy error:(NSError **)error;
+- (void)evaluatePolicy:(LAPolicy)policy localizedReason:(NSString *)reason reply:(void (^)(BOOL, NSError *))reply;
+- (void)invalidate;
+@end
+
 // Including a .m as a header otherwise enables header-only nullability warnings.
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wnullability-completeness"
+#define LAContext TestOwnerContext
 #define SecretCall FixtureSecretCall
 #import "../native/ui.m"
 #undef SecretCall
+#undef LAContext
 #pragma clang diagnostic pop
 #import <objc/runtime.h>
 
@@ -46,17 +58,6 @@ static void Respond(NSModalResponse response) {
     AsFrontmost(^{ answer(response); });
     confirmation = nil;
     answer = nil;
-}
-
-static NSString *expectedAccount;
-static NSDictionary *linkReply;
-static NSUInteger linkLookups;
-Object FixtureSecretCall(NSString *operation, Object args) {
-    CHECK([operation isEqual:@"preview_secret_list"]);
-    CHECK([args[@"service"] isEqual:@"com.crabscape.profile-google.v1"]);
-    CHECK([args[@"account"] isEqual:expectedAccount] && !args[@"value"]);
-    linkLookups++;
-    return linkReply;
 }
 
 static NSWindow *minimized;
@@ -219,8 +220,10 @@ static void TestAttention(void) {
 
 #define Until(...) WaitFor(__LINE__, __VA_ARGS__)
 static void WaitFor(int line, BOOL (^ready)(void)) {
-    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:20];
-    while (!ready() && deadline.timeIntervalSinceNow > 0) {
+    // Removal and the following readback each have their own 15s deadline.
+    // The fixture must let both finish, even on a busy offscreen runner.
+    NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 35;
+    while (!ready() && NSProcessInfo.processInfo.systemUptime < deadline) {
         @autoreleasepool {
             [NSRunLoop.mainRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
         }
@@ -249,16 +252,17 @@ static NSUInteger CountCookies(WKWebsiteDataStore *store) {
 
 // A live document in each store exercises the same WebKit network process
 // lifetime as an open tab. The inline page loads no external resources.
-static WKWebView *PreferencePage(WKWebsiteDataStore *store) {
+static WKWebView *PreferencePage(WKWebsiteDataStore *store, BOOL seed) {
     WKWebViewConfiguration *config = [WKWebViewConfiguration new];
     // This fixture is deliberately detached from every window. Keep the
     // document running while WebKit commits the initial site preferences.
     config.preferences.inactiveSchedulingPolicy = WKInactiveSchedulingPolicyNone;
     config.websiteDataStore = store;
     WKWebView *page = [[WKWebView alloc] initWithFrame:NSZeroRect configuration:config];
-    [page loadHTMLString:@"<script>localStorage.setItem('theme','blue');document.title='Stored'</script>"
-        baseURL:[NSURL URLWithString:@"https://mail.example.org/"]];
-    Until(^BOOL{ return [page.title isEqual:@"Stored"]; });
+    NSString *html = seed ? @"<script>localStorage.setItem('theme','blue');document.title='Ready'</script>" :
+        @"<title>Ready</title>";
+    [page loadHTMLString:html baseURL:[NSURL URLWithString:@"https://mail.example.org/"]];
+    Until(^BOOL{ return [page.title isEqual:@"Ready"]; });
     return page;
 }
 
@@ -306,8 +310,8 @@ static void TestWebsiteData(void) {
         WaitForWebsiteData(panel);
         CHECK(!panel.sites.count && !panel.removeSite.enabled);
         CHECK([panel.status.stringValue hasPrefix:@"No website data"]);
-        WKWebView *page = PreferencePage(regular);
-        WKWebView *peer = PreferencePage(other);
+        WKWebView *page = PreferencePage(regular, YES);
+        WKWebView *peer = PreferencePage(other, YES);
         PutCookie(regular, @"mail.example.org");
         PutCookie(regular, @"shop.example.com");
         PutCookie(other, @"mail.example.org");
@@ -423,16 +427,25 @@ static void TestRelaunch(NSString *support) {
     NSUUID *otherID = [[NSUUID alloc] initWithUUIDString:profile[@"other"]];
     CHECK(regular && otherID && ![regular.identifier isEqual:otherID]);
     WKWebsiteDataStore *other = [WKWebsiteDataStore dataStoreForIdentifier:otherID];
-    CHECK(CountCookies(regular) == 0 && CountCookies(other) == 1);
     for (WKWebsiteDataStore *store in @[regular, other]) {
+        // On macOS 15, getAllCookies can return an empty array if WebKit
+        // hasn't started this store's network process. Open a read-only
+        // page first, just as a restored browser tab does.
+        WKWebView *page = PreferencePage(store, NO);
+        NSUInteger cookies = CountCookies(store);
+        if (store == regular) CHECK(cookies == 0);
+        else CHECK(cookies == 1);
         __block NSArray *stored;
         [store fetchDataRecordsOfTypes:[NSSet setWithObject:WKWebsiteDataTypeLocalStorage]
             completionHandler:^(NSArray *records) { stored = records; }];
         Until(^BOOL{ return stored != nil; });
         CHECK(stored.count == (store == regular ? 0 : 1));
+        CheckPreference(page, store == regular);
     }
     puts("Relaunch: cleared profile stayed empty and the other profile kept its cookie and preference.");
 }
+
+#import "authentication.h"
 
 static void TestSeparation(void) {
     CrabWindowController *ui = WindowWithID(@"one");
@@ -449,6 +462,8 @@ static void TestSeparation(void) {
     [panel.contentView layoutSubtreeIfNeeded];
     CHECK(panel.separate && !panel.checked && !linkLookups);
     CHECK(panel.table.enclosingScrollView.frame.size.height > 100 && !panel.table.enclosingScrollView.hasAmbiguousLayout);
+    CHECK(BNKWritePrivateData([gSupportPath stringByAppendingPathComponent:@"agent-sessions.json"],
+        Encoded(@{@"sessions":@[@{@"id":@"agent", @"pid":@(getpid()), @"epoch":gCooperation[@"agentEpoch"] ?: @0}]})));
     [panel checkLinks];
     CHECK(!panel.checking && !linkLookups && [panel.legacyNote.stringValue containsString:@"Disconnect"]);
     CHECK(BNKWritePrivateData([gSupportPath stringByAppendingPathComponent:@"agent-sessions.json"], Encoded(@{@"sessions":@[]})));
@@ -491,23 +506,6 @@ static void TestSeparation(void) {
     puts("Legacy storage: connected agent, unavailable Keychain, linked account, cancellation, stale check and explicit quit passed.");
 }
 
-static void TestLocalAuthentication(void) {
-    __block BOOL refused = NO;
-    CheckOwner(@"inactive request", ^(BOOL success, NSString *message) {
-        refused = !success && message.length > 0;
-    });
-    CHECK(refused && !gOwnerCheck);
-    NSTextField *label = SetupLabel(@"", NO);
-    NSButton *allow = [NSButton new];
-    DescribePasskeys(label, allow);
-    CHECK(label.stringValue.length && (BrowserPasskeyEntitlement() || allow.hidden));
-    // Read device capability only; don't call evaluatePolicy or request access.
-    LAContext *context = [LAContext new];
-    BOOL available = [context canEvaluatePolicy:LAPolicyDeviceOwnerAuthentication error:nil];
-    printf("Mac owner policy: %s. Passkey entitlement: %s. No authentication requested.\n",
-        available ? OwnerMethod().UTF8String : "unavailable", BrowserPasskeyEntitlement() ? "present" : "absent");
-}
-
 int main(int argc, char **argv) {
     @autoreleasepool {
         NSString *home = [NSFileManager.defaultManager.currentDirectoryPath stringByAppendingPathComponent:@"home"];
@@ -531,7 +529,7 @@ int main(int argc, char **argv) {
             reason:@"Checking persistent WebKit stores offscreen"];
         TestWebsiteData();
         [NSProcessInfo.processInfo endActivity:activity];
-        TestLocalAuthentication();
+        TestAuthentication();
         gPatchPath = [gSupportPath stringByAppendingPathComponent:@"ui-patch.json"];
         TestSeparation();
         RegisterAgentWindow(NO);
