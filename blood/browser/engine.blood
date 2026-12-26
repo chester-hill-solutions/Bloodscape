@@ -938,6 +938,7 @@ pub fn Engine.capture(e: Engine, tab_id: str) -> str needs { kit.Native } fails 
 pub struct DocumentObservation {
     pub ready: str
     pub parsed: bool
+    pub document_id: str = ""
     pub matched: bool = false
     pub addressable: bool = false
     pub rows: u64 = 0

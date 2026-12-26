@@ -137,6 +137,7 @@ pub fn script(name: str) -> str {
                   // An abandoned wait leaves no permanent work in this document.
                   clearTimeout(release);
                   release = setTimeout(stopObserving, 1000);
+                  result.documentId = id;
                   result.generation = generation;
                   result.quietForMs = Math.max(0,Math.floor(performance.now()-changed));
                 } else if (condition === 'selector' || condition === 'rows') {

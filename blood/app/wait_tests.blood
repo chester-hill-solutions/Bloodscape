@@ -25,6 +25,30 @@ test "shared waits follow a new page within one grant and stop at a change of au
     }
 }
 
+test "quiet waits require one uninterrupted document and mutation generation on both clocks" {
+    provide { std.sys.Host } {
+        let call = CallContext { session_id:"quiet", grant:local_agent_grant(), call_id:"window", tool:"wait_for_content_quiet", arguments:"{}" }
+        let w = new_wait(call, Map.new(), "si_agent", "", .None)?
+        let d = crab.browser.DocumentObservation { ready:"complete", parsed:true, document_id:"one", generation:3, quiet_for_ms:900 }
+        record_wait_document(mut w, d.clone(), 0)
+        assert !wait_met(w)
+        record_wait_document(mut w, d.clone(), 299000000)
+        assert !wait_met(w)
+        d.document_id = "two"
+        record_wait_document(mut w, d.clone(), 300000000)
+        assert !wait_met(w)
+        d.generation += 1
+        record_wait_document(mut w, d.clone(), 600000000)
+        assert !wait_met(w)
+        d.quiet_for_ms = 299
+        record_wait_document(mut w, d.clone(), 900000000)
+        assert !wait_met(w)
+        d.quiet_for_ms = 300
+        record_wait_document(mut w, d, 901000000)
+        assert wait_met(w)
+    }
+}
+
 test "WebKit waits measure the requested state and return the last observed DOM on timeout" {
     provide { std.sys.Host, kit.Native } {
         let p = LocalProvider.new(test_workspace())
@@ -74,20 +98,28 @@ test "WebKit waits measure the requested state and return the last observed DOM 
             .Ok(_) => assert false
             .Err(e) => assert e.code == "not_a_table"
         }
-        let _ = p.engine.evaluate_value(tab, "setTimeout(()=>document.querySelector('#hidden').hidden=false,60),true")?
-        let found = frame_call(mut p, "wait_for_selector", "$args,\"selector\":\"#hidden\",\"timeout_ms\":2000}")?
-        assert found.contains("\"addressable\":true") && found.contains("\"timed_out\":false")
-        // WebKit can pause a hidden page's interval for longer than the
-        // entire wait. Change the real DOM between deferred observations
-        // and require evidence of a mutation in the last sample.
+        // No timers in a hidden page. Change the real DOM between deferred
+        // observations, then simulate renderer time passing between a
+        // mutation and the probe while Blood advances one poll at a time.
         provide { std.sys.Clock.Test } {
             let session = mode_session(mut p, "busy")
+            let selector = r##"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"wait_for_selector","arguments":{"tab_id":"si_agent","selector":"#hidden","timeout_ms":2000}}}"##
+            assert mcp_handle_line(mut p, selector, mut session, "").is_empty()
+            let _ = p.engine.evaluate_value(tab, "document.querySelector('#hidden').hidden=false")?
+            let found = loop {
+                std.sys.Clock.Test.advance(std.time.nanos(page_poll_ns(p)))
+                if poll_page_wait(mut p, mut session, crab.state.CooperationFile {}) is .Some(reply) { break reply }
+            }
+            let data = std.json.Value.parse(found)?.get("result")?.get("structuredContent")?.get("data")?.as_str() ?? ""
+            assert data.contains("\"addressable\":true") && data.contains("\"timed_out\":false")
+            let _ = p.engine.evaluate_value(tab, "Object.defineProperty(performance,'now',{configurable:true,value:()=>globalThis.fixtureClock}), globalThis.fixtureClock=0", "", true)?
             let request = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"wait_for_content_quiet","arguments":{"tab_id":"si_agent","quiet_ms":400,"timeout_ms":650}}}"#
             assert mcp_handle_line(mut p, request, mut session, "").is_empty()
             let busy = loop (changes: u64 = 0) {
                 assert session_busy(session) && changes < 32
                 std.sys.Clock.Test.advance(std.time.nanos(page_poll_ns(p)))
                 let _ = p.engine.evaluate_value(tab, "document.body.firstElementChild.textContent = '$changes'")?
+                let _ = p.engine.evaluate_value(tab, "globalThis.fixtureClock+=450", "", true)?
                 if poll_page_wait(mut p, mut session, crab.state.CooperationFile {}) is .Some(reply) { break reply }
                 continue(changes + 1)
             }
@@ -96,6 +128,8 @@ test "WebKit waits measure the requested state and return the last observed DOM 
             assert result.get("settled")?.as_bool() == .Some(false) && result.get("timed_out")?.as_bool() == .Some(true)
             assert (result.get("mutation_generation")?.as_u64() ?? 0) > 0
             assert result.get("elapsed_ms")?.as_u64() == .Some(650)
+            assert (result.get("quiet_for_ms")?.as_u64() ?? 999) < 400
+            let _ = p.engine.evaluate_value(tab, "delete performance.now, delete globalThis.fixtureClock, document.body.firstElementChild.textContent = 'Leaves'", "", true)?
         }
         let quiet = frame_call(mut p, "wait_for_content_quiet", "$args,\"quiet_ms\":80,\"timeout_ms\":1500}")?
         assert quiet.contains("\"settled\":true") && quiet.contains("\"timed_out\":false")

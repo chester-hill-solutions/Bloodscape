@@ -17,7 +17,7 @@ priv struct PageWait {
     deadline: u64 = 0
     next: u64 = 0
     observed_at: f64 = 0.0
-    sample_ms: u64 = 0
+    quiet_since: u64 = 0
     doc: Option<crab.browser.DocumentObservation> = .None
     loading: bool = false
     url: str = ""
@@ -71,14 +71,27 @@ priv fn new_wait(call: CallContext, args: Map<str, std.json.Value>, tab: str, fr
     w
 }
 
-priv fn PageWait.met(w: PageWait, now: u64) -> bool {
+// A delayed renderer can report a long interval even though the previous
+// sample showed a different document or mutation generation. Require the
+// same quiet window on the browser's monotonic clock and in WebKit.
+priv fn record_wait_document(mut w: PageWait, move d: crab.browser.DocumentObservation, now: u64) {
+    if w.condition == "content_quiet" {
+        let same = w.doc is .Some(prev) && !d.document_id.is_empty() &&
+            prev.document_id == d.document_id && prev.generation == d.generation
+        if !same { w.quiet_since = now }
+        d.quiet_for_ms = std.num.min(d.quiet_for_ms, (now - w.quiet_since) / 1000000)
+    }
+    w.doc = .Some(move d)
+}
+
+priv fn wait_met(w: PageWait) -> bool {
     if w.condition == "loading" { return w.loading }
     if w.condition == "settled" { return !w.loading }
     let d = w.doc.clone() ?? return false
     match w.condition {
         "selector" => d.addressable
         "rows" => d.rows >= w.minimum
-        "content_quiet" => d.parsed && d.quiet_for_ms >= w.minimum && now - w.started >= w.minimum * 1000000
+        "content_quiet" => d.parsed && d.quiet_for_ms >= w.minimum
         "load_state" => if w.requested == "complete" { d.ready == "complete" } else { d.parsed }
         _ => false
     }
@@ -97,8 +110,7 @@ priv fn PageWait.result(w: PageWait, met: bool) -> crab.protocol.ToolResult need
         "selector" => out.push(",\"addressable\":${d.addressable}")
         "rows" => out.push(",\"rows\":${d.rows},\"min_rows\":${w.minimum},\"met\":$met")
         "content_quiet" => {
-            let quiet_for = std.num.min(w.sample_ms, d.quiet_for_ms)
-            out.push(",\"settled\":$met,\"quiet_ms\":${w.minimum},\"quiet_for_ms\":$quiet_for,\"mutation_generation\":${d.generation}")
+            out.push(",\"settled\":$met,\"quiet_ms\":${w.minimum},\"quiet_for_ms\":${d.quiet_for_ms},\"mutation_generation\":${d.generation}")
         }
         _ => {
             let actual = if w.loading { "loading" } else { "settled" }
@@ -131,16 +143,14 @@ priv fn PageWait.probe(mut w: PageWait, mut p: LocalProvider) -> Option<crab.pro
         w.loading = page.loading
         w.url = page.url
         w.title = page.title
-        w.doc = doc
+        if doc is .Some(d) { record_wait_document(mut w, d.clone(), end) }
         w.observed_at = now_seconds()
-        w.sample_ms = (end - w.started) / 1000000
     }
     if end >= w.deadline { return .Some(w.result(false)) }
-    if sampled && w.met(end) { return .Some(w.result(true)) }
+    if sampled && wait_met(w) { return .Some(w.result(true)) }
     let delay: u64 = 35000000
     if sampled && w.condition == "content_quiet" && w.doc is .Some(d) {
-        let quiet = std.num.min(w.sample_ms, d.quiet_for_ms)
-        if quiet < w.minimum { delay = std.num.min(delay, (w.minimum - quiet) * 1000000) }
+        if d.quiet_for_ms < w.minimum { delay = std.num.min(delay, (w.minimum - d.quiet_for_ms) * 1000000) }
     }
     // Leave a final opportunity for a short wait to see a late change.
     if w.deadline - end > 8000000 { delay = std.num.min(delay, w.deadline - end - 4000000) }
