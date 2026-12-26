@@ -146,10 +146,11 @@ static __weak CrabAccount *gAccount;
 // item. Only Account & Security can read its value or remove the link.
 static void CheckProfileLinkBeforeDeletion(CrabWindowController *ui) {
     NSString *scope = AccountScope(ui);
-    if (!scope || gLocked || !NSApp.active || !ui->_window.keyWindow) return;
+    if (!scope || !BrowserWindowReady(ui)) return;
+    NSUInteger input = gInputRevision, intent = ui->_captureIntent, links = gLinkRevision;
     ProfileKeychain(scope, @"preview_secret_list", nil, ^(NSDictionary *result) {
-        if (gLocked || gClosed || !NSApp.active || !ui->_window.keyWindow || ui->_window.attachedSheet ||
-            ![scope isEqual:AccountScope(ui)]) return;
+        if (!BrowserWindowReady(ui) || input != gInputRevision || intent != ui->_captureIntent ||
+            links != gLinkRevision || ![scope isEqual:AccountScope(ui)]) return;
         if (gAccount) { ShowError(@"Finish reviewing Account & Security first."); return; }
         if (result[@"error"] || ![result[@"accounts"] isKindOfClass:NSArray.class]) {
             ShowError(@"Couldn’t check this profile’s Google link. Check Keychain access before deleting the profile.");
@@ -175,6 +176,7 @@ typedef NS_ENUM(NSInteger, AccountAction) { AccountBusy, AccountLoad, AccountBeg
 @property(nonatomic,strong) CrabGoogleRequest *request;
 @property(nonatomic,strong) NSTimer *timeout;
 @property(nonatomic) NSTimeInterval deadline;
+@property(nonatomic) NSUInteger beginInput;
 - (NSArray *)viewsFor:(CrabWindowController *)ui;
 - (void)receive:(NSDictionary *)reply;
 - (void)close;
@@ -185,7 +187,7 @@ typedef NS_ENUM(NSInteger, AccountAction) { AccountBusy, AccountLoad, AccountBeg
     return !gLocked && !gClosed && gAccount == self && [_scope isEqual:AccountScope(_owner)];
 }
 - (BOOL)chosen {
-    return self.current && NSApp.active && self.action.window.keyWindow;
+    return self.current && ChosenWindow(self.action.window);
 }
 - (void)display:(NSString *)message action:(AccountAction)act {
     _status.stringValue = message;
@@ -282,6 +284,7 @@ typedef NS_ENUM(NSInteger, AccountAction) { AccountBusy, AccountLoad, AccountBeg
         case AccountBegin: {
             if (_attempt || !gGoogleConfigured || _identity) return;
             _attempt = NSUUID.UUID.UUIDString;
+            _beginInput = gInputRevision;
             _deadline = NSProcessInfo.processInfo.systemUptime + 300;
             [self display:@"Waiting for Google in the system browser…" action:AccountBusy];
             [self post:@"begin" payload:nil];
@@ -323,7 +326,8 @@ typedef NS_ENUM(NSInteger, AccountAction) { AccountBusy, AccountLoad, AccountBeg
     if (!self.current || !_attempt || _action.tag != AccountBusy || ![_attempt isEqual:reply[@"attempt"]]) return;
     if (NSProcessInfo.processInfo.systemUptime >= _deadline) { [self expire]; return; }
     NSString *command = reply[@"account"], *payload = reply[@"payload"], *attempt = _attempt;
-    if ([command isEqual:@"authorize"] && self.chosen) {
+    if ([command isEqual:@"authorize"]) {
+        if (!self.chosen || _beginInput != gInputRevision) { [self cancel:nil]; return; }
         NSURL *url = [NSURL URLWithString:payload];
         __weak CrabAccount *weak = self;
         ASWebAuthenticationSessionCompletionHandler completion = ^(NSURL *result, NSError *error) {
@@ -439,18 +443,22 @@ static NSURL *SiteHome(CrabWindowController *ui) {
 @implementation CrabWindowController (WebsiteAuthentication)
 - (void)openSiteExternally:(id)sender {
     NSURL *home = SiteHome(self);
-    if (!home || !NSApp.active || !_window.keyWindow || _window.attachedSheet) return;
-    NSString *tid = _activeTab;
+    if (!home || !BrowserWindowReady(self)) return;
+    NSString *tid = _activeTab, *scope = AccountScope(self);
     NSNumber *document = gTabDocumentVersions[tid];
+    WKWebView *web = gViews[tid];
     NSAlert *sheet = [NSAlert new];
     sheet.messageText = @"Open this site in your default browser?";
     sheet.informativeText = [NSString stringWithFormat:@"%@\n\nOnly the site’s home address will open. Sign in there if the provider requires a different browser. Your session and cookies stay in that browser.",home.absoluteString];
-    [sheet addButtonWithTitle:@"Open Site"];
     [sheet addButtonWithTitle:@"Cancel"].keyEquivalent = @"\e";
+    [sheet addButtonWithTitle:@"Open Site"];
     [sheet beginSheetModalForWindow:_window completionHandler:^(NSModalResponse result) {
-        if (result != NSAlertFirstButtonReturn || !NSApp.active || ![tid isEqual:self->_activeTab] ||
-            ![document isEqual:gTabDocumentVersions[tid]] || ![home isEqual:SiteHome(self)]) return;
-        if (![NSWorkspace.sharedWorkspace openURL:home]) ShowError(@"Couldn’t open this site. Check the default browser in System Settings.");
+        if (result != NSAlertSecondButtonReturn) return;
+        AfterSheet(self, self->_window, sheet, ^{
+            if (!BrowserWindowReady(self) || ![scope isEqual:AccountScope(self)] || ![tid isEqual:self->_activeTab] ||
+                web != gViews[tid] || ![document isEqual:gTabDocumentVersions[tid]] || ![home isEqual:SiteHome(self)]) return;
+            if (![NSWorkspace.sharedWorkspace openURL:home]) ShowError(@"Couldn’t open this site. Check the default browser in System Settings.");
+        });
     }];
 }
 @end

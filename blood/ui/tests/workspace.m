@@ -33,10 +33,12 @@
 
 // Record confirmation sheets instead of presenting them. NSApp's foreground
 // signal changes only during a synchronous action; no OS activation is sent.
+static NSWindow *chosenWindow;
 @interface TestSitePanel : CrabSiteData
 @end
 @implementation TestSitePanel
-- (BOOL)isKeyWindow { return NSApp.active; }
+- (BOOL)isKeyWindow { return chosenWindow == self; }
+- (BOOL)isVisible { return chosenWindow == self; }
 @end
 
 static NSAlert *confirmation;
@@ -52,7 +54,6 @@ static void AsFrontmost(void (^perform)(void)) {
     CHECK(!NSApp.active);
 }
 
-static NSWindow *chosenWindow;
 static NSWindow *finishingParent, *finishingSheet;
 
 @interface TestWorkPanel : NSPanel
@@ -70,12 +71,9 @@ static void Choose(NSWindow *window, void (^perform)(void)) {
     chosenWindow = nil;
 }
 
-static void Respond(NSModalResponse response) {
-    CHECK(confirmation && answer && [confirmation.buttons.firstObject.title isEqual:@"Cancel"]);
-    CHECK(confirmation.buttons.lastObject.hasDestructiveAction);
-    AsFrontmost(^{ answer(response); });
-    confirmation = nil;
-    answer = nil;
+static void ResignApplication(void) {
+    [gApplicationDelegate applicationDidResignActive:
+        [NSNotification notificationWithName:NSApplicationDidResignActiveNotification object:NSApp]];
 }
 
 static NSWindow *minimized;
@@ -108,7 +106,10 @@ static void KeepOffscreen(void) {
     Method begin = class_getInstanceMethod(NSAlert.class, @selector(beginSheetModalForWindow:completionHandler:));
     method_setImplementation(begin, imp_implementationWithBlock(^(NSAlert *alert, NSWindow *parent, void (^reply)(NSModalResponse)) {
         CHECK(!confirmation && NSApp.active && !gLocked);
-        if ([parent isKindOfClass:CrabSiteData.class]) CHECK([(CrabSiteData *)parent current]);
+        if ([parent isKindOfClass:CrabSiteData.class]) {
+            CHECK([(CrabSiteData *)parent current] && parent == chosenWindow);
+            CHECK([alert.buttons.firstObject.title isEqual:@"Cancel"] && alert.buttons.lastObject.hasDestructiveAction);
+        }
         else CHECK(([parent isKindOfClass:CrabBrowserWindow.class] || [parent isKindOfClass:TestWorkPanel.class]) &&
             parent == chosenWindow && !parent.miniaturized);
         confirmation = alert;
@@ -374,7 +375,7 @@ static void TestCookieList(CrabSiteData *panel) {
     }
     [panel.table selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];
     CHECK(!panel.selectedSite && !panel.removeSite.enabled);
-    AsFrontmost(^{ [panel confirmRemoval:panel.removeSite]; [panel confirmRemoval:panel.removeAll]; });
+    Choose(panel, ^{ [panel confirmRemoval:panel.removeSite]; [panel confirmRemoval:panel.removeAll]; });
     CHECK(!confirmation && !panel.busy);
     panel.search.stringValue = @"fixture-only";
     [panel filter];
@@ -443,25 +444,28 @@ static void TestWebsiteData(void) {
         // Real inactive actions and stale confirmations cannot start deletion.
         [panel confirmRemoval:panel.removeSite];
         CHECK(!confirmation && !panel.busy);
-        AsFrontmost(^{ [panel confirmRemoval:panel.removeSite]; });
+        Choose(panel, ^{ [panel confirmRemoval:panel.removeSite]; });
         CHECK([confirmation.messageText containsString:@"example.org"] && [confirmation.messageText containsString:@"Sample"]);
-        Respond(NSAlertFirstButtonReturn);
+        AnswerPicker(panel, NSAlertFirstButtonReturn);
         CHECK(!panel.busy && CountCookies(regular) == 2);
+        Choose(panel, ^{ [panel confirmRemoval:panel.removeSite]; });
+        AnswerPicker(WindowWithID(@"two")->_window, NSAlertSecondButtonReturn);
+        CHECK(!panel.busy && CountCookies(regular) == 2 && CountCookies(other) == 1);
         for (NSString *key in @[@"storageID", @"uuid", @"isIncognito"]) {
             id original = profile[key];
-            AsFrontmost(^{ [panel confirmRemoval:panel.removeSite]; });
+            Choose(panel, ^{ [panel confirmRemoval:panel.removeSite]; });
             profile[key] = [key isEqual:@"isIncognito"] ? (id)@YES : otherID.UUIDString;
-            Respond(NSAlertSecondButtonReturn);
+            AnswerPicker(panel, NSAlertSecondButtonReturn);
             CHECK(!panel.busy && CountCookies(regular) == 2 && CountCookies(other) == 1);
             profile[key] = original;
         }
-        AsFrontmost(^{ [panel confirmRemoval:panel.removeSite]; });
+        Choose(panel, ^{ [panel confirmRemoval:panel.removeSite]; });
         gLocked = YES;
-        Respond(NSAlertSecondButtonReturn);
+        AnswerPicker(panel, NSAlertSecondButtonReturn);
         gLocked = NO;
         CHECK(!panel.busy && CountCookies(regular) == 2);
-        AsFrontmost(^{ [panel confirmRemoval:panel.removeSite]; });
-        Respond(NSAlertSecondButtonReturn);
+        Choose(panel, ^{ [panel confirmRemoval:panel.removeSite]; });
+        AnswerPicker(panel, NSAlertSecondButtonReturn);
         CHECK(panel.busy);
         WaitForWebsiteData(panel);
         CHECK(panel.records.count == 1 && panel.records[@"example.com"] && !panel.matches.count);
@@ -471,9 +475,9 @@ static void TestWebsiteData(void) {
         panel.search.stringValue = @"";
         [panel filter];
         CHECK(panel.removeAll.enabled);
-        AsFrontmost(^{ [panel confirmRemoval:panel.removeAll]; });
+        Choose(panel, ^{ [panel confirmRemoval:panel.removeAll]; });
         CHECK([confirmation.messageText containsString:@"all website data"]);
-        Respond(NSAlertSecondButtonReturn);
+        AnswerPicker(panel, NSAlertSecondButtonReturn);
         WaitForWebsiteData(panel);
         CHECK(!panel.records.count && [panel.status.stringValue hasPrefix:@"All website data removed"]);
         CHECK(!CountCookies(regular) && CountCookies(other) == 1);
@@ -501,17 +505,17 @@ static void TestWebsiteData(void) {
         session.search.stringValue = @"example";
         [session filter];
         [session.table selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];
-        AsFrontmost(^{ [session confirmRemoval:session.removeSite]; });
+        Choose(session, ^{ [session confirmRemoval:session.removeSite]; });
         ForgetPrivateStore(gViews[@"two"]);
-        Respond(NSAlertSecondButtonReturn);
+        AnswerPicker(session, NSAlertSecondButtonReturn);
         CHECK(!session.busy && !session.records && !session.stores && session.current);
         CHECK([session.search.stringValue isEqual:@"example"] && !session.removeSite.enabled);
         for (WKWebsiteDataStore *store in temporary) CHECK(CountCookies(store) == 1);
         [session reload:nil];
         WaitForWebsiteData(session);
         [session.table selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];
-        AsFrontmost(^{ [session confirmRemoval:session.removeSite]; });
-        Respond(NSAlertSecondButtonReturn);
+        Choose(session, ^{ [session confirmRemoval:session.removeSite]; });
+        AnswerPicker(session, NSAlertSecondButtonReturn);
         WaitForWebsiteData(session);
         for (WKWebsiteDataStore *store in temporary) CHECK(!CountCookies(store));
         CHECK(CountCookies(other) == 1);
@@ -593,36 +597,39 @@ static void TestSeparation(void) {
     CHECK(!panel.checking && !linkLookups && [panel.legacyNote.stringValue containsString:@"Disconnect"]);
     CHECK(BNKWritePrivateData([gSupportPath stringByAppendingPathComponent:@"agent-sessions.json"], Encoded(@{@"sessions":@[]})));
     CHECK(BNKWritePrivateData(gAccessPath, [NSData data]));
-    AsFrontmost(^{ [panel separate:nil]; });
+    Choose(panel, ^{ [panel separate:nil]; });
     CHECK(!panel.checking && !linkLookups && [panel.legacyNote.stringValue containsString:@"protection changed"]);
     CHECK(!unlink(gAccessPath.fileSystemRepresentation));
     CrabWindowController *second = WindowWithID(@"two");
     second->_siteData = [[TestSitePanel alloc] initForWindow:second];
-    AsFrontmost(^{ [panel separate:nil]; });
+    Choose(panel, ^{ [panel separate:nil]; });
     CHECK(second->_siteData.current && !panel.checking && !linkLookups);
     CloseSiteDataFor(second);
     CHECK(panel.current && !second->_siteData);
     for (NSDictionary *reply in @[@{@"error":@"locked"}, @{@"accounts":@[expectedAccount]}, @{@"accounts":@[]}]) {
         linkReply = reply;
-        AsFrontmost(^{ [panel separate:nil]; });
+        Choose(panel, ^{ [panel separate:nil]; });
         CHECK(panel.checking);
         Until(^BOOL{ return !panel.checking; });
         CHECK(!gClosed && !crab_ui_separate_storage() && !confirmation);
         CHECK(panel.checked == (!reply[@"error"] && ![reply[@"accounts"] count]));
     }
     CHECK(linkLookups == 3 && panel.checked);
-    AsFrontmost(^{ [panel separate:nil]; });
+    Choose(panel, ^{ [panel separate:nil]; });
     CHECK([confirmation.informativeText containsString:@"Sample, Agent"]);
-    Respond(NSAlertFirstButtonReturn);
+    AnswerPicker(panel, NSAlertFirstButtonReturn);
     CHECK(!crab_ui_separate_storage() && !gClosed);
-    AsFrontmost(^{ [panel separate:nil]; });
+    Choose(panel, ^{ [panel separate:nil]; });
+    AnswerPicker(second->_window, NSAlertSecondButtonReturn);
+    CHECK(!crab_ui_separate_storage() && !gClosed && panel.checked);
+    Choose(panel, ^{ [panel separate:nil]; });
     gLinkRevision++;
-    Respond(NSAlertSecondButtonReturn);
+    AnswerPicker(panel, NSAlertSecondButtonReturn);
     CHECK(!panel.checked && !crab_ui_separate_storage() && !gClosed);
-    AsFrontmost(^{ [panel separate:nil]; });
+    Choose(panel, ^{ [panel separate:nil]; });
     Until(^BOOL{ return panel.checked; });
-    AsFrontmost(^{ [panel separate:nil]; });
-    Respond(NSAlertSecondButtonReturn);
+    Choose(panel, ^{ [panel separate:nil]; });
+    AnswerPicker(panel, NSAlertSecondButtonReturn);
     CHECK(gClosed && crab_ui_separate_storage() == 1);
     // Crash recovery must only be able to replay normal workspace edits.
     NSDictionary *patch = ReadJSONFile(gPatchPath);

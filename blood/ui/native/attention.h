@@ -58,7 +58,7 @@ static void RequestForWindow(CrabWindowController *ui, NSWindow *host, NSData *d
 // A completion can run before AppKit has detached its sheet and handed
 // the key window back. Allow that transition once, never a later refocus.
 static void AfterSheet(CrabWindowController *ui, NSWindow *host, NSAlert *sheet, void (^confirmed)(void)) {
-    if (gLocked || gClosed || ui->_retired || !NSApp.active || ui->_window.miniaturized ||
+    if (!ui || !host || gLocked || gClosed || ui->_retired || !NSApp.active || ui->_window.miniaturized ||
         (host.attachedSheet && host.attachedSheet != sheet.window) ||
         (NSApp.keyWindow && NSApp.keyWindow != host && NSApp.keyWindow != sheet.window)) return;
     NSUInteger intent = ui->_captureIntent, input = gInputRevision;

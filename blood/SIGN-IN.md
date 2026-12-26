@@ -47,8 +47,9 @@ on WebKit, macOS configuration and the credential provider.
 Some providers reject embedded browsers or depend on a scripting connection
 to the opening tab. CrabScape opens managed tabs without that connection.
 In a regular profile, **View → Open Site in Default Browser…** shows the
-HTTPS home address for review. Confirm to open just the origin, including a
-nondefault port. Paths, query parameters, fragments and cookies stay behind.
+HTTPS home address for review. Choose **Open Site** in that window to open
+just the origin, including a nondefault port. Changing the page or profile
+invalidates the review. Paths, query parameters, fragments and cookies stay behind.
 Start the sign-in again there. The resulting session stays in that browser.
 
 ### Sessions and privacy
@@ -80,7 +81,8 @@ Open **Settings → Website Data…** or **View → Website Data…** in the pro
 you want to manage. Search for a site, select its row and choose **Remove…**.
 WebKit groups sites by domain, so removing `example.org` can also sign you
 out of `mail.example.org`. Clear the search to enable **Remove All…** for
-the whole profile. Both actions ask for confirmation.
+the whole profile. Confirm removal in the same Website Data window. If you
+switch to another window before removal starts, review the site again.
 
 Choose **Cookies** in this sheet or **View → Cookies…** to inspect cookies
 for the same profile. Search by domain or name. Each row shows whether the
@@ -130,6 +132,10 @@ Recovering a pending window save never retries a storage change.
 4. To remove a link, choose **Check Google Link → Unlink… → Unlink Account**.
    This removes the local association and leaves your Google account intact.
    Unlink before deleting a profile or moving its support folder.
+
+Keep **Account & Security** in front until the system sign-in window opens.
+If you switch away while CrabScape prepares sign-in, choose **Link Google
+Account…** again when ready.
 
 The five-minute limit includes confirmation. Switching profiles, closing the
 panel, sleeping or locking cancels an unfinished attempt. Private and Agent

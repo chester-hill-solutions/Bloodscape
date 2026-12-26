@@ -336,7 +336,7 @@ static void ForgetPrivateStore(WKWebView *web) {
     });
 }
 - (void)confirmRemoval:(NSButton *)sender {
-    if (!self.current || self.showingCookies || !NSApp.active || !self.keyWindow || self.attachedSheet || _busy || !sender.enabled) return;
+    if (!self.current || self.showingCookies || !ChosenWindow(self) || _busy || !sender.enabled) return;
     if (sender != _removeSite && sender != _removeAll) return;
     NSString *site = sender == _removeAll ? @"" : self.selectedSite;
     if (!site) return;
@@ -351,8 +351,10 @@ static void ForgetPrivateStore(WKWebView *web) {
     [alert addButtonWithTitle:site.length ? @"Remove Data" : @"Remove All"].hasDestructiveAction = YES;
     NSUInteger token = _generation;
     [alert beginSheetModalForWindow:self completionHandler:^(NSModalResponse response) {
-        if (response == NSAlertSecondButtonReturn && token == self.generation && NSApp.active)
-            [self removeConfirmed:site];
+        if (response != NSAlertSecondButtonReturn) return;
+        AfterSheet(self.owner, self, alert, ^{
+            if (token == self.generation) [self removeConfirmed:site];
+        });
     }];
 }
 // A check never quits, opens another sheet or reads a credential value.
@@ -433,7 +435,7 @@ static void ForgetPrivateStore(WKWebView *web) {
 }
 - (void)separate:(id)sender {
     (void)sender;
-    if (!NSApp.active || !self.keyWindow || self.attachedSheet || _busy || _checking || !self.current) return;
+    if (!ChosenWindow(self) || _busy || _checking || !self.current) return;
     if (!_checked) { [self checkLinks]; return; }
     if (![self validateMigration]) return;
     NSAlert *alert = [NSAlert new];
@@ -445,8 +447,10 @@ static void ForgetPrivateStore(WKWebView *web) {
     [alert addButtonWithTitle:@"Cancel"];
     [alert addButtonWithTitle:@"Separate & Quit"].hasDestructiveAction = YES;
     [alert beginSheetModalForWindow:self completionHandler:^(NSModalResponse response) {
-        if (response != NSAlertSecondButtonReturn || !NSApp.active || ![self validateMigration]) return;
-        if (RequestQuit()) gSeparateStorage = gAccessFD >= 0 ? 2 : 1;
+        if (response != NSAlertSecondButtonReturn) return;
+        AfterSheet(self.owner, self, alert, ^{
+            if ([self validateMigration] && RequestQuit()) gSeparateStorage = gAccessFD >= 0 ? 2 : 1;
+        });
     }];
 }
 - (void)cancelOperation:(id)sender { [self done:sender]; }
@@ -468,7 +472,7 @@ static void ForgetPrivateStore(WKWebView *web) {
 - (void)showCookies:(id)sender { [self openSiteData:sender cookies:YES]; }
 - (void)openSiteData:(id)sender cookies:(BOOL)cookies {
     NSWindow *parent = [sender isKindOfClass:NSView.class] && [sender window] == _settingsPanel ? _settingsPanel : _window;
-    if (gLocked || _retired || !NSApp.active || !parent.keyWindow || parent.attachedSheet) return;
+    if (_retired || !ChosenWindow(parent)) return;
     if (_siteData) { ShowWithoutActivation(_siteData); return; }
     _siteData = [[CrabSiteData alloc] initForWindow:self];
     _siteData.section.selectedSegment = cookies ? 1 : 0;

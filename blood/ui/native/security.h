@@ -227,7 +227,7 @@ static NSBox *SecurityDivider(void) {
     return self;
 }
 - (void)allowPasskeys:(id)sender {
-    if (self != gSecurity || gLocked || !NSApp.active || !self.keyWindow || !BrowserPasskeyEntitlement()) return;
+    if (self != gSecurity || !ChosenWindow(self) || !BrowserPasskeyEntitlement()) return;
     _allowPasskeys.enabled = NO;
     ASAuthorizationWebBrowserPublicKeyCredentialManager *manager = [ASAuthorizationWebBrowserPublicKeyCredentialManager new];
     [manager requestAuthorizationForPublicKeyCredentials:^(ASAuthorizationWebBrowserPublicKeyCredentialManagerAuthorizationState state) {
@@ -371,10 +371,9 @@ static void InstallBrowserDelegate(void) {
 
 @implementation CrabWindowController (Security)
 - (void)showSecurity:(id)sender {
-    if (_retired || gLocked || !NSApp.active) return;
-    if (gSecurity) { if (gSecurity.owner == self) ShowWithoutActivation(gSecurity); return; }
     NSWindow *parent = [sender isKindOfClass:NSView.class] && [sender window] == _settingsPanel ? _settingsPanel : _window;
-    if (parent.attachedSheet) { NSBeep(); return; }
+    if (_retired || !ChosenWindow(parent)) return;
+    if (gSecurity) { if (gSecurity.owner == self) ShowWithoutActivation(gSecurity); return; }
     gSecurity = [[CrabSecurityPanel alloc] initForWindow:self];
     [parent beginSheet:gSecurity completionHandler:nil];
 }

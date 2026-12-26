@@ -48,12 +48,145 @@ Object FixtureSecretCall(NSString *operation, Object args) {
 @end
 @implementation TestSecurityPanel
 - (BOOL)isKeyWindow { return chosenWindow == self; }
+- (BOOL)isVisible { return chosenWindow == self; }
 - (NSWindow *)sheetParent { return self == gSecurity ? self.owner->_window : nil; }
 @end
+
+// The tested implementation cannot send the fixture to another application.
+static void TestExternalSignIn(CrabWindowController *ui, NSMutableDictionary *profile) {
+    __block NSURL *sent = nil;
+    Method open = class_getInstanceMethod(NSWorkspace.class, @selector(openURL:));
+    IMP capture = imp_implementationWithBlock(^BOOL(NSWorkspace *workspace, NSURL *url) {
+        CHECK(workspace == NSWorkspace.sharedWorkspace && !sent);
+        sent = url;
+        return YES;
+    });
+    IMP original = method_setImplementation(open, capture);
+    CHECK([NSWorkspace.sharedWorkspace methodForSelector:@selector(openURL:)] == capture);
+    NSString *tid = ui->_activeTab;
+    WKWebView *originalView = gViews[tid];
+    WKWebViewConfiguration *config = [WKWebViewConfiguration new];
+    config.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
+    WKWebView *web = [[WKWebView alloc] initWithFrame:NSMakeRect(0,0,640,480) configuration:config];
+    NSURL *url = [NSURL URLWithString:@"https://sign-in.example.test:8443/oauth/return?code=fixture-only#private"];
+    [web loadHTMLString:@"<title>Continue</title>" baseURL:url];
+    Until(^BOOL{ return !web.loading && [web.URL isEqual:url]; });
+    gViews[tid] = web;
+    void (^review)(void) = ^{
+        Choose(ui->_window, ^{ [ui openSiteExternally:nil]; });
+        CHECK([confirmation.buttons[0].title isEqual:@"Cancel"] && [confirmation.buttons[1].title isEqual:@"Open Site"]);
+        CHECK([confirmation.informativeText containsString:@"https://sign-in.example.test:8443/"]);
+        CHECK(![confirmation.informativeText containsString:@"fixture-only"] && ![confirmation.informativeText containsString:@"oauth"]);
+    };
+    NSWindow *other = WindowWithID(@"two")->_window;
+    profile[@"isIncognito"] = @YES;
+    Choose(ui->_window, ^{ [ui openSiteExternally:nil]; });
+    CHECK(!confirmation && !sent);
+    profile[@"isIncognito"] = @NO;
+    review();
+    AnswerPicker(ui->_window, NSAlertFirstButtonReturn);
+    CHECK(!sent);
+    review();
+    AnswerPicker(other, NSAlertSecondButtonReturn);
+    CHECK(!sent);
+    review();
+    NSString *uuid = profile[@"uuid"];
+    profile[@"uuid"] = NSUUID.UUID.UUIDString;
+    AnswerPicker(ui->_window, NSAlertSecondButtonReturn);
+    CHECK(!sent);
+    profile[@"uuid"] = uuid;
+    review();
+    NSNumber *document = gTabDocumentVersions[tid];
+    gTabDocumentVersions[tid] = @(document.unsignedLongLongValue + 1);
+    AnswerPicker(ui->_window, NSAlertSecondButtonReturn);
+    CHECK(!sent);
+    gTabDocumentVersions[tid] = document;
+    review();
+    FinishPicker(ui->_window, ui->_window);
+    CHECK([sent.absoluteString isEqual:@"https://sign-in.example.test:8443/"]);
+    gViews[tid] = originalView;
+    method_setImplementation(open, original);
+    imp_removeBlock(capture);
+    puts("External sign-in: only the confirmed HTTPS origin reached the test URL handler.");
+}
 
 static void AccountClick(CrabAccount *account, AccountAction action) {
     CHECK(account.action.tag == action && !account.action.hidden);
     Choose(account.action.window, ^{ [account act:account.action]; });
+}
+
+static void TestGooglePresentation(CrabAccount *account) {
+    // Stop at the AuthenticationServices boundary. No window, network,
+    // identity provider or real Google configuration is involved.
+    __block NSUInteger starts = 0;
+    Method start = class_getInstanceMethod(ASWebAuthenticationSession.class, @selector(start));
+    IMP capture = imp_implementationWithBlock(^BOOL(ASWebAuthenticationSession *session) {
+        CHECK(session.presentationContextProvider == account && session.prefersEphemeralWebBrowserSession);
+        CHECK([account presentationAnchorForWebAuthenticationSession:session] == chosenWindow);
+        starts++;
+        return YES;
+    });
+    IMP original = method_setImplementation(start, capture);
+    for (NSUInteger step = 0; step < 3; step++) {
+        AccountClick(account, AccountBegin);
+        CHECK(gAccountEvent && crab_ui_run());
+        NSString *attempt = account.attempt;
+        if (step == 1) ResignApplication();
+        Choose(step == 0 ? WindowWithID(@"two")->_window : gSecurity, ^{
+            CompleteCommand(@{@"account":@"authorize", @"attempt":attempt, @"scheme":@"com.example.test",
+                @"payload":@"https://accounts.example.test/authorize"});
+        });
+        if (step < 2) CHECK(!starts && !account.browser && !account.attempt);
+        else {
+            CHECK(starts == 1 && account.browser && [account.attempt isEqual:attempt]);
+            [account cancel:nil];
+        }
+        CHECK(account.action.tag == AccountBegin && !account.identity && gAccountEvent && crab_ui_run());
+        CHECK([PendingCommand(@"google")[@"op"] isEqual:@"cancel"]);
+        CompleteCommand(@{@"account":@"cancelled"});
+    }
+    method_setImplementation(start, original);
+    imp_removeBlock(capture);
+}
+
+static void TestProfileDeletion(CrabWindowController *ui) {
+    NSMutableDictionary *initial = ui->_space;
+    NSString *storage = UniqueUIId(@"web");
+    NSMutableDictionary *profile = [@{@"id":@"removable", @"storageID":storage, @"uuid":NativeProfileUUID(storage),
+        @"name":@"Temporary", @"spaces":[NSMutableArray array]} mutableCopy];
+    [gProfiles addObject:profile];
+    NSMutableDictionary *space = [ui makeEmptySpaceForProfile:profile title:@"Temporary"];
+    RefreshProfileMenus();
+    SwitchToSpace(ui, space);
+    expectedAccount = AccountScope(ui);
+    linkReply = @{@"accounts":@[]};
+    void (^review)(void) = ^{
+        Choose(ui->_window, ^{ [ui handleProfileMenuTag:1006]; });
+        CHECK([confirmation.messageText containsString:@"Temporary"] && confirmation.buttons[1].hasDestructiveAction);
+        CHECK([confirmation.buttons[0].title isEqual:@"Cancel"]);
+    };
+    review();
+    AnswerPicker(WindowWithID(@"two")->_window, NSAlertSecondButtonReturn);
+    CHECK(!linkLookups && ProfileForId(@"removable") == profile);
+    review();
+    AnswerPicker(ui->_window, NSAlertSecondButtonReturn);
+    ResignApplication();
+    // A second read on the same serial queue completes after the first
+    // callback has run. Refocusing must not replay the old deletion.
+    __block BOOL returned = NO;
+    ProfileKeychain(expectedAccount, @"preview_secret_get", nil, ^(NSDictionary *result) {
+        CHECK([result[@"code"] isEqual:@"not_found"]);
+        returned = YES;
+    });
+    Choose(ui->_window, ^{ Until(^BOOL{ return returned; }); });
+    CHECK(linkLookups == 1 && ProfileForId(@"removable") == profile && ui->_space == space);
+    review();
+    AnswerPicker(ui->_window, NSAlertSecondButtonReturn);
+    Choose(ui->_window, ^{ Until(^BOOL{ return !ProfileForId(@"removable"); }); });
+    CHECK(linkLookups == 2 && ui->_space == initial);
+    linkLookups = 0;
+    linkReply = nil;
+    puts("Profile deletion: wrong window, late Keychain reply and explicit confirmation passed.");
 }
 
 // Blood independently exercises the OAuth exchange. Feed only the final
@@ -79,6 +212,7 @@ static void TestAccount(CrabWindowController *ui) {
     CHECK(account.action.tag == AccountLoad && !gAccountEvent);
     AccountClick(account, AccountLoad);
     Until(^BOOL{ return account.action.tag == AccountBegin; });
+    TestGooglePresentation(account);
 
     ReviewGoogle(account);
     Choose(WindowWithID(@"two")->_window, ^{ [account act:account.action]; });
@@ -138,6 +272,10 @@ static void TestAuthentication(void) {
     CrabWindowController *ui = WindowWithID(@"one");
     NSMutableDictionary *profile = ProfileForId(@"sample");
     profile[@"uuid"] = NativeProfileUUID(profile[@"storageID"]);
+    TestExternalSignIn(ui, profile);
+    TestProfileDeletion(ui);
+    Choose(WindowWithID(@"two")->_window, ^{ [ui showSecurity:nil]; [ui showSiteData:nil]; });
+    CHECK(!gSecurity && !ui->_siteData);
     gGoogleConfigured = YES;
     ownerAvailable = touchID = YES;
     gSecurity = [[TestSecurityPanel alloc] initForWindow:ui];

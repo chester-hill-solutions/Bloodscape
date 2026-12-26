@@ -5555,19 +5555,27 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
         AppendOp(@{@"kind": @"rename_profile", @"profile_id": pid, @"name": name});
         RefreshProfileMenus();
     } else if (tag == 1006) {
-        if (gLocked || !NSApp.active || !_window.keyWindow || _window.attachedSheet) return;
+        if (!BrowserWindowReady(self)) return;
         NSDictionary *profile = ProfileForId(_space[@"profileId"]);
         if (!profile || [profile[@"isAgent"] boolValue]) return;
+        NSString *uuid = profile[@"uuid"], *name = profile[@"name"];
+        BOOL private = ActiveProfileIncognito(self);
         NSAlert *alert = [NSAlert new];
-        alert.messageText = [NSString stringWithFormat:@"Delete %@?", profile[@"name"] ?: @"Profile"];
-        alert.informativeText = ActiveProfileIncognito(self)
+        alert.messageText = [NSString stringWithFormat:@"Delete %@?", name ?: @"Profile"];
+        alert.informativeText = private
             ? @"Its private spaces and tabs will be closed."
             : @"Its spaces and tabs will be removed from this workspace. CrabScape will check Keychain for a Google link first. Unlink a connected account in Account & Security before deleting the profile.";
-        [alert addButtonWithTitle:@"Delete"].hasDestructiveAction = YES;
-        [alert addButtonWithTitle:@"Cancel"].keyEquivalent = @"\e";
-        if ([alert runModal] != NSAlertFirstButtonReturn || gLocked || _retired || profile != ProfileForId(_space[@"profileId"])) return;
-        if (ActiveProfileIncognito(self)) [self deleteConfirmedProfile];
-        else CheckProfileLinkBeforeDeletion(self);
+        [alert addButtonWithTitle:@"Cancel"];
+        [alert addButtonWithTitle:@"Delete Profile"].hasDestructiveAction = YES;
+        [alert beginSheetModalForWindow:_window completionHandler:^(NSModalResponse response) {
+            if (response != NSAlertSecondButtonReturn) return;
+            AfterSheet(self, self->_window, alert, ^{
+                if (profile != ProfileForId(self->_space[@"profileId"]) || ![uuid isEqual:profile[@"uuid"]] ||
+                    ![name isEqual:profile[@"name"]] || private != ActiveProfileIncognito(self)) return;
+                if (private) [self deleteConfirmedProfile];
+                else CheckProfileLinkBeforeDeletion(self);
+            });
+        }];
     }
 }
 - (void)deleteConfirmedProfile {
