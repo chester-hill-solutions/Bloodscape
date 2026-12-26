@@ -76,6 +76,7 @@ static void LoadCommandUsage(void) {
 static NSString *Shortcut(NSMenuItem *item) {
     NSString *key = item.keyEquivalent;
     if (!key.length) return @"";
+    if ([key isEqual:@"\t"] || [key isEqual:@"\x19"]) key = @"⇥";
     NSEventModifierFlags f = item.keyEquivalentModifierMask;
     return [NSString stringWithFormat:@"%@%@%@%@%@",
         (f & NSEventModifierFlagControl) ? @"⌃" : @"", (f & NSEventModifierFlagOption) ? @"⌥" : @"",
@@ -98,6 +99,7 @@ static NSString *CommandSymbol(NSString *key, NSMenuItem *item) {
         @"printPage:":@"printer", @"exportPDF:":@"doc.richtext", @"showFind:":@"magnifyingglass",
         @"findNext:":@"chevron.down", @"findPrevious:":@"chevron.up", @"focusLocation:":@"globe",
         @"showTabs:":@"macwindow.on.rectangle", @"toggleSidebar:":@"sidebar.leading",
+        @"previousTab:":@"chevron.up", @"nextTab:":@"chevron.down",
         @"back:":@"arrow.left", @"forward:":@"arrow.right", @"reload:":@"arrow.clockwise",
         @"reloadFromOrigin:":@"arrow.clockwise.circle", @"stop:":@"xmark",
         @"actualSize:":@"1.magnifyingglass", @"zoomIn:":@"plus.magnifyingglass", @"zoomOut:":@"minus.magnifyingglass",
@@ -363,7 +365,7 @@ static BOOL ChooserContainsClick(CrabWindowController *ui, NSEvent *event) {
     }
     DismissChooser(ui,YES);
     if (item) [NSApp sendAction:item.action to:ui from:item];
-    else if (row[@"tab"] && TabForId(ui,row[@"tab"])) SelectTab(ui,row[@"tab"]);
+    else if (row[@"tab"]) ChooseTabAt(ui,TabIndex(ui,row[@"tab"]));
     else if (row[@"url"] && CanSaveWebURL(row[@"url"])) {
         ui->_address.stringValue = row[@"url"];
         [ui navigate:nil];

@@ -501,6 +501,12 @@ session-only. New Window from a private space opens a blank regular window.
 - **⌘T** opens a tab. **⌘W** closes the selected tab; closing a window’s
   last tab closes the window. **⌘⇧T** reopens a tab in the current regular
   space. Up to 25 recently closed tabs per space survive a restart.
+- **Control-Tab** and **Control-Shift-Tab** move forward and back in sidebar
+  order, wrapping at either end. **⌘1** through **⌘8** select by position;
+  **⌘9** selects the last tab. **⇧⌘O** searches open tabs in this space.
+- Closing the current tab fills its pane with a nearby loaded page. If all
+  the other loaded pages are visible, the pane closes. An unopened tab
+  loads only when there’s no live page left in the space.
 - **⌘⇧W** closes one window. **⌘⇧N**, **File → Reopen Closed Window** and Dock
   reopen bring back a recently closed window during the same run. The browser
   keeps up to ten such windows, excluding private tabs. Pages reload on reopen.

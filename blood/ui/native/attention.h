@@ -17,8 +17,18 @@ static void ShowWithoutActivation(NSWindow *window) {
     else [window orderBack:nil];
 }
 
+static BOOL BrowserWindowAvailable(CrabWindowController *ui) {
+    return ui && !ui->_retired && ChosenWindow(ui->_window) && !ui->_handoff && !ui->_markup && !ui->_pageConsent;
+}
+
 static BOOL BrowserWindowReady(CrabWindowController *ui) {
-    return ui && !ui->_retired && ChosenWindow(ui->_window) && !ui->_handoff && !ui->_chooser && !ui->_markup && !ui->_pageConsent;
+    return BrowserWindowAvailable(ui) && !ui->_chooser;
+}
+
+// A deliberate shortcut may leave address suggestions, but must let the
+// input method finish composition before switching or closing the tab.
+static BOOL CanUseTabCommands(CrabWindowController *ui) {
+    return BrowserWindowAvailable(ui) && !ComposingText(ui->_window);
 }
 
 static BOOL PanelReady(CrabWindowController *ui, NSWindow *panel) {

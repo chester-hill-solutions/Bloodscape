@@ -239,17 +239,33 @@ static BOOL CanMoveBrowserTab(CrabWindowController *from, NSString *tid, CrabWin
         [from->_space[@"profileId"] isEqual:to->_space[@"profileId"]];
 }
 
+static void FocusSelectedPage(CrabWindowController *ui) {
+    WKWebView *page = ActiveBrowserPage(ui);
+    if (page.window != ui->_window || !BrowserWindowReady(ui) || ComposingText(ui->_window)) return;
+    NSInteger row = ui->_table.selectedRow;
+    if (row >= 0) [ui->_table scrollRowToVisible:row];
+    [ui->_window makeFirstResponder:page];
+}
+
+static void ChooseTabAt(CrabWindowController *ui, NSUInteger index) {
+    if (!CanUseTabCommands(ui) || index >= ui->_tabs.count) return;
+    NSString *tid = ui->_tabs[index][@"id"];
+    if ([tid isEqual:ui->_activeTab]) return;
+    SelectTab(ui,tid);
+    FocusSelectedPage(ui);
+}
+
 // Menu tracking can outlive a row, or the row can move under the pointer.
 // Keep the exact tab the person inspected. Main-menu commands still act
 // on the selected page, independent of the last secondary click.
 static NSString *TabForAction(CrabWindowController *ui, id sender) {
     if (!sender) return ui->_activeTab;
-    if (!ChosenWindow(ui->_window) || ComposingText(ui->_window)) return nil;
+    if (!CanUseTabCommands(ui)) return nil;
     if (![sender isKindOfClass:NSMenuItem.class]) return ui->_activeTab;
     NSMenuItem *item = sender;
     if (item.hidden || (item.target != ui && item != ui->_moveToWindow)) return nil;
     if (item.menu != ui->_tabMenu) return item.menu.supermenu == NSApp.mainMenu ? ui->_activeTab : nil;
-    if (!item.enabled || !BrowserWindowReady(ui) || ui->_menuIntent != ui->_captureIntent) return nil;
+    if (!item.enabled || ui->_chooser || ui->_menuIntent != ui->_captureIntent) return nil;
     NSDictionary *row = ui->_menuTab;
     return row && row == TabForId(ui,row[@"id"]) ? row[@"id"] : nil;
 }
@@ -302,6 +318,25 @@ static void ReorderTab(CrabWindowController *ui, NSInteger from, NSInteger desti
     if (!ActiveProfileIncognito(ui)) WorkspaceChanged();
 }
 
+// Prefer a live page that can occupy the vacated pane, then a visible
+// sibling. Only wake an unread tab if no live page remains. Within each
+// group take the nearest sidebar neighbour, favouring the following row.
+static NSString *TabAfterRemoval(CrabWindowController *ui, NSUInteger removed) {
+    NSSet *visible = [NSSet setWithArray:ui->_paneItems.allValues];
+    NSString *next = nil;
+    NSUInteger best = NSNotFound, distance = NSNotFound;
+    for (NSUInteger i = 0; i < ui->_tabs.count; ++i) {
+        NSString *tid = ui->_tabs[i][@"id"];
+        NSUInteger tier = [visible containsObject:tid] ? 1 : gViews[tid] ? 0 : 2;
+        NSUInteger gap = i < removed ? removed-i-1 : i-removed;
+        if (tier > best || (tier == best && gap > distance)) continue;
+        best = tier;
+        distance = gap;
+        next = tid;
+    }
+    return next;
+}
+
 // Remove only the presentation. A transfer retains the live WebKit view,
 // history, document version, unsent draft, session and share generation.
 static void RemoveTabRow(CrabWindowController *ui, NSString *tid) {
@@ -315,21 +350,17 @@ static void RemoveTabRow(CrabWindowController *ui, NSString *tid) {
     [ui->_tabs removeObjectAtIndex:index];
     // Only a selected tab needs a replacement. Removing another row
     // must leave unloaded tabs and the selected pane untouched.
-    NSArray *remaining = active ? [ui->_tabs valueForKey:@"id"] : nil;
+    NSString *next = active ? TabAfterRemoval(ui,index) : nil;
     for (NSString *pid in ui->_paneItems.allKeys) {
         if (![ui->_paneItems[pid] isEqual:tid]) continue;
-        NSString *replacement = nil;
-        for (NSString *other in remaining) {
-            if (![ui->_paneItems.allValues containsObject:other]) { replacement = other; break; }
-        }
-        if (replacement || ui->_paneItems.count == 1) {
-            ui->_paneItems[pid] = replacement ?: @"";
+        if (ui->_paneItems.count == 1 || (next && ![ui->_paneItems.allValues containsObject:next])) {
+            ui->_paneItems[pid] = next ?: @"";
         } else {
             ui->_layout = LayoutWithoutPane(ui->_layout, pid);
             [ui->_paneItems removeObjectForKey:pid];
             [ui->_paneViews[pid] removeFromSuperview];
             [ui->_paneViews removeObjectForKey:pid];
-            if ([ui->_activePane isEqual:pid]) ui->_activePane = ui->_paneItems.allKeys.firstObject;
+            if ([ui->_activePane isEqual:pid]) ui->_activePane = nil;
         }
     }
     SyncTabSelection(ui,YES);
@@ -339,9 +370,7 @@ static void RemoveTabRow(CrabWindowController *ui, NSString *tid) {
         SaveActiveSpaceState(ui);
         return;
     }
-    if (ui->_tabs.count) {
-        NSString *next = ui->_paneItems[ui->_activePane];
-        if (!next.length) next = remaining[MIN(index, remaining.count - 1)];
+    if (next) {
         SelectTab(ui, next);
         SaveActiveSpaceState(ui);
         return;
@@ -372,8 +401,12 @@ static BOOL CloseBrowserTab(CrabWindowController *ui, NSString *tid) {
         [ui->_space[@"recentlyClosed"] addObject:tab];
     }
     SyncSavedConversationForTabIfSaved(ui, tid);
+    // Removing a focused WebKit view makes the window itself the first
+    // responder. Only restore focus for the page the person just closed.
+    BOOL selected = [ui->_activeTab isEqual:tid] && CanUseTabCommands(ui);
     ReleaseBrowserTab(ui, tid);
     RemoveTabRow(ui, tid);
+    if (selected && ui->_window.firstResponder == ui->_window) FocusSelectedPage(ui);
     return YES;
 }
 

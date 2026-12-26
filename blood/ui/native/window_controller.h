@@ -159,6 +159,9 @@
 }
 - (void)showCommands:(id)sender;
 - (void)showTabs:(id)sender;
+- (void)nextTab:(id)sender;
+- (void)previousTab:(id)sender;
+- (void)selectNumberedTab:(NSMenuItem *)sender;
 - (void)focusLocation:(id)sender;
 - (void)toggleSidebar:(id)sender;
 - (void)actualSize:(id)sender;

@@ -568,6 +568,132 @@ static void TestTabMenu(CrabWindowController *ui) {
     puts("Tab menu: IME, Find, chat drafts, pin, rename, close, playback, pane placement, move and stale targets passed.");
 }
 
+// Ask the installed AppKit menu to resolve the shortcut. Never post an
+// event to the system or bring a test window on screen.
+static BOOL TabKey(NSWindow *window, NSString *key, NSEventModifierFlags flags) {
+    NSEvent *event = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:flags
+        timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:window.windowNumber context:nil
+        characters:key charactersIgnoringModifiers:key isARepeat:NO keyCode:[key isEqual:@"\t"] || [key isEqual:@"\x19"] ? 48 : 0];
+    return [NSApp.mainMenu performKeyEquivalent:event];
+}
+
+static void TestTabKeys(CrabWindowController *ui) {
+    NSWindow *window = ui->_window;
+    CrabWindowController *other = WindowWithID(@"ws_1");
+    NSString *initial = ui->_activeTab, *peer = other->_activeTab;
+    CrabWebView *original = ActiveBrowserPage(ui);
+    CHECK(ui->_tabs.count == 1 && other != ui && FrontWindow() == ui);
+    NSEventModifierFlags command = NSEventModifierFlagCommand, control = NSEventModifierFlagControl;
+    // A new foreground tab covers the page you were reading. Closing
+    // it should bring back that live page, even with a later unread tab.
+    NewBrowserTab(ui,nil,NO);
+    NSString *reading = ui->_activeTab;
+    CrabWebView *page = ActiveBrowserPage(ui);
+    [page loadHTMLString:@"<input id='draft'>" baseURL:[NSURL URLWithString:@"https://read.example.test/article"]];
+    Until(^BOOL{ return !page.loading && [page.URL.path isEqual:@"/article"]; });
+    CHECK([PageString(page,@"draft.value='Notes 1'") isEqual:@"Notes 1"]);
+    NewBrowserTab(ui,nil,NO);
+    NSString *transient = ui->_activeTab;
+    NewBrowserTab(ui,nil,YES);
+    NSString *unread = ui->_tabs.lastObject[@"id"];
+    Choose(window,^{
+        CHECK([window makeFirstResponder:ActiveBrowserPage(ui)]);
+        CHECK(TabKey(window,@"w",command));
+        CHECK(!gViews[transient] && !gViews[unread] && [ui->_activeTab isEqual:reading] && page.window == window);
+        CHECK(window.firstResponder == page);
+        CHECK(TabKey(window,@"T",command|NSEventModifierFlagShift) && [ui->_activeTab isEqual:transient]);
+        CHECK(window.firstResponder == gViews[transient] && !gViews[unread]);
+        CHECK(TabKey(window,@"w",command) && window.firstResponder == page);
+        NSMutableSet *shortcuts = [NSMutableSet set];
+        for (NSDictionary *row in ChoiceRows(ui,ChoiceCommands)) {
+            NSMenuItem *item = row[@"item"];
+            if (item.action == @selector(previousTab:) || item.action == @selector(nextTab:)) {
+                CHECK([row[@"enabled"] boolValue]);
+                [shortcuts addObject:row[@"hint"]];
+            }
+        }
+        CHECK(shortcuts.count == 2 && [shortcuts containsObject:@"⌃⇥"] && [shortcuts containsObject:@"⌃⇧⇥"]);
+        CHECK(TabKey(window,@"\t",control));
+        CHECK([ui->_activeTab isEqual:unread] && gViews[unread].window == window && ui->_table.selectedRow == 2);
+        CHECK(TabKey(window,@"\t",control) && [ui->_activeTab isEqual:initial]);
+        CHECK(TabKey(window,@"\x19",control|NSEventModifierFlagShift) && [ui->_activeTab isEqual:unread]);
+        CHECK(TabKey(window,@"2",command) && [ui->_activeTab isEqual:reading]);
+        CHECK(TabKey(window,@"9",command) && [ui->_activeTab isEqual:unread]);
+        CHECK(TabKey(window,@"1",command) && [ui->_activeTab isEqual:initial]);
+        TabKey(window,@"8",command);
+        CHECK([other->_activeTab isEqual:peer] && !gUiRequest && !confirmation);
+        [ui focusLocation:nil];
+        NSTextView *editor = (id)ui->_address.currentEditor;
+        [editor insertText:@"next 😀 destination" replacementRange:editor.selectedRange];
+        editor.selectedRange = NSMakeRange(5,2);
+        CHECK(ui->_chooser && TabKey(window,@"2",command));
+        CHECK(!ui->_chooser && !ui->_address.currentEditor && [ui->_activeTab isEqual:reading]);
+        CHECK([original.addressDraft isEqual:@"next 😀 destination"] && NSEqualRanges(original.addressSelection,NSMakeRange(5,2)));
+        CHECK(window.firstResponder == page && [ui->_address.stringValue isEqual:page.URL.absoluteString]);
+    });
+    CHECK([PageString(page,@"draft.value") isEqual:@"Notes 1"]);
+    Choose(window,^{
+        CHECK(TabKey(window,@"1",command));
+        [ui->_resumeAddress performClick:nil];
+        NSTextView *editor = (id)ui->_address.currentEditor;
+        CHECK([editor.string isEqual:@"next 😀 destination"] && NSEqualRanges(editor.selectedRange,NSMakeRange(5,2)));
+        [editor setMarkedText:@"東京" selectedRange:NSMakeRange(1,0) replacementRange:editor.selectedRange];
+        NSRange mark = editor.markedRange, selection = editor.selectedRange;
+        for (NSMenuItem *menu in NSApp.mainMenu.itemArray) for (NSMenuItem *item in menu.submenu.itemArray) {
+            if (item.action == @selector(newWindow:) || item.action == @selector(closeWindow:) ||
+                item.action == @selector(reopenWindow:)) CHECK(![ui validateMenuItem:item]);
+        }
+        for (NSString *key in @[@"2",@"w",@"t",@"k"]) TabKey(window,key,command);
+        for (NSString *key in @[@"T",@"O"]) TabKey(window,key,command|NSEventModifierFlagShift);
+        TabKey(window,@"\t",control);
+        CHECK(ui->_tabs.count == 3 && [ui->_activeTab isEqual:initial] && !ui->_chooser);
+        CHECK(window.firstResponder == editor && editor.hasMarkedText && NSEqualRanges(mark,editor.markedRange));
+        CHECK(NSEqualRanges(selection,editor.selectedRange) && !gUiRequest && !confirmation);
+        [editor unmarkText];
+        [editor doCommandBySelector:@selector(cancelOperation:)];
+        CHECK(!ui->_address.currentEditor && !original.addressDraft);
+    });
+    Choose(other->_window,^{
+        TabKey(other->_window,@"2",command);
+        TabKey(other->_window,@"\t",control);
+        CHECK([ui->_activeTab isEqual:initial] && [other->_activeTab isEqual:peer]);
+    });
+    BOOL hidden = ui->_chatPane.hidden;
+    ui->_chatPane.hidden = NO;
+    Choose(window,^{
+        CHECK([window makeFirstResponder:ui->_chatInput]);
+        NSTextView *chat = (id)ui->_chatInput.currentEditor;
+        [chat insertText:@"Before switching" replacementRange:chat.selectedRange];
+        minimized = window;
+        TabKey(window,@"2",command);
+        minimized = nil;
+        CHECK([ui->_activeTab isEqual:initial] && chat == window.firstResponder && [chat.string isEqual:@"Before switching"]);
+        CHECK(TabKey(window,@"2",command) && [ui->_activeTab isEqual:reading]);
+        CHECK(window.firstResponder == page && !ui->_chatInput.stringValue.length && [gChatDrafts[initial] isEqual:@"Before switching"]);
+        [ui showFind:nil];
+        ui->_findField.stringValue = @"Notes";
+        CHECK(TabKey(window,@"1",command) && [ui->_chatInput.stringValue isEqual:@"Before switching"]);
+        CHECK(ui->_findBar.hidden && [page.findQuery isEqual:@"Notes"] && window.firstResponder == original);
+        ui->_chatInput.stringValue = @"";
+        [ui controlTextDidChange:[NSNotification notificationWithName:NSControlTextDidChangeNotification object:ui->_chatInput]];
+        CHECK(TabKey(window,@"2",command) && [ui->_activeTab isEqual:reading]);
+        CHECK(TabKey(window,@"w",command) && [ui->_activeTab isEqual:unread]);
+        CHECK(TabKey(window,@"w",command) && [ui->_activeTab isEqual:initial]);
+        CHECK(ui->_tabs.count == 1 && !gViews[reading] && !gViews[unread] && original.window == window);
+        // Leave a second pane and a lazy tab as the only alternatives.
+        [ui splitRight:nil];
+        NewBrowserTab(ui,nil,YES);
+        NSString *lazy = ui->_tabs.lastObject[@"id"];
+        CHECK(ui->_paneItems.count == 2 && !gViews[lazy]);
+        CHECK(TabKey(window,@"w",command) && [ui->_activeTab isEqual:initial]);
+        CHECK(ui->_paneItems.count == 1 && !gViews[lazy] && original.window == window);
+        CHECK(CloseBrowserTab(ui,lazy) && ui->_tabs.count == 1);
+    });
+    ui->_chatPane.hidden = hidden;
+    CHECK(!NSApp.active && !gUiRequest && !confirmation);
+    puts("Tab keys: sidebar order, wraparound, numbered tabs, close, IME, address draft, live page and window ownership passed.");
+}
+
 // Exercise the actual menu targets, WebKit delegate, KVO, history and
 // field editor together. The only server is a disposable loopback fixture.
 static void TestNavigation(CrabWindowController *ui) {

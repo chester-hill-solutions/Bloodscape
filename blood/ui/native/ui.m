@@ -80,6 +80,7 @@ static BOOL ResolveNavigation(CrabWindowController *ui, NSString *input, BOOL ty
 static BOOL MoveBrowserTab(CrabWindowController *from, NSString *tab, CrabWindowController *to, NSString *pane, NSInteger position);
 static BOOL CanMoveBrowserTab(CrabWindowController *from, NSString *tid, CrabWindowController *to);
 static void NewBrowserTab(CrabWindowController *ui, NSString *address, BOOL background);
+static void ChooseTabAt(CrabWindowController *ui, NSUInteger index);
 static CrabWindowController *NewBrowserWindow(CrabWindowController *from, NSString *tab, NSString *url);
 static CrabWindowController *ReopenBrowserWindow(void);
 
@@ -108,6 +109,7 @@ typedef BOOL (^InteractionCheck)(void);
 static InteractionCheck TrackTab(CrabWindowController *ui);
 static InteractionCheck TrackInteraction(CrabWindowController *ui, NSWindow *host, NSTextField *submitted);
 static BOOL BrowserWindowReady(CrabWindowController *ui);
+static BOOL CanUseTabCommands(CrabWindowController *ui);
 static BOOL EditingText(NSWindow *window);
 static NSDictionary *RegularProfile(CrabWindowController *ui);
 static void EndHandoff(CrabWindowController *ui);
@@ -4881,12 +4883,25 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
 
 @implementation CrabWindowController
 - (void)showCommands:(id)sender {
+    if (!CanUseTabCommands(self)) return;
     if (self->_chooser.mode == ChoiceCommands) DismissChooser(self,YES);
     else OpenChooser(self,ChoiceCommands);
 }
-- (void)showTabs:(id)sender { OpenChooser(self,ChoiceTabs); }
+- (void)showTabs:(id)sender { if (CanUseTabCommands(self)) OpenChooser(self,ChoiceTabs); }
+- (void)nextTab:(id)sender {
+    NSUInteger index = TabIndex(self,_activeTab);
+    ChooseTabAt(self,index == NSNotFound || index+1 >= _tabs.count ? 0 : index+1);
+}
+- (void)previousTab:(id)sender {
+    NSUInteger index = TabIndex(self,_activeTab);
+    if (_tabs.count) ChooseTabAt(self,index == NSNotFound || !index ? _tabs.count-1 : index-1);
+}
+- (void)selectNumberedTab:(NSMenuItem *)sender {
+    if (sender.tag < 1 || sender.tag > 9 || sender.target != self || !_tabs.count) return;
+    ChooseTabAt(self,sender.tag == 9 ? _tabs.count-1 : (NSUInteger)sender.tag-1);
+}
 - (void)focusLocation:(id)sender {
-    if (_retired || !ChosenWindow(_window) || _handoff || _markup || _pageConsent || ComposingText(_window)) return;
+    if (!CanUseTabCommands(self)) return;
     CrabWebView *page = ActiveBrowserPage(self);
     if (sender == _resumeAddress && (_resumeAddress.hidden || !page.addressDraft)) return;
     DismissChooser(self,NO);
@@ -5339,19 +5354,24 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
 - (void)windowWillClose:(NSNotification *)note {
     if (note.object == self->_window && !self->_retired && !gClosed) RetireWindow(self);
 }
-- (void)closeWindow:(id)sender { [self->_window performClose:sender]; }
-- (void)newWindow:(id)sender { NewBrowserWindow(self, nil, nil); }
-- (void)reopenWindow:(id)sender { ReopenBrowserWindow(); }
+- (void)closeWindow:(id)sender { if (!sender || CanUseTabCommands(self)) [_window performClose:sender]; }
+- (void)newWindow:(id)sender { if (CanUseTabCommands(self)) NewBrowserWindow(self, nil, nil); }
+- (void)reopenWindow:(id)sender { if (CanUseTabCommands(self)) ReopenBrowserWindow(); }
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
     if (item.action == @selector(lockBrowser:)) return !_retired && !gLocked;
     // Leave keyboard shortcuts such as ⇧⌘G to the frontmost system sheet.
     if (self->_retired || self->_window.attachedSheet) return NO;
     SEL action = item.action;
     WKWebView *web = self->_activeTab.length ? gViews[self->_activeTab] : nil;
-    if (action == @selector(showCommands:) || action == @selector(showTabs:))
-        return !self->_window.attachedSheet && !self->_markup && !self->_pageConsent;
-    if (action == @selector(focusLocation:))
-        return ChosenWindow(_window) && !_handoff && !_markup && !_pageConsent && !ComposingText(_window);
+    if (action == @selector(showCommands:) || action == @selector(showTabs:) ||
+        action == @selector(focusLocation:) || action == @selector(newTab:) ||
+        action == @selector(newWindow:) || action == @selector(closeWindow:)) return CanUseTabCommands(self);
+    if (action == @selector(nextTab:) || action == @selector(previousTab:))
+        return _tabs.count > (_activeTab.length ? 1u : 0u) && CanUseTabCommands(self);
+    if (action == @selector(selectNumberedTab:))
+        return _tabs.count && (item.tag == 9 || (NSUInteger)item.tag <= _tabs.count) && CanUseTabCommands(self);
+    if (action == @selector(splitRight:) || action == @selector(splitDown:) || action == @selector(closeTab:))
+        return _activeTab.length && CanUseTabCommands(self);
     if (action == @selector(keepAgentTab:)) return !ActiveProfileIncognito(self);
     if (action == @selector(openSiteExternally:)) return SiteHome(self) != nil;
     if (action == @selector(printPage:) || action == @selector(exportPDF:))
@@ -5382,10 +5402,8 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     if (item.action == @selector(reviewClips:)) return self->_activeTab && gClipDrafts[self->_activeTab] && !self->_markup && !self->_window.attachedSheet;
     if (item.action == @selector(snip:)) return self->_snipButton.enabled && !self->_window.attachedSheet;
     if (item.action == @selector(shareSelection:)) return self->_activeTab.length && !self->_markup && !self->_window.attachedSheet;
-    if (item.action == @selector(reopenWindow:)) return gReopenWindows.count > 0;
-    if (item.action == @selector(reopenTab:)) return !self->_window.attachedSheet && [self->_space[@"recentlyClosed"] count] > 0;
-    if (item.action == @selector(closeTab:)) return self->_activeTab.length > 0 && !self->_window.attachedSheet;
-    if (item.action == @selector(closeWindow:) || item.action == @selector(newTab:)) return !self->_window.attachedSheet;
+    if (action == @selector(reopenWindow:)) return gReopenWindows.count && CanUseTabCommands(self);
+    if (action == @selector(reopenTab:)) return [_space[@"recentlyClosed"] count] && !ActiveProfileIncognito(self) && CanUseTabCommands(self);
     return YES;
 }
 - (void)moveTabToWindow:(NSMenuItem *)sender {
@@ -5450,12 +5468,13 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     UpdateNavigationBanner(self);
     UpdateControlAvailability(self);
 }
-- (void)newTab:(id)sender { NewBrowserTab(self,nil,NO); }
-- (void)showTab:(id)sender { SelectTab(self,TabForAction(self,sender)); }
+- (void)newTab:(id)sender { if (!sender || CanUseTabCommands(self)) NewBrowserTab(self,nil,NO); }
+- (void)showTab:(id)sender { ChooseTabAt(self,TabIndex(self,TabForAction(self,sender))); }
 - (void)closeTab:(id)sender {
     CloseBrowserTab(self,TabForAction(self,sender));
 }
 - (void)reopenTab:(id)sender {
+    if (sender && !CanUseTabCommands(self)) return;
     NSMutableArray *closed = self->_space[@"recentlyClosed"];
     if (!closed.count || self->_window.attachedSheet || ActiveProfileIncognito(self)) return;
     NSMutableDictionary *tab = closed.lastObject;
@@ -5463,6 +5482,7 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     [self->_tabs addObject:tab];
     [self->_table reloadData];
     SelectTab(self, tab[@"id"]);
+    FocusSelectedPage(self);
 }
 - (void)renameTab:(id)sender {
     if (!BrowserWindowReady(self)) return;
@@ -8224,6 +8244,23 @@ static void InstallBrowserMenus(CrabWindowController *ui) {
     [viewMenu addItemWithTitle:@"Command Palette…" action:@selector(showCommands:) keyEquivalent:@"k"].target = ui;
     [viewMenu addItemWithTitle:@"Open Location…" action:@selector(focusLocation:) keyEquivalent:@"l"].target = ui;
     [viewMenu addItemWithTitle:@"Switch to Tab…" action:@selector(showTabs:) keyEquivalent:@"O"].target = ui;
+    // Backtab is a different AppKit character. Using a shifted tab here
+    // also matches Control-Tab, sending both shortcuts to the same item.
+    NSMenuItem *previous = [viewMenu addItemWithTitle:@"Show Previous Tab" action:@selector(previousTab:) keyEquivalent:@"\x19"];
+    previous.target = ui;
+    previous.keyEquivalentModifierMask = NSEventModifierFlagControl | NSEventModifierFlagShift;
+    NSMenuItem *next = [viewMenu addItemWithTitle:@"Show Next Tab" action:@selector(nextTab:) keyEquivalent:@"\t"];
+    next.target = ui;
+    next.keyEquivalentModifierMask = NSEventModifierFlagControl;
+    // Let AppKit match the keyboard layout and deliver each shortcut once.
+    for (NSInteger i = 1; i <= 9; ++i) {
+        NSString *title = i == 9 ? @"Show Last Tab" : [NSString stringWithFormat:@"Show Tab %ld",(long)i];
+        NSMenuItem *item = [viewMenu addItemWithTitle:title action:@selector(selectNumberedTab:) keyEquivalent:@(i).stringValue];
+        item.target = ui;
+        item.tag = i;
+        item.hidden = YES;
+        item.allowsKeyEquivalentWhenHidden = YES;
+    }
     NSMenuItem *toggle = [viewMenu addItemWithTitle:@"Toggle Sidebar" action:@selector(toggleSidebar:) keyEquivalent:@"s"];
     toggle.keyEquivalentModifierMask = NSEventModifierFlagOption | NSEventModifierFlagCommand;
     toggle.target = ui;
