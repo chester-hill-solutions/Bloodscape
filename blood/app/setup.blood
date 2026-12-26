@@ -1,0 +1,100 @@
+namespace crab.app
+
+// The bridge is the running executable's mcp subcommand. An explicit CLI
+// override must name an executable file. Never leave resolution to client PATH.
+priv fn setup_executable(path: str) -> bool needs { std.sys.Fs } {
+    if !path.starts_with("/") || path.contains("\0") { return false }
+    let st = std.sys.Fs.lstat(path) ?? return false
+    st.kind == .File && (st.mode & 0o111) != 0
+}
+
+@derive(std.Json)
+priv struct SetupEntry {
+    @std.Json(rename: "type", omit_empty)
+    kind: Option<str> = .None
+    command: str
+    args: Vec<str>
+}
+
+priv fn setup_entry(bin: str, support: str, client: str, questions: bool) -> SetupEntry {
+    let args: Vec<str> = ["--support", support.clone(), "mcp"]
+    if questions { args.push("--questions") }
+    SetupEntry { kind: if client == "cursor" { .Some("stdio") } else { .None }, command: bin.clone(), args }
+}
+
+priv fn setup_format(entry: SetupEntry, client: str) -> Option<str> {
+    if client == "codex" {
+        // JSON basic strings have TOML-compatible escapes; escape DEL too.
+        let config = "[mcp_servers.crab]\ncommand = ${std.json.encode(entry.command)}\nargs = ${std.json.encode(entry.args)}\n"
+        return .Some(config.replace("\u{7f}", "\\u007F"))
+    }
+    if client != "claude" && client != "cursor" && client != "generic" { return .None }
+    let json = "{\"mcpServers\":{\"crab\":${std.json.encode(entry)}}}"
+    .Some("${std.json.format_pretty(json) ?? return .None}\n")
+}
+
+pub fn setup_config(support: str, client: str, questions: bool = false) -> Option<str> needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let bin = std.sys.Env.var("CRAB_BIN") ?? (std.sys.Process.self_path() ?? return .None)
+    if support.is_empty() || !setup_executable(bin) { return .None }
+    let dir = std.sys.Fs.resolve(support) ?? return .None
+    setup_format(setup_entry(bin, dir, client, questions), client)
+}
+
+@derive(std.Json)
+priv struct SetupClient {
+    name: str
+    destination: str
+    restart: str
+    guide: str
+    config: str = ""
+    link: str = ""
+}
+
+@derive(std.Json)
+priv struct SetupGuide {
+    command: str = ""
+    clients: Vec<SetupClient> = []
+}
+
+priv fn setup_guide(support: str) -> SetupGuide needs { std.sys.Process, std.sys.Fs } {
+    let guide = SetupGuide {}
+    let bin = std.sys.Process.self_path() ?? ""
+    let dir = std.sys.Fs.resolve(support) ?? ""
+    if !dir.is_empty() && setup_executable(bin) { guide.command = bin.clone() }
+    let generic = "https://modelcontextprotocol.io/docs/develop/connect-local-servers"
+    for key in ["codex", "claude", "cursor", "generic"] {
+        let client = match key {
+            "codex" => SetupClient {
+                name: "Codex", destination: "~/.codex/config.toml",
+                restart: "Add the crab section, save, then restart Codex. If it’s missing, check the MCP server list for a duplicate entry.",
+                guide: "https://developers.openai.com/codex/mcp/"
+            }
+            "claude" => SetupClient {
+                name: "Claude Desktop", destination: "~/Library/Application Support/Claude/claude_desktop_config.json",
+                restart: "In Developer settings, choose Edit Config. Merge the crab entry, save and quit Claude completely before reopening it.",
+                guide: generic.clone()
+            }
+            "cursor" => SetupClient {
+                name: "Cursor", destination: "~/.cursor/mcp.json",
+                restart: "Merge the crab entry, save, then reload Cursor. Check Tools & MCP and enable the server if needed.",
+                guide: "https://cursor.com/docs/mcp"
+            }
+            _ => SetupClient {
+                name: "Other client", destination: "Your client’s local MCP server settings",
+                restart: "Merge the crab entry, save and restart the client. Check that it supports local stdio servers.",
+                guide: generic.clone()
+            }
+        }
+        if !guide.command.is_empty() {
+            let entry = setup_entry(bin, dir, key, true)
+            client.config = setup_format(entry, key) ?? ""
+            if key == "cursor" {
+                let payload = std.enc.base64_str(std.json.encode(entry), .Standard)
+                let escaped = payload.replace("+", "%2B").replace("/", "%2F").replace("=", "%3D")
+                client.link = "cursor://anysphere.cursor-deeplink/mcp/install?name=crab&config=$escaped"
+            }
+        }
+        guide.clients.push(client)
+    }
+    guide
+}

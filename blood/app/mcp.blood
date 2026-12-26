@@ -5,6 +5,7 @@ pub struct McpState {
     pub revision: str
     pub counter: u64
     pub person: bool
+    questions: bool = false
     pub read_only: bool
     pub session_id: str
     connection: crab.agent.Connection = crab.agent.Connection {}
@@ -82,7 +83,7 @@ priv fn failure_envelope(message: str, code: str, tool: str, retryable: bool, ta
 priv fn initialize_result(revision: str) -> str {
     let out = "{\"protocolVersion\":"
     out.push(std.json.encode(revision.clone()))
-    out.push(",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"crab-browser\",\"version\":\"blood-0.1.0\"},\"instructions\":\"CrabScape in Blood. Own-tab browser tools with immutable grants, policy checks and digest-only audit.\"}")
+    out.push(",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"crab-browser\",\"version\":\"blood-0.1.0\"},\"instructions\":\"CrabScape: inspect, act, verify. See skills/crab/SKILL.md for consent and page requests.\"}")
     out
 }
 
@@ -104,6 +105,7 @@ priv struct AgentSessionRow {
     reserved: bool = false
     transport: str = "stdio"
     protocol_version: str = ""
+    event_channel: bool = false
 }
 
 @derive(std.Json)
@@ -165,6 +167,7 @@ pub fn sync_agent_sessions(p: LocalProvider, support: str) needs { std.sys.Proce
             rows.sessions.push(AgentSessionRow {
                 id: id.clone(), name: s.name.clone(), pid, host_start, peer_pid: c.peer_pid, peer_start: c.peer_start, peer_name: c.peer_name.clone(),
                 transport: c.channel.clone(), protocol_version: c.protocol_version.clone(), read_only: crab.protocol.is_read_only(s.grant),
+                event_channel: p.event_outboxes.contains(id),
                 grants, connected_at: s.connected_at, last_request: s.last_request, reserved: c.reserved, epoch: p.agent_epoch
             })
         }
@@ -275,7 +278,10 @@ pub fn mcp_handle_line(mut p: LocalProvider, line: str, mut state: McpState, sup
     }
     if method == "initialize" {
         if state.initialized { return rpc_error(id_json, -32602, "Session already initialized") }
-        let grant = if state.read_only { crab.protocol.observer_grant(crab.protocol.id("pf_agent"), .Stdio) } else if state.person { person_agent_grant() } else { local_agent_grant() }
+        let grant = if state.read_only { crab.protocol.observer_grant(crab.protocol.id("pf_agent"), .Stdio) }
+            else if state.questions { crab.protocol.acting_grant(crab.protocol.id("pf_agent"), .Stdio) }
+            else if state.person { person_agent_grant() }
+            else { local_agent_grant() }
         let requested: Option<str> = match params.lookup("protocolVersion") {
             .Some(v) => v.as_str()
             .None => Option.None
@@ -291,9 +297,9 @@ pub fn mcp_handle_line(mut p: LocalProvider, line: str, mut state: McpState, sup
         if p.sessions.connect(state.session_id, label, grant, now_seconds(), state.connection) is .None {
             return rpc_error(id_json, -32003, "Session identity is unavailable or revoked")
         }
-        sync_agent_sessions(p, support)
         state.initialized = true
         if state.connection.channel != "http" { p.event_outboxes.insert(state.session_id.clone(), []) }
+        sync_agent_sessions(p, support)
         state.request_revision = control.request_revision
         return rpc_result(id_json, initialize_result(state.revision.clone()))
     }
@@ -375,15 +381,18 @@ pub fn mcp_handle_line(mut p: LocalProvider, line: str, mut state: McpState, sup
 
 pub fn mcp_serve(support: str, rest: Vec<str>) -> u8 needs { std.sys.Random, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, kit.Native, std.sys.Clock } {
     let person = false
+    let questions = false
     let read_only = false
     for arg in rest {
         if arg == "--person" { person = true }
+        else if arg == "--questions" { questions = true }
         else if arg == "--read-only" { read_only = true }
         else {
             std.sys.Stdio.eprintln("crab: unknown mcp option $arg")
             return 2
         }
     }
+    if questions && (person || read_only) { std.sys.Stdio.eprintln("crab: choose only one mcp grant"); return 2 }
     let p_res: Result<LocalProvider, ()> = try { .Ok(make_provider(support.clone())?) } catch { _ => .Err(()) }
     let provider = match p_res {
         .Ok(p) => p,
@@ -395,6 +404,7 @@ pub fn mcp_serve(support: str, rest: Vec<str>) -> u8 needs { std.sys.Random, std
     }
     let state = McpState.new()
     state.person = person && !read_only
+    state.questions = questions
     state.read_only = read_only
     state.session_id = new_session_id(read_only, 0)
     state.connection = connection_info("stdio", std.os.current_pid().to_u64())

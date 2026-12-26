@@ -1299,6 +1299,8 @@ pub fn cmd_ui(support: str, url_override: str, shell_control: bool) -> u8 needs 
     state_json.push(std.json.encode(w.work_items))
     state_json.push(",\"toolNames\":")
     state_json.push(std.json.encode(implemented_tools()))
+    state_json.push(",\"setup\":")
+    state_json.push(std.json.encode(setup_guide(support)))
     state_json.push(",\"shellControl\":")
     state_json.push(if shell_control { "true" } else { "false" })
     state_json.push("}")
@@ -1383,40 +1385,6 @@ pub fn cmd_work(support: str, rest: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.
     std.sys.Stdio.eprintln("usage: crab [--support DIR] work [list | show ID | review ID approve|changes|discard|done [--revision N] [--note TEXT]]")
     2
 }
-
-pub fn setup_config(support: str, client: str) -> Option<str> needs { std.sys.Env } {
-    let bin = match std.sys.Env.var("CRAB_BIN") {
-        .Some(v) => v
-        .None => "crab"
-    }
-    let support_json = std.json.encode(support.clone())
-    let bin_json = std.json.encode(bin.clone())
-    let args_json = "[\"--support\","
-    args_json.push(support_json.clone())
-    args_json.push(",\"mcp\"]")
-    if client == "codex" {
-        let out = "[mcp_servers.crab]\ncommand = "
-        out.push(bin_json.clone())
-        out.push("\nargs = [\"--support\", ")
-        out.push(support_json.clone())
-        out.push(", \"mcp\"]\n")
-        return .Some(out)
-    }
-    if client == "claude" || client == "cursor" || client == "generic" {
-        let out = "{\n  \"mcpServers\": {\n    \"crab\": {\n"
-        if client == "cursor" {
-            out.push("      \"type\": \"stdio\",\n")
-        }
-        out.push("      \"command\": ")
-        out.push(bin_json.clone())
-        out.push(",\n      \"args\": ")
-        out.push(args_json.clone())
-        out.push("\n    }\n  }\n}\n")
-        return .Some(out)
-    }
-    .None
-}
-
 pub fn cmd_settings(support: str, rest: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let path = std.path.join(support.clone(), "settings.json")
     let loaded: Result<crab.state.Settings, ()> = try { .Ok(crab.state.load_settings(path.clone())?) } catch { _ => .Err(()) }
@@ -1792,7 +1760,7 @@ pub fn run_cli() -> u8 needs { std.sys.Random, std.sys.Process, std.sys.Fs, std.
     let support = pair.0
     let rest = pair.1
     if rest.is_empty() || rest[0] == "help" || rest[0] == "--help" || rest[0] == "-h" {
-        let help = "crab - CrabScape in Blood\n\nUsage: crab [--support DIR] COMMAND\n\nCommands:\n  init                         Create the workspace\n  state                        Print workspace snapshot JSON\n  new-tab [url]                Open a new tab in the active space\n  navigate URL                 Navigate the active tab\n  select-tab ID                Select a tab\n  close-tab [ID]               Close and archive a tab\n  split [row|column]           Split the active pane\n  rotate-panes                 Toggle the active pane orientation\n  equalize-panes               Equalize pane splits\n  move-tab earlier|later       Move the active tab\n  tabs                         List active-space tabs JSON\n  tool NAME [JSON]             Call an agent tool through the policy provider\n  capabilities                 Print the implemented capability envelope\n  fetch URL                    Fetch a page and print title/text JSON\n  settings [get|reset|set KEY VALUE]  Read or update settings.json\n  setup [--client codex|claude|cursor|generic]  Print MCP client configuration\n  work [list|show ID|review ID DECISION [--revision N] [--note TEXT]]  Review agent work\n  conversations [list|show ID|stop ID]  Inspect or stop saving conversations\n  credentials [list|set|delete]  Manage Keychain-saved credentials (write-only)\n  cooperate [list|share|takeover|stop|handback|pause|resume]  Share one tab with one session\n  ui [--agent-ui] [url]        Open a native CrabScape WebKit window\n  doctor [--json] | --reclaim [--yes] [--all | --pid PID]  Inspect or disconnect local sessions\n  serve [--socket PATH | --tcp ADDR | --http [ADDR]] [--token-file FILE] [--person]\n  mcp [--person|--read-only]   Serve MCP JSON-RPC on stdin/stdout\n  audit                        Print recent audit entries\n"
+        let help = "crab - CrabScape in Blood\n\nUsage: crab [--support DIR] COMMAND\n\nCommands:\n  init                         Create the workspace\n  state                        Print workspace snapshot JSON\n  new-tab [url]                Open a new tab in the active space\n  navigate URL                 Navigate the active tab\n  select-tab ID                Select a tab\n  close-tab [ID]               Close and archive a tab\n  split [row|column]           Split the active pane\n  rotate-panes                 Toggle the active pane orientation\n  equalize-panes               Equalize pane splits\n  move-tab earlier|later       Move the active tab\n  tabs                         List active-space tabs JSON\n  tool NAME [JSON]             Call an agent tool through the policy provider\n  capabilities                 Print the implemented capability envelope\n  fetch URL                    Fetch a page and print title/text JSON\n  settings [get|reset|set KEY VALUE]  Read or update settings.json\n  setup [--client codex|claude|cursor|generic] [--questions]  Print MCP client configuration\n  work [list|show ID|review ID DECISION [--revision N] [--note TEXT]]  Review agent work\n  conversations [list|show ID|stop ID]  Inspect or stop saving conversations\n  credentials [list|set|delete]  Manage Keychain-saved credentials (write-only)\n  cooperate [list|share|takeover|stop|handback|pause|resume]  Share one tab with one session\n  ui [--agent-ui] [url]        Open a native CrabScape WebKit window\n  doctor [--json] | --reclaim [--yes] [--all | --pid PID]  Inspect or disconnect local sessions\n  serve [--socket PATH | --tcp ADDR | --http [ADDR]] [--token-file FILE] [--person]\n  mcp [--questions|--person|--read-only]   Serve MCP JSON-RPC on stdin/stdout\n  audit                        Print recent audit entries\n"
         std.sys.Stdio.write_out(help)?
         return 0
     }
@@ -1901,6 +1869,7 @@ pub fn run_cli() -> u8 needs { std.sys.Random, std.sys.Process, std.sys.Fs, std.
     }
     if cmd == "setup" {
         let client = "generic"
+        let questions = false
         let i = 1
         while i < rest.len() {
             if rest[i] == "--client" && i + 1 < rest.len() {
@@ -1908,11 +1877,17 @@ pub fn run_cli() -> u8 needs { std.sys.Random, std.sys.Process, std.sys.Fs, std.
                 i += 2
                 continue
             }
+            if rest[i] != "--questions" { std.sys.Stdio.eprintln("crab: setup [--client codex|claude|cursor|generic] [--questions]"); return 2 }
+            questions = true
             i += 1
         }
-        match setup_config(support.clone(), client.clone()) {
+        if client != "codex" && client != "claude" && client != "cursor" && client != "generic" {
+            std.sys.Stdio.eprintln("crab: unknown client $client (use codex, claude, cursor or generic)")
+            return 2
+        }
+        match setup_config(support, client, questions) {
             .Some(text) => { std.sys.Stdio.write_out(text)?; return 0 }
-            .None => { std.sys.Stdio.eprintln("crab: unknown client $client (use codex, claude, cursor or generic)"); return 2 }
+            .None => { std.sys.Stdio.eprintln("crab: the MCP executable or support path is unavailable. Check CRAB_BIN and --support."); return 2 }
         }
     }
     if cmd == "ui" {

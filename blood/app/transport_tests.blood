@@ -144,6 +144,7 @@ test "transport HTTP binds SSE and DELETE to a random key distinct from every pu
         let status_fields = parse_args(raw)?
         assert status_fields.contains("stdio_clients") && status_fields.contains("read_only_clients") && status_fields.contains("http_sessions")
         assert p.event_outboxes.is_empty()
+        assert !agent_sessions(std.path.join(temp.path(), "agent-sessions.json")).sessions[0].event_channel
         let get = HttpRequest { method: .Get, session: session.state.session_id.clone(), revision: "", body: "" }
         conn = test_client(2)
         handle_http(mut p, mut sessions, mut conn, get, false)
@@ -153,6 +154,7 @@ test "transport HTTP binds SSE and DELETE to a random key distinct from every pu
         handle_http(mut p, mut sessions, mut conn, get, false)
         assert conn.outbox.to_str()?.contains("text/event-stream") && !conn.close_after
         assert p.event_outboxes.contains(session.state.session_id)
+        assert agent_sessions(std.path.join(temp.path(), "agent-sessions.json")).sessions[0].event_channel
         let clients: Map<u64, ServeClient> = Map.new()
         clients.insert(3, conn)
         queue_notice(mut p, "title_changed", EventData { profile_id: "pf_agent", tab_id: .Some("si_agent"), title: .Some("Line 1\nLine 2") })
@@ -163,6 +165,12 @@ test "transport HTTP binds SSE and DELETE to a random key distinct from every pu
         let again = test_client(4)
         handle_http(mut p, mut sessions, mut again, get, false)
         assert again.outbox.to_str()?.contains("409")
+        let _ = clients.remove(3)
+        http_background(mut p, mut sessions, mut clients, crab.state.CooperationFile {}, 0, false)
+        assert !agent_sessions(std.path.join(temp.path(), "agent-sessions.json")).sessions[0].event_channel
+        let resumed = test_client(6)
+        handle_http(mut p, mut sessions, mut resumed, get, false)
+        assert agent_sessions(std.path.join(temp.path(), "agent-sessions.json")).sessions[0].event_channel
         get.method = .Delete
         let end = test_client(5)
         handle_http(mut p, mut sessions, mut end, get, false)

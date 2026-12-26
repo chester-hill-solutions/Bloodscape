@@ -1,0 +1,74 @@
+namespace crab.app
+
+test "setup skill names every catalogue tool and every named tool is real" {
+    provide { std.sys.Host } {
+        let doc = std.sys.Fs.read_text("skills/crab/SKILL.md")?
+        assert doc.contains("version: \"1.")
+        // In this document inline code is reserved for literal tool names.
+        let tokens = doc.split("`")
+        assert tokens.len() % 2 == 1
+        let documented: Set<str> = Set.new()
+        for i in 0..tokens.len() {
+            if i % 2 == 0 { continue }
+            assert crab.protocol.descriptor(tokens[i]) is .Some(_)
+            let _ = documented.insert(tokens[i].clone())
+        }
+        for tool in crab.protocol.catalog() { assert documented.contains(tool.name) }
+    }
+}
+
+test "setup conversation grant has a live channel and no saved credential, upload or media access" {
+    provide { std.sys.Host, kit.Native } {
+        let dir = std.test.TempDir.with_prefix("crab-guide")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let p = LocalProvider.new(test_workspace())
+        p.support_dir = dir.path()
+        let s = McpState.new()
+        s.session_id = "guide_1"
+        s.questions = true
+        let req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"No implicit trust"}}}"#
+        assert mcp_handle_line(mut p, req, mut s, dir.path()).contains("skills/crab/SKILL.md")
+        let path = std.path.join(dir.path(), "agent-sessions.json")
+        let rows = agent_sessions(path)
+        assert rows.sessions.len() == 1 && rows.sessions[0].event_channel
+        let grants = rows.sessions[0].grants
+        assert grants.contains("ask:user") && grants.contains("act:page")
+        assert !grants.contains("use:secret") && !grants.contains("upload:file") && !grants.contains("use:media")
+        disconnect_client(mut p, s.session_id)
+        assert agent_sessions(path).sessions.is_empty()
+    }
+}
+
+test "setup checked executable and client formats preserve path boundaries" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("crab-config")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let file = std.path.join(temp.path(), "crab")
+        assert !setup_executable("crab") && !setup_executable(temp.path()) && !setup_executable(file)
+        std.sys.write_text(file, "not executable")?
+        assert !setup_executable(file)
+        let support = "/Users/test/Example \"201\"/Café\\New\nWork"
+        let guide = setup_guide(support)
+        assert guide.clients.len() == 4 && setup_executable(guide.command)
+        for client in guide.clients {
+            assert !client.destination.is_empty() && !client.restart.is_empty() && client.guide.starts_with("https://")
+            assert client.config.contains("--questions") && !client.config.contains("--person")
+            if client.name == "Codex" {
+                assert client.config.contains(std.json.encode(support))
+                assert client.config.contains(std.json.encode(guide.command))
+                continue
+            }
+            let root = std.json.Cursor.new(client.config)
+            let entry = root.field("mcpServers")?.field("crab")?
+            let expected = setup_entry(guide.command, support, if client.name == "Cursor" { "cursor" } else { "generic" }, true)
+            assert entry.field("command")?.as_str()? == expected.command
+            if client.name == "Cursor" {
+                assert entry.field("type")?.as_str()? == "stdio"
+                assert client.link.starts_with("cursor://anysphere.cursor-deeplink/mcp/install?name=crab&config=")
+                let wire = client.link.split("config=")[1].replace("%2B", "+").replace("%2F", "/").replace("%3D", "=")
+                let raw = std.enc.base64_decode_vec(std.bytes.of_str(wire), .Standard)?
+                assert std.bytes.to_str(raw)? == std.json.encode(expected)
+            } else { assert client.link.is_empty() && (try entry.field("type")).is_err() }
+        }
+    }
+}

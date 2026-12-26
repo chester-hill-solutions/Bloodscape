@@ -77,6 +77,9 @@ through our [Blood Native Kit fork](https://github.com/wra-sol/native-kit) — *
   authenticated UI IPC proxy, and the `--agent-ui` `shell-control.sock` are present.
   The sidebar shows who has control of a shared tab and when it was handed
   back. Each tab has a single writer. Read-only clients cannot claim tabs.
+- **[Connect an Agent](blood/README.md#connect-an-agent)** — preview a client
+  configuration, choose a connection and review a page excerpt before sending.
+  The panel shows when the browser accepts that session’s first reply.
 - **Local MCP** — stdio, private Unix sockets, loopback TCP and opt-in
   [streamable HTTP](blood/README.md#local-mcp-transports). Browser events
   arrive on the connection or an authenticated SSE stream. `crab doctor`
@@ -96,7 +99,7 @@ blood build crab.app.main -o ./crab
 ./crab --support /tmp/crab-support open https://example.com
 ./crab --support /tmp/crab-support ui https://example.com
 ./crab --support /tmp/crab-support settings set default-zoom 1.2
-./crab --support /tmp/crab-support setup --client codex
+./crab --support /tmp/crab-support setup --client codex --questions
 ./crab --support /tmp/crab-support work list
 ./crab --support /tmp/crab-support tool media_probe '{"path":"/abs/file.png"}'
 ./crab --support /tmp/crab-support tool navigate '{"tab_id":"si_agent","url":"file:///tmp/a"}' --ask
@@ -116,5 +119,5 @@ including the `--person` opt-in, sensitive-site approvals, session grants,
 redacted journal and prompt-injection signals. Remaining gaps reconciled against
 the original ADRs/docs/plans are tracked in
 [blood/RECONCILIATION.md](blood/RECONCILIATION.md):
-Guided agent setup, multi-window and settings/chrome parity, download pause/resume,
+Multi-window and settings/chrome parity, download pause/resume,
 full-page screenshot stitching, and distribution signing/notarization/real-profile acceptance.

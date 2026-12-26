@@ -137,6 +137,7 @@ priv fn handle_http(mut p: LocalProvider, mut sessions: Map<str, HttpSession>, m
         else {
             session.stream = c.key
             p.event_outboxes.insert(session.state.session_id.clone(), [])
+            sync_agent_sessions(p, p.support_dir)
             session.heartbeat = now
             session.state.last_request_ns = now
             c.close_after = false
@@ -191,6 +192,7 @@ priv fn http_background(mut p: LocalProvider, mut sessions: Map<str, HttpSession
                 clients.insert(stream.key, stream)
             } else {
                 let _ = p.event_outboxes.remove(session.state.session_id)
+                sync_agent_sessions(p, p.support_dir)
                 session.stream = 0
             }
         }

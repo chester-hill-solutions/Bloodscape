@@ -245,8 +245,36 @@ Call `ask_user` and `request_permission` individually, outside `run`.
 - **CLI utilities**: `crab settings [get|reset|set KEY VALUE]` manages
   `settings.json` (search template, default zoom, download directory, session
   restore); the in-app **Settings…** panel (`⌘,`) edits the same values and
-  patches them back on close. `crab setup [--client codex|claude|cursor|generic]`
+  patches them back on close. `crab setup [--client codex|claude|cursor|generic] [--questions]`
   prints copy-only MCP client configuration for the current support directory.
+
+## Connect an agent
+
+Choose **Agent → Connect an Agent…** or open it from **Agent Sessions**.
+Select Codex, Claude Desktop, Cursor or another local MCP client. Preview the
+configuration, copy it, merge the server entry at the location shown, then
+restart the client. Cursor also offers a copyable installation link that
+requires confirmation in Cursor. CrabScape never writes client settings.
+
+The panel uses the running executable and the absolute support path. The CLI
+equivalent is `crab setup --client codex --questions`. The CLI alone accepts
+`CRAB_BIN` as an absolute executable-file override. Omitting `--questions`
+retains the default grant. `mcp --questions` grants Agent-tab reading and
+actions plus questions, without granting credential, file-upload or media
+access. The [client skill](../skills/crab/SKILL.md) describes the protocol
+and is checked against the tool catalogue in both directions.
+
+Choose the **live session** separately. A client name is self-reported.
+**Request delivery** means a question-capable transport is available
+(for HTTP, an active `GET /mcp` stream). The client still has to handle
+notifications. **Reply accepted** records a successful answer for this
+session during the current browser run. Reconnecting requires a new choice.
+
+Open a page and choose **Review Excerpt…**. Review the question, actual
+selection or excerpt, attachments and recipient before **Send Request**
+(`⌘Return`). Cancel sends nothing. Existing conversations and drafts take
+precedence. Connecting, copying or receiving a reply never opens setup or
+shares a tab.
 
 ## Person channel and chat pane
 

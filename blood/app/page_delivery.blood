@@ -363,7 +363,7 @@ priv fn turn_notice(id: str) -> str {
 }
 
 priv fn notify_turns(p: LocalProvider, mut state: McpState, mut messages: Vec<str>, control: crab.state.CooperationFile) needs { std.sys.Fs, std.sys.Clock, kit.Native } {
-    if !state.person || state.read_only || p.support_dir.is_empty() { return }
+    if (!state.person && !state.questions) || state.read_only || p.support_dir.is_empty() { return }
     if control.ui_pid != 0 && state.request_revision != control.request_revision {
         let raw = private_channel(p, state.session_id, "notify", "", [])
         if (try std.json.decode<PrivateIndex>(raw)).ok() is .Some(batch) {

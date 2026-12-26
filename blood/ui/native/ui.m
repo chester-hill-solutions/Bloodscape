@@ -3515,6 +3515,7 @@ static NSDictionary *InsertSplit(NSDictionary *node, NSString *targetPane, NSStr
 - (void)runWorkCheck:(id)sender;
 - (void)closeObservation:(id)sender;
 - (void)showAgents:(id)sender;
+- (void)showSetup:(id)sender;
 - (void)changeAgent:(id)sender;
 - (void)reviewAgent:(id)sender;
 - (void)pauseAgents:(id)sender;
@@ -3649,11 +3650,16 @@ static NSAlert *gPageConsent;
 static NSPopUpButton *gRecipientMenu;
 static NSButton *gConsentSend;
 
+static BOOL CanAnswerQuestions(NSDictionary *session) {
+    return ![session[@"readOnly"] boolValue] && [session[@"grants"] containsObject:@"ask:user"] &&
+        [session[@"grants"] containsObject:@"act:page"];
+}
+
 static NSArray *PersonRecipients(void) {
     if ([gCooperation[@"agentsPaused"] boolValue]) return @[];
     NSMutableArray *rows = [NSMutableArray array];
     for (NSDictionary *s in ConnectedAgentSessions()) {
-        if ([s[@"grants"] containsObject:@"ask:user"] && [s[@"grants"] containsObject:@"act:page"]) [rows addObject:s];
+        if (CanAnswerQuestions(s) && [s[@"eventChannel"] boolValue]) [rows addObject:s];
     }
     return rows;
 }
@@ -3678,6 +3684,8 @@ static void PageRequestsChanged(void) {
     }
     [gTable reloadData];
 }
+
+#import "agent_setup.h"
 
 // The same recipient, editor, tab and document have to survive both the
 // asynchronous WebKit read and the person's review of the exact snapshot.
@@ -3782,7 +3790,7 @@ static void ReviewPageRequest(NSString *question, NSString *recipient, NSDiction
     NSArray *attachments = SendableContexts(page, private);
     NSArray *recipients = PersonRecipients();
     if (!recipients.count || (recipient.length && !PersonRecipient(recipient))) {
-        ShowError(@"Connect an agent with --person to receive this question. Your draft is still here.");
+        ShowError(@"Connect an agent with questions enabled in Agent → Connect an Agent. Your draft is still here.");
         return;
     }
     NSAlert *sheet = [NSAlert new];
@@ -3792,6 +3800,8 @@ static void ReviewPageRequest(NSString *question, NSString *recipient, NSDiction
         @"Review the question and the page content below. The chosen agent can reply for five minutes. It won’t gain control of this tab.";
     gConsentSend = [sheet addButtonWithTitle:@"Send Request"];
     gConsentSend.enabled = NO;
+    gConsentSend.keyEquivalent = @"\r";
+    gConsentSend.keyEquivalentModifierMask = NSEventModifierFlagCommand;
     [sheet addButtonWithTitle:@"Cancel"].keyEquivalent = @"\e";
     NSView *accessory = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 440, 247)];
     gRecipientMenu = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 217, 440, 28) pullsDown:NO];
@@ -3858,7 +3868,8 @@ static void ReviewPageRequest(NSString *question, NSString *recipient, NSDiction
             ShowError(@"The request couldn’t be saved. Review the thread before trying again. Your draft is still here.");
             return;
         }
-        if (!revision) ClearSentDraft(tab);
+        if (!revision && !recipient.length) ClearSentDraft(tab);
+        if (!revision && recipient.length) gSetupPanel.question.stringValue = @"";
         PageRequestsChanged();
     }];
 }
@@ -3867,22 +3878,35 @@ static void PreparePageRequest(NSString *question, NSString *recipient, NSDictio
     if (gPageConsent || gWindow.attachedSheet) return;
     if ([question lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 8000) { ShowError(@"Shorten the question to 8,000 bytes or less."); return; }
     if (!PersonRecipients().count) {
-        ShowError(@"Connect an agent with --person to receive this question. Your draft is still here.");
+        ShowError(@"Connect an agent with questions enabled in Agent → Connect an Agent. Your draft is still here.");
         return;
     }
     NSString *tab = gActiveTab;
     WKWebView *web = gViews[tab];
     if (!web || web.loading) { ShowError(@"Wait for the page to finish loading, then send the question again."); return; }
     NSUInteger intent = ++gCaptureIntent;
+    BOOL setup = recipient.length && !revision;
+    if (setup) { gSetupPanel.reading = intent; [gSetupPanel refresh]; }
     NSDictionary *context = @{@"tabId":tab, @"documentVersion":gTabDocumentVersions[tab] ?: @0,
         @"url":web.URL.absoluteString ?: @"", @"title":web.title ?: @"", @"selectedText":@""};
     NSString *capture = @"(() => { const selected = document.activeElement?.matches('input,textarea') ? '' : (window.getSelection()?.toString() || '');"
         "return {selected: !!selected, text: (selected || document.body?.innerText || '').slice(0,16001)}; })()";
     [web evaluateJavaScript:capture inFrame:nil inContentWorld:WKContentWorld.defaultClientWorld completionHandler:^(id value, NSError *error) {
+        if (setup) {
+            if (gSetupPanel.reading != intent || !gSetupPanel.visible) return;
+            gSetupPanel.reading = 0;
+            if (!CaptureCurrent(context, web, intent) || ExistingConversation() || !PersonRecipient(recipient)) return;
+            [gSetupPanel orderOut:nil];
+            [gWindow makeKeyAndOrderFront:nil];
+        }
         if (!CaptureCurrent(context, web, intent)) return;
         if (error || ![value isKindOfClass:NSDictionary.class] || ![value[@"text"] isKindOfClass:NSString.class]) { ShowError(@"Couldn’t read this page. Your question was not sent."); return; }
         NSMutableDictionary *ctx = [context mutableCopy];
         ctx[@"text"] = Excerpt(value[@"text"], 16000);
+        if (setup && ![ctx[@"text"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length) {
+            ShowError(@"This page has no readable text. Open a page with text and review the excerpt again.");
+            return;
+        }
         if ([value[@"selected"] boolValue]) ctx[@"selectedText"] = ctx[@"text"];
         ReviewPageRequest(question, recipient, revision, ctx, web, intent);
     }];
@@ -3965,6 +3989,7 @@ static void RefreshPageRequests(BOOL sessionsChanged) {
     if (!changed && !sessionsChanged && gNextPageExpiry && gNextPageExpiry.timeIntervalSinceNow > 0) return;
     lastSnapshot = gPageSnapshot;
     NSSet *live = [NSSet setWithArray:[gAgentRows valueForKey:@"id"]];
+    [gAcceptedReplies intersectSet:live];
     NSTimeInterval now = NSDate.date.timeIntervalSince1970, next = now + 300;
     NSMutableArray *sessions = [root[@"sessions"] mutableCopy] ?: [NSMutableArray array];
     NSUInteger diskCount = sessions.count;
@@ -3975,6 +4000,7 @@ static void RefreshPageRequests(BOOL sessionsChanged) {
         NSMutableArray *turns = [s[@"turns"] mutableCopy];
         BOOL dirty = NO;
         for (NSUInteger j = 0; j < turns.count; j++) {
+            ObserveSetupReply(turns[j]);
             if (!WaitingTurn(turns[j])) continue;
             NSTimeInterval deadline = ConversationNumber(turns[j], @"createdAt").doubleValue + 300;
             BOOL connected = [live containsObject:ConversationString(turns[j], @"recipientSessionID")];
@@ -4016,6 +4042,7 @@ static void RefreshAgentMode(void) {
     if (changed && gWorkSwitcher.selectedSegment == 1) UpdateSideWork();
     if (gPrivateQuestions.count) ExpirePrivatePrompts([NSSet setWithArray:[sessions valueForKey:@"id"]]);
     RefreshPageRequests(changed);
+    if (gSetupPanel.visible) [gSetupPanel refresh];
     if (gPageConsent && gRecipientMenu.selectedItem.representedObject) gConsentSend.enabled = PersonRecipient(gRecipientMenu.selectedItem.representedObject) != nil;
     gApprovalRows = paused ? @[] : LiveApprovalRows(sessions);
     NSUInteger n = sessions.count, pending = gApprovalRows.count;
@@ -4153,6 +4180,9 @@ static void OpenAgentPanel(void) {
         gAgentPanel.releasedWhenClosed = NO;
         NSView *view = gAgentPanel.contentView;
         gAgentSummary = PanelLabel(view, @"", 17, NSFontWeightSemibold);
+        NSButton *setup = [NSButton buttonWithTitle:@"Connect an Agent…" target:gDelegate action:@selector(showSetup:)];
+        setup.translatesAutoresizingMaskIntoConstraints = NO;
+        [view addSubview:setup];
         gAgentGrant = PanelLabel(view, @"", 12, NSFontWeightRegular);
         gAgentGrant.textColor = NSColor.secondaryLabelColor;
         gReviewSummary = PanelLabel(view, @"", 13, NSFontWeightMedium);
@@ -4188,6 +4218,9 @@ static void OpenAgentPanel(void) {
         [NSLayoutConstraint activateConstraints:@[
             [gAgentSummary.topAnchor constraintEqualToAnchor:view.topAnchor constant:18],
             [gAgentSummary.leadingAnchor constraintEqualToAnchor:view.leadingAnchor constant:20],
+            [setup.centerYAnchor constraintEqualToAnchor:gAgentSummary.centerYAnchor],
+            [setup.trailingAnchor constraintEqualToAnchor:view.trailingAnchor constant:-20],
+            [gAgentSummary.trailingAnchor constraintLessThanOrEqualToAnchor:setup.leadingAnchor constant:-8],
             [gAgentPicker.topAnchor constraintEqualToAnchor:gAgentSummary.bottomAnchor constant:12],
             [gAgentGrant.topAnchor constraintEqualToAnchor:gAgentPicker.bottomAnchor constant:5],
             [gReviewButton.topAnchor constraintEqualToAnchor:gAgentGrant.bottomAnchor constant:14],
@@ -4210,6 +4243,12 @@ static void OpenAgentPanel(void) {
 }
 
 @implementation CrabUiDelegate
+- (void)showSetup:(id)sender {
+    [gAgentPanel orderOut:nil];
+    if (!gSetupPanel) gSetupPanel = [CrabAgentSetup new];
+    [gSetupPanel refresh];
+    [gSetupPanel makeKeyAndOrderFront:nil];
+}
 - (void)changeRecipient:(id)sender {
     gConsentSend.enabled = PersonRecipient(gRecipientMenu.selectedItem.representedObject) != nil;
 }
@@ -6207,7 +6246,14 @@ static NSDictionary *PrivateRequestCommand(NSDictionary *args) {
     NSString *sid = ConversationString(args, @"sessionID");
     NSString *op = ConversationString(args, @"operation");
     NSString *key = ConversationString(args, @"key");
-    if (!sid.length || !PersonRecipient(sid) || [LoadCooperationRoot()[@"agentsPaused"] boolValue]) return nil;
+    // A temporary SSE interruption stops new deliveries. An already addressed
+    // private request still belongs to its authenticated session.
+    if (!sid.length || [LoadCooperationRoot()[@"agentsPaused"] boolValue]) return nil;
+    BOOL connected = NO;
+    for (NSDictionary *s in ConnectedAgentSessions()) {
+        if ([s[@"id"] isEqual:sid] && CanAnswerQuestions(s)) { connected = YES; break; }
+    }
+    if (!connected) return nil;
     NSTimeInterval now = NSDate.date.timeIntervalSince1970;
     if ([op isEqual:@"reply"]) {
         NSDictionary *event = gPrivateQuestions[key];
@@ -6313,6 +6359,7 @@ static NSDictionary *PrivateRequestCommand(NSDictionary *args) {
         updated[@"turns"] = turns;
         updated[@"lastActiveAt"] = @(now);
         gPrivatePageSessions[pageID] = updated;
+        for (NSDictionary *turn in turns) ObserveSetupReply(turn);
         PageRequestsChanged();
         return @{@"accepted":@YES};
     }
@@ -6575,6 +6622,7 @@ static NSString *ShellSnapshotJSON(NSString *op, BOOL ok, NSString *notice) {
     out[@"window_number"] = @(gWindow.windowNumber);
     out[@"agents"] = @{@"connected":@(gAgentRows.count), @"pending":@(gApprovalRows.count),
         @"paused":@([gCooperation[@"agentsPaused"] boolValue]), @"panel":@(gAgentPanel.visible ? gAgentPanel.windowNumber : 0),
+        @"setup":@(gSetupPanel.visible ? gSetupPanel.windowNumber : 0),
         @"review":@(gApprovalSheet.window.visible ? gApprovalSheet.window.windowNumber : 0)};
     if (notice.length) out[@"notice"] = notice;
     out[@"active_tab"] = gActiveTab ?: @"";
@@ -6744,6 +6792,10 @@ static NSString *HandleShellControlRequest(NSString *line) {
     }
     if ([op isEqual:@"open_agents"]) {
         OpenAgentPanel();
+        return ShellSnapshotJSON(op, YES, @"");
+    }
+    if ([op isEqual:@"open_setup"]) {
+        [gDelegate showSetup:nil];
         return ShellSnapshotJSON(op, YES, @"");
     }
     if ([op isEqual:@"review_request"]) {
@@ -6938,6 +6990,7 @@ uint64_t crab_ui_open_workspace(const void *stateBytes, size_t stateLen) {
         agentMenu.autoenablesItems = NO;
         NSMenuItem *showAgent = [agentMenu addItemWithTitle:@"Agent Sessions…" action:@selector(showAgents:) keyEquivalent:@"J"];
         showAgent.target = gDelegate;
+        [agentMenu addItemWithTitle:@"Connect an Agent…" action:@selector(showSetup:) keyEquivalent:@""].target = gDelegate;
         gReviewMenu = [agentMenu addItemWithTitle:@"Review Request…" action:@selector(reviewAgent:) keyEquivalent:@""];
         gReviewMenu.target = gDelegate;
         [agentMenu addItemWithTitle:@"Review Work…" action:@selector(showWork:) keyEquivalent:@""].target = gDelegate;
@@ -6983,6 +7036,9 @@ uint64_t crab_ui_open_workspace(const void *stateBytes, size_t stateLen) {
         gSpaceChoices = [NSMutableArray array];
         gPatchPath = state[@"patch"] ?: @"";
         gSupportPath = state[@"support"] ?: @"";
+        gSetupGuide = state[@"setup"];
+        gSetupStarted = NSDate.date.timeIntervalSince1970;
+        gAcceptedReplies = [NSMutableSet set];
         RefreshCooperation();
         gChatDrafts = [NSMutableDictionary dictionary];
         gChatDraftEdited = [NSMutableSet set];
