@@ -131,8 +131,19 @@ static void TestSharedPage(CrabWindowController *ui, NSDictionary *writer,
     CHECK([window.firstResponder isEqual:editor] && [editor.string isEqual:text] && editor.hasMarkedText &&
           NSEqualRanges(editor.markedRange,marked) && NSEqualRanges(editor.selectedRange,selection));
     [editor unmarkText];
-    editor.string = url.absoluteString;
     CHECK([window makeFirstResponder:web]);
+    CHECK([web.addressDraft isEqual:text] && [ui->_address.stringValue isEqual:url.absoluteString]);
+    CHECK([call(@"set_field",edit)[@"code"] isEqual:@"person_busy"]);
+    SelectTab(ui,prior);
+    CHECK(!web.window && ui->_resumeAddress.hidden);
+    CHECK([call(@"set_field",edit)[@"code"] isEqual:@"person_busy"]);
+    SelectTab(ui,tid);
+    Choose(window,^{
+        [ui focusLocation:nil];
+        CHECK([ui->_address.currentEditor.string isEqual:text]);
+        [ui->_address.currentEditor doCommandBySelector:@selector(cancelOperation:)];
+    });
+    CHECK(!web.addressDraft && ui->_resumeAddress.hidden);
     CHECK([call(@"get_field",field).description containsString:@"draft"]);
     CHECK([PageString(web,@"history.pushState({},'', '/report?page=2'); location.search") isEqual:@"?page=2"]);
     Until(^BOOL{ return [web.URL.query isEqual:@"page=2"] && !web.sharedRead; });
@@ -665,11 +676,11 @@ static void TestDelayedCommands(void) {
     Choose(window, ^{
         CHECK([window makeFirstResponder:one->_address]);
         NSTextView *field = (id)one->_address.currentEditor;
-        field.string = @"field action";
+        [field insertText:@"field action" replacementRange:field.selectedRange];
         [field insertNewline:nil];
         CHECK([PendingCommand(@"address")[@"input"] isEqual:@"field action"]);
         CompleteCommand(address);
-        CHECK(!one->_address.stringValue.length && !one->_address.currentEditor);
+        CHECK(!one->_address.stringValue.length && !one->_address.currentEditor && !ActiveBrowserPage(one).addressDraft);
     });
 
     AgentPicker(one, @"open");

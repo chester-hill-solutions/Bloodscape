@@ -26,7 +26,11 @@ static void TestFailedLoad(CrabWindowController *ui, NSWindow *other, CrabWebVie
     CHECK(editor && editor == window.firstResponder && [editor.string isEqual:unavailable]);
     CHECK(NSEqualRanges(editor.selectedRange,NSMakeRange(0,unavailable.length)));
     CHECK(!page.failedAddress && ui->_statusBanner.hidden && !page.loading);
-    CHECK([ui control:ui->_address textView:editor doCommandBySelector:@selector(cancelOperation:)]);
+    Choose(other, ^{
+        [ui control:ui->_address textView:editor doCommandBySelector:@selector(cancelOperation:)];
+        CHECK(editor == window.firstResponder && [editor.string isEqual:unavailable]);
+    });
+    Choose(window, ^{ CHECK([ui control:ui->_address textView:editor doCommandBySelector:@selector(cancelOperation:)]); });
     CHECK([ui->_address.stringValue isEqual:original] && !gUiRequest);
     // Inject only the delegate events. No certificate is installed and
     // none of these sample addresses are visited.
@@ -106,8 +110,59 @@ static void TestNavigation(CrabWindowController *ui) {
     Until(^BOOL{ return [TabForId(ui,tid)[@"url"] hasSuffix:@"?part=2"]; });
     CHECK(editor == window.firstResponder && editor.hasMarkedText && NSEqualRanges(editor.markedRange,mark));
     CHECK([editor.string isEqual:@"writing 編集中"] && NSEqualRanges(editor.selectedRange,selection));
+    Choose(window, ^{ [ui focusLocation:nil]; });
+    CHECK(editor.hasMarkedText && NSEqualRanges(editor.markedRange,mark) && NSEqualRanges(editor.selectedRange,selection));
     [editor unmarkText];
     CHECK([window makeFirstResponder:page]);
+    CHECK([PageString(page,@"history.replaceState({}, '', '/report'); location.href") isEqual:dest]);
+    Until(^BOOL{ return [ui->_address.stringValue isEqual:dest]; });
+    // Leave a real address edit, then let the site update its own title.
+    // The unfocused field should identify the page; ⌘L resumes the edit.
+    NSString *draft = @"books 京都 🦀";
+    Choose(window, ^{
+        [ui focusLocation:nil];
+        NSTextView *field = (id)ui->_address.currentEditor;
+        [field insertText:draft replacementRange:field.selectedRange];
+        CHECK([field.string isEqual:draft] && ui->_chooser);
+        CHECK(ui->_resumeAddress.hidden);
+        field.selectedRange = NSMakeRange(6,2);
+        CHECK([window makeFirstResponder:page]);
+        CHECK([page.addressDraft isEqual:draft] && !ui->_resumeAddress.hidden);
+        CHECK(NSEqualRanges(page.addressSelection,NSMakeRange(6,2)));
+    });
+    CHECK([PageString(page,@"document.title = 'Updated'") isEqual:@"Updated"]);
+    Until(^BOOL{ return [TabForId(ui,tid)[@"title"] isEqual:@"Updated"]; });
+    CHECK([ui->_address.stringValue isEqual:dest] && window.firstResponder == page && !ui->_chooser);
+    CHECK(![Shell(@"state",ui->_windowId).description containsString:@"books"]);
+    NSString *wire = [[NSString alloc] initWithData:WorkspacePatch() encoding:NSUTF8StringEncoding];
+    CHECK(wire.length && ![wire containsString:@"books"] && ![wire containsString:@"writing"]);
+    CHECK(!ShellMayEdit() && LibraryOpensInBackground(ui));
+    CHECK([page.addressDraft isEqual:draft] && !ui->_resumeAddress.hidden);
+    Choose(other, ^{ [ui focusLocation:nil]; [ui->_resumeAddress performClick:nil]; });
+    CHECK(!ui->_address.currentEditor && window.firstResponder == page);
+    Choose(window, ^{
+        [ui->_resumeAddress performClick:nil];
+        CHECK([ui->_address.currentEditor.string isEqual:draft] && ui->_resumeAddress.hidden);
+        CHECK(NSEqualRanges(ui->_address.currentEditor.selectedRange,NSMakeRange(6,2)));
+        SelectTab(ui,tid);
+        CHECK(NSEqualRanges(ui->_address.currentEditor.selectedRange,NSMakeRange(6,2)));
+        SelectTab(ui,initial);
+        CHECK(ui->_resumeAddress.hidden && !ui->_address.currentEditor && ![ui->_address.stringValue isEqual:draft]);
+        SelectTab(ui,tid);
+        CHECK(!ui->_resumeAddress.hidden && [ui->_address.stringValue isEqual:dest]);
+    });
+    Choose(window, ^{ [ui focusLocation:nil]; });
+    CHECK(ui->_address.currentEditor && ui->_resumeAddress.hidden);
+    CHECK([ui->_address.currentEditor.string isEqual:draft] && NSEqualRanges(ui->_address.currentEditor.selectedRange,NSMakeRange(0,draft.length)));
+    Choose(window, ^{ [ui->_address.currentEditor doCommandBySelector:@selector(cancelOperation:)]; });
+    CHECK([ui->_address.stringValue isEqual:dest] && !ui->_address.currentEditor && !page.addressDraft && ui->_resumeAddress.hidden);
+    // Selecting an address alone must not turn the previous URL into a
+    // draft when the page navigates under the editor.
+    Choose(window, ^{ [ui focusLocation:nil]; });
+    CHECK([PageString(page,@"history.replaceState({},'', '/report#next');location.hash") isEqual:@"#next"]);
+    Until(^BOOL{ return [TabForId(ui,tid)[@"url"] hasSuffix:@"#next"]; });
+    CHECK([ui->_address.currentEditor.string isEqual:dest] && [window makeFirstResponder:page]);
+    CHECK([ui->_address.stringValue hasSuffix:@"#next"] && !page.addressDraft && ui->_resumeAddress.hidden);
     CHECK([PageString(page,@"history.replaceState({}, '', '/report'); location.href") isEqual:dest]);
     Until(^BOOL{ return [ui->_address.stringValue isEqual:dest]; });
     CHECK([gHistory[0][@"visitCount"] isEqual:@1]);
@@ -169,7 +224,7 @@ static void TestNavigation(CrabWindowController *ui) {
     CHECK(gHistory.count == 1 && !confirmation && !NSApp.active);
     [ui closeTab:nil];
     CHECK([ui->_activeTab isEqual:initial] && !gViews[tid]);
-    puts("Navigation: redirects, Back, Forward, IME, Stop, both reloads, failure recovery and process termination passed.");
+    puts("Navigation: redirects, Back, Forward, address drafts, IME, Stop, both reloads, failure recovery and process termination passed.");
 }
 
 static void TestFind(CrabWindowController *ui) {

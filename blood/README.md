@@ -336,9 +336,10 @@ Call `ask_user`, `request_permission` and `fill_secret` individually, outside `r
   `move_tab_beside`, `toggle_sidebar`, `open_settings`, `quit`.
   Compatible with `scripts/shell-control.py` argument aliases. Check `ok`
   before proceeding. Edits are refused while CrabScape is active, during
-  protected editing or review, and on minimized target windows. `state`
-  omits in-progress address edits and sign-in URLs. `review_request` always
-  directs the person to the Agent menu. Locking closes the socket.
+  protected editing or review, while any tab has an unfinished address
+  edit, and on minimized target windows. `state` omits drafts and sign-in
+  URLs. `review_request` directs the person to the Agent menu. Locking
+  closes the socket.
 - **Explicit tab cooperation (decision B)**: connect a writer, then use the
   tab menu’s **Share with Agent Session…** on a loaded, nonprivate HTTP(S)
   page. Check the origin and session in that window before choosing **Share**.
@@ -508,6 +509,14 @@ You can include a port, spaces in a path, or an international domain name.
 The CLI accepts the same addresses and `about:blank`. It never turns a
 command-line argument into a search. If an older workspace contains an
 unsupported address, the tab opens on the start page with a notice.
+
+Leave the address field and it shows the page’s current URL. The pencil
+button (**Resume Address Edit**) brings back what you typed, including
+your selection. **⌘L** selects the entire draft or, if there’s no draft,
+the current address. **Escape** discards the edit. Each draft stays in
+memory with its tab until you submit it, discard it or close the tab.
+In an empty space, typing in the address field starts a new tab and leaves
+any background tabs unloaded.
 
 The 32-view limit on automated browsing doesn’t limit your browser tabs.
 Selecting a new tab leaves the other pages and their unsent edits in memory.

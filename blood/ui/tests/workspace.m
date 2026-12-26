@@ -263,6 +263,13 @@ static void TestAttention(void) {
     CHECK(one->_chooser && !ShellMayEdit());
     DismissChooser(one, NO);
     CHECK([one->_window makeFirstResponder:nil]);
+    CHECK(!ShellMayEdit() && !one->_resumeAddress.hidden);
+    CHECK(![Shell(@"quit", @"one")[@"ok"] boolValue] && !gClosed);
+    Choose(one->_window, ^{
+        [one->_resumeAddress performClick:nil];
+        CHECK([one->_address.currentEditor.string isEqual:text]);
+        [one->_address.currentEditor doCommandBySelector:@selector(cancelOperation:)];
+    });
     CHECK(ShellMayEdit());
     minimized = two->_window;
     RefuseEdits(@"two");
@@ -980,8 +987,21 @@ static void TestInterruptedLaunch(NSString *support, BOOL recovered) {
         SwitchToSpace(first,original);
         CrabWindowController *second = NewBrowserWindow(first,nil,nil);
         CHECK(second && gWindows.count == 2 && FrontWindow() == second);
+        Choose(second->_window, ^{
+            [second focusLocation:nil];
+            NSTextView *field = (id)second->_address.currentEditor;
+            [field insertText:@"window draft" replacementRange:field.selectedRange];
+        });
+        DismissChooser(second,NO);
         Choose(second->_window, ^{ [second handleProfileMenuTag:1003]; });
-        CHECK(ActiveProfileIncognito(second));
+        CHECK(ActiveProfileIncognito(second) && second->_resumeAddress.hidden && !second->_address.stringValue.length);
+        Choose(second->_window, ^{
+            [second newTab:nil];
+            NSTextView *field = (id)second->_address.currentEditor;
+            [field insertText:@"private draft" replacementRange:field.selectedRange];
+            CHECK([second->_window makeFirstResponder:nil]);
+            CHECK([ActiveBrowserPage(second).addressDraft isEqual:@"private draft"]);
+        });
         NewBrowserTab(second,@"https://private.example.test/secret",YES);
         AppendOp(@{@"kind":@"bookmark_add", @"profile_id":second->_space[@"profileId"], @"url":@"https://private.example.test/bookmark", @"at":@5});
         CheckpointWindows(gCheckpointDue);
@@ -989,12 +1009,14 @@ static void TestInterruptedLaunch(NSString *support, BOOL recovered) {
         Until(^BOOL{ return !gCheckpointWriting; });
         NSString *wire = [NSString stringWithContentsOfFile:gPatchPath encoding:NSUTF8StringEncoding error:nil];
         CHECK([wire containsString:@"read.example.test"] && ![wire containsString:@"private.example.test"]);
+        CHECK(![wire containsString:@"window draft"] && ![wire containsString:@"private draft"]);
         CHECK(![wire containsString:@"code=example"] && ![wire containsString:second->_space[@"id"]]);
         CHECK(!gClosed && !gSaving && !NSApp.active);
         _exit(0);
     }
     CHECK(gBaseBatchID.length && gWindows.count == 2 && FrontWindow() != first);
     CHECK(gProfiles.count == 2 && !ActiveProfileIncognito(FrontWindow()) && FrontWindow()->_tabs.count == 1);
+    CHECK(FrontWindow()->_resumeAddress.hidden && !ActiveBrowserPage(FrontWindow()).addressDraft);
     NSString *reading = gProfiles.lastObject[@"id"];
     CHECK([gProfiles.lastObject[@"name"] isEqual:@"Reading"] && !gViews[gProfiles.lastObject[@"spaces"][0][@"tabs"][0][@"id"]]);
     CHECK(gHistory.count == 1 && [RowProfileId(gHistory[0]) isEqual:reading] && [gHistory[0][@"title"] isEqual:@"Sign in"]);
@@ -1005,6 +1027,23 @@ static void TestInterruptedLaunch(NSString *support, BOOL recovered) {
     shelf[@"tabs"][0][@"url"] = @"about:blank";
     SwitchToSpace(first,shelf);
     CHECK(!first->_activeTab && !gViews[first->_tabs[0][@"id"]] && first->_table.selectedRow == -1);
+    // A person can click the address field in an empty pane. Typing
+    // should start a separate tab, leaving the restored one unloaded.
+    Choose(first->_window, ^{
+        CHECK([first->_window makeFirstResponder:first->_address]);
+        NSTextView *field = (id)first->_address.currentEditor;
+        CHECK(!first->_activeTab && first->_tabs.count == 1);
+        [field setMarkedText:@"京都" selectedRange:NSMakeRange(1,0) replacementRange:field.selectedRange];
+        CHECK(field == first->_window.firstResponder && field.hasMarkedText && [field.string isEqual:@"京都"]);
+        [field insertText:@"about:blank" replacementRange:field.markedRange];
+        CHECK(first->_tabs.count == 2 && [first->_activeTab isEqual:first->_tabs.lastObject[@"id"]]);
+        CHECK([field.string isEqual:@"about:blank"] && !field.hasMarkedText && !gViews[first->_tabs[0][@"id"]]);
+        [field doCommandBySelector:@selector(insertNewline:)];
+        NSDictionary *request = PendingCommand(@"address");
+        CHECK([request[@"tab"] isEqual:first->_activeTab] && [request[@"input"] isEqual:@"about:blank"]);
+        CompleteCommand(@{@"tab":first->_activeTab, @"address":@"about:blank"});
+        CHECK(!first->_address.currentEditor && !first->_address.stringValue.length && !gViews[first->_tabs[0][@"id"]]);
+    });
     SwitchToSpace(first,original);
     CHECK(first->_sidebarCollapsed && first->_tabs.count == 4 && first->_paneItems.count == 2);
     CHECK([first->_layout[@"kind"] isEqual:@"split"] && [first->_space[@"recentlyClosed"] count] == 1);

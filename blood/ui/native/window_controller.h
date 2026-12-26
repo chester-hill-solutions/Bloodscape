@@ -13,6 +13,8 @@
     NSView *_paneHost;
     NSTableView *_table;
     NSTextField *_address;
+    NSButton *_resumeAddress;
+    BOOL _addressEdited;
     NSMutableArray<NSMutableDictionary *> *_tabs;
     NSMutableDictionary<NSString *, NSString *> *_paneItems;
     NSMutableDictionary<NSString *, NSView *> *_paneViews;

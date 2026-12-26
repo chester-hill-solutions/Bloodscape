@@ -192,7 +192,8 @@ static void CompleteLink(CrabWindowController *ui, NSDictionary *source, NSStrin
     // Do not replay a form or follow a redirect. Only Return submits.
     if (![_window makeFirstResponder:_address]) return;
     _address.stringValue = address;
-    [_address selectText:nil];
+    [_address.currentEditor selectAll:nil];
+    _addressEdited = YES;
     [self dismissNotice:nil];
 }
 - (void)reviewPopup:(id)sender {

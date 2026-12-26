@@ -33,7 +33,7 @@ static void TestNamingSheets(void) {
     [editor unmarkText];
     DismissChooser(ui, NO);
     CHECK([window makeFirstResponder:gViews[tabID]]);
-    UpdateAddress(ui);
+    DiscardAddressEdit(ui);
     for (NSNumber *tag in @[@0,@1001,@1002,@1004,@1005]) {
         CHECK(ask(tag.integerValue, @"Proposed").save.enabled);
         AnswerPicker(window, NSAlertSecondButtonReturn);
@@ -388,11 +388,13 @@ static void TestLibraryActions(void) {
     CHECK(NSEqualRanges(editor.markedRange,mark) && NSEqualRanges(editor.selectedRange,selection));
     [editor unmarkText];
     CHECK([window makeFirstResponder:page]);
+    CHECK(LibraryOpensInBackground(ui) && [ui->_address.stringValue isEqual:before.absoluteString]);
+    CHECK([page.addressDraft isEqual:draft] && !ui->_resumeAddress.hidden);
     ui->_address.stringValue = @"Unsubmitted search";
     CHECK([Shell(@"state", @"one")[@"address"] isEqual:before.absoluteString]);
     [ui->_tabs removeLastObject];
     [ui->_table noteNumberOfRowsChanged];
-    UpdateAddress(ui);
+    DiscardAddressEdit(ui);
     CHECK(page.window == window);
     CHECK(!EditingText(window) && !ui->_chooser);
     CHECK(!LibraryOpensInBackground(ui));

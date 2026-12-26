@@ -181,7 +181,7 @@ static void DismissChooser(CrabWindowController *ui, BOOL restore) {
     ui->_chooser = nil;
     [chooser removeFromSuperview];
     if (restore) {
-        if (chooser.mode == ChoiceAddress) UpdateAddress(ui);
+        if (chooser.mode == ChoiceAddress) DiscardAddressEdit(ui);
         [ui->_window makeFirstResponder:ui->_activeTab.length ? gViews[ui->_activeTab] : nil];
     }
 }

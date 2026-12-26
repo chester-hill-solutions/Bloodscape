@@ -29,6 +29,8 @@ static NSString * const CrabTabType = @"com.crabscape.tab";
 @property (nonatomic) BNKNavigationResult loadResult;
 @property (nonatomic, copy) NSString *pageError;
 @property (nonatomic, copy) NSString *findQuery;
+@property (nonatomic, copy) NSString *addressDraft;
+@property (nonatomic) NSRange addressSelection;
 @property (nonatomic, strong) NSEvent *linkEvent;
 @property (nonatomic, copy) NSString *activatedLink;
 @property (nonatomic, copy) NSDictionary *blockedLink;
@@ -602,9 +604,14 @@ static void FitChatDraft(CrabWindowController *ui) {
     ui->_draftHeight.constant = MIN(112, MAX(30, ceil(size.height) + 6));
 }
 
+static CrabWebView *ActiveBrowserPage(CrabWindowController *ui) {
+    WKWebView *web = ui->_activeTab ? gViews[ui->_activeTab] : nil;
+    return [web isKindOfClass:CrabWebView.class] ? (id)web : nil;
+}
+
 static CrabWebView *FindPage(CrabWindowController *ui) {
     if (!BrowserWindowReady(ui) || !ui->_activeTab.length || !ui->_findBar || ComposingText(ui->_window)) return nil;
-    CrabWebView *web = (id)gViews[ui->_activeTab];
+    CrabWebView *web = ActiveBrowserPage(ui);
     return web.window == ui->_window ? web : nil;
 }
 
@@ -612,7 +619,7 @@ static CrabWebView *FindPage(CrabWindowController *ui) {
 // undo history or a profile.
 static void DismissFind(CrabWindowController *ui) {
     if (!ui->_findBar || ui->_findBar.hidden) return;
-    CrabWebView *web = ui->_activeTab ? (id)gViews[ui->_activeTab] : nil;
+    CrabWebView *web = ActiveBrowserPage(ui);
     ++ui->_findGeneration;
     web.findQuery = ui->_findField.stringValue;
     [ui->_findField abortEditing];
@@ -623,6 +630,8 @@ static void DismissFind(CrabWindowController *ui) {
 }
 
 static void ClearPagePresentation(CrabWindowController *ui) {
+    DismissChooser(ui,NO);
+    if (ui->_address.currentEditor) [ui->_window makeFirstResponder:nil];
     DismissFind(ui);
     StopMarkup(ui);
     ui->_chatRaw = nil;
@@ -2468,7 +2477,7 @@ static NSString *CurrentTabAddress(CrabWindowController *ui) {
 }
 
 static BOOL LibraryOpensInBackground(CrabWindowController *ui) {
-    return EditingText(ui->_window) || ui->_chooser || ui->_markup || ui->_pageConsent ||
+    return EditingText(ui->_window) || ui->_chooser || ui->_markup || ui->_pageConsent || ActiveBrowserPage(ui).addressDraft ||
         (ui->_address && ![ui->_address.stringValue isEqual:CurrentTabAddress(ui)]);
 }
 
@@ -3316,8 +3325,17 @@ static void AttachPaneItems(CrabWindowController *ui) {
     LayoutPanes(ui);
 }
 
+// A typed destination stays on the live page. The control belongs to the
+// window and must identify the committed page whenever editing ends.
 static void UpdateAddress(CrabWindowController *ui) {
     ui->_address.stringValue = CurrentTabAddress(ui);
+    ui->_resumeAddress.hidden = !ActiveBrowserPage(ui).addressDraft;
+}
+
+static void DiscardAddressEdit(CrabWindowController *ui) {
+    ui->_addressEdited = NO;
+    ActiveBrowserPage(ui).addressDraft = nil;
+    UpdateAddress(ui);
 }
 
 static void UpdateWindowTitle(CrabWindowController *ui) {
@@ -4568,9 +4586,9 @@ static void NewBrowserTab(CrabWindowController *ui, NSString *address, BOOL back
         // Raw input from shell control uses the address bar's Blood resolver.
         ui->_address.stringValue = address;
         [ui navigate:nil];
-    } else {
+    } else if (!ui->_address.currentEditor) {
         [ui->_window makeFirstResponder:ui->_address];
-        [ui->_address selectText:nil];
+        [ui->_address.currentEditor selectAll:nil];
     }
 }
 
@@ -4819,10 +4837,23 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
 }
 - (void)showTabs:(id)sender { OpenChooser(self,ChoiceTabs); }
 - (void)focusLocation:(id)sender {
+    if (_retired || !ChosenWindow(_window) || _handoff || _markup || _pageConsent || ComposingText(_window)) return;
+    CrabWebView *page = ActiveBrowserPage(self);
+    if (sender == _resumeAddress && (_resumeAddress.hidden || !page.addressDraft)) return;
     DismissChooser(self,NO);
     if (!self->_activeTab.length) { [self newTab:nil]; return; }
-    [self->_window makeFirstResponder:self->_address];
-    [self->_address selectText:nil];
+    if (!_address.currentEditor && ![_window makeFirstResponder:_address]) return;
+    if (page.addressDraft && !_addressEdited) {
+        _address.stringValue = page.addressDraft;
+        _addressEdited = YES;
+        _resumeAddress.hidden = YES;
+        if (sender == _resumeAddress && NSMaxRange(page.addressSelection) <= page.addressDraft.length) {
+            _address.currentEditor.selectedRange = page.addressSelection;
+            [_address.currentEditor scrollRangeToVisible:page.addressSelection];
+            return;
+        }
+    }
+    [_address.currentEditor selectAll:nil];
 }
 - (void)toggleSidebar:(id)sender { SetSidebarCollapsedState(self,!self->_sidebarCollapsed); }
 - (void)actualSize:(id)sender {
@@ -4880,14 +4911,14 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
 }
 - (BOOL)control:(NSControl *)control textView:(NSTextView *)editor doCommandBySelector:(SEL)command {
     if (control == self->_address) {
-        if (editor.hasMarkedText) return NO;
+        if (editor.hasMarkedText || editor != control.currentEditor || !ChosenWindow(_window)) return NO;
         if (self->_chooser && [self->_chooser handle:command]) return YES;
         if (command == @selector(insertNewline:)) {
             [self navigate:control];
             return YES;
         }
         if (command == @selector(cancelOperation:)) {
-            UpdateAddress(self);
+            DiscardAddressEdit(self);
             [self->_window makeFirstResponder:self->_activeTab.length ? gViews[self->_activeTab] : nil];
             return YES;
         }
@@ -5261,6 +5292,8 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     WKWebView *web = self->_activeTab.length ? gViews[self->_activeTab] : nil;
     if (action == @selector(showCommands:) || action == @selector(showTabs:))
         return !self->_window.attachedSheet && !self->_markup && !self->_pageConsent;
+    if (action == @selector(focusLocation:))
+        return ChosenWindow(_window) && !_handoff && !_markup && !_pageConsent && !ComposingText(_window);
     if (action == @selector(keepAgentTab:)) return !ActiveProfileIncognito(self);
     if (action == @selector(openSiteExternally:)) return SiteHome(self) != nil;
     if (action == @selector(printPage:) || action == @selector(exportPDF:))
@@ -5341,7 +5374,7 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     UpdateControlAvailability(self);
 }
 - (void)navigate:(id)sender {
-    if (_retired || gLocked || (NSApp.active && !ChosenWindow(_window)) || [(NSTextView *)_address.currentEditor hasMarkedText]) return;
+    if (_retired || gLocked || ((sender || NSApp.active) && !ChosenWindow(_window)) || [(NSTextView *)_address.currentEditor hasMarkedText]) return;
     DismissChooser(self,NO);
     WKWebView *web = self->_activeTab ? gViews[self->_activeTab] : nil;
     if (!web || !self->_address) return;
@@ -5368,9 +5401,10 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
 }
 - (void)openAddress:(NSURL *)url {
     WKWebView *web = gViews[self->_activeTab];
-    self->_address.stringValue = [url.absoluteString isEqual:@"about:blank"] ? @"" : url.absoluteString;
+    DiscardAddressEdit(self);
     BNKCancelPageRequests(_activeTab);
     if (NSApp.active) [self->_window makeFirstResponder:web];
+    self->_address.stringValue = [url.absoluteString isEqual:@"about:blank"] ? @"" : url.absoluteString;
     [web loadRequest:[NSURLRequest requestWithURL:url]];
     UpdateNavigationBanner(self);
     UpdateControlAvailability(self);
@@ -5732,10 +5766,40 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     });
 }
 - (void)chatSend:(id)sender { SendChatMessage(self, self->_chatInput.stringValue); }
+- (BOOL)control:(NSControl *)control textShouldEndEditing:(NSText *)editor {
+    if (control == _address && _addressEdited) {
+        CrabWebView *page = ActiveBrowserPage(self);
+        NSString *input = editor.string;
+        page.addressDraft = input.length && ![input isEqual:CurrentTabAddress(self)] ? input : nil;
+        page.addressSelection = editor.selectedRange;
+    }
+    return YES;
+}
+- (void)controlTextDidEndEditing:(NSNotification *)notification {
+    if (notification.object != _address) return;
+    _addressEdited = NO;
+    // On Return AppKit still needs the submitted text for the field action.
+    if ([notification.userInfo[NSTextMovementUserInfoKey] integerValue] == NSTextMovementReturn) return;
+    ++gInputRevision;
+    UpdateAddress(self);
+    // A click on a suggestion can put the table in the responder chain
+    // before its action runs. Let that click finish before removing it.
+    CrabChooser *chooser = _chooser;
+    if (chooser && chooser.mode == ChoiceAddress) dispatch_async(dispatch_get_main_queue(), ^{
+        if (self->_chooser == chooser && !self->_address.currentEditor && self->_window.firstResponder != chooser.table)
+            DismissChooser(self,NO);
+    });
+}
 - (void)controlTextDidChange:(NSNotification *)notification {
     ++gInputRevision;
     if (notification.object == self->_findField) { [self findAfterTyping]; return; }
     if (notification.object == self->_address) {
+        _addressEdited = YES;
+        _resumeAddress.hidden = YES;
+        // A new space can contain only unselected background tabs. Give
+        // the first edit its own blank page without restarting the IME.
+        if (!_activeTab && _address.currentEditor && _address.stringValue.length && BrowserWindowReady(self))
+            NewBrowserTab(self,nil,NO);
         if (!ChosenWindow(_window) || [(NSTextView *)_address.currentEditor hasMarkedText] ||
             !self->_address.stringValue.length) DismissChooser(self,NO);
         else if (self->_chooser && self->_chooser.mode==ChoiceAddress) [self->_chooser filter];
@@ -6945,6 +7009,7 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
 
 static void SelectTab(CrabWindowController *ui, NSString *tabId) {
     if (!tabId.length || ui->_retired || !TabForId(ui, tabId)) return;
+    if (ui->_activeTab && ![ui->_activeTab isEqual:tabId] && ui->_address.currentEditor) [ui->_window makeFirstResponder:nil];
     if (!ActiveProfileIncognito(ui)) WorkspaceChanged();
     DismissChooser(ui,NO);
     if (![ui->_activeTab isEqual:tabId]) DismissFind(ui);
@@ -6982,7 +7047,7 @@ static void SelectTab(CrabWindowController *ui, NSString *tabId) {
     if (row != NSNotFound) [ui->_table selectRowIndexes:[NSIndexSet indexSetWithIndex:row] byExtendingSelection:NO];
     ui->_updating = NO;
     AttachPaneItems(ui);
-    UpdateAddress(ui);
+    if (!ui->_address.currentEditor) UpdateAddress(ui);
     UpdateWindowTitle(ui);
     UpdateNavigationBanner(ui);
     UpdateControlAvailability(ui);
@@ -7406,7 +7471,7 @@ static NSDictionary *ProxyGrant(NSDictionary *scope, NSString *tid, NSURL *desti
 
 static BOOL SharedPageBusy(CrabWebView *web) {
     CrabWindowController *ui = ControllerForTab(web.tabID);
-    if (!ui || ui->_retired) return YES;
+    if (!ui || ui->_retired || web.addressDraft) return YES;
     // A detached background tab has no editor or first responder to disturb.
     if (!web.window && ![web.tabID isEqual:ui->_activeTab]) return NO;
     NSWindow *window = ui->_window;
@@ -7725,6 +7790,9 @@ static BOOL ShellMayEdit(void) {
     // WebKit owns the page's editing state. Don't try to infer from its
     // DOM whether it is safe to take the foreground tab away from a person.
     if (NSApp.active || gLocked || gClosed || gUiRequest) return NO;
+    // Quit and close can also discard edits on detached or private tabs.
+    for (WKWebView *web in gViews.objectEnumerator)
+        if ([web isKindOfClass:CrabWebView.class] && ((CrabWebView *)web).addressDraft) return NO;
     for (CrabWindowController *ui in gWindows) {
         if (ui->_handoff || ui->_window.attachedSheet || ui->_settingsPanel.attachedSheet ||
             ui->_chooser || ui->_markup || ui->_pageConsent || ui->_reviewSheet || ui->_approvalSheet || EditingText(ui->_window)) return NO;
@@ -7754,7 +7822,7 @@ static NSString *HandleShellControlRequest(CrabWindowController *ui, NSString *l
     if ([op isEqual:@"review_request"])
         return ShellSnapshotJSON(ui, op, NO, @"Choose Agent → Review Request in CrabScape");
     if (!ShellMayEdit() || (ui->_window.miniaturized && ![op isEqual:@"quit"]))
-        return ShellSnapshotJSON(ui, op, NO, @"Browser in use. Leave the window in the background without an active editor or sheet.");
+        return ShellSnapshotJSON(ui, op, NO, @"Browser in use. Finish address edits and reviews, then leave the window in the background.");
     if ([op isEqual:@"new_window"] || [op isEqual:@"tear_out"]) {
         NSString *tid = ShellArgString(req, @[@"item", @"tab_id"]);
         BOOL tear = [op isEqual:@"tear_out"];
@@ -8554,6 +8622,8 @@ static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace) {
         NSButton *reload = ToolbarIconButton(@"arrow.clockwise", @"Reload", ui, @selector(reload:));
         NSButton *stop = ToolbarIconButton(@"stop.fill", @"Stop", ui, @selector(stop:));
         ui->_siteButton = ToolbarIconButton(@"slider.horizontal.3", @"Site Permissions", ui, @selector(showPermissions:));
+        ui->_resumeAddress = ToolbarIconButton(@"pencil", @"Resume Address Edit", ui, @selector(focusLocation:));
+        ui->_resumeAddress.hidden = YES;
         ui->_bookmarkButton = ToolbarIconButton(@"star", @"Bookmark", ui, @selector(toggleBookmark:));
         NSButton *zoomOut = ToolbarIconButton(@"minus.magnifyingglass", @"Zoom Out", ui, @selector(zoomOut:));
         NSButton *zoomIn = ToolbarIconButton(@"plus.magnifyingglass", @"Zoom In", ui, @selector(zoomIn:));
@@ -8590,7 +8660,7 @@ static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace) {
             [b.heightAnchor constraintEqualToConstant:28].active = YES;
         }
         [ui->_address.heightAnchor constraintEqualToConstant:28].active = YES;
-        NSStackView *stack = [NSStackView stackViewWithViews:@[back, forward, reload, stop, ui->_siteButton, ui->_address, ui->_bookmarkButton, ui->_snipButton, zoomOut, zoomIn, ui->_handoffButton, cookies, library]];
+        NSStackView *stack = [NSStackView stackViewWithViews:@[back, forward, reload, stop, ui->_siteButton, ui->_address, ui->_resumeAddress, ui->_bookmarkButton, ui->_snipButton, zoomOut, zoomIn, ui->_handoffButton, cookies, library]];
         stack.orientation = NSUserInterfaceLayoutOrientationHorizontal;
         stack.alignment = NSLayoutAttributeCenterY;
         stack.distribution = NSStackViewDistributionFill;
