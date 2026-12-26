@@ -364,6 +364,12 @@ priv fn ensure_engine_tab(mut p: LocalProvider, item_id: str) needs { std.sys.Fs
 
 priv fn load_provider_cooperation(provider: LocalProvider) -> crab.state.CooperationFile needs { std.sys.Fs } {
     if provider.support_dir.is_empty() { return crab.state.CooperationFile {} }
+    // Revoke even if the UI was killed, or could not persist an epoch change.
+    // The transport and pending calls already check this epoch before work.
+    if !browser_available(provider.support_dir) {
+        let revoked: u64 = if provider.agent_epoch == 0 { 1 } else { 0 }
+        return crab.state.CooperationFile { schema_version: 0, agents_paused: true, paused: true, agent_epoch: revoked }
+    }
     crab.state.load_cooperation(std.path.join(provider.support_dir, "cooperation.json"))
 }
 

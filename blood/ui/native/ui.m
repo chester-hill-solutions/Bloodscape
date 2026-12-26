@@ -78,6 +78,10 @@ static NSMutableDictionary<NSString *, WKWebView *> *gViews = nil;
 static NSString *gPatchPath = nil;
 static BOOL gClosed = NO;
 static BOOL gLaunched = NO;
+static BOOL gLocked;
+static NSWindow *gLockWindow;
+static void PresentBrowserLock(void);
+static void ShowWithoutActivation(NSWindow *window);
 static BOOL gDraggingTab = NO;
 static NSMutableArray<NSMutableDictionary *> *gProfiles = nil;
 static NSString *gAgentProfileName;
@@ -128,6 +132,7 @@ static NSMutableDictionary<NSString *, NSNumber *> *gTabDocumentVersions = nil;
 static NSMutableDictionary<NSString *, NSMutableArray *> *gPrivateSharedContexts = nil;
 static NSMutableArray<NSMutableDictionary *> *gSavedConversations = nil;
 static NSMutableDictionary<NSString *, NSString *> *gChatDrafts = nil;
+static NSMutableDictionary<NSString *, NSString *> *gDraftQuestions;
 static NSMutableSet<NSString *> *gChatDraftEdited = nil;
 static NSMutableSet<NSString *> *gSeenTurnIds = nil;
 static NSString *gConversationsArchiveError = nil;
@@ -269,6 +274,10 @@ static NSString *PromptForName(NSString *title, NSString *message, NSString *ini
 }
 
 static void ShowError(NSString *message) {
+    if (gLocked || !NSApp.active) {
+        fprintf(stderr, "crab: %s\n", gLocked ? "Browser locked" : message.UTF8String);
+        return;
+    }
     NSAlert *alert = [[NSAlert alloc] init];
     alert.messageText = @"CrabScape";
     alert.informativeText = message ?: @"Operation failed";
@@ -638,7 +647,7 @@ static void RefreshChatPane(CrabWindowController *ui) {
     NSString *path = ChatLogPath();
     NSString *raw = !private && path.length ? ([NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil] ?: @"") : @"";
     NSTimeInterval now = NSDate.date.timeIntervalSince1970;
-    if (ui->_chatRaw && [ui->_chatRaw isEqualToString:raw] && (!ui->_chatPendingPrompt || ui->_chatPromptExpiry > now)) return;
+    if ([ui->_chatPage isEqual:currentPage] && [ui->_chatRaw isEqualToString:raw] && (!ui->_chatPendingPrompt || ui->_chatPromptExpiry > now)) return;
     ui->_chatRaw = raw;
     NSArray *lines = [raw componentsSeparatedByString:@"\n"];
     NSMutableArray *events = [NSMutableArray array];
@@ -710,14 +719,27 @@ static void RefreshChatPane(CrabWindowController *ui) {
             @"No agent messages yet.\nQuestions and activity appear here. Open Library → Work to review results.",
             NSColor.tertiaryLabelColor);
     }
-    if (pending.length) {
-        AppendChatBlock(out, @"Replying to", TruncateText(question, 180), NSColor.systemOrangeColor);
-    }
+    NSString *draftTarget = ui->_activeTab ? gDraftQuestions[ui->_activeTab] : nil;
+    if (pending.length)
+        AppendChatBlock(out, draftTarget && ![draftTarget isEqual:pending] ? @"Waiting question" : @"Replying to",
+            TruncateText(question, 180), NSColor.systemOrangeColor);
     ui->_chatPendingPrompt = pending;
     if (ui->_chatInput) ui->_chatInput.placeholderString = pending.length ? (ui->_chatPermission ? @"Approve, Decline or Cancel" : @"Answer the agent…") : @"Message the agent…";
     if (ui->_chatStatus) ui->_chatStatus.stringValue = pending.length ? @"Waiting for your reply" : (events.count ? @"Agent channel" : @"Idle");
-    [ui->_chatText.textStorage setAttributedString:out];
-    if (out.length) [ui->_chatText scrollRangeToVisible:NSMakeRange(out.length, 0)];
+    // An incoming turn must not jump past the passage being read or
+    // replace the person's selection while they are copying it.
+    NSTextView *textView = ui->_chatText;
+    NSRect visible = textView.visibleRect;
+    NSRange selection = textView.selectedRange;
+    BOOL samePage = [ui->_chatPage isEqual:currentPage];
+    BOOL follow = !samePage || (!selection.length && NSMaxY(visible) >= NSHeight(textView.bounds)-2);
+    BOOL selected = samePage && selection.length && NSMaxRange(selection) <= out.length &&
+        [[textView.string substringWithRange:selection] isEqual:[out.string substringWithRange:selection]];
+    ui->_chatPage = currentPage;
+    [textView.textStorage setAttributedString:out];
+    if (selected) [textView setSelectedRange:selection];
+    if (follow && out.length) [textView scrollRangeToVisible:NSMakeRange(out.length, 0)];
+    else [textView scrollPoint:visible.origin];
     if (ui->_chatRawInitialized && ui->_activeTab.length) ScheduleSavedConversationSync(ui, ui->_activeTab);
     ui->_chatRawInitialized = YES;
     if (ui->_pageThreadPanel.visible) RefreshPageThreadPanel(ui);
@@ -783,6 +805,7 @@ static void RecordPersonAudit(NSString *tool, NSArray<NSString *> *targetIds, NS
 static void ClearSentDraft(CrabWindowController *ui, NSString *tabId) {
     if (!tabId.length) return;
     gChatDrafts[tabId] = @"";
+    [gDraftQuestions removeObjectForKey:tabId];
     [gChatDraftEdited addObject:tabId];
     if ([ui->_activeTab isEqual:tabId]) {
         ui->_chatInput.stringValue = @"";
@@ -796,6 +819,14 @@ static void PreparePageRequest(CrabWindowController *ui, NSString *question, NSS
 static void SendChatMessage(CrabWindowController *ui, NSString *raw) {
     NSString *text = [raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     NSString *pending = ui->_chatPendingPrompt;
+    // Keep the target of a draft fixed through asynchronous inbox changes.
+    // Only a new draft can answer a newly arrived question.
+    NSString *target = ui->_activeTab ? gDraftQuestions[ui->_activeTab] : nil;
+    if (target && !target.length) pending = nil;
+    if (target.length && ![target isEqual:pending]) {
+        ShowError(@"The question you were answering has closed. Your draft is still here. Clear it to start a new reply.");
+        return;
+    }
     if (!pending.length && ReviewClips(ui, text)) return;
     if (!text.length) return;
     if (!pending.length) {
@@ -1550,9 +1581,7 @@ static void SyncSavedConversationForTabIfSaved(CrabWindowController *ui, NSStrin
     NSDictionary *existing = FindSavedThreadInArchive(gSavedConversations, psid, profileId);
     NSMutableDictionary *thread = BuildSavedConversationForTab(ui, tabId, existing);
     if (!thread) return;
-    NSString *previous = gConversationsArchiveError;
-    NSString *error = EditConversation(psid, thread, NO);
-    if (error && ![previous isEqual:error]) ShowError(error);
+    EditConversation(psid, thread, NO);
 }
 
 static void UpdateChatSaveButton(CrabWindowController *ui) {
@@ -1572,8 +1601,8 @@ static void UpdateChatSaveButton(CrabWindowController *ui) {
     NSString *psid = [@"ps_" stringByAppendingString:tabId];
     BOOL saved = FindSavedThreadInArchive(gSavedConversations, psid, profileId) != nil;
     ui->_chatSaveButton.enabled = YES;
-    ui->_chatSaveButton.title = saved ? @"Stop Saving" : @"Save";
-    ui->_chatSaveButton.toolTip = saved ? @"Saved on this Mac — click to stop saving" : @"Save this conversation on this Mac";
+    ui->_chatSaveButton.title = gConversationsArchiveError.length ? @"Save Failed" : saved ? @"Stop Saving" : @"Save";
+    ui->_chatSaveButton.toolTip = gConversationsArchiveError ?: (saved ? @"Saved on this Mac — click to stop saving" : @"Save this conversation on this Mac");
     [ui->_chatSaveButton setAccessibilityLabel:saved ? @"Stop saving conversation" : @"Save conversation"];
 }
 
@@ -1685,6 +1714,7 @@ static void RestoreSavedConversationThread(CrabWindowController *ui, NSDictionar
     if (!gChatDraftEdited) gChatDraftEdited = [NSMutableSet set];
     NSString *draft = ConversationString(thread, @"draft");
     gChatDrafts[tabId] = draft;
+    gDraftQuestions[tabId] = draft.length ? @"" : nil;
     [gChatDraftEdited removeObject:tabId];
     if (ui->_chatInput) ui->_chatInput.stringValue = draft;
     FitChatDraft(ui);
@@ -2254,7 +2284,7 @@ static void OpenPageThreadPanel(CrabWindowController *ui) {
     if (ui->_table) [ui->_table reloadData];
     RefreshPageThreadPanel(ui);
     [ui->_pageThreadPanel center];
-    [ui->_pageThreadPanel makeKeyAndOrderFront:nil];
+    ShowWithoutActivation(ui->_pageThreadPanel);
 }
 
 static void RecordHistoryVisit(NSString *tid, NSString *url, NSString *title) {
@@ -2933,6 +2963,7 @@ static BOOL DropOnPane(CrabWindowController *ui, NSString *pid, id<NSDraggingInf
 static void RememberLinkInput(CrabBrowserWindow *window, NSEvent *event);
 @implementation CrabBrowserWindow
 - (void)sendEvent:(NSEvent *)event {
+    if (gLocked) return;
     if (event.type == NSEventTypeLeftMouseDown || event.type == NSEventTypeRightMouseDown ||
         (event.type == NSEventTypeOtherMouseDown && event.buttonNumber == 2)) {
         CrabWindowController *ui = (id)self.delegate;
@@ -3198,7 +3229,7 @@ static void SyncWebViewState(CrabWindowController *ui, NSString *tabId) {
         if (TabForId(ui, tabId)) [ui->_table reloadData];
     }
     if ([ui->_activeTab isEqual:tabId]) {
-        if (!ui->_address.currentEditor || [ui->_address.stringValue isEqual:previous]) UpdateAddress(ui);
+        if (!ui->_address.currentEditor) UpdateAddress(ui);
         UpdateWindowTitle(ui);
         UpdateNavigationBanner(ui);
         UpdateControlAvailability(ui);
@@ -3242,7 +3273,17 @@ static void UpdateNavigationBanner(CrabWindowController *ui) {
     ui->_statusBanner.accessibilityLabel = ui->_statusLabel.stringValue;
 }
 
+static void RefreshSiteRequests(CrabWindowController *ui);
 static void UpdateSiteButton(CrabWindowController *ui) {
+    if (ui->_pageRequests.count) {
+        if (ui->_siteButton.action != @selector(showPageRequests:)) {
+            ui->_siteButton.action = @selector(showPageRequests:);
+            ui->_siteButton.image = SymbolImage(@"hand.raised.fill", @"Page Requests", 14, NSFontWeightMedium, NSColor.controlAccentColor);
+            ui->_siteButton.accessibilityLabel = ui->_siteButton.toolTip = @"Review Page Requests";
+        }
+        return;
+    }
+    ui->_siteButton.action = @selector(showPermissions:);
     NSDictionary *notice = BNKRecentPermission(ui->_activeTab);
     if (notice == ui->_recentPermission) return;
     ui->_recentPermission = notice;
@@ -3257,6 +3298,7 @@ static void UpdateSiteButton(CrabWindowController *ui) {
 }
 
 static void UpdateControlAvailability(CrabWindowController *ui) {
+    RefreshSiteRequests(ui);
     UpdateSiteButton(ui);
     WKWebView *web = ui->_activeTab ? gViews[ui->_activeTab] : nil;
     BOOL hasTab = (ui->_activeTab.length > 0 && web != nil);
@@ -3265,7 +3307,7 @@ static void UpdateControlAvailability(CrabWindowController *ui) {
     if (ui->_backButton) ui->_backButton.enabled = hasTab && web.canGoBack;
     if (ui->_forwardButton) ui->_forwardButton.enabled = hasTab && web.canGoForward;
     if (ui->_reloadButton) ui->_reloadButton.enabled = hasTab;
-    if (ui->_stopButton) ui->_stopButton.enabled = hasTab && web.loading;
+    if (ui->_stopButton) ui->_stopButton.enabled = hasTab && (web.loading || BNKPageRequests(ui->_activeTab).count);
     if (ui->_zoomOutButton) ui->_zoomOutButton.enabled = hasTab && web.pageZoom > 0.26;
     if (ui->_zoomInButton) ui->_zoomInButton.enabled = hasTab && web.pageZoom < 3.99;
     if (ui->_handoffButton) ui->_handoffButton.enabled = hasTab && ui->_profileUUID.length > 0;
@@ -3574,13 +3616,13 @@ static void RegisterAgentWindow(BOOL active) {
         if (!active) [shares removeAllObjects];
         return YES;
     });
-    if (active && !ok) ShowError(@"Agent controls are unavailable. Check the browser’s support folder and reopen the browser.");
+    if (active && !ok) fprintf(stderr, "crab: agent controls unavailable; check support folder permissions\n");
 }
 
 static BOOL SetAgentControl(BOOL pause, BOOL end) {
     return UpdateCooperation(^BOOL(NSMutableDictionary *root, NSMutableArray *shares) {
         if (!end && [root[@"agentsPaused"] boolValue] == pause) return YES;
-        root[@"agentsPaused"] = (pause && !end) ? @YES : @NO;
+        if (!end) root[@"agentsPaused"] = @(pause);
         root[@"controlRevision"] = @(ConversationNumber(root, @"controlRevision").unsignedLongLongValue + 1);
         root[@"activitySince"] = @(NSDate.date.timeIntervalSince1970);
         if (end) {
@@ -3782,7 +3824,7 @@ static void PreparePageRequest(CrabWindowController *ui, NSString *question, NSS
             ui->_setupPanel.reading = 0;
             if (!CaptureCurrent(ui, context, web, intent) || ExistingConversation(ui) || !PersonRecipient(recipient)) return;
             [ui->_setupPanel orderOut:nil];
-            [ui->_window makeKeyAndOrderFront:nil];
+            ShowWithoutActivation(ui->_window);
         }
         if (!CaptureCurrent(ui, context, web, intent)) return;
         if (error || ![value isKindOfClass:NSDictionary.class] || ![value[@"text"] isKindOfClass:NSString.class]) { ShowError(@"Couldn’t read this page. Your question was not sent."); return; }
@@ -4007,6 +4049,7 @@ static void RefreshAgentMode(CrabWindowController *ui) {
 }
 
 static void ShowNextApproval(CrabWindowController *ui) {
+    if (gLocked || !NSApp.active || (!ui->_window.keyWindow && !ui->_agentPanel.keyWindow)) return;
     RefreshAgentMode(ui);
     if (!ui->_approvalRows.count || ui->_approvalSheet || ui->_window.attachedSheet) return;
     NSDictionary *row = ui->_approvalRows.firstObject;
@@ -4046,18 +4089,17 @@ static void ShowNextApproval(CrabWindowController *ui) {
     ui->_visibleRequest = key;
     ui->_approvalSheet = alert;
     [ui->_agentPanel orderOut:nil];
-    [ui->_window makeKeyAndOrderFront:nil];
+    ShowWithoutActivation(ui->_window);
     [alert beginSheetModalForWindow:ui->_window completionHandler:^(NSModalResponse response) {
         ui->_approvalSheet = nil;
         ui->_visibleRequest = nil;
         ui->_approvalTimer = nil;
-        if (response == NSModalResponseAbort) return;
+        if (gLocked || response == NSModalResponseAbort) return;
         NSString *answer = response == NSAlertFirstButtonReturn ? @"allow_once" : (remember && response == NSAlertSecondButtonReturn) ? @"allow_session" : @"deny";
         if (!DecideApproval(key, answer)) {
             ShowError(@"This request expired, changed, or could not be saved. No approval was sent.");
             return;
         }
-        dispatch_async(dispatch_get_main_queue(), ^{ ShowNextApproval(ui); });
     }];
     RefreshAgentMode(ui);
 }
@@ -4142,7 +4184,7 @@ static void OpenAgentPanel(CrabWindowController *ui) {
         ]];
         [ui->_agentPanel center];
     }
-    [ui->_agentPanel makeKeyAndOrderFront:nil];
+    ShowWithoutActivation(ui->_agentPanel);
     RefreshAgentMode(ui);
 }
 
@@ -4171,6 +4213,7 @@ static void ReleaseBrowserTab(CrabWindowController *ui, NSString *tid) {
     [gPrivatePageSessions removeObjectForKey:pageID];
     [gPrivateSharedContexts removeObjectForKey:pageID];
     [gChatDrafts removeObjectForKey:tid];
+    [gDraftQuestions removeObjectForKey:tid];
     [gChatDraftEdited removeObject:tid];
     [gTabDocumentVersions removeObjectForKey:tid];
     if (ShareInRoot(LoadCooperationRoot(), tid)) StopSharingTab(tid);
@@ -4228,6 +4271,7 @@ static void NewBrowserTab(CrabWindowController *ui, NSString *address, BOOL back
 #import "windows.h"
 #import "agent_tabs.h"
 #import "popups.h"
+#import "attention.h"
 
 @implementation CrabWindowController
 - (void)showCommands:(id)sender {
@@ -4315,7 +4359,7 @@ static void NewBrowserTab(CrabWindowController *ui, NSString *address, BOOL back
     [self->_agentPanel orderOut:nil];
     if (!self->_setupPanel) self->_setupPanel = [[CrabAgentSetup alloc] initForWindow:self];
     [self->_setupPanel refresh];
-    [self->_setupPanel makeKeyAndOrderFront:nil];
+    ShowWithoutActivation(self->_setupPanel);
 }
 - (void)shareSelection:(id)sender { ShareSelection(self, sender); }
 - (void)snip:(id)sender { BeginSnip(self); }
@@ -4324,7 +4368,7 @@ static void NewBrowserTab(CrabWindowController *ui, NSString *address, BOOL back
 - (void)keepAgentTab:(id)sender {
     if (self->_window.attachedSheet || self->_retired) return;
     [self->_agentPanel orderOut:nil];
-    [self->_window makeKeyAndOrderFront:nil];
+    ShowWithoutActivation(self->_window);
     RequestAgentTabs(self, @{@"kind":@"agent_tabs"});
 }
 - (void)showAgents:(id)sender {
@@ -4457,6 +4501,7 @@ static void NewBrowserTab(CrabWindowController *ui, NSString *address, BOOL back
         if (liveTitle.length && ![tab[@"renamed"] boolValue]) title = liveTitle;
         if (!title.length) title = tab[@"url"] ?: @"New Tab";
         if ([tab[@"pinned"] boolValue]) title = [@"★  " stringByAppendingString:title];
+        if (BNKPageRequests(tab[@"id"]).count) title = [@"●  " stringByAppendingString:title];
         NSUInteger unread = UnreadCountForTab(tab[@"id"]);
         if (unread > 0) title = [title stringByAppendingFormat:@"  • %lu", (unsigned long)unread];
         cell.textField.stringValue = title;
@@ -4636,6 +4681,7 @@ static void NewBrowserTab(CrabWindowController *ui, NSString *address, BOOL back
 - (void)newWindow:(id)sender { NewBrowserWindow(self, nil, nil); }
 - (void)reopenWindow:(id)sender { ReopenBrowserWindow(); }
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
+    if (item.action == @selector(lockBrowser:)) return !_retired && !gLocked;
     // Leave keyboard shortcuts such as ⇧⌘G to the frontmost system sheet.
     if (self->_retired || self->_window.attachedSheet) return NO;
     SEL action = item.action;
@@ -4647,7 +4693,7 @@ static void NewBrowserTab(CrabWindowController *ui, NSString *address, BOOL back
         return web && !web.loading && WebOrigin(web.URL).length && !self->_window.attachedSheet && !self->_markup;
     if (action == @selector(back:)) return web.canGoBack;
     if (action == @selector(forward:)) return web.canGoForward;
-    if (action == @selector(stop:)) return web.loading;
+    if (action == @selector(stop:)) return web.loading || (_activeTab && BNKPageRequests(_activeTab).count);
     if (action == @selector(toggleMute:)) {
         CrabWebView *view = (CrabWebView *)web;
         item.title = MediaCommand(view);
@@ -4663,6 +4709,7 @@ static void NewBrowserTab(CrabWindowController *ui, NSString *address, BOOL back
         item.title = web && [TabForId(self,self->_activeTab)[@"pinned"] boolValue] ? @"Unpin Tab" : @"Pin Tab";
         return web != nil;
     }
+    if (action == @selector(showPageRequests:)) return self->_pageRequests.count && !self->_window.attachedSheet;
     if (action == @selector(zoomIn:)) return self->_zoomInButton.enabled;
     if (action == @selector(zoomOut:)) return self->_zoomOutButton.enabled;
     if (action == @selector(showFind:) || action == @selector(findNext:) || action == @selector(findPrevious:) ||
@@ -4691,7 +4738,7 @@ static void NewBrowserTab(CrabWindowController *ui, NSString *address, BOOL back
     if (note.object != self->_window) return;
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!self->_retired && NSApp.active && !NSApp.keyWindow && !self->_window.attachedSheet &&
-            FrontWindow()==self && self->_window.visible) [self->_window makeKeyWindow];
+            !gLocked && FrontWindow()==self && self->_window.visible) [self->_window makeKeyWindow];
     });
 }
 - (void)windowDidResize:(NSNotification *)note {
@@ -4701,19 +4748,19 @@ static void NewBrowserTab(CrabWindowController *ui, NSString *address, BOOL back
 }
 - (void)back:(id)sender {
     WKWebView *web = self->_activeTab ? gViews[self->_activeTab] : nil;
-    if (web.canGoBack) [web goBack];
+    if (web.canGoBack) { BNKCancelPageRequests(_activeTab); [web goBack]; }
 }
 - (void)forward:(id)sender {
     WKWebView *web = self->_activeTab ? gViews[self->_activeTab] : nil;
-    if (web.canGoForward) [web goForward];
+    if (web.canGoForward) { BNKCancelPageRequests(_activeTab); [web goForward]; }
 }
 - (void)reload:(id)sender {
     WKWebView *web = self->_activeTab ? gViews[self->_activeTab] : nil;
-    if (web) [web reload];
+    if (web) { BNKCancelPageRequests(_activeTab); [web reload]; }
 }
 - (void)stop:(id)sender {
     WKWebView *web = self->_activeTab ? gViews[self->_activeTab] : nil;
-    if (web) [web stopLoading];
+    if (web) { BNKCancelPageRequests(_activeTab); [web stopLoading]; }
 }
 - (void)zoomOut:(id)sender {
     WKWebView *web = self->_activeTab ? gViews[self->_activeTab] : nil;
@@ -4747,6 +4794,7 @@ static void NewBrowserTab(CrabWindowController *ui, NSString *address, BOOL back
         return;
     }
     self->_address.stringValue = [url.absoluteString isEqual:@"about:blank"] ? @"" : url.absoluteString;
+    BNKCancelPageRequests(_activeTab);
     [self->_window makeFirstResponder:web];
     [web loadRequest:[NSURLRequest requestWithURL:url]];
     UpdateNavigationBanner(self);
@@ -4964,7 +5012,7 @@ static void NewBrowserTab(CrabWindowController *ui, NSString *address, BOOL back
     }
     RefreshLibraryTable(self);
     [self->_libraryPanel center];
-    [self->_libraryPanel makeKeyAndOrderFront:nil];
+    ShowWithoutActivation(self->_libraryPanel);
 }
 - (void)libraryKindChanged:(id)sender {
     NSInteger idx = self->_libraryTabs.selectedSegment;
@@ -5102,6 +5150,8 @@ static void NewBrowserTab(CrabWindowController *ui, NSString *address, BOOL back
     if (!gChatDrafts) gChatDrafts = [NSMutableDictionary dictionary];
     if (!gChatDraftEdited) gChatDraftEdited = [NSMutableSet set];
     gChatDrafts[self->_activeTab] = self->_chatInput.stringValue ?: @"";
+    if (!self->_chatInput.stringValue.length) [gDraftQuestions removeObjectForKey:self->_activeTab];
+    else if (!gDraftQuestions[self->_activeTab]) gDraftQuestions[self->_activeTab] = self->_chatPendingPrompt ?: @"";
     [gChatDraftEdited addObject:self->_activeTab];
     ScheduleSavedConversationSync(self, self->_activeTab);
 }
@@ -5583,7 +5633,7 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
         }
     }
     [self->_permissionPanel center];
-    [self->_permissionPanel makeKeyAndOrderFront:nil];
+    ShowWithoutActivation(self->_permissionPanel);
 }
 
 - (void)showSettings:(id)sender {
@@ -5626,6 +5676,11 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
         [root addSubview:sites];
         [sites.leadingAnchor constraintEqualToAnchor:self->_settingsRestoreCheckbox.leadingAnchor].active = YES;
         [sites.topAnchor constraintEqualToAnchor:self->_settingsRestoreCheckbox.bottomAnchor constant:18].active = YES;
+        NSButton *security = [NSButton buttonWithTitle:@"Account & Security…" target:self action:@selector(showSecurity:)];
+        security.translatesAutoresizingMaskIntoConstraints = NO;
+        [root addSubview:security];
+        [security.leadingAnchor constraintEqualToAnchor:sites.trailingAnchor constant:8].active = YES;
+        [security.centerYAnchor constraintEqualToAnchor:sites.centerYAnchor].active = YES;
         NSButton *saveButton = [NSButton buttonWithTitle:@"Save" target:self action:@selector(settingsSave:)];
         saveButton.bezelStyle = NSBezelStyleTexturedRounded;
         saveButton.keyEquivalent = @"\r";
@@ -5671,7 +5726,7 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
     if ([r isKindOfClass:NSNumber.class]) restore = [r boolValue];
     self->_settingsRestoreCheckbox.state = restore ? NSControlStateValueOn : NSControlStateValueOff;
     [self->_settingsPanel center];
-    [self->_settingsPanel makeKeyAndOrderFront:nil];
+    ShowWithoutActivation(self->_settingsPanel);
     [self->_settingsPanel makeFirstResponder:self->_settingsSearchField];
 }
 - (void)showLibrary:(id)sender {
@@ -5913,7 +5968,7 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
     self->_observationPhrase.stringValue = existingPhrase;
     RefreshObservationPanel(self);
     [self->_observationPanel center];
-    [self->_observationPanel makeKeyAndOrderFront:nil];
+    ShowWithoutActivation(self->_observationPanel);
 }
 - (void)runWorkCheck:(id)sender {
     NSString *wid = self->_observationWorkId ?: @"";
@@ -6220,7 +6275,11 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
 - (void)showCookies:(id)sender {
     if (!self->_activeTab.length) return;
     NSString *tid = self->_activeTab;
+    WKWebView *web = gViews[tid];
+    NSNumber *document = gTabDocumentVersions[tid] ?: @0;
     WebCall(@"preview_cookies", @{@"tabId": tid}, @"", ^(Object result) {
+        if (!NSApp.active || gLocked || self->_retired || !self->_window.keyWindow || self->_window.attachedSheet ||
+            ![self->_activeTab isEqual:tid] || web != gViews[tid] || ![document isEqual:gTabDocumentVersions[tid] ?: @0]) return;
         NSDictionary *cookies = result[@"cookies"] ?: result;
         NSData *data = [NSJSONSerialization dataWithJSONObject:cookies options:NSJSONWritingPrettyPrinted error:nil];
         NSString *text = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"{}";
@@ -6228,7 +6287,7 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
         alert.messageText = @"Cookies";
         alert.informativeText = text.length > 4000 ? [text substringToIndex:4000] : text;
         [alert addButtonWithTitle:@"Close"];
-        [alert runModal];
+        [alert beginSheetModalForWindow:self->_window completionHandler:nil];
     });
 }
 @end
@@ -6633,7 +6692,7 @@ static void StartAgentProxyServer(NSString *support) {
 }
 
 static BOOL ProxyMayAccess(NSDictionary *scope, NSString *tid, NSURL *destination) {
-    if (!tid.length || ![scope isKindOfClass:NSDictionary.class] || ![tid isEqual:scope[@"tabId"]]) return NO;
+    if (gLocked || gClosed || !tid.length || ![scope isKindOfClass:NSDictionary.class] || ![tid isEqual:scope[@"tabId"]]) return NO;
     NSDictionary *root = LoadCooperationRoot();
     NSDictionary *share = ShareInRoot(root, tid);
     NSDictionary *owner = FindTabOwner(tid);
@@ -6738,7 +6797,8 @@ static void ProcessAgentProxy(void) {
         scopedArgs[@"sharedOrigin"] = WebOrigin(gViews[tid].URL) ?: @"";
         WebCall(name, scopedArgs, script, ^(Object result) {
             void (^finish)(void) = ^{
-                AgentProxySendAndClose(cfd, ProxyMayAccess(scope, tid, nil) ? @{@"ok": @YES, @"result": result ?: @{}} : stale);
+                AgentProxySendAndClose(cfd, [token isEqual:gAgentProxyToken] && ProxyMayAccess(scope, tid, nil) ?
+                    @{@"ok": @YES, @"result": result ?: @{}} : stale);
             };
             if ([NSThread isMainThread]) finish(); else dispatch_async(dispatch_get_main_queue(), finish);
         });
@@ -6894,6 +6954,9 @@ static NSString *HandleShellControlRequest(CrabWindowController *ui, NSString *l
         ui = target;
     }
     if (!op.length) return ShellSnapshotJSON(ui, @"", NO, @"Missing op");
+    if (![op isEqual:@"state"] && NSApp.active && (NSApp.keyWindow.attachedSheet || NSApp.keyWindow.sheetParent ||
+        [NSApp.keyWindow.firstResponder isKindOfClass:NSTextView.class] || ui->_chooser || ui->_markup || ui->_pageConsent))
+        return ShellSnapshotJSON(ui, op, NO, @"Finish editing or reviewing in CrabScape first");
     if ([op isEqual:@"new_window"] || [op isEqual:@"tear_out"]) {
         NSString *tid = ShellArgString(req, @[@"item", @"tab_id"]);
         BOOL tear = [op isEqual:@"tear_out"];
@@ -6909,7 +6972,8 @@ static NSString *HandleShellControlRequest(CrabWindowController *ui, NSString *l
         return ShellSnapshotJSON(ok ? dest : ui, op, ok, ok ? @"" : @"Choose an available window in the same profile");
     }
     if ([op isEqual:@"focus_window"]) {
-        [ui->_window makeKeyAndOrderFront:nil];
+        if (!NSApp.active) BindWindowCommands(ui);
+        ShowWithoutActivation(ui->_window);
         return ShellSnapshotJSON(ui, op, YES, @"");
     }
     if ([op isEqual:@"close_window"]) {
@@ -7056,6 +7120,8 @@ static NSString *HandleShellControlRequest(CrabWindowController *ui, NSString *l
         return ShellSnapshotJSON(ui, op, YES, @"");
     }
     if ([op isEqual:@"review_request"]) {
+        if (!NSApp.active || (!ui->_window.keyWindow && !ui->_agentPanel.keyWindow))
+            return ShellSnapshotJSON(ui, op, NO, @"Review in the active CrabScape window");
         ShowNextApproval(ui);
         return ShellSnapshotJSON(ui, op, ui->_approvalSheet != nil, ui->_approvalSheet ? @"" : @"No pending request");
     }
@@ -7189,6 +7255,8 @@ static void ProcessShellControl(CrabWindowController *ui) {
     }
 }
 
+#import "security.h"
+
 static void InstallBrowserMenus(CrabWindowController *ui) {
     if (NSApp.mainMenu) return;
     NSMenu *main = [NSMenu new];
@@ -7198,6 +7266,10 @@ static void InstallBrowserMenus(CrabWindowController *ui) {
     NSMenuItem *settingsItem = [[NSMenuItem alloc] initWithTitle:@"Settings…" action:@selector(showSettings:) keyEquivalent:@","];
     settingsItem.target = ui;
     [appMenu addItem:settingsItem];
+    [appMenu addItemWithTitle:@"Account & Security…" action:@selector(showSecurity:) keyEquivalent:@""].target = ui;
+    NSMenuItem *lock = [appMenu addItemWithTitle:@"Lock CrabScape" action:@selector(lockBrowser:) keyEquivalent:@"l"];
+    lock.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagOption;
+    lock.target = ui;
     [appMenu addItem:[NSMenuItem separatorItem]];
     [appMenu addItemWithTitle:@"Quit CrabScape" action:@selector(terminate:) keyEquivalent:@"q"];
     appItem.submenu = appMenu;
@@ -7269,6 +7341,9 @@ static void InstallBrowserMenus(CrabWindowController *ui) {
     [viewMenu addItemWithTitle:@"Mute Tab and Pause Media" action:@selector(toggleMute:) keyEquivalent:@""].target = ui;
     [viewMenu addItemWithTitle:@"Bookmark This Page" action:@selector(toggleBookmark:) keyEquivalent:@"d"].target = ui;
     [viewMenu addItemWithTitle:@"Site Permissions…" action:@selector(showPermissions:) keyEquivalent:@""].target = ui;
+    NSMenuItem *requests = [viewMenu addItemWithTitle:@"Review Page Requests…" action:@selector(showPageRequests:) keyEquivalent:@"r"];
+    requests.keyEquivalentModifierMask = NSEventModifierFlagOption | NSEventModifierFlagCommand;
+    requests.target = ui;
     [viewMenu addItemWithTitle:@"Cookies…" action:@selector(showCookies:) keyEquivalent:@""].target = ui;
     [viewMenu addItemWithTitle:@"Handoff" action:@selector(handoff:) keyEquivalent:@""].target = ui;
     viewItem.submenu = viewMenu;
@@ -7649,6 +7724,13 @@ static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace) {
         ui->_agentButton.lineBreakMode = NSLineBreakByTruncatingTail;
         ui->_agentButton.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
         [sidebar addSubview:ui->_agentButton];
+        ui->_requestsButton = [NSButton buttonWithTitle:@"Review Page Request…" target:ui action:@selector(showPageRequests:)];
+        ui->_requestsButton.translatesAutoresizingMaskIntoConstraints = NO;
+        ui->_requestsButton.bezelStyle = NSBezelStyleTexturedRounded;
+        ui->_requestsButton.font = ui->_agentButton.font;
+        ui->_requestsButton.hidden = YES;
+        ui->_requestsHeight = [ui->_requestsButton.heightAnchor constraintEqualToConstant:0];
+        [sidebar addSubview:ui->_requestsButton];
         ui->_workAttention = [NSTextField labelWithString:@""];
         ui->_workAttention.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
         ui->_workAttention.textColor = NSColor.secondaryLabelColor;
@@ -7821,7 +7903,11 @@ static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace) {
             [scroll.topAnchor constraintEqualToAnchor:ui->_profilePopup.bottomAnchor constant:8],
             [scroll.bottomAnchor constraintEqualToAnchor:ui->_workAttention.topAnchor constant:-8],
             ui->_workAttentionHeight,
-            [ui->_workAttention.bottomAnchor constraintEqualToAnchor:ui->_agentButton.topAnchor constant:-2],
+            [ui->_workAttention.bottomAnchor constraintEqualToAnchor:ui->_requestsButton.topAnchor constant:-2],
+            ui->_requestsHeight,
+            [ui->_requestsButton.bottomAnchor constraintEqualToAnchor:ui->_agentButton.topAnchor constant:-2],
+            [ui->_requestsButton.leadingAnchor constraintEqualToAnchor:ui->_agentButton.leadingAnchor],
+            [ui->_requestsButton.trailingAnchor constraintEqualToAnchor:ui->_agentButton.trailingAnchor],
             [ui->_workAttention.leadingAnchor constraintEqualToAnchor:sidebar.leadingAnchor constant:16],
             [ui->_workAttention.trailingAnchor constraintEqualToAnchor:sidebar.trailingAnchor constant:-12],
             [ui->_agentButton.leadingAnchor constraintEqualToAnchor:sidebar.leadingAnchor constant:10],
@@ -7871,7 +7957,8 @@ static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace) {
             [window cascadeTopLeftFromPoint:NSMakePoint(NSMinX(previous) + 24, NSMaxY(previous) - 24)];
         }
         if ([placement[@"sidebarCollapsed"] boolValue]) SetSidebarCollapsedState(ui, YES);
-        [window makeKeyAndOrderFront:nil];
+        if (gRestoringWindows) [window orderBack:nil];
+        else ShowWithoutActivation(window);
         BindWindowCommands(ui);
         BuildAndSelectForSpace(ui);
         UpdateControlAvailability(ui);
@@ -7890,7 +7977,7 @@ uint64_t crab_ui_open_workspace(const void *stateBytes, size_t stateLen) {
         NSData *data = [NSData dataWithBytes:stateBytes length:stateLen];
         NSDictionary *state = [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:nil];
         if (![state isKindOfClass:NSDictionary.class]) return 0;
-        [CrabBrowserApplication sharedApplication];
+        StartQuietApplication();
         gWindows = [NSMutableArray array];
         gReopenWindows = [NSMutableArray array];
         gDiscardedTabs = [NSMutableDictionary dictionary];
@@ -7900,9 +7987,8 @@ uint64_t crab_ui_open_workspace(const void *stateBytes, size_t stateLen) {
         gSharePoint = state[@"sharePoint"];
         gFindCount = state[@"findCount"];
         gClosedWindows = [NSMutableOrderedSet orderedSet];
-        gApplicationDelegate = [CrabApplicationDelegate new];
-        [NSApp setDelegate:gApplicationDelegate];
-        [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+        InstallBrowserDelegate();
+        if (NSApp.active) [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
         gViews = [NSMutableDictionary dictionary];
         gWebObservers = [NSMutableDictionary dictionary];
         gProfiles = [NSMutableArray array];
@@ -7913,6 +7999,7 @@ uint64_t crab_ui_open_workspace(const void *stateBytes, size_t stateLen) {
         gAcceptedReplies = [NSMutableSet set];
         RefreshCooperation();
         gChatDrafts = [NSMutableDictionary dictionary];
+        gDraftQuestions = [NSMutableDictionary dictionary];
         gClipDrafts = [NSMutableDictionary dictionary];
         gSentSnips = [NSMutableDictionary dictionary];
         gChatDraftEdited = [NSMutableSet set];
@@ -7968,9 +8055,8 @@ uint64_t crab_ui_open_workspace(const void *stateBytes, size_t stateLen) {
         gRestoringWindows = NO;
         if (!gWindows.count) return 0;
         CrabWindowController *front = WindowWithID(preferred) ?: gWindows.firstObject;
-        [front->_window makeKeyAndOrderFront:nil];
+        if (NSApp.active) ShowWithoutActivation(front->_window);
         BindWindowCommands(front);
-        [NSApp activateIgnoringOtherApps:YES];
         if ([state[@"shellControl"] boolValue] && gSupportPath.length) StartShellControlServer(gSupportPath);
         if (gSupportPath.length) StartAgentProxyServer(gSupportPath);
         RegisterAgentWindow(YES);
@@ -8005,12 +8091,9 @@ void crab_ui_complete(const void *bytes, size_t length) {
 uint64_t crab_ui_run(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
-        if (!gLaunched) {
-            [NSApp finishLaunching];
-            gLaunched = YES;
-        }
         static NSTimeInterval lastDownloadPoll;
         while (!gClosed) {
+            if (gLocked) { @autoreleasepool { PresentBrowserLock(); } continue; }
             if (!gUiRequest && FrontWindow()) RankChoices(FrontWindow());
             if (gUiRequest) return gUiRequest.length;
             @autoreleasepool {
@@ -8019,6 +8102,7 @@ uint64_t crab_ui_run(void) {
                                                          inMode:NSDefaultRunLoopMode dequeue:YES];
                 if (event) [NSApp sendEvent:event];
                 if (gClosed) break;
+                if (gLocked) continue;
                 if (gShellListenFd >= 0) ProcessShellControl(FrontWindow());
                 if (gAgentProxyListenFd >= 0) ProcessAgentProxy();
                 NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
@@ -8027,6 +8111,7 @@ uint64_t crab_ui_run(void) {
                     RefreshCooperation();
                     for (CrabWindowController *ui in gWindows.copy) {
                         for (NSDictionary *tab in ui->_tabs) ReadPlayback(tab[@"id"],nil);
+                        RefreshSiteRequests(ui);
                         UpdateSiteButton(ui);
                         RefreshChatPane(ui);
                         RefreshAgentMode(ui);
@@ -8035,6 +8120,10 @@ uint64_t crab_ui_run(void) {
                     SyncWorkInbox(FrontWindow(), NO);
                 }
             }
+        }
+        if (gAccessFD >= 0) {
+            DropBrowserAccess();
+            SetAgentControl(NO, YES);
         }
         RegisterAgentWindow(NO);
         ShutdownShellControl();
@@ -8061,31 +8150,28 @@ void crab_ui_stop(void) {
 
 void crab_ui_storage_notice(const void *folder, size_t folderLen, const void *title, size_t titleLen, const void *message, size_t messageLen) {
     @autoreleasepool {
-        [CrabBrowserApplication sharedApplication];
-        [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
-        if (!gLaunched) { [NSApp finishLaunching]; gLaunched = YES; }
-        [NSApp activateIgnoringOtherApps:YES];
+        StartQuietApplication();
         NSAlert *alert = [NSAlert new];
         alert.messageText = Text(title, titleLen);
         alert.informativeText = Text(message, messageLen);
         [alert addButtonWithTitle:@"OK"];
         NSString *path = Text(folder, folderLen).stringByStandardizingPath;
         if (path.length) [alert addButtonWithTitle:@"Show in Finder"];
-        if (alert.runModal == NSAlertSecondButtonReturn)
+        if (QuietChoice(alert) == NSAlertSecondButtonReturn)
             [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:path isDirectory:YES]]];
     }
 }
 
 uint64_t crab_ui_confirm(const void *title, size_t titleLen, const void *message, size_t messageLen) {
     @autoreleasepool {
-        [NSApplication sharedApplication];
+        StartQuietApplication();
         NSAlert *alert = [[NSAlert alloc] init];
         alert.messageText = Text(title, titleLen) ?: @"";
         alert.informativeText = Text(message, messageLen) ?: @"";
         [alert addButtonWithTitle:@"Deny"];
         [alert addButtonWithTitle:@"Allow Once"];
         [alert addButtonWithTitle:@"Allow Session"];
-        NSModalResponse response = [alert runModal];
+        NSModalResponse response = QuietChoice(alert);
         if (response == NSAlertSecondButtonReturn) return 1;
         if (response == NSAlertThirdButtonReturn) return 2;
         return 0;

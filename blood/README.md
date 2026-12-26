@@ -59,6 +59,48 @@ Workspace, history, audit (JSONL, content-free SHA-256 digests) and settings liv
 there. `workspace.json` uses the v7 envelope; unsupported schema versions are
 refused before decoding.
 
+## Browser lock
+
+Choose **CrabScape → Account & Security… → Require Mac authentication**.
+Confirm with Touch ID if available or use your Mac login password. macOS
+handles the check. CrabScape never receives your Mac password or biometric
+data. Turning protection off requires a fresh check. It starts off for a new
+workspace; enabling it applies to every window and profile in this support
+folder, including private windows.
+
+**Lock CrabScape** (⌥⌘L), system or display sleep, and switching users hide
+the windows, suspend playback, stop camera and microphone capture, cancel
+pending site requests and end agent sessions. After launch or wake, choose
+**Unlock** to start verification. Cancellation leaves the workspace locked.
+You can quit from the lock window. Reconnect agents and explicitly share
+tabs again after unlocking.
+
+The empty, private `browser-lock` file is separate from browser preferences.
+While the UI is unlocked it holds an exclusive lease on this file as well
+as `ui.lock`. The OS releases both on process exit. CLI and MCP access to
+a protected workspace requires the live, unlocked UI. A damaged marker blocks
+access; resetting preferences does not disable protection. This is a privacy
+control for CrabScape. It does not encrypt the support directory or isolate
+files from other programs running as your macOS user.
+
+### Page requests and focus
+
+Launch and restoration leave the foreground application alone. Click a browser
+window to use it. A page asking for a decision marks its tab and the toolbar.
+Choose **View → Review Page Requests…** (⌥⌘R) or the sidebar button. If several
+requests are waiting in this space, choose one by type and origin. A page
+may pause its script while you work elsewhere. Reviewing a request opens a
+sheet in that window; it does not select the requesting tab or open the next
+request. Agent approvals also wait for you to choose **Review** each time.
+
+WebKit alerts, confirmations, prompts, leave-page questions, file choices,
+HTTP authentication and new site permission decisions use this flow. For
+website sign-in, check the origin before entering credentials. The browser
+warns about insecure connections and submits credentials to WebKit for that
+challenge only. Changing documents, stopping, closing or locking cancels
+stale requests. A website's own HTML overlays and system-owned dialogs,
+including authentication you start, follow the site's or macOS's behavior.
+
 ### Reviewed attachments
 
 Use **Share with Agent** on a highlight or a page element. Up to four

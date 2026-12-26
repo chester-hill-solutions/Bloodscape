@@ -759,6 +759,13 @@ pub fn cmd_ui(support: str, url_override: str, shell_control: bool) -> u8 needs 
     ensure_support(support) ?? return ui_store_blocked(support, "the support folder")
     let lock = std.path.join(support, "ui.lock")
     std.sys.Fs.with_lock(lock, .ExclusiveNonBlocking, || -> u8 {
+        // Authenticate before restoring documents, processing recovery data
+        // or publishing an IPC endpoint. An unsafe marker is never reset.
+        let access = browser_access(support)
+        if access == .Unavailable || access == .Unlocked { return ui_store_blocked(support, "browser-lock") }
+        let required: u64 = if access == .Locked { 1 } else { 0 }
+        if crab.ui.Ui.begin_access(std.bytes.of_str(browser_lock_path(support)), required) == 0 { return 1 }
+        defer crab.ui.Ui.end_access()
         run_workspace_ui(support, url_override, shell_control) ?? {
             std.sys.Stdio.eprintln("crab: could not read or save the browser window state")
             return 1
@@ -1372,6 +1379,10 @@ pub fn run_cli() -> u8 needs { std.sys.Random, std.sys.Process, std.sys.Fs, std.
     if cmd == "version" || cmd == "--version" {
         std.sys.Stdio.write_out("crab 0.1.0 (Blood 0.0.22)\n")?
         return 0
+    }
+    if cmd != "ui" && !browser_available(support) {
+        std.sys.Stdio.eprintln("crab: workspace locked or protection unavailable. Open crab ui for this support folder and unlock it on this Mac.")
+        return 1
     }
     if cmd == "init" {
         if load_workspace_or_report(support.clone()) is .None { return 1 }

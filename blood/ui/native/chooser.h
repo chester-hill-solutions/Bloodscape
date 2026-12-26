@@ -14,6 +14,7 @@ static NSString *CommandUsagePath(void) {
 @implementation CrabBrowserApplication
 - (BOOL)sendAction:(SEL)action to:(id)target from:(id)sender {
     CrabWindowController *ui = [target isKindOfClass:CrabWindowController.class] ? target : nil;
+    if (gLocked && ui) return NO;
     NSString *key = ui && action && !ui->_retired && !ActiveProfileIncognito(ui) ? NSStringFromSelector(action) : nil;
     BOOL record = gCommandUsage && key && [gCommandSelectors containsObject:key];
     BOOL handled = [super sendAction:action to:target from:sender];

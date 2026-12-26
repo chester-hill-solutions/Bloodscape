@@ -54,6 +54,53 @@ int main(int argc, char **argv) {
         origin.host = @"BIRDS.example";
         origin.port = 443;
         origin.securityOrigin = origin;
+        // A page can pause its own script but cannot ask AppKit to present
+        // a sheet. Per-request IDs survive an unrelated concurrent request.
+        __block NSInteger replies = 0;
+        [tab webView:tab.web runJavaScriptTextInputPanelWithPrompt:@"Page-supplied title"
+            defaultText:@"never in chrome" initiatedByFrame:(id)origin completionHandler:^(NSString *answer) {
+                assert(answer == nil); replies++;
+            }];
+        NSString *first = tab.dialogId;
+        assert(first && !tab.dialogAlert && !replies && tab.pageRequests.count == 1);
+        NSDictionary *dialog = tab.pageRequests.firstObject;
+        assert([dialog[@"origin"] isEqual:@"https://birds.example"] && [dialog[@"kind"] isEqual:@"prompt"]);
+        assert(![dialog.description containsString:@"Page-supplied"] && ![dialog.description containsString:@"never in chrome"]);
+        assert(![tab reviewRequest:first host:nil] && ![tab reviewRequest:@"wrong" host:nil]);
+        request(tab,origin,NO);
+        assert(tab.pageRequests.count == 2 && !answers && !tab.permissionAlert && !replies);
+        [tab resetPageRequests];
+        assert(answers == 1 && replies == 1 && !tab.pageRequests.count);
+        [tab webView:tab.web runJavaScriptConfirmPanelWithMessage:@"Second" initiatedByFrame:(id)origin
+            completionHandler:^(BOOL answer) { assert(!answer); replies++; }];
+        assert(![tab resolveDialog:first accept:YES text:nil]);
+        assert(![tab.dialogId isEqual:first] && replies == 1 && !tab.dialogAlert);
+        [tab resetPageRequests];
+        [tab resetPageRequests];
+        assert(replies == 2 && !tab.pageRequests.count);
+        NSURLProtectionSpace *space = [[NSURLProtectionSpace alloc] initWithHost:@"birds.example" port:8443
+            protocol:@"https" realm:@"Untrusted realm" authenticationMethod:NSURLAuthenticationMethodHTTPBasic];
+        NSURLAuthenticationChallenge *challenge = [[NSURLAuthenticationChallenge alloc] initWithProtectionSpace:space
+            proposedCredential:nil previousFailureCount:0 failureResponse:nil error:nil sender:(id)tab];
+        [tab webView:tab.web didReceiveAuthenticationChallenge:challenge completionHandler:^(NSURLSessionAuthChallengeDisposition outcome, NSURLCredential *cred) {
+            assert(outcome == NSURLSessionAuthChallengeCancelAuthenticationChallenge && !cred); replies++;
+        }];
+        assert(replies == 2 && !tab.authAlert && [tab.pageRequests.firstObject[@"kind"] isEqual:@"http_auth"]);
+        assert([tab.pageRequests.firstObject[@"origin"] isEqual:@"https://birds.example:8443"]);
+        assert(![tab.pageRequests.description containsString:@"Untrusted realm"]);
+        [tab resetPageRequests];
+        assert(replies == 3 && !tab.authChallenge && !tab.pageRequests.count);
+        tab.pageLocked = YES;
+        [tab webView:tab.web didReceiveAuthenticationChallenge:challenge completionHandler:^(NSURLSessionAuthChallengeDisposition outcome, NSURLCredential *cred) {
+            assert(outcome == NSURLSessionAuthChallengeCancelAuthenticationChallenge && !cred); replies++;
+        }];
+        [tab webView:tab.web runJavaScriptConfirmPanelWithMessage:@"While locked" initiatedByFrame:(id)origin
+            completionHandler:^(BOOL accepted) { assert(!accepted); replies++; }];
+        [tab webView:tab.web runOpenPanelWithParameters:(id)origin initiatedByFrame:(id)origin
+            completionHandler:^(NSArray<NSURL *> *urls) { assert(!urls); replies++; }];
+        request(tab,origin,NO);
+        assert(replies == 6 && answers == 1 && outcome == WKPermissionDecisionDeny && !tab.pageRequests.count);
+        tab.pageLocked = NO;
         request(tab,origin,NO);
         NSDictionary *pending = tab.pendingSurfaces.firstObject;
         assert(!answers && [pending[@"kind"] isEqual:@"permission"] && [pending[@"blocking"] boolValue]);

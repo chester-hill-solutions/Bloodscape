@@ -107,16 +107,22 @@ static CrabWindowController *ReopenBrowserWindow(void) {
 @end
 static CrabApplicationDelegate *gApplicationDelegate;
 @implementation CrabApplicationDelegate
+- (void)applicationDidBecomeActive:(NSNotification *)notification {
+    if (NSApp.activationPolicy == NSApplicationActivationPolicyAccessory)
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+}
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
     // Let Blood commit the workspace and shut down the two local IPC listeners
     // before the process exits. NSTerminateNow would skip that handoff.
-    RequestQuit();
+    if (gLocked && gLockWindow) [gLockWindow performClose:nil];
+    else RequestQuit();
     return NSTerminateCancel;
 }
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)visible {
+    if (gLocked) { ShowWithoutActivation(gLockWindow); return NO; }
     if (gClosed) return NO;
     CrabWindowController *ui = ReopenBrowserWindow() ?: FrontWindow();
-    if (ui) { [ui->_window deminiaturize:nil]; [ui->_window makeKeyAndOrderFront:nil]; }
+    if (ui) { [ui->_window deminiaturize:nil]; ShowWithoutActivation(ui->_window); }
     return NO;
 }
 @end
@@ -210,7 +216,7 @@ static BOOL MoveBrowserTab(CrabWindowController *from, NSString *tid, CrabWindow
     [to->_table reloadData];
     SelectTab(to, tid);
     SaveActiveSpaceState(to);
-    [to->_window makeKeyAndOrderFront:nil];
+    ShowWithoutActivation(to->_window);
     return YES;
 }
 

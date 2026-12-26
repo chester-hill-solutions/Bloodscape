@@ -77,7 +77,7 @@ static id<BNKNavigationHost> NavigationHost(WKWebView *view) {
 - (void)webView:(WKWebView *)view didStartProvisionalNavigation:(WKNavigation *)nav {
     self.provisional = nav;
     self.navigationRevision++;
-    [self resetPermissionRequest];
+    [self resetPageRequests];
     [NavigationHost(view) bnkStartedNavigation:nav];
     [self event:@"navigation.started" data:@{@"url":view.URL.absoluteString ?: @""}];
 }
@@ -111,7 +111,7 @@ static id<BNKNavigationHost> NavigationHost(WKWebView *view) {
     [self webView:view didFailNavigation:nav withError:error];
 }
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)view {
-    [self resetPermissionRequest];
+    [self resetPageRequests];
     self.provisional = nil;
     self.navigationRevision++;
     [self.documents removeAllObjects];

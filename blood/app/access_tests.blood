@@ -1,0 +1,50 @@
+namespace crab.app
+
+test "a protected workspace needs the live authenticated UI and never trusts an unsafe marker" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("crab-lock")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let path = browser_lock_path(dir)
+        assert browser_access(dir) == .Unprotected
+        assert crab.state.write_text_atomic(path, "")?
+        assert browser_access(dir) == .Locked
+        assert !browser_available(dir)
+        let live = std.sys.Fs.with_lock(path, .ExclusiveNonBlocking, || -> bool {
+            if browser_available(dir) { return false }
+            std.sys.Fs.with_lock(std.path.join(dir, "ui.lock"), .ExclusiveNonBlocking, || -> bool {
+                browser_access(dir) == .Unlocked && browser_available(dir)
+            }) ?? false
+        })?
+        assert live
+        assert browser_access(dir) == .Locked
+        let shared = std.sys.Fs.with_lock(path, .SharedNonBlocking, || -> bool {
+            browser_access(dir) == .Locked
+        })?
+        assert shared
+        assert crab.state.write_text_atomic(path, "invalid")?
+        assert browser_access(dir) == .Unavailable
+        assert !browser_available(dir)
+    }
+}
+
+test "a protected workspace revokes existing launches independently of cooperation writes" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("crab-revoke")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let p = LocalProvider.new(load_or_init_workspace(dir)?)
+        p.support_dir = dir.clone()
+        let coop = std.path.join(dir,"cooperation.json")
+        assert crab.state.save_cooperation(coop, crab.state.CooperationFile { agent_epoch: 17 })
+        assert load_provider_cooperation(p).agent_epoch == 17
+        assert crab.state.write_text_atomic(browser_lock_path(dir), "")?
+        let epochs: Vec<u64> = [0, 1, 17]
+        for epoch in epochs {
+            p.agent_epoch = epoch
+            let blocked = load_provider_cooperation(p)
+            assert blocked.agent_epoch != epoch && blocked.paused && blocked.agents_paused
+        }
+        assert crab.state.load_cooperation(coop).agent_epoch == 17
+    }
+}

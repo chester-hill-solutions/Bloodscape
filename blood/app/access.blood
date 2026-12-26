@@ -1,0 +1,50 @@
+namespace crab.app
+
+// This opt-in setting lives outside settings.json: preferences recovery or a
+// CLI reset must never remove protection. An empty private file means locked.
+// Only the UI holds it exclusively after local authentication. That lease
+// ends on lock, normal quit and process death. No reusable unlock token.
+@derive(std.Eq, std.Show)
+priv enum BrowserAccess {
+    Unprotected
+    Locked
+    Unlocked
+    Unavailable
+}
+
+priv fn browser_lock_path(support: str) -> str {
+    std.path.join(support, "browser-lock")
+}
+
+// A busy marker alone is insufficient: a protected workspace must also
+// have a live UI persistence owner, including during an unlock transition.
+priv fn ui_owner_present(support: str) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(std.path.join(support, "ui.lock"), .ReadNonBlockNoFollow) ?? return false
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) ?? return false
+    if st.kind != .File || st.nlink != 1 { return false }
+    try { std.sys.Fs.lock(fd, .SharedNonBlocking)? } catch {
+        e => return e.kind is .WouldBlock
+    }
+    false
+}
+
+priv fn browser_access(support: str) -> BrowserAccess needs { std.sys.Fs } {
+    let fd = try { std.sys.Fs.open(browser_lock_path(support), .ReadNonBlockNoFollow)? } catch {
+        e => return if e.kind is .NotFound { .Unprotected } else { .Unavailable }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) ?? return .Unavailable
+    if st.kind != .File || st.len != 0 || st.nlink != 1 || (st.mode & 0o777) != 0o600 { return .Unavailable }
+    // Probes take only shared locks. Concurrent probes cannot unlock one
+    // another. Refuse I/O errors, including unsupported locking.
+    try { std.sys.Fs.lock(fd, .SharedNonBlocking)? } catch {
+        e => return if e.kind == .WouldBlock && ui_owner_present(support) { .Unlocked } else { .Unavailable }
+    }
+    .Locked
+}
+
+priv fn browser_available(support: str) -> bool needs { std.sys.Fs } {
+    let access = browser_access(support)
+    access == .Unprotected || access == .Unlocked
+}

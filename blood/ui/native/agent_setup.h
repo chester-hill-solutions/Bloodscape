@@ -192,7 +192,7 @@ static NSStackView *SetupRow(NSArray *views) {
     [self cancelRead];
     [self orderOut:nil];
     NewBrowserTab(ui,guide,NO);
-    [ui->_window makeKeyAndOrderFront:nil];
+    ShowWithoutActivation(ui->_window);
 }
 - (void)changeRecipient:(id)sender {
     (void)sender;
@@ -273,7 +273,7 @@ static NSStackView *SetupRow(NSArray *views) {
     if (!_review.enabled) return;
     if (ExistingConversation(ui)) {
         [self orderOut:nil];
-        [ui->_window makeKeyAndOrderFront:nil];
+        ShowWithoutActivation(ui->_window);
         if (ui->_chatInput.stringValue.length || ui->_chatPendingPrompt.length) {
             if (!ui->_chatPane.hidden) [ui->_window makeFirstResponder:ui->_chatInput];
             else OpenPageThreadPanel(ui);

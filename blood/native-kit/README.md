@@ -62,8 +62,11 @@ Fork improvements carried here:
   cancellation; `download.started/finished/failed/canceled` events carry stable ids.
 - Native surfaces: `preview_dialog` / `preview_dialog_resolve` / `preview_surfaces` /
   `preview_cancel_surface` expose tab-bound JS dialogs (alert/confirm/prompt/
-  before-unload), a person-owned file chooser and HTTP Basic auth; visible tabs
-  present AppKit sheets while offscreen tabs stay pending.
+  before-unload), a person-owned file chooser and HTTP Basic auth. Requests
+  stay pending until deliberate review. `BNKPageRequests` exposes only an ID,
+  type and origin to browser chrome. `BNKReviewPageRequest` requires a visible
+  key window in the active app. Replacement, cancellation and page lock clear
+  callbacks before returning to WebKit, so late answers cannot apply twice.
 - WebKit camera, microphone and location (macOS 27+) share a person-owned
   decision sheet. The private in-memory scope and persistent profile UUIDs
   are separate. The native host can inspect and forget saved decisions.

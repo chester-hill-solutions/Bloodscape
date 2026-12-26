@@ -75,6 +75,9 @@
     NSString *_libraryQuery;
     NSPanel *_permissionPanel;
     NSButton *_siteButton;
+    NSButton *_requestsButton;
+    NSLayoutConstraint *_requestsHeight;
+    NSArray *_pageRequests;
     NSDictionary *_recentPermission;
     NSArray *_permissionRows;
     NSPopUpButton *_permissionProfile, *_permissionSite;
@@ -97,6 +100,7 @@
     NSLayoutConstraint *_draftHeight;
     NSTextField *_chatStatus;
     NSString *_chatRaw;
+    NSString *_chatPage;
     NSString *_chatPendingPrompt;
     NSString *_chatPromptPage;
     NSUInteger _captureIntent;

@@ -7,7 +7,7 @@ Package {
         macos: Link {
             c_sources: ["native/ui.m"]
             c_flags: ["-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-Wno-deprecated-declarations"]
-            frameworks: ["AppKit", "WebKit"]
+            frameworks: ["AppKit", "WebKit", "LocalAuthentication", "AuthenticationServices", "Security"]
         }
     }
 }

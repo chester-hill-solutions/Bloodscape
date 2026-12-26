@@ -16,7 +16,7 @@ static void RememberLinkInput(CrabBrowserWindow *window, NSEvent *event) {
 }
 
 static BOOL LinkSourceActive(CrabWindowController *ui, CrabWebView *web) {
-    return ui && !ui->_retired && !ui->_handoffActive && !ui->_window.attachedSheet &&
+    return ui && !gLocked && !ui->_retired && !ui->_handoffActive && !ui->_window.attachedSheet &&
         web && web.window == ui->_window && web == gViews[web.tabID] && [web.tabID isEqual:ui->_activeTab];
 }
 
@@ -25,8 +25,9 @@ static void BlockLink(CrabWebView *web, NSDictionary *review) {
     if (!LinkSourceActive(ui,web) || (web.blockedLink && !review)) return;
     web.blockedLink = review ?: @{@"at":@(NSProcessInfo.processInfo.systemUptime)};
     UpdateNavigationBanner(ui);
-    NSAccessibilityPostNotificationWithUserInfo(ui->_statusBanner, NSAccessibilityAnnouncementRequestedNotification,
-        @{NSAccessibilityAnnouncementKey:@"Pop-up blocked", NSAccessibilityPriorityKey:@(NSAccessibilityPriorityMedium)});
+    if (ui->_window.keyWindow && NSApp.active)
+        NSAccessibilityPostNotificationWithUserInfo(ui->_statusBanner, NSAccessibilityAnnouncementRequestedNotification,
+            @{NSAccessibilityAnnouncementKey:@"Pop-up blocked", NSAccessibilityPriorityKey:@(NSAccessibilityPriorityLow)});
     if (review) return;
     __weak CrabWebView *weak = web;
     __weak NSDictionary *notice = web.blockedLink;

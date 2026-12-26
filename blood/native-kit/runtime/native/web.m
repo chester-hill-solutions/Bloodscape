@@ -19,6 +19,28 @@ static NSString *ProxySocketPath;
 static NSDictionary *ProxyScope;
 NSView *BNKView(NSString *tab) { return tabs[tab ?: @"default"].web; }
 NSDictionary *BNKRecentPermission(NSString *tab) { return [tabs[tab ?: @"default"] recentPermission]; }
+NSArray *BNKPageRequests(NSString *tab) { return [tabs[tab] pageRequests]; }
+void BNKCancelPageRequests(NSString *tab) { [tabs[tab] resetPageRequests]; }
+void BNKSetPageLocked(NSString *key, BOOL locked) {
+    BNKTab *tab = tabs[key];
+    if (!tab || tab.pageLocked == locked) return;
+    tab.pageLocked = locked;
+    WKWebView *view = tab.web;
+    if (locked) {
+        [tab resetPageRequests];
+        [view pauseAllMediaPlaybackWithCompletionHandler:nil];
+        if (view.cameraCaptureState != WKMediaCaptureStateNone)
+            [view setCameraCaptureState:WKMediaCaptureStateNone completionHandler:nil];
+        if (view.microphoneCaptureState != WKMediaCaptureStateNone)
+            [view setMicrophoneCaptureState:WKMediaCaptureStateNone completionHandler:nil];
+    }
+    // WebKit balances suspension across nested calls. Leave any earlier
+    // per-tab mute in place when the workspace suspension ends.
+    [view setAllMediaPlaybackSuspended:locked completionHandler:nil];
+}
+BOOL BNKReviewPageRequest(NSString *tab, NSString *request, NSWindow *host) {
+    return [tabs[tab] reviewRequest:request host:host];
+}
 
 static Object ProxyForward(NSString *name, Object args, NSString *script, Object scope) {
     NSString *socketPath = scope[@"socket"];
@@ -380,6 +402,7 @@ void WebCall(NSString *name, Object args, NSString *script, Reply done) {
         return done(status);
     }
     if ([name isEqual:@"preview_stop"]) {
+        [tab resetPageRequests];
         [tab.web stopLoading];
         return done(tab.status);
     }

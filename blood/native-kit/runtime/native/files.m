@@ -244,32 +244,41 @@ static BOOL PermissionRemember(BNKTab *tab, NSString *origin, NSString *kind, BO
         @[@{@"origin":origin, @"kind":kind, @"decision":allowed ? @"allowed" : @"denied"}], NO);
 }
 
+static NSString *ProtectionOrigin(NSURLProtectionSpace *space) {
+    NSURLComponents *origin = [NSURLComponents new];
+    origin.scheme = space.protocol.lowercaseString;
+    origin.host = space.host;
+    if (space.port > 0) origin.port = @(space.port);
+    return origin.string ?: @"";
+}
+
 @implementation BNKTab (Files)
 - (Object)pendingDialog {
     if (!self.dialogId.length) return nil;
     return @{@"id": self.dialogId, @"kind": self.dialogKind ?: @"alert", @"message": self.dialogMessage ?: @"", @"default_text": self.dialogDefaultText ?: @""};
 }
 
-- (void)beginDialog:(NSString *)kind message:(NSString *)message defaultText:(NSString *)defaultText handler:(void (^)(BOOL, NSString *))handler {
-    if (self.dialogId.length) {
-        void (^previous)(BOOL, NSString *) = self.dialogCompletion;
-        self.dialogCompletion = nil;
-        if (previous) previous(NO, @"");
-    }
+- (void)beginDialog:(NSString *)kind from:(WKFrameInfo *)frame message:(NSString *)message defaultText:(NSString *)defaultText handler:(void (^)(BOOL, NSString *))handler {
+    if (self.pageLocked) return handler(NO, @"");
+    if (self.dialogId) [self resolveDialog:self.dialogId accept:NO text:@""];
+    self.dialogOrigin = PermissionOriginString(frame.securityOrigin);
     self.dialogId = NSUUID.UUID.UUIDString;
     self.dialogKind = kind;
     self.dialogMessage = message ?: @"";
     self.dialogDefaultText = defaultText ?: @"";
     self.dialogCompletion = handler;
     [self event:@"dialog.opened" data:[self pendingDialog]];
-    NSWindow *host = self.web.window;
-    if (!host || !host.isVisible || host.attachedSheet) return;
+}
+
+- (void)presentDialog:(NSWindow *)host {
+    NSString *kind = self.dialogKind;
     NSAlert *alert = [[NSAlert alloc] init];
     if ([kind isEqualToString:@"beforeunload"]) alert.messageText = @"Leave page?";
     else if ([kind isEqualToString:@"prompt"]) alert.messageText = @"Page prompt";
     else if ([kind isEqualToString:@"confirm"]) alert.messageText = @"Page confirmation";
     else alert.messageText = @"Page alert";
-    alert.informativeText = self.dialogMessage;
+    NSString *site = self.dialogOrigin.length ? self.dialogOrigin : @"Unverified origin";
+    alert.informativeText = [NSString stringWithFormat:@"%@\n\n%@", site, self.dialogMessage];
     NSTextField *field = nil;
     if ([kind isEqualToString:@"prompt"]) {
         field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 280, 24)];
@@ -304,6 +313,7 @@ static BOOL PermissionRemember(BNKTab *tab, NSString *origin, NSString *kind, BO
     self.dialogId = nil;
     self.dialogKind = nil;
     self.dialogMessage = nil;
+    self.dialogOrigin = nil;
     self.dialogDefaultText = nil;
     self.dialogCompletion = nil;
     self.dialogAlert = nil;
@@ -315,31 +325,31 @@ static BOOL PermissionRemember(BNKTab *tab, NSString *origin, NSString *kind, BO
 }
 
 - (void)webView:(WKWebView *)view runJavaScriptAlertPanelWithMessage:(NSString *)message initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(void))completionHandler {
-    (void)view; (void)frame;
-    [self beginDialog:@"alert" message:message defaultText:@"" handler:^(BOOL accepted, NSString *text) {
+    (void)view;
+    [self beginDialog:@"alert" from:frame message:message defaultText:@"" handler:^(BOOL accepted, NSString *text) {
         (void)accepted; (void)text;
         completionHandler();
     }];
 }
 
 - (void)webView:(WKWebView *)view runJavaScriptConfirmPanelWithMessage:(NSString *)message initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(BOOL))completionHandler {
-    (void)view; (void)frame;
-    [self beginDialog:@"confirm" message:message defaultText:@"" handler:^(BOOL accepted, NSString *text) {
+    (void)view;
+    [self beginDialog:@"confirm" from:frame message:message defaultText:@"" handler:^(BOOL accepted, NSString *text) {
         (void)text;
         completionHandler(accepted);
     }];
 }
 
 - (void)webView:(WKWebView *)view runJavaScriptTextInputPanelWithPrompt:(NSString *)prompt defaultText:(NSString *)defaultText initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(NSString *))completionHandler {
-    (void)view; (void)frame;
-    [self beginDialog:@"prompt" message:prompt defaultText:defaultText handler:^(BOOL accepted, NSString *text) {
+    (void)view;
+    [self beginDialog:@"prompt" from:frame message:prompt defaultText:defaultText handler:^(BOOL accepted, NSString *text) {
         completionHandler(accepted ? (text ?: @"") : nil);
     }];
 }
 
 - (void)webView:(WKWebView *)view runBeforeUnloadConfirmPanelWithMessage:(NSString *)message initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(BOOL))completionHandler {
-    (void)view; (void)frame;
-    [self beginDialog:@"beforeunload" message:message defaultText:@"" handler:^(BOOL accepted, NSString *text) {
+    (void)view;
+    [self beginDialog:@"beforeunload" from:frame message:message defaultText:@"" handler:^(BOOL accepted, NSString *text) {
         (void)text;
         completionHandler(accepted);
     }];
@@ -351,6 +361,8 @@ static BOOL PermissionRemember(BNKTab *tab, NSString *origin, NSString *kind, BO
     NSOpenPanel *panel = self.openPanel;
     self.openPanelCompletion = nil;
     self.fileSurfaceId = nil;
+    self.fileOrigin = nil;
+    self.fileOptions = nil;
     self.openPanel = nil;
     if (completion) completion(urls);
     if (panel && panel.sheetParent) [panel.sheetParent endSheet:panel returnCode:NSModalResponseCancel];
@@ -375,7 +387,7 @@ static BOOL PermissionRemember(BNKTab *tab, NSString *origin, NSString *kind, BO
     Object dialog = [self pendingDialog];
     if (dialog) [out addObject:@{@"id": dialog[@"id"], @"kind": @"dialog", @"dialog_kind": dialog[@"kind"], @"owner": @"agent", @"blocking": @YES, @"detail": dialog[@"kind"]}];
     if (self.fileSurfaceId.length) [out addObject:@{@"id": self.fileSurfaceId, @"kind": @"file_chooser", @"owner": @"person", @"blocking": @YES, @"detail": @"Choose a file"}];
-    if (self.authSurfaceId.length) [out addObject:@{@"id": self.authSurfaceId, @"kind": @"http_auth", @"owner": @"person", @"blocking": @YES, @"detail": self.authChallenge.protectionSpace.realm ?: @"Sign in"}];
+    if (self.authSurfaceId.length) [out addObject:@{@"id": self.authSurfaceId, @"kind": @"http_auth", @"owner": @"person", @"blocking": @YES, @"detail": ProtectionOrigin(self.authChallenge.protectionSpace)}];
     if (self.permissionSurfaceID.length) {
         [out addObject:@{@"id":self.permissionSurfaceID, @"kind":@"permission", @"owner":@"person", @"blocking":@YES,
             @"detail":[NSString stringWithFormat:@"Allow %@ for %@",BNKPermissionLabel(self.permissionKind),self.permissionOrigin],
@@ -425,7 +437,7 @@ static BOOL PermissionRemember(BNKTab *tab, NSString *origin, NSString *kind, BO
 - (void)requestPermission:(NSString *)kind origin:(WKSecurityOrigin *)origin frame:(WKFrameInfo *)frame
         webView:(WKWebView *)view decide:(void (^)(WKPermissionDecision))decide {
     NSString *site = PermissionOriginString(origin);
-    if (view != self.web || !site.length || !KnownPermission(kind) ||
+    if (self.pageLocked || view != self.web || !site.length || !KnownPermission(kind) ||
         ![PermissionOriginString(frame.securityOrigin) isEqual:site]) {
         decide(WKPermissionDecisionDeny);
         return;
@@ -449,19 +461,9 @@ static BOOL PermissionRemember(BNKTab *tab, NSString *origin, NSString *kind, BO
         decide(allowed ? WKPermissionDecisionGrant : WKPermissionDecisionDeny);
     };
     [self event:@"surface.opened" data:self.pendingSurfaces.lastObject];
-    [self presentPermissionAlert];
 }
 
-- (void)presentPermissionAlert {
-    if (!self.permissionSurfaceID.length || self.permissionAlert) return;
-    NSWindow *host = self.web.window;
-    if (!host || !host.isVisible || (host == self.window && self.offscreen) || host.attachedSheet || self.web.hiddenOrHasHiddenAncestor) {
-        __weak BNKTab *weakSelf = self;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), dispatch_get_main_queue(), ^{
-            [weakSelf presentPermissionAlert];
-        });
-        return;
-    }
+- (void)presentPermission:(NSWindow *)host {
     NSString *kind = self.permissionKind;
     BOOL private = [PermissionScope(self) isEqual:@"private"];
     NSAlert *alert = [NSAlert new];
@@ -496,12 +498,6 @@ static BOOL PermissionRemember(BNKTab *tab, NSString *origin, NSString *kind, BO
     self.permissionAlert = nil;
     BOOL saved = remember && origin.length && kind.length && PermissionRemember(self,origin,kind,allowed);
     if (alert.window.sheetParent) [alert.window.sheetParent endSheet:alert.window returnCode:NSModalResponseCancel];
-    if (remember && !saved && self.web.window.visible) {
-        NSAlert *warning = [NSAlert new];
-        warning.messageText = @"This site decision applies once";
-        warning.informativeText = @"The browser couldn’t save this permission. Check Site Permissions before trying again.";
-        [warning beginSheetModalForWindow:self.web.window completionHandler:nil];
-    }
     if (sid.length) {
         [self event:@"surface.closed" data:@{@"id":sid, @"kind":@"permission", @"allowed":@(allowed), @"remembered":@(saved)}];
         [self permissionNotice:kind origin:origin allowed:allowed remembered:saved];
@@ -674,38 +670,7 @@ static BOOL PermissionRemember(BNKTab *tab, NSString *origin, NSString *kind, BO
     [self event:@"download.failed" data:meta];
 }
 - (void)cancelTransfers {
-    if (self.dialogCompletion) {
-        void (^handler)(BOOL, NSString *) = self.dialogCompletion;
-        NSAlert *alert = self.dialogAlert;
-        self.dialogCompletion = nil;
-        self.dialogId = nil;
-        self.dialogKind = nil;
-        self.dialogMessage = nil;
-        self.dialogDefaultText = nil;
-        self.dialogAlert = nil;
-        if (handler) handler(NO, @"");
-        if (alert && alert.window.sheetParent) [alert.window.sheetParent endSheet:alert.window returnCode:NSModalResponseCancel];
-    }
-    if (self.openPanelCompletion) {
-        void (^handler)(NSArray<NSURL *> *) = self.openPanelCompletion;
-        NSOpenPanel *panel = self.openPanel;
-        self.openPanelCompletion = nil;
-        self.fileSurfaceId = nil;
-        self.openPanel = nil;
-        if (handler) handler(nil);
-        if (panel && panel.sheetParent) [panel.sheetParent endSheet:panel returnCode:NSModalResponseCancel];
-    }
-    if (self.authCompletion) {
-        void (^handler)(NSURLSessionAuthChallengeDisposition, NSURLCredential *) = self.authCompletion;
-        NSAlert *alert = self.authAlert;
-        self.authCompletion = nil;
-        self.authSurfaceId = nil;
-        self.authChallenge = nil;
-        self.authAlert = nil;
-        if (handler) handler(NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil);
-        if (alert && alert.window.sheetParent) [alert.window.sheetParent endSheet:alert.window returnCode:NSModalResponseCancel];
-    }
-    [self resetPermissionRequest];
+    [self resetPageRequests];
     for (NSString *path in self.downloads.allKeys) {
         WKDownload *download = self.downloads[path];
         download.delegate = nil;
@@ -740,6 +705,7 @@ static BOOL PermissionRemember(BNKTab *tab, NSString *origin, NSString *kind, BO
 }
 - (void)webView:(WKWebView *)view runOpenPanelWithParameters:(WKOpenPanelParameters *)parameters
         initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(NSArray<NSURL *> *))complete {
+    if (self.pageLocked) return complete(nil);
     NSURL *file = self.upload;
     Reply reply = self.uploadReply;
     if (reply || file) {
@@ -752,11 +718,16 @@ static BOOL PermissionRemember(BNKTab *tab, NSString *origin, NSString *kind, BO
     }
     if (!frame.isMainFrame || !Permitted(frame.request.URL,self.origin,self.local) || self.fileSurfaceId.length) return complete(nil);
     self.fileSurfaceId = [NSString stringWithFormat:@"ns_%@", NSUUID.UUID.UUIDString];
+    self.fileOrigin = PermissionOriginString(frame.securityOrigin);
+    self.fileOptions = parameters;
     self.openPanelCompletion = complete;
     [self event:@"surface.opened" data:@{@"id":self.fileSurfaceId,@"kind":@"file_chooser",@"owner":@"person",@"blocking":@YES}];
-    NSWindow *host = self.web.window;
-    if (!host || !host.isVisible || host.attachedSheet) return;
+}
+
+- (void)presentFilePanel:(NSWindow *)host {
+    WKOpenPanelParameters *parameters = self.fileOptions;
     NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.message = [NSString stringWithFormat:@"Share with %@", self.fileOrigin.length ? self.fileOrigin : @"an unverified origin"];
     panel.canChooseFiles = !parameters.allowsDirectories;
     panel.canChooseDirectories = parameters.allowsDirectories;
     panel.allowsMultipleSelection = parameters.allowsMultipleSelection;
@@ -775,38 +746,72 @@ static BOOL PermissionRemember(BNKTab *tab, NSString *origin, NSString *kind, BO
     if ([challenge.protectionSpace.authenticationMethod isEqual:NSURLAuthenticationMethodServerTrust]) {
         return completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, nil);
     }
-    if (self.authSurfaceId.length) return completionHandler(NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil);
+    if (self.pageLocked || self.authSurfaceId.length) return completionHandler(NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil);
     self.authChallenge = challenge;
     self.authCompletion = completionHandler;
     self.authSurfaceId = [NSString stringWithFormat:@"ns_%@", NSUUID.UUID.UUIDString];
-    NSString *realm = challenge.protectionSpace.realm ?: @"sign-in";
-    [self event:@"surface.opened" data:@{@"id":self.authSurfaceId,@"kind":@"http_auth",@"owner":@"person",@"blocking":@YES,@"detail":realm}];
-    NSWindow *host = self.web.window;
-    if (!host || !host.isVisible || host.attachedSheet) return;
-    NSAlert *alert = [[NSAlert alloc] init];
-    alert.messageText = @"Sign in";
-    alert.informativeText = [NSString stringWithFormat:@"%@ requests credentials (%@).", challenge.protectionSpace.host ?: @"This site", realm];
+    [self event:@"surface.opened" data:@{@"id":self.authSurfaceId,@"kind":@"http_auth",@"owner":@"person",@"blocking":@YES,@"detail":ProtectionOrigin(challenge.protectionSpace)}];
+}
+
+- (void)presentSignIn:(NSWindow *)host {
+    NSURLProtectionSpace *space = self.authChallenge.protectionSpace;
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = @"Sign in to this website";
+    NSString *warning = space.receivesCredentialSecurely ? @"" : @"\nThis connection may send your password without encryption.";
+    alert.informativeText = [ProtectionOrigin(space) stringByAppendingString:warning];
     NSTextField *user = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 28, 280, 24)];
     user.placeholderString = @"Username";
     NSSecureTextField *pass = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(0, 0, 280, 24)];
     pass.placeholderString = @"Password";
+    user.accessibilityLabel = @"Website username";
+    pass.accessibilityLabel = @"Website password";
     NSView *box = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 280, 56)];
     [box addSubview:user];
     [box addSubview:pass];
     alert.accessoryView = box;
     [alert addButtonWithTitle:@"Sign In"];
-    [alert addButtonWithTitle:@"Cancel"];
+    [alert addButtonWithTitle:@"Cancel"].keyEquivalent = @"\e";
     [alert.window setInitialFirstResponder:user];
     self.authAlert = alert;
     NSString *sid = self.authSurfaceId;
     [alert beginSheetModalForWindow:host completionHandler:^(NSModalResponse response) {
         if (![self.authSurfaceId isEqualToString:sid]) return;
         if (response == NSAlertFirstButtonReturn) {
-            NSURLCredential *cred = [NSURLCredential credentialWithUser:user.stringValue password:pass.stringValue persistence:NSURLCredentialPersistenceForSession];
+            NSURLCredential *cred = [NSURLCredential credentialWithUser:user.stringValue password:pass.stringValue persistence:NSURLCredentialPersistenceNone];
             [self finishAuth:NSURLSessionAuthChallengeUseCredential credential:cred];
         } else {
             [self finishAuth:NSURLSessionAuthChallengeCancelAuthenticationChallenge credential:nil];
         }
     }];
+}
+
+// Only the native host can turn a pending callback into a sheet. A request
+// never presents itself or retries on focus changes. Keep site text out of
+// the attention UI: this list contains only trusted classifications/origins.
+- (NSArray *)pageRequests {
+    if (!self.dialogId && !self.fileSurfaceId && !self.authSurfaceId && !self.permissionSurfaceID) return nil;
+    NSMutableArray *rows = [NSMutableArray array];
+    if (self.dialogId) [rows addObject:@{@"id":self.dialogId, @"kind":self.dialogKind, @"origin":self.dialogOrigin}];
+    if (self.fileSurfaceId) [rows addObject:@{@"id":self.fileSurfaceId, @"kind":@"file_chooser", @"origin":self.fileOrigin}];
+    if (self.authSurfaceId) [rows addObject:@{@"id":self.authSurfaceId, @"kind":@"http_auth", @"origin":ProtectionOrigin(self.authChallenge.protectionSpace)}];
+    if (self.permissionSurfaceID) [rows addObject:@{@"id":self.permissionSurfaceID, @"kind":self.permissionKind, @"origin":self.permissionOrigin}];
+    return rows;
+}
+
+- (BOOL)reviewRequest:(NSString *)request host:(NSWindow *)host {
+    if (!request.length || !host.isVisible || !host.keyWindow || !NSApp.active || host.attachedSheet) return NO;
+    if ([request isEqual:self.dialogId] && !self.dialogAlert) [self presentDialog:host];
+    else if ([request isEqual:self.permissionSurfaceID] && !self.permissionAlert) [self presentPermission:host];
+    else if ([request isEqual:self.authSurfaceId] && !self.authAlert) [self presentSignIn:host];
+    else if ([request isEqual:self.fileSurfaceId] && !self.openPanel) [self presentFilePanel:host];
+    else return NO;
+    return YES;
+}
+
+- (void)resetPageRequests {
+    if (self.dialogId) [self resolveDialog:self.dialogId accept:NO text:@""];
+    if (self.openPanelCompletion) [self finishOpenPanel:nil];
+    if (self.authCompletion) [self finishAuth:NSURLSessionAuthChallengeCancelAuthenticationChallenge credential:nil];
+    [self resetPermissionRequest];
 }
 @end

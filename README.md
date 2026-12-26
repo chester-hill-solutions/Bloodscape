@@ -48,6 +48,10 @@ through our [Blood Native Kit fork](https://github.com/wra-sol/native-kit) — *
 - **Workspace model** — profiles, spaces, panes, split layout, tabs, folders,
   pin/reorder, archive/restore, v7 JSON envelope, history/bookmarks/downloads,
   settings and omnibox.
+- **[Browser lock](blood/README.md#browser-lock)** — opt in to Touch ID or
+  your Mac password at launch and after sleep. **⌥⌘L** hides the workspace
+  and ends agent sessions. Website prompts wait for **Review Page Requests**
+  (⌥⌘R). An arriving request leaves your window, selection and draft alone.
 - **Native browser engine** — background `WKWebView` tabs, enriched DOM/ARIA
   snapshots (id/name/href/class/value/editable/in-viewport), real clicks/typing/
   keys/select/scroll, back/forward/reload/stop, zoom, evaluate, capture and

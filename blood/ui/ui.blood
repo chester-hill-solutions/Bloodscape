@@ -1,6 +1,8 @@
 namespace crab.ui
 
 pub extern service Ui {
+    fn begin_access(path: [u8], required: u64) -> u64 = "crab_ui_begin_access";
+    fn end_access() -> () = "crab_ui_end_access";
     fn open_workspace(state: [u8]) -> u64 = "crab_ui_open_workspace";
     fn run() -> u64 = "crab_ui_run";
     fn read_request(mut bytes: [u8]) -> u64 = "crab_ui_read_request";
