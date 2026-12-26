@@ -44,13 +44,6 @@ Object FixtureSecretCall(NSString *operation, Object args) {
     return linkReply;
 }
 
-static NSWindow *chosenWindow;
-static void Choose(NSWindow *window, void (^perform)(void)) {
-    chosenWindow = window;
-    AsFrontmost(perform);
-    chosenWindow = nil;
-}
-
 @interface TestSecurityPanel : CrabSecurityPanel
 @end
 @implementation TestSecurityPanel
@@ -67,14 +60,14 @@ static void AccountClick(CrabAccount *account, AccountAction action) {
 // verified identity to the native review, without launching a browser.
 static void ReviewGoogle(CrabAccount *account) {
     AccountClick(account, AccountBegin);
-    NSDictionary *event = [NSJSONSerialization JSONObjectWithData:gAccountEvent options:0 error:nil];
+    CHECK(gAccountEvent && !gUiRequest && crab_ui_run() && !gAccountEvent);
+    NSDictionary *event = PendingCommand(@"google");
     CHECK([event[@"op"] isEqual:@"begin"] && [event[@"profile"] isEqual:expectedAccount]);
     CHECK([event[@"attempt"] isEqual:account.attempt] && account.attempt.length);
-    gAccountEvent = nil;
     [account receive:@{@"account":@"review", @"attempt":@"old"}];
     CHECK(!account.identity && account.action.tag == AccountBusy);
-    [account receive:@{@"account":@"review", @"attempt":account.attempt,
-        @"email":@"sample@example.test", @"subject":@"123"}];
+    CompleteCommand(@{@"account":@"review", @"attempt":account.attempt,
+        @"email":@"sample@example.test", @"subject":@"123"});
     CHECK(account.action.tag == AccountReview && !savedLink);
 }
 
@@ -139,9 +132,6 @@ static void TestAuthentication(void) {
     printf("Mac owner policy: %s. Passkey entitlement: %s. No authentication requested.\n",
         ownerAvailable ? OwnerMethod().UTF8String : "unavailable", BrowserPasskeyEntitlement() ? "present" : "absent");
 
-    Method key = class_getInstanceMethod(NSApplication.class, @selector(keyWindow));
-    CHECK(class_addMethod(CrabBrowserApplication.class, @selector(keyWindow),
-        imp_implementationWithBlock(^NSWindow *(id app) { (void)app; return chosenWindow; }), method_getTypeEncoding(key)));
     OverrideWindow(@selector(endSheet:), ^(NSWindow *window, NSWindow *sheet) {
         CHECK(sheet == gSecurity && window == gSecurity.owner->_window);
     });
@@ -194,13 +184,18 @@ static void TestAuthentication(void) {
     CHECK(BNKPageRequests(@"two").count == 1);
     ui->_siteData = [[TestSitePanel alloc] initForWindow:ui];
     ReviewGoogle(gSecurity.account);
+    CHECK(QueueUIRequest(Encoded(@{@"kind":@"agent_tabs"}), ^(NSDictionary *reply) {
+        (void)reply;
+        CHECK(!"a pending command crossed the lock");
+    }));
     [gApplicationDelegate lockForSleep:nil];
     CHECK(gLocked && !gSecurity && !gAccount && !ui->_siteData && gAccessFD < 0 && !savedLink);
     CHECK(gShellListenFd < 0 && gAgentProxyListenFd < 0 && !ShellMayEdit());
     CHECK(denied && !BNKPageRequests(@"two").count && !LiveAgentSessions(YES).count);
-    NSDictionary *cancel = [NSJSONSerialization JSONObjectWithData:gAccountEvent options:0 error:nil];
+    CHECK(gAccountEvent && gUiRequest && crab_ui_run() && !gAccountEvent);
+    NSDictionary *cancel = PendingCommand(@"google");
     CHECK([cancel[@"op"] isEqual:@"cancel"] && [gCooperation[@"agentEpoch"] unsignedIntegerValue] == 1);
-    gAccountEvent = nil;
+    CompleteCommand(@{@"account":@"cancelled"});
 
     Method back = class_getInstanceMethod(NSWindow.class, @selector(orderBack:));
     CHECK(class_addMethod(CrabLockPanel.class, @selector(orderBack:), imp_implementationWithBlock(^(CrabLockPanel *panel, id sender) {

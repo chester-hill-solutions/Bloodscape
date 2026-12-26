@@ -12,6 +12,13 @@ static NSString *CommandUsagePath(void) {
 @interface CrabBrowserApplication : NSApplication
 @end
 @implementation CrabBrowserApplication
+- (void)sendEvent:(NSEvent *)event {
+    // Include input in Library and Page Thread panels as well as browser windows.
+    if (event.type == NSEventTypeKeyDown || event.type == NSEventTypeScrollWheel ||
+        event.type == NSEventTypeLeftMouseDown || event.type == NSEventTypeRightMouseDown ||
+        event.type == NSEventTypeOtherMouseDown) ++gInputRevision;
+    [super sendEvent:event];
+}
 - (BOOL)sendAction:(SEL)action to:(id)target from:(id)sender {
     CrabWindowController *ui = [target isKindOfClass:CrabWindowController.class] ? target : nil;
     if (gLocked && ui) return NO;
@@ -401,8 +408,11 @@ static void RankChoices(CrabWindowController *ui) {
     }
     NSDictionary *request = @{@"kind":@"suggestions",@"query":query,@"rows":rows,
                               @"limit":@(chooser.mode==ChoiceAddress ? 8 : 0)};
-    gUiRequest = [NSJSONSerialization dataWithJSONObject:request options:0 error:nil];
-    if (!gUiRequest) { DismissChooser(ui,NO); return; }
-    chooser.pending = NO;
-    gRequestWindow = ui;
+    NSData *data = [NSJSONSerialization dataWithJSONObject:request options:0 error:nil];
+    if (QueueUIRequest(data, ^(NSDictionary *result) {
+        if (ui->_retired || ui->_chooser != chooser || !ChosenWindow(ui->_window)) return;
+        if ([result[@"order"] isKindOfClass:NSArray.class]) [chooser showOrder:result[@"order"]];
+        else DismissChooser(ui, NO);
+    })) chooser.pending = NO;
+    else DismissChooser(ui, NO);
 }

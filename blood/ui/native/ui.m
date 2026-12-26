@@ -50,7 +50,6 @@ static NSString *RequestSummary(NSDictionary *turn);
 static NSMutableArray<CrabWindowController *> *gWindows;
 static BOOL gRestoringWindows;
 static __weak CrabWindowController *gFocusedWindow;
-static CrabWindowController *gRequestWindow;
 static NSMutableOrderedSet<NSString *> *gClosedWindows;
 static NSMutableArray<NSDictionary *> *gReopenWindows;
 static NSMutableDictionary<NSString *, NSArray *> *gDiscardedTabs;
@@ -59,6 +58,7 @@ static NSMutableDictionary<NSString *, NSDictionary *> *gWindowPlacements;
 static BOOL gSaving;
 static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace);
 static BOOL RequestQuit(void);
+static BOOL ShellMayEdit(void);
 static BOOL MoveBrowserTab(CrabWindowController *from, NSString *tab, CrabWindowController *to, NSString *pane, NSInteger position);
 static BOOL CanMoveBrowserTab(CrabWindowController *from, NSString *tid, CrabWindowController *to);
 static void NewBrowserTab(CrabWindowController *ui, NSString *address, BOOL background);
@@ -120,8 +120,24 @@ static NSString *UniqueUIId(NSString *prefix) {
 }
 
 static NSMutableDictionary<NSString *, NSMutableArray *> *gPrivateWork;
+// One Blood command may be outstanding. Its caller owns the only reply
+// handler, even if a different window becomes key during the round trip.
 static NSData *gUiRequest;
-static NSDictionary *gWorkStamp, *gPendingReview;
+static NSUInteger gInputRevision;
+static void (^gUiReply)(NSDictionary *);
+static BOOL QueueUIRequest(NSData *data, void (^reply)(NSDictionary *)) {
+    if (!data.length || gUiRequest || gClosed) return NO;
+    gUiRequest = data;
+    gUiReply = reply;
+    return YES;
+}
+
+static BOOL ChosenWindow(NSWindow *window) {
+    return !gLocked && !gClosed && NSApp.active && window && window == NSApp.keyWindow &&
+        window.visible && !window.miniaturized && !window.attachedSheet;
+}
+
+static NSDictionary *gWorkStamp;
 static NSMenuItem *gDismissWork;
 static NSString *gWorkLoadError;
 static NSTimeInterval gWorkNextUpdate;
@@ -647,6 +663,21 @@ static void AppendChatBlock(NSMutableAttributedString *out, NSString *label, NSS
     [out appendAttributedString:[[NSAttributedString alloc] initWithString:[text stringByAppendingString:@"\n\n"] attributes:textAttrs]];
 }
 
+// Keep the passage being read when the agent adds a turn or another claim.
+// Only a conversation already at the end should follow incoming text.
+static void RefreshReadingText(NSTextView *view, NSAttributedString *body, BOOL same, BOOL conversation) {
+    if (!view || (same && [view.string isEqual:body.string])) return;
+    NSRect visible = view.visibleRect;
+    NSRange selection = view.selectedRange;
+    BOOL follow = conversation && (!same || (!selection.length && NSMaxY(visible) >= NSHeight(view.bounds)-2));
+    BOOL selected = same && selection.length && NSMaxRange(selection) <= body.length &&
+        [[view.string substringWithRange:selection] isEqual:[body.string substringWithRange:selection]];
+    [view.textStorage setAttributedString:body];
+    if (selected) view.selectedRange = selection;
+    if (follow && body.length) [view scrollRangeToVisible:NSMakeRange(body.length, 0)];
+    else [view scrollPoint:same ? visible.origin : NSZeroPoint];
+}
+
 static void RefreshChatPane(CrabWindowController *ui) {
     if (!ui->_chatText) return;
     BOOL private = ActiveProfileIncognito(ui);
@@ -733,20 +764,8 @@ static void RefreshChatPane(CrabWindowController *ui) {
     ui->_chatPendingPrompt = pending;
     if (ui->_chatInput) ui->_chatInput.placeholderString = pending.length ? (ui->_chatPermission ? @"Approve, Decline or Cancel" : @"Answer the agent…") : @"Message the agent…";
     if (ui->_chatStatus) ui->_chatStatus.stringValue = pending.length ? @"Waiting for your reply" : (events.count ? @"Agent channel" : @"Idle");
-    // An incoming turn must not jump past the passage being read or
-    // replace the person's selection while they are copying it.
-    NSTextView *textView = ui->_chatText;
-    NSRect visible = textView.visibleRect;
-    NSRange selection = textView.selectedRange;
-    BOOL samePage = [ui->_chatPage isEqual:currentPage];
-    BOOL follow = !samePage || (!selection.length && NSMaxY(visible) >= NSHeight(textView.bounds)-2);
-    BOOL selected = samePage && selection.length && NSMaxRange(selection) <= out.length &&
-        [[textView.string substringWithRange:selection] isEqual:[out.string substringWithRange:selection]];
+    RefreshReadingText(ui->_chatText, out, [ui->_chatPage isEqual:currentPage], YES);
     ui->_chatPage = currentPage;
-    [textView.textStorage setAttributedString:out];
-    if (selected) [textView setSelectedRange:selection];
-    if (follow && out.length) [textView scrollRangeToVisible:NSMakeRange(out.length, 0)];
-    else [textView scrollPoint:visible.origin];
     if (ui->_chatRawInitialized && ui->_activeTab.length) ScheduleSavedConversationSync(ui, ui->_activeTab);
     ui->_chatRawInitialized = YES;
     if (ui->_pageThreadPanel.visible) RefreshPageThreadPanel(ui);
@@ -2253,13 +2272,17 @@ static void RefreshPageThreadPanel(CrabWindowController *ui) {
         }
         [out appendString:@"\n"];
     }
-    if (![ui->_pageThreadText.string isEqual:out]) ui->_pageThreadText.string = out;
-    BOOL changed = MarkAnsweredTurnsSeenForTab(tabId);
+    if (ui->_pageThreadText && ![ui->_pageThreadText.string isEqual:out]) {
+        NSAttributedString *body = [[NSAttributedString alloc] initWithString:out attributes:ui->_pageThreadText.typingAttributes];
+        RefreshReadingText(ui->_pageThreadText, body, YES, NO);
+    }
+    BOOL changed = ChosenWindow(ui->_pageThreadPanel) && MarkAnsweredTurnsSeenForTab(tabId);
     if (changed && ui->_table) [ui->_table reloadData];
 }
 
 static void OpenPageThreadPanel(CrabWindowController *ui) {
     if (!ui->_activeTab.length) return;
+    if (![ui->_pageThreadTabId isEqual:ui->_activeTab]) ui->_pageThreadText.string = @"";
     ui->_pageThreadTabId = ui->_activeTab;
     if (!ui->_pageThreadPanel) {
         ui->_pageThreadPanel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 660, 500)
@@ -2483,10 +2506,10 @@ static NSArray *ScopedWork(CrabWindowController *ui) {
 
 static void UpdateSideWork(CrabWindowController *ui) {
     if (!ui->_sideWorkPicker) return;
-    NSString *selected = ui->_selectedWorkId ?: [ui->_sideWorkPicker.selectedItem.representedObject objectForKey:@"id"];
+    NSString *previous = [ui->_sideWorkPicker.selectedItem.representedObject objectForKey:@"id"];
+    NSString *selected = ui->_selectedWorkId ?: previous;
     [ui->_sideWorkPicker removeAllItems];
-    ui->_sideWorkText.string = @"";
-    if (ui->_workSwitcher.selectedSegment != 1) return;
+    if (ui->_workSwitcher.selectedSegment != 1) { ui->_sideWorkText.string = @""; return; }
     for (NSDictionary *item in ScopedWork(ui).reverseObjectEnumerator) {
         if ([item[@"state"] isEqual:@"done"]) continue;
         NSMenuItem *entry = [[NSMenuItem alloc] initWithTitle:ConversationString(item, @"title") action:nil keyEquivalent:@""];
@@ -2498,8 +2521,7 @@ static void UpdateSideWork(CrabWindowController *ui) {
     ui->_sideWorkPicker.enabled = item != nil;
     ui->_sideReview.enabled = item != nil && !gWorkLoadError;
     if (!item) [ui->_sideWorkPicker addItemWithTitle:@"No open work"];
-    [ui->_sideWorkText.textStorage setAttributedString:WorkDetail(ui, item, YES)];
-    [ui->_sideWorkText scrollRangeToVisible:NSMakeRange(0, 0)];
+    RefreshReadingText(ui->_sideWorkText, WorkDetail(ui, item, YES), [previous isEqual:item[@"id"]], NO);
 }
 
 static void UpdateWorkDetail(CrabWindowController *ui) {
@@ -2507,13 +2529,10 @@ static void UpdateWorkDetail(CrabWindowController *ui) {
     ui->_workDetails.hidden = ui->_showCompleted.hidden = !shown;
     ui->_workDetailHeight.constant = shown ? 136 : 0;
     ui->_libraryPanel.title = shown ? @"Library — Work" : @"Library";
-    if (!shown) { ui->_workDetailText.string = @""; return; }
+    if (!shown) { ui->_workDetailText.string = @""; ui->_workDetailId = nil; return; }
     NSDictionary *item = DisplayedWork(ui);
-    NSAttributedString *body = WorkDetail(ui, item, NO);
-    if (![body.string isEqual:ui->_workDetailText.string]) {
-        [ui->_workDetailText.textStorage setAttributedString:body];
-        [ui->_workDetailText scrollRangeToVisible:NSMakeRange(0, 0)];
-    }
+    RefreshReadingText(ui->_workDetailText, WorkDetail(ui, item, NO), [ui->_workDetailId isEqual:item[@"id"]], NO);
+    ui->_workDetailId = item[@"id"];
 }
 
 static void UpdateLibraryButtons(CrabWindowController *ui) {
@@ -2560,7 +2579,7 @@ static void UpdateLibraryButtons(CrabWindowController *ui) {
     if (ui->_workChangesButton) { ui->_workChangesButton.hidden = !workKind; ui->_workChangesButton.enabled = workKind && has && [state isEqual:@"readyForReview"]; }
     if (ui->_workDiscardButton) { ui->_workDiscardButton.hidden = !workKind; ui->_workDiscardButton.enabled = workKind && has && ([state isEqual:@"readyForReview"] || [state isEqual:@"changesRequested"] || [state isEqual:@"drafted"] || [state isEqual:@"running"]); }
     if (ui->_workDoneButton) { ui->_workDoneButton.hidden = !workKind; ui->_workDoneButton.enabled = workKind && has && ([state isEqual:@"approved"] || [state isEqual:@"changesRequested"] || [state isEqual:@"discarded"]); }
-    if (ui->_librarySearch) ui->_librarySearch.stringValue = ui->_libraryQuery ?: @"";
+    if (ui->_librarySearch && !ui->_librarySearch.currentEditor) ui->_librarySearch.stringValue = ui->_libraryQuery ?: @"";
     if (ui->_libraryTabs) {
         NSInteger idx = [ui->_libraryKind isEqual:@"bookmarks"] ? 1 : ([ui->_libraryKind isEqual:@"downloads"] ? 2 : ([ui->_libraryKind isEqual:@"work"] ? 3 : ([ui->_libraryKind isEqual:@"saved"] ? 4 : 0)));
         ui->_libraryTabs.selectedSegment = idx;
@@ -2578,12 +2597,16 @@ static void RefreshLibraryTable(CrabWindowController *ui) {
         ui->_updating = YES;
         [ui->_libraryTable reloadData];
         if (selectedId.length) {
+            NSUInteger next = NSNotFound;
             for (NSUInteger i = 0; i < ui->_libraryRows.count; i++) {
                 if ([ui->_libraryRows[i][@"id"] isEqual:selectedId]) {
-                    [ui->_libraryTable selectRowIndexes:[NSIndexSet indexSetWithIndex:i] byExtendingSelection:NO];
+                    next = i;
                     break;
                 }
             }
+            if (next == NSNotFound) [ui->_libraryTable deselectAll:nil];
+            else if ((NSInteger)next != ui->_libraryTable.selectedRow)
+                [ui->_libraryTable selectRowIndexes:[NSIndexSet indexSetWithIndex:next] byExtendingSelection:NO];
         }
         ui->_updating = NO;
     }
@@ -2592,8 +2615,9 @@ static void RefreshLibraryTable(CrabWindowController *ui) {
 
 // AppKit yields to the Blood owner of the review state machine. Watch atomic
 // replacements, including ones made by another local bridge or the CLI.
+static void PresentWorkInbox(CrabWindowController *ui, NSDictionary *reply);
 static void SyncWorkInbox(CrabWindowController *ui, BOOL acknowledge) {
-    if (gUiRequest || !gSupportPath.length) return;
+    if (!ui || ui->_retired || gLocked || gUiRequest || !gSupportPath.length) return;
     NSString *path = [gSupportPath stringByAppendingPathComponent:@"workspace.json"];
     NSDictionary *file = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil];
     NSDictionary *stamp = file ? @{@"i":file[NSFileSystemFileNumber], @"size":file[NSFileSize], @"time":file[NSFileModificationDate]} : @{};
@@ -2601,10 +2625,11 @@ static void SyncWorkInbox(CrabWindowController *ui, BOOL acknowledge) {
     BOOL due = gWorkNextUpdate > 0 && NSDate.date.timeIntervalSince1970 >= gWorkNextUpdate;
     if (!refresh && !acknowledge && !due) return;
     gWorkStamp = stamp;
-    BOOL reading = ((ui->_libraryPanel.visible && [ui->_libraryKind isEqual:@"work"]) || (ui->_workSwitcher.selectedSegment == 1 && !ui->_chatPane.hidden)) && !ActiveProfileIncognito(ui);
-    BOOL seen = acknowledge || reading;
-    gRequestWindow = ui;
-    gUiRequest = [NSJSONSerialization dataWithJSONObject:@{@"kind":@"work_sync", @"refresh":@(refresh), @"acknowledge":@(seen)} options:0 error:nil];
+    BOOL seen = !ActiveProfileIncognito(ui) &&
+        ((ChosenWindow(ui->_libraryPanel) && (acknowledge || [ui->_libraryKind isEqual:@"work"])) ||
+         (ChosenWindow(ui->_window) && (acknowledge || (ui->_workSwitcher.selectedSegment == 1 && !ui->_chatPane.hidden))));
+    NSData *data = [NSJSONSerialization dataWithJSONObject:@{@"kind":@"work_sync", @"refresh":@(refresh), @"acknowledge":@(seen)} options:0 error:nil];
+    QueueUIRequest(data, ^(NSDictionary *reply) { PresentWorkInbox(ui, reply); });
 }
 
 static void RefreshWorkScope(CrabWindowController *ui) {
@@ -2612,7 +2637,8 @@ static void RefreshWorkScope(CrabWindowController *ui) {
     if ([ui->_libraryKind isEqual:@"work"]) RefreshLibraryTable(ui);
 }
 
-static void PresentWorkResponse(CrabWindowController *ui, NSDictionary *reply) {
+static void PresentWorkInbox(CrabWindowController *ui, NSDictionary *reply) {
+    if (gLocked || gClosed || ui->_retired) { gWorkStamp = nil; return; }
     if (reply[@"attention"]) {
         NSUInteger count = [reply[@"attention"] unsignedIntegerValue];
         for (CrabWindowController *window in gWindows) {
@@ -2638,44 +2664,9 @@ static void PresentWorkResponse(CrabWindowController *ui, NSDictionary *reply) {
         return;
     }
     NSString *error = ConversationString(reply, @"error");
-    NSDictionary *item = reply[@"item"];
-    if (error.length || ![item isKindOfClass:NSDictionary.class]) {
-        if (!gPendingReview) {
-            gWorkLoadError = error.length ? error : @"Could not read the work inbox.";
-            gWorkNextUpdate = 0;
-            RefreshWorkScope(ui);
-            return;
-        }
-        gWorkStamp = nil;
-        ShowError(error.length ? error : @"Couldn’t save your review. Read the latest work and try again.");
-    } else if (gPendingReview[@"keep"]) {
-        if ([item[@"isPrivate"] boolValue]) {
-            NSString *page = gPendingReview[@"page"];
-            NSMutableArray *items = [gPrivateWork[page] mutableCopy] ?: [NSMutableArray array];
-            BOOL duplicate = [[items valueForKey:@"id"] containsObject:item[@"id"]];
-            if (!duplicate) [items addObject:item];
-            if (items.count > 100 || [NSJSONSerialization dataWithJSONObject:items options:0 error:nil].length > 4 * 1024 * 1024) {
-                gPendingReview = nil;
-                ShowError(@"The private work inbox is full.");
-                return;
-            }
-            if (gPrivatePageSessions[page]) gPrivateWork[page] = items;
-        } else { gWorkStamp = nil; }
-        ui->_selectedWorkId = item[@"id"];
-        [ui->_pageThreadPanel orderOut:nil];
-        ui->_workSwitcher.selectedSegment = 1;
-        ui->_chatScroll.hidden = YES;
-        ui->_sideWork.hidden = NO;
-        RefreshWorkScope(ui);
-    } else if ([item[@"isPrivate"] boolValue]) {
-        NSMutableArray *items = gPrivateWork[gPendingReview[@"page"]];
-        NSUInteger idx = [items indexOfObject:gPendingReview[@"item"]];
-        if (items && idx != NSNotFound) { items[idx] = item; RefreshWorkScope(ui); }
-    } else {
-        gWorkStamp = nil;
-    }
-    gPendingReview = nil;
-    SyncWorkInbox(ui, NO);
+    gWorkLoadError = error.length ? error : @"Could not read the work inbox.";
+    gWorkNextUpdate = 0;
+    for (CrabWindowController *window in gWindows) RefreshWorkScope(window);
 }
 
 static void UpdateNavigationBanner(CrabWindowController *ui);
@@ -3782,10 +3773,7 @@ static void RefreshWindowRequests(CrabWindowController *ui) {
     ui->_chatRaw = nil;
     RefreshChatPane(ui);
     RefreshChatContextStrip(ui);
-    if (ui->_pageThreadPanel.visible) {
-        MarkAnsweredTurnsSeenForTab(ui->_pageThreadTabId);
-        RefreshPageThreadPanel(ui);
-    }
+    if (ui->_pageThreadPanel.visible) RefreshPageThreadPanel(ui);
     [ui->_table reloadData];
 }
 
@@ -4307,6 +4295,7 @@ static void ReleaseBrowserTab(CrabWindowController *ui, NSString *tid) {
         if (ui->_reviewSheet) [ui->_reviewSheet.window.sheetParent endSheet:ui->_reviewSheet.window returnCode:NSAlertSecondButtonReturn];
         [gPrivateWork removeObjectForKey:pageID];
         ui->_libraryQuery = @"";
+        ui->_librarySearch.stringValue = @"";
         RefreshWorkScope(ui);
     }
     [gPrivatePageSessions removeObjectForKey:pageID];
@@ -4347,13 +4336,13 @@ static void NewBrowserTab(CrabWindowController *ui, NSString *address, BOOL back
     NSMutableDictionary *tab = BlankTab(web ? url.absoluteString : @"about:blank");
     if (web) tab[@"title"] = HostLabel(address);
     [ui->_tabs addObject:tab];
-    [ui->_table reloadData];
-    [ui->_table scrollRowToVisible:ui->_tabs.count-1];
+    [ui->_table noteNumberOfRowsChanged];
     if (background) {
         NSAccessibilityPostNotificationWithUserInfo(ui->_table, NSAccessibilityAnnouncementRequestedNotification,
             @{NSAccessibilityAnnouncementKey:@"Link opened in a background tab", NSAccessibilityPriorityKey:@(NSAccessibilityPriorityMedium)});
         return;
     }
+    [ui->_table scrollRowToVisible:ui->_tabs.count-1];
     SelectTab(ui,tab[@"id"]);
     if (web) {
         [ui->_window makeFirstResponder:gViews[tab[@"id"]]];
@@ -4369,9 +4358,54 @@ static void NewBrowserTab(CrabWindowController *ui, NSString *address, BOOL back
 
 #import "chooser.h"
 #import "windows.h"
+#import "attention.h"
 #import "agent_tabs.h"
 #import "popups.h"
-#import "attention.h"
+
+// Blood has already saved a regular item. Private work belongs solely to
+// its in-memory page. Changing what is on screen requires a current action.
+static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *request, NSDictionary *reviewed) {
+    NSString *page = [@"ps_" stringByAppendingString:ui->_activeTab ?: @""];
+    BOOL private = reviewed ? [reviewed[@"isPrivate"] boolValue] : [request[@"is_private"] boolValue];
+    NSData *data = [NSJSONSerialization dataWithJSONObject:request options:0 error:nil];
+    RequestForWindow(ui, host, data, ^(NSDictionary *reply, BOOL current) {
+        BOOL present = current && ChosenWindow(host) && !ui->_window.miniaturized &&
+            (reviewed || (host == ui->_pageThreadPanel && [ui->_pageThreadTabId isEqual:request[@"tab"]]));
+        NSDictionary *item = reply[@"item"];
+        NSString *error = ConversationString(reply, @"error");
+        if (!private) gWorkStamp = nil;
+        if (error.length || ![item isKindOfClass:NSDictionary.class] || !ConversationString(item, @"id").length ||
+            private != [item[@"isPrivate"] boolValue] || (reviewed && ![reviewed[@"id"] isEqual:item[@"id"]])) {
+            if (present) ShowError(error.length ? error : @"Couldn’t save your review. Read the latest work and try again.");
+            return;
+        }
+        if (private) {
+            if (!gPrivatePageSessions[page]) return;
+            NSMutableArray *items = [gPrivateWork[page] mutableCopy] ?: [NSMutableArray array];
+            if (reviewed) {
+                NSUInteger idx = [items indexOfObject:reviewed];
+                if (idx == NSNotFound) return;
+                items[idx] = item;
+            } else if (![[items valueForKey:@"id"] containsObject:item[@"id"]]) {
+                [items addObject:item];
+            }
+            if (items.count > 100 || [NSJSONSerialization dataWithJSONObject:items options:0 error:nil].length > 4 * 1024 * 1024) {
+                if (present) ShowError(@"The private work inbox is full.");
+                return;
+            }
+            gPrivateWork[page] = items;
+        }
+        if (!reviewed && present) {
+            ui->_selectedWorkId = item[@"id"];
+            [host orderOut:nil];
+            ui->_workSwitcher.selectedSegment = 1;
+            ui->_chatScroll.hidden = YES;
+            ui->_sideWork.hidden = NO;
+        }
+        if (current && (private || (!reviewed && present))) RefreshWorkScope(ui);
+        if (!private) SyncWorkInbox(ui, NO);
+    });
+}
 
 @implementation CrabWindowController
 - (void)showCommands:(id)sender {
@@ -4437,9 +4471,13 @@ static void NewBrowserTab(CrabWindowController *ui, NSString *address, BOOL back
     }];
 }
 - (BOOL)control:(NSControl *)control textView:(NSTextView *)editor doCommandBySelector:(SEL)command {
-    (void)editor;
     if (control == self->_address) {
+        if (editor.hasMarkedText) return NO;
         if (self->_chooser && [self->_chooser handle:command]) return YES;
+        if (command == @selector(insertNewline:)) {
+            [self navigate:control];
+            return YES;
+        }
         if (command == @selector(cancelOperation:)) {
             UpdateAddress(self);
             [self->_window makeFirstResponder:self->_activeTab.length ? gViews[self->_activeTab] : nil];
@@ -4466,9 +4504,12 @@ static void NewBrowserTab(CrabWindowController *ui, NSString *address, BOOL back
 - (void)reviewClips:(id)sender { ReviewClips(self, nil); }
 - (void)removeClips:(id)sender { DiscardClips(self->_activeTab); }
 - (void)keepAgentTab:(id)sender {
-    if (self->_window.attachedSheet || self->_retired) return;
-    [self->_agentPanel orderOut:nil];
-    ShowWithoutActivation(self->_window);
+    if (gLocked || gClosed || _retired || !NSApp.active || _window.miniaturized || _window.attachedSheet) return;
+    if (_agentPanel.keyWindow) {
+        [_agentPanel orderOut:nil];
+        ShowWithoutActivation(_window);
+    }
+    if (!BrowserWindowReady(self)) return;
     RequestAgentTabs(self, @{@"kind":@"agent_tabs"});
 }
 - (void)showAgents:(id)sender {
@@ -4832,7 +4873,9 @@ static void NewBrowserTab(CrabWindowController *ui, NSString *address, BOOL back
 }
 - (void)windowDidResignKey:(NSNotification *)note {
     if (note.object != self->_window) return;
-    DismissChooser(self,YES);
+    ++gInputRevision;
+    // Dismissing suggestions on blur is not a request to cancel the edit.
+    DismissChooser(self,NO);
     CrabWebView *web = self->_activeTab ? (CrabWebView *)gViews[self->_activeTab] : nil;
     [web clearLinkInput];
 }
@@ -4875,6 +4918,7 @@ static void NewBrowserTab(CrabWindowController *ui, NSString *address, BOOL back
     UpdateControlAvailability(self);
 }
 - (void)navigate:(id)sender {
+    if ([(NSTextView *)_address.currentEditor hasMarkedText]) return;
     DismissChooser(self,NO);
     WKWebView *web = self->_activeTab ? gViews[self->_activeTab] : nil;
     if (!web || !self->_address) return;
@@ -4883,9 +4927,16 @@ static void NewBrowserTab(CrabWindowController *ui, NSString *address, BOOL back
     if (gUiRequest) { NSBeep(); return; }
     // Route typed addresses, including configurable search queries and
     // loopback hosts, through the same resolver as the rest of the browser.
-    gUiRequest = [NSJSONSerialization dataWithJSONObject:@{@"kind":@"address", @"input":raw,
+    NSData *request = [NSJSONSerialization dataWithJSONObject:@{@"kind":@"address", @"input":raw,
         @"search":SettingsString(@"searchTemplate",@"https://duckduckgo.com/?q=%s"), @"tab":self->_activeTab} options:0 error:nil];
-    gRequestWindow = self;
+    BOOL foreground = NSApp.active;
+    NSString *input = _address.stringValue;
+    RequestForWindow(self, _window, request, ^(NSDictionary *result, BOOL current) {
+        if (!current || ![input isEqual:self->_address.stringValue] || web != gViews[self->_activeTab] ||
+            [(NSTextView *)self->_address.currentEditor hasMarkedText]) return;
+        if (foreground ? !BrowserWindowReady(self) : !ShellMayEdit() || self->_window.miniaturized) return;
+        [self openResolvedAddress:result];
+    });
 }
 - (void)openResolvedAddress:(NSDictionary *)reply {
     if (self->_retired || ![reply[@"tab"] isEqual:self->_activeTab]) return;
@@ -4897,7 +4948,7 @@ static void NewBrowserTab(CrabWindowController *ui, NSString *address, BOOL back
     }
     self->_address.stringValue = [url.absoluteString isEqual:@"about:blank"] ? @"" : url.absoluteString;
     BNKCancelPageRequests(_activeTab);
-    [self->_window makeFirstResponder:web];
+    if (NSApp.active) [self->_window makeFirstResponder:web];
     [web loadRequest:[NSURLRequest requestWithURL:url]];
     UpdateNavigationBanner(self);
     UpdateControlAvailability(self);
@@ -5199,6 +5250,7 @@ static void NewBrowserTab(CrabWindowController *ui, NSString *address, BOOL back
     NSString *query = self->_findField.stringValue ?: @"";
     NSString *tid = self->_activeTab;
     NSUInteger token = ++self->_findGeneration;
+    NSUInteger input = gInputRevision;
     WKFindConfiguration *config = [WKFindConfiguration new];
     config.backwards = backwards;
     config.caseSensitive = NO;
@@ -5210,12 +5262,13 @@ static void NewBrowserTab(CrabWindowController *ui, NSString *address, BOOL back
     }
     self->_findStatus.stringValue = @"Searching…";
     BOOL (^current)(void) = ^BOOL{
-        return !self->_retired && token==self->_findGeneration && !self->_findBar.hidden &&
+        return !gLocked && !gClosed && !self->_retired && token==self->_findGeneration && !self->_findBar.hidden &&
             [tid isEqual:self->_activeTab] && web==gViews[tid] && [query isEqual:self->_findField.stringValue];
     };
     void (^report)(NSString *) = ^(NSString *text) {
         if (!current()) return;
         self->_findStatus.stringValue = text;
+        if (input != gInputRevision || !BrowserWindowReady(self)) return;
         NSAccessibilityPostNotificationWithUserInfo(self->_findStatus,NSAccessibilityAnnouncementRequestedNotification,
             @{NSAccessibilityAnnouncementKey:text,NSAccessibilityPriorityKey:@(NSAccessibilityPriorityLow)});
     };
@@ -5232,14 +5285,17 @@ static void NewBrowserTab(CrabWindowController *ui, NSString *address, BOOL back
 }
 - (void)findAfterTyping {
     NSUInteger token = ++self->_findGeneration;
+    NSUInteger input = gInputRevision;
     self->_findStatus.stringValue = @"";
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_MSEC),dispatch_get_main_queue(), ^{
-        if (token==self->_findGeneration && !self->_retired && !self->_findBar.hidden)
+        if (token==self->_findGeneration && input==gInputRevision && BrowserWindowReady(self) &&
+            !self->_findBar.hidden && ![(NSTextView *)self->_findField.currentEditor hasMarkedText])
             [self performFind:NO];
     });
 }
 - (void)chatSend:(id)sender { SendChatMessage(self, self->_chatInput.stringValue); }
 - (void)controlTextDidChange:(NSNotification *)notification {
+    ++gInputRevision;
     if (notification.object == self->_findField) { [self findAfterTyping]; return; }
     if (notification.object == self->_address) {
         if (!self->_address.stringValue.length) DismissChooser(self,NO);
@@ -5923,30 +5979,32 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
     }
 }
 - (void)keepReply:(id)sender {
-    if (gUiRequest || gPendingReview || ![self->_pageThreadTabId isEqual:self->_activeTab]) return;
+    NSWindow *host = self->_pageThreadPanel;
+    if (gUiRequest || _retired || !ChosenWindow(host) || ![_pageThreadTabId isEqual:_activeTab]) return;
     NSDictionary *turn = LatestAnswer(PageSessionRecordForTab(self->_activeTab)[@"turns"]);
     if (!self->_latestAnswerId.length || ![turn[@"id"] isEqual:self->_latestAnswerId]) { RefreshPageThreadPanel(self); return; }
     BOOL private = ActiveProfileIncognito(self);
-    NSString *page = [@"ps_" stringByAppendingString:self->_activeTab];
+    NSString *tab = _activeTab;
+    NSUInteger intent = _captureIntent;
     NSAlert *alert = [NSAlert new];
     alert.messageText = private ? @"Keep this reply in the private tab?" : @"Keep this reply in Work?";
     alert.informativeText = private ? @"Closing the tab discards the reply and any review." :
         @"The work inbox saves your question as a title and the latest reply as an unverified claim on this Mac. The page excerpt is excluded.";
     [alert addButtonWithTitle:@"Keep Reply"];
     [alert addButtonWithTitle:@"Cancel"];
-    [alert beginSheetModalForWindow:self->_pageThreadPanel completionHandler:^(NSModalResponse result) {
+    [alert beginSheetModalForWindow:host completionHandler:^(NSModalResponse result) {
         if (result != NSAlertFirstButtonReturn) return;
-        if (![page isEqual:[@"ps_" stringByAppendingString:self->_activeTab ?: @""]] || gUiRequest || gPendingReview ||
-            ![turn isEqual:LatestAnswer(PageSessionRecordForTab(self->_activeTab)[@"turns"])]) {
-            ShowError(@"The reply or tab changed. Read it again before keeping it."); return;
-        }
-        NSString *title = TruncateText(ConversationString(turn, @"question"), 200);
-        NSDictionary *request = @{@"kind":@"keep_reply", @"turn":turn[@"id"], @"tab":self->_activeTab,
-            @"author":ConversationString(turn, @"recipientSessionID"), @"title":title,
-            @"answer":ConversationString(turn, @"answer"), @"is_private":@(private)};
-        gPendingReview = @{@"keep":@YES, @"page":page};
-        gRequestWindow = self;
-        gUiRequest = [NSJSONSerialization dataWithJSONObject:request options:0 error:nil];
+        AfterSheet(self, host, alert, ^{
+            if (intent != self->_captureIntent || ![tab isEqual:self->_activeTab] ||
+                ![tab isEqual:self->_pageThreadTabId] || private != ActiveProfileIncognito(self)) return;
+            if (gUiRequest || ![turn isEqual:LatestAnswer(PageSessionRecordForTab(tab)[@"turns"])]) {
+                ShowError(@"The reply changed. Read it again before keeping it."); return;
+            }
+            NSDictionary *request = @{@"kind":@"keep_reply", @"turn":turn[@"id"], @"tab":tab,
+                @"author":ConversationString(turn, @"recipientSessionID"), @"title":TruncateText(ConversationString(turn, @"question"), 200),
+                @"answer":ConversationString(turn, @"answer"), @"is_private":@(private)};
+            SubmitWork(self, host, request, nil);
+        });
     }];
 }
 - (void)dismissWork:(id)sender { SyncWorkInbox(self, YES); }
@@ -5955,8 +6013,9 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
     [self reviewItem:DisplayedWork(self) decision:decision label:label window:self->_libraryPanel];
 }
 - (void)reviewItem:(NSDictionary *)item decision:(NSString *)decision label:(NSString *)label window:(NSWindow *)host {
-    if (!item || gUiRequest || gPendingReview || gWorkLoadError || self->_reviewSheet) return;
+    if (!item || gUiRequest || gWorkLoadError || _reviewSheet || _retired || !ChosenWindow(host)) return;
     NSString *page = [@"ps_" stringByAppendingString:self->_activeTab ?: @""];
+    NSUInteger intent = _captureIntent;
     BOOL private = [item[@"isPrivate"] boolValue];
     NSAlert *sheet = [NSAlert new];
     self->_reviewSheet = sheet;
@@ -5976,17 +6035,18 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
     [sheet beginSheetModalForWindow:host completionHandler:^(NSModalResponse result) {
         self->_reviewSheet = nil;
         if (result != NSAlertFirstButtonReturn) return;
-        if (gUiRequest || gPendingReview || (private && ![gPrivateWork[page] containsObject:item])) {
-            ShowError(@"The work changed. Review the current claim and try again.");
-            return;
-        }
-        NSMutableDictionary *request = [@{@"id":item[@"id"], @"author":item[@"authorSessionID"] ?: @"",
-            @"decision":decision, @"note":note.stringValue, @"expected_revision":item[@"revision"],
-            @"claim_revision":item[@"claimRevision"] ?: item[@"revision"]} mutableCopy];
-        if (private) request[@"private_item"] = item;
-        gPendingReview = @{@"item":item, @"page":page};
-        gRequestWindow = self;
-        gUiRequest = [NSJSONSerialization dataWithJSONObject:request options:0 error:nil];
+        AfterSheet(self, host, sheet, ^{
+            if (intent != self->_captureIntent || private != ActiveProfileIncognito(self)) return;
+            if (gUiRequest || (private && ![gPrivateWork[page] containsObject:item])) {
+                ShowError(@"The work changed. Review the current claim and try again.");
+                return;
+            }
+            NSMutableDictionary *request = [@{@"id":item[@"id"], @"author":item[@"authorSessionID"] ?: @"",
+                @"decision":decision, @"note":note.stringValue, @"expected_revision":item[@"revision"],
+                @"claim_revision":item[@"claimRevision"] ?: item[@"revision"]} mutableCopy];
+            if (private) request[@"private_item"] = item;
+            SubmitWork(self, host, request, item);
+        });
     }];
 }
 - (void)workCheckResult:(id)sender {
@@ -6509,6 +6569,7 @@ static void SwitchToSpace(CrabWindowController *ui, NSMutableDictionary *space) 
     ClearPagePresentation(ui);
     if (ActiveProfileIncognito(ui) && [ui->_libraryKind isEqual:@"work"]) {
         ui->_libraryQuery = @"";
+        ui->_librarySearch.stringValue = @"";
         if (ui->_reviewSheet) [ui->_reviewSheet.window.sheetParent endSheet:ui->_reviewSheet.window returnCode:NSAlertSecondButtonReturn];
     }
     ui->_space = space;
@@ -7071,15 +7132,13 @@ static NSString *ShellSnapshotJSON(CrabWindowController *ui, NSString *op, BOOL 
 static BOOL ShellMayEdit(void) {
     // WebKit owns the page's editing state. Don't try to infer from its
     // DOM whether it is safe to take the foreground tab away from a person.
-    if (NSApp.active || gLocked || gClosed) return NO;
+    if (NSApp.active || gLocked || gClosed || gUiRequest) return NO;
     for (CrabWindowController *ui in gWindows) {
         if (ui->_window.attachedSheet || ui->_settingsPanel.attachedSheet ||
-            ui->_chooser || ui->_markup || ui->_pageConsent) return NO;
-        NSResponder *responder = ui->_window.firstResponder;
-        if ([responder isKindOfClass:NSTextView.class]) {
-            NSTextView *editor = (NSTextView *)responder;
-            if (editor.hasMarkedText || (editor.editable && editor.string.length)) return NO;
-        }
+            ui->_chooser || ui->_markup || ui->_pageConsent || ui->_reviewSheet || EditingText(ui->_window)) return NO;
+    }
+    for (NSWindow *window in NSApp.windows) {
+        if (window.visible && (window.attachedSheet || EditingText(window))) return NO;
     }
     return YES;
 }
@@ -8220,22 +8279,12 @@ uint64_t crab_ui_read_request(void *out, size_t capacity) {
 
 void crab_ui_complete(const void *bytes, size_t length) {
     @autoreleasepool {
+        void (^reply)(NSDictionary *) = gUiReply;
+        if (!reply) return;
+        gUiReply = nil;
         gUiRequest = nil;
         id result = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:bytes length:length] options:0 error:nil];
-        CrabWindowController *ui = gRequestWindow ?: FrontWindow();
-        gRequestWindow = nil;
-        if (gHandlingAccount) {
-            gHandlingAccount = NO;
-            [gAccount receive:[result isKindOfClass:NSDictionary.class] ? result : nil];
-        } else if (gLinkSource) {
-            CompleteLink(ui, [result isKindOfClass:NSDictionary.class] ? result[@"link"] : nil);
-        } else if ([result isKindOfClass:NSDictionary.class] && [result[@"order"] isKindOfClass:NSArray.class]) {
-            if (ui && !ui->_retired) [ui->_chooser showOrder:result[@"order"]];
-        } else if ([result isKindOfClass:NSDictionary.class] && [result[@"agentTabs"] isKindOfClass:NSArray.class]) {
-            ShowAgentResults(ui, result);
-        } else if ([result isKindOfClass:NSDictionary.class] && [result[@"address"] isKindOfClass:NSString.class]) {
-            [ui openResolvedAddress:result];
-        } else PresentWorkResponse(ui, [result isKindOfClass:NSDictionary.class] ? result : nil);
+        reply([result isKindOfClass:NSDictionary.class] ? result : nil);
     }
 }
 
@@ -8244,11 +8293,18 @@ uint64_t crab_ui_run(void) {
         [NSApplication sharedApplication];
         static NSTimeInterval lastDownloadPoll;
         while (!gClosed) {
+            // At this point no command has been handed to Blood. Do not
+            // replay an edit or a review queued just before the lock.
+            if (gLocked && gUiRequest) {
+                gUiRequest = nil;
+                gUiReply = nil;
+                gWorkStamp = nil;
+            }
             // A cancellation from Lock invalidates Blood's verifier before
             // the unlock panel waits. Never displace another UI transaction.
             if (!gUiRequest && gAccountEvent) {
-                gHandlingAccount = YES;
-                gUiRequest = gAccountEvent;
+                __weak CrabAccount *account = gAccount;
+                QueueUIRequest(gAccountEvent, ^(NSDictionary *reply) { [account receive:reply]; });
                 gAccountEvent = nil;
                 return gUiRequest.length;
             }
@@ -8294,6 +8350,8 @@ uint64_t crab_ui_run(void) {
 
 void crab_ui_stop(void) {
     @autoreleasepool {
+        gUiReply = nil;
+        gUiRequest = nil;
         CloseSiteDataFor(nil);
         [gSecurity done:nil];
         gAccountEvent = nil;

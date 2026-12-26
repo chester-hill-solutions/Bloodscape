@@ -117,6 +117,11 @@ may pause its script while you work elsewhere. Reviewing a request opens a
 sheet in that window; it does not select the requesting tab or open the next
 request. Agent approvals also wait for you to choose **Review** each time.
 
+If you switch windows or resume typing while a command is pending, a late
+reply leaves your current tab, selection and draft alone. Leaving the
+address bar hides its suggestions without cancelling the edit. Work that
+arrives while the browser is in the background stays unread.
+
 WebKit alerts, confirmations, prompts, leave-page questions, file choices,
 HTTP authentication and new site permission decisions use this flow. For
 website sign-in, check the origin before entering credentials. The browser
@@ -498,6 +503,8 @@ Review the full address and the destination space. **Keep in Sidebar** saves
 the tab without loading it. **Take Over and Open** also selects it and loads
 the page with your profile’s cookies. Both end the agent’s access. If the
 address changes during review, reopen the picker and check the new address.
+If you move on while a confirmed save finishes, the tab stays in the
+original space. Select it there when you’re ready to load it.
 The picker accepts HTTP(S) pages without embedded credentials and requires
 a saved, nonprivate destination space.
 

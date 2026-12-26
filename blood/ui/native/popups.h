@@ -20,12 +20,12 @@ static BOOL LinkSourceActive(CrabWindowController *ui, CrabWebView *web) {
         web && web.window == ui->_window && web == gViews[web.tabID] && [web.tabID isEqual:ui->_activeTab];
 }
 
-static void BlockLink(CrabWebView *web, NSDictionary *review) {
+static void BlockLink(CrabWebView *web, NSDictionary *review, BOOL announce) {
     CrabWindowController *ui = ControllerForTab(web.tabID);
     if (!LinkSourceActive(ui,web) || (web.blockedLink && !review)) return;
     web.blockedLink = review ?: @{@"at":@(NSProcessInfo.processInfo.systemUptime)};
     UpdateNavigationBanner(ui);
-    if (ui->_window.keyWindow && NSApp.active)
+    if (announce && BrowserWindowReady(ui) && !EditingText(ui->_window))
         NSAccessibilityPostNotificationWithUserInfo(ui->_statusBanner, NSAccessibilityAnnouncementRequestedNotification,
             @{NSAccessibilityAnnouncementKey:@"Pop-up blocked", NSAccessibilityPriorityKey:@(NSAccessibilityPriorityLow)});
     if (review) return;
@@ -67,21 +67,22 @@ uint64_t crab_ui_check_link(void *out, size_t capacity) {
 
 // Keep source identity outside the JSON policy response. A reply cannot
 // select a different tab, change the destination or manufacture a grant.
-static NSDictionary *gLinkSource;
+static void CompleteLink(CrabWindowController *ui, NSDictionary *source, NSString *where, BOOL current);
 static void RequestLink(CrabWebView *web, NSURL *url, NSString *via, NSString *method, NSEvent *event) {
     CrabWindowController *ui = ControllerForTab(web.tabID);
     if (!LinkSourceActive(ui,web)) return;
     NSString *address = url.absoluteString;
     if (gUiRequest || !address.length || address.length > 8192 || !WebOrigin(url).length || url.user || url.password) {
-        BlockLink(web,nil);
+        BlockLink(web,nil,YES);
         return;
     }
-    gUiRequest = LinkPacket(via,address,method,web.activatedLink,event,ActiveProfileIncognito(ui));
-    if (!gUiRequest) { BlockLink(web,nil); return; }
+    NSData *request = LinkPacket(via,address,method,web.activatedLink,event,ActiveProfileIncognito(ui));
+    if (!request) { BlockLink(web,nil,YES); return; }
     NSMutableDictionary *source = [PageSource(ui,web) mutableCopy];
     source[@"destination"] = address;
-    gLinkSource = source;
-    gRequestWindow = ui;
+    RequestForWindow(ui, ui->_window, request, ^(NSDictionary *result, BOOL current) {
+        CompleteLink(ui, source, result[@"link"], current);
+    });
 }
 
 @implementation CrabWebView (Navigation)
@@ -126,7 +127,7 @@ static void RequestLink(CrabWebView *web, NSURL *url, NSString *via, NSString *m
     if (!permitted || action.shouldPerformDownload || !event || !self.activatedLink ||
         (link && (!action.buttonNumber || ((action.modifierFlags ^ event.modifierFlags) & mask))) ||
         (!link && (self.activatedLink.length || action.navigationType != WKNavigationTypeOther))) {
-        BlockLink(self,nil);
+        BlockLink(self,nil,YES);
         return YES;
     }
     RequestLink(self,action.request.URL,link ? @"link" : @"script",action.request.HTTPMethod,event);
@@ -143,15 +144,13 @@ static void OpenManagedLink(CrabWindowController *ui, NSString *address, NSStrin
     }
 }
 
-static void CompleteLink(CrabWindowController *ui, NSString *where) {
-    NSDictionary *source = gLinkSource;
-    gLinkSource = nil;
+static void CompleteLink(CrabWindowController *ui, NSDictionary *source, NSString *where, BOOL current) {
     CrabWebView *web = (CrabWebView *)gViews[source[@"tabId"]];
     if (!LinkSourceActive(ui,web) || ![source[@"documentVersion"] isEqual:gTabDocumentVersions[web.tabID]] ||
         ![source[@"url"] isEqual:web.URL.absoluteString]) return;
     BOOL allowed = where && [@[@"tab",@"background",@"window"] containsObject:where];
-    if (allowed && NSApp.active && ui->_window.keyWindow) OpenManagedLink(ui,source[@"destination"],where);
-    else BlockLink(web,allowed || [where isEqual:@"review"] ? source : nil);
+    if (allowed && current && BrowserWindowReady(ui) && !EditingText(ui->_window)) OpenManagedLink(ui,source[@"destination"],where);
+    else BlockLink(web,allowed || [where isEqual:@"review"] ? source : nil,current);
 }
 
 @implementation CrabWindowController (Popups)
@@ -175,11 +174,9 @@ static void CompleteLink(CrabWindowController *ui, NSString *where) {
     [sheet addButtonWithTitle:@"Open in New Tab"];
     [sheet beginSheetModalForWindow:self->_window completionHandler:^(NSModalResponse response) {
         if (response != NSAlertSecondButtonReturn) return;
-        // The sheet is still attached in this callback. Let AppKit detach
-        // it, then verify the exact page before creating a new tab.
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (!NSApp.active || !self->_window.keyWindow) return;
-            if (!LinkSourceActive(self,web) || !CaptureCurrent(self,source,web,intent)) { NSBeep(); return; }
+        AfterSheet(self, self->_window, sheet, ^{
+            if (!BrowserWindowReady(self) || EditingText(self->_window) || !LinkSourceActive(self,web) ||
+                !CaptureCurrent(self,source,web,intent)) return;
             OpenManagedLink(self,address,@"tab");
         });
     }];

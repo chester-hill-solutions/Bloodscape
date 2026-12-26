@@ -137,7 +137,7 @@ static void ProfileKeychain(NSString *scope, NSString *operation, NSDictionary *
 }
 @end
 
-static BOOL gGoogleConfigured, gHandlingAccount;
+static BOOL gGoogleConfigured;
 static NSData *gAccountEvent;
 @class CrabAccount;
 static __weak CrabAccount *gAccount;

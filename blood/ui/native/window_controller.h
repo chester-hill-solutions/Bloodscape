@@ -56,7 +56,7 @@
     NSScrollView *_chatScroll;
     NSTextView *_sideWorkText;
     NSPopUpButton *_sideWorkPicker;
-    NSString *_selectedWorkId;
+    NSString *_selectedWorkId, *_workDetailId;
     NSAlert *_reviewSheet;
     NSButton *_showCompleted;
     NSTextField *_workAttention;

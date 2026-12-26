@@ -52,6 +52,24 @@ static void AsFrontmost(void (^perform)(void)) {
     CHECK(!NSApp.active);
 }
 
+static NSWindow *chosenWindow;
+static NSWindow *finishingParent, *finishingSheet;
+
+@interface TestWorkPanel : NSPanel
+@property BOOL dismissed;
+@end
+@implementation TestWorkPanel
+- (BOOL)isVisible { return !self.dismissed; }
+- (BOOL)isKeyWindow { return chosenWindow == self; }
+- (void)orderOut:(id)sender { (void)sender; self.dismissed = YES; }
+@end
+
+static void Choose(NSWindow *window, void (^perform)(void)) {
+    chosenWindow = window;
+    AsFrontmost(perform);
+    chosenWindow = nil;
+}
+
 static void Respond(NSModalResponse response) {
     CHECK(confirmation && answer && [confirmation.buttons.firstObject.title isEqual:@"Cancel"]);
     CHECK(confirmation.buttons.lastObject.hasDestructiveAction);
@@ -64,7 +82,7 @@ static NSWindow *minimized;
 static NSUInteger orders;
 
 // Exercise actual field editors without ever putting a window on the desktop.
-// Only model the Window Server's minimized bit; leave first responder to AppKit.
+// Model only Window Server signals; leave first responder to AppKit.
 static void OverrideWindow(SEL selector, id block) {
     Method method = class_getInstanceMethod(NSWindow.class, selector);
     CHECK(method && class_addMethod(CrabBrowserWindow.class, selector,
@@ -72,9 +90,27 @@ static void OverrideWindow(SEL selector, id block) {
 }
 
 static void KeepOffscreen(void) {
+    Method key = class_getInstanceMethod(NSApplication.class, @selector(keyWindow));
+    CHECK(class_addMethod(CrabBrowserApplication.class, @selector(keyWindow),
+        imp_implementationWithBlock(^NSWindow *(id app) { (void)app; return chosenWindow; }), method_getTypeEncoding(key)));
+    OverrideWindow(@selector(isKeyWindow), ^BOOL(NSWindow *window) { return window == chosenWindow; });
+    OverrideWindow(@selector(isVisible), ^BOOL(NSWindow *window) { return window == chosenWindow; });
+    NSWindow *(*attached)(id,SEL) = (void *)class_getMethodImplementation(NSWindow.class, @selector(attachedSheet));
+    OverrideWindow(@selector(attachedSheet), ^NSWindow *(NSWindow *window) {
+        return window == finishingParent ? finishingSheet : attached(window, @selector(attachedSheet));
+    });
+    Method modal = class_getInstanceMethod(NSAlert.class, @selector(runModal));
+    method_setImplementation(modal, imp_implementationWithBlock(^NSModalResponse(NSAlert *alert) {
+        (void)alert;
+        CHECK(!"unexpected modal alert");
+        return NSModalResponseAbort;
+    }));
     Method begin = class_getInstanceMethod(NSAlert.class, @selector(beginSheetModalForWindow:completionHandler:));
     method_setImplementation(begin, imp_implementationWithBlock(^(NSAlert *alert, NSWindow *parent, void (^reply)(NSModalResponse)) {
-        CHECK(!confirmation && [parent isKindOfClass:CrabSiteData.class] && [(CrabSiteData *)parent current] && NSApp.active);
+        CHECK(!confirmation && NSApp.active && !gLocked);
+        if ([parent isKindOfClass:CrabSiteData.class]) CHECK([(CrabSiteData *)parent current]);
+        else CHECK(([parent isKindOfClass:CrabBrowserWindow.class] || [parent isKindOfClass:TestWorkPanel.class]) &&
+            parent == chosenWindow && !parent.miniaturized);
         confirmation = alert;
         answer = [reply copy];
     }));
@@ -195,6 +231,11 @@ static void TestAttention(void) {
     RefreshSiteRequests(two);
     CHECK(replies == 1 && two->_requestsButton.hidden);
 
+    // Losing key status hides suggestions. It must not behave like Escape.
+    OpenChooser(one, ChoiceAddress);
+    [one windowDidResignKey:[NSNotification notificationWithName:NSWindowDidResignKeyNotification object:one->_window]];
+    CHECK(!one->_chooser && editor == one->_window.firstResponder && [editor.string isEqual:text]);
+    CHECK(editor.hasMarkedText && NSEqualRanges(mark, editor.markedRange) && NSEqualRanges(selection, editor.selectedRange));
     [editor unmarkText];
     // History recovery can disable recording. An address edit must still
     // offer the other tab and a visible chooser must still block the shell.
@@ -212,6 +253,7 @@ static void TestAttention(void) {
     minimized = nil;
     CHECK([Shell(@"move_tab_to_window", @"one")[@"ok"] boolValue]);
     CHECK(one->_tabs.count == 1 && two->_tabs.count == 3 && !NSApp.active);
+    CHECK([two->_activeTab isEqual:@"one-other"]);
     AsFrontmost(^{
         CHECK(NSApp.active && !ShellMayEdit());
         RefuseEdits(@"one");
@@ -220,6 +262,7 @@ static void TestAttention(void) {
 
 #define Until(...) WaitFor(__LINE__, __VA_ARGS__)
 static void WaitFor(int line, BOOL (^ready)(void)) {
+    BOOL active = NSApp.active;
     // Removal and the following readback each have their own 15s deadline.
     // The fixture must let both finish, even on a busy offscreen runner.
     NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 35;
@@ -229,8 +272,10 @@ static void WaitFor(int line, BOOL (^ready)(void)) {
         }
     }
     if (!ready()) { fprintf(stderr, "%s:%d: timed out\n", __FILE__, line); exit(1); }
-    CHECK(!NSApp.active);
+    CHECK(NSApp.active == active);
 }
+
+#import "commands.h"
 
 static void PutCookie(WKWebsiteDataStore *store, NSString *domain) {
     NSHTTPCookie *cookie = [NSHTTPCookie cookieWithProperties:@{
@@ -601,6 +646,8 @@ int main(int argc, char **argv) {
         CHECK(crab_ui_begin_access(marker.UTF8String, [marker lengthOfBytesUsingEncoding:NSUTF8StringEncoding], 0));
         CHECK(crab_ui_open_workspace(scene.bytes, scene.length, Remember));
         TestAttention();
+        TestDelayedCommands();
+        TestWorkReplies();
         id activity = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
             reason:@"Checking persistent WebKit stores offscreen"];
         TestWebsiteData();

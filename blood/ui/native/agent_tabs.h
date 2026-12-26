@@ -11,29 +11,33 @@
 }
 @end
 
-static void RequestAgentTabs(CrabWindowController *ui, NSDictionary *request) {
-    if (!ui || ui->_retired) return;
-    if (gUiRequest) { ShowError(@"A browser update is still in progress. Try again in a moment."); return; }
-    if (ActiveProfileIncognito(ui)) { ShowError(@"Switch to a regular space to keep an Agent tab."); return; }
-    gRequestWindow = ui;
-    gUiRequest = [NSJSONSerialization dataWithJSONObject:request options:0 error:nil];
-}
+static void RequestAgentTabs(CrabWindowController *ui, NSDictionary *request);
 
-static void ShowAgentResults(CrabWindowController *ui, NSDictionary *result) {
-    if (!ui || ui->_retired) return;
-    if (result[@"problem"]) { ShowError(result[@"problem"]); return; }
+static void ShowAgentResults(CrabWindowController *ui, NSMutableDictionary *target, NSDictionary *request,
+                             NSDictionary *result, BOOL current) {
+    NSDictionary *owner = ProfileForId(target[@"profileId"]);
+    if (!owner || [owner[@"isIncognito"] boolValue] || [owner[@"isAgent"] boolValue] ||
+        [ui->_spaceChoices indexOfObjectIdenticalTo:target] == NSNotFound) return;
+    BOOL present = current && BrowserWindowReady(ui) && !EditingText(ui->_window);
+    if (result[@"problem"]) {
+        if (present) ShowError(result[@"problem"]);
+        return;
+    }
     NSDictionary *kept = result[@"kept"];
     if (kept) {
-        if (![ui->_space[@"id"] isEqual:kept[@"space"]] || ![ui->_space[@"profileId"] isEqual:kept[@"profile"]]) {
-            ShowError(@"Your tab was saved. Reopen the browser to see it in the original space.");
-            return;
-        }
+        // Blood already saved this address. Update its original space even
+        // when the person is now editing or working in another window.
+        if (![target[@"id"] isEqual:kept[@"space"]] || ![target[@"profileId"] isEqual:kept[@"profile"]] ||
+            ![request[@"id"] isEqual:kept[@"id"]] || ![request[@"url"] isEqual:kept[@"url"]] ||
+            FindTabOwner(kept[@"id"])) return;
         NSString *url = kept[@"url"], *tid = kept[@"id"];
         NSMutableDictionary *tab = [@{@"url":url, @"id":tid, @"title":HostLabel(url), @"pinned":@NO,
                                       @"existing":@YES, @"movable":@YES} mutableCopy];
-        [ui->_tabs addObject:tab];
-        [ui->_table reloadData];
-        if ([kept[@"open"] boolValue]) SelectTab(ui, tid);
+        [target[@"tabs"] addObject:tab];
+        if (target != ui->_space) return;
+        [ui->_table noteNumberOfRowsChanged];
+        if (!present) return;
+        if ([request[@"open"] boolValue]) SelectTab(ui, tid);
         else {
             [ui->_table scrollRowToVisible:ui->_tabs.count-1];
             NSAccessibilityPostNotificationWithUserInfo(ui->_table, NSAccessibilityAnnouncementRequestedNotification,
@@ -41,7 +45,7 @@ static void ShowAgentResults(CrabWindowController *ui, NSDictionary *result) {
         }
         return;
     }
-    if (ActiveProfileIncognito(ui) || ui->_window.attachedSheet) return;
+    if (!present || ![request[@"kind"] isEqual:@"agent_tabs"] || ![result[@"agentTabs"] isKindOfClass:NSArray.class]) return;
     NSArray *tabs = result[@"agentTabs"];
     NSAlert *sheet = [NSAlert new];
     if (!tabs.count) {
@@ -88,11 +92,25 @@ static void ShowAgentResults(CrabWindowController *ui, NSDictionary *result) {
     [sheet addButtonWithTitle:@"Keep in Sidebar"];
     [sheet addButtonWithTitle:@"Take Over and Open"];
     [sheet addButtonWithTitle:@"Cancel"];
+    NSUInteger intent = ui->_captureIntent;
     [sheet beginSheetModalForWindow:ui->_window completionHandler:^(NSModalResponse response) {
         if (response != NSAlertFirstButtonReturn && response != NSAlertSecondButtonReturn) return;
-        if (ui->_retired || ![ui->_space[@"id"] isEqual:space] || ![ui->_space[@"profileId"] isEqual:profile]) return;
         NSDictionary *selected = picker.selectedItem.representedObject;
-        RequestAgentTabs(ui, @{@"kind":@"keep_agent_tab", @"space":space, @"profile":profile,
-            @"id":selected[@"id"], @"url":selected[@"url"], @"epoch":result[@"epoch"], @"open":(response == NSAlertSecondButtonReturn ? @YES : @NO)});
+        AfterSheet(ui, ui->_window, sheet, ^{
+            if (ui->_captureIntent != intent || ui->_space != target || ![target[@"id"] isEqual:space] ||
+                ![target[@"profileId"] isEqual:profile] || !BrowserWindowReady(ui) || EditingText(ui->_window)) return;
+            RequestAgentTabs(ui, @{@"kind":@"keep_agent_tab", @"space":space, @"profile":profile,
+                @"id":selected[@"id"], @"url":selected[@"url"], @"epoch":result[@"epoch"], @"open":(response == NSAlertSecondButtonReturn ? @YES : @NO)});
+        });
     }];
+}
+
+static void RequestAgentTabs(CrabWindowController *ui, NSDictionary *request) {
+    if (gUiRequest) { ShowError(@"A browser update is still in progress. Try again in a moment."); return; }
+    if (ActiveProfileIncognito(ui)) { ShowError(@"Switch to a regular space to keep an Agent tab."); return; }
+    NSMutableDictionary *target = ui->_space;
+    NSData *data = [NSJSONSerialization dataWithJSONObject:request options:0 error:nil];
+    RequestForWindow(ui, ui->_window, data, ^(NSDictionary *result, BOOL current) {
+        ShowAgentResults(ui, target, request, result, current);
+    });
 }

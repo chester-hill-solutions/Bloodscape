@@ -109,6 +109,10 @@ static CrabWindowController *ReopenBrowserWindow(void) {
 @end
 static CrabApplicationDelegate *gApplicationDelegate;
 @implementation CrabApplicationDelegate
+- (void)applicationDidResignActive:(NSNotification *)notification {
+    (void)notification;
+    ++gInputRevision;
+}
 - (void)applicationDidBecomeActive:(NSNotification *)notification {
     if (NSApp.activationPolicy == NSApplicationActivationPolicyAccessory)
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];

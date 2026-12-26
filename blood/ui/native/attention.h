@@ -17,6 +17,59 @@ static void ShowWithoutActivation(NSWindow *window) {
     else [window orderBack:nil];
 }
 
+static BOOL BrowserWindowReady(CrabWindowController *ui) {
+    return ui && !ui->_retired && ChosenWindow(ui->_window) && !ui->_chooser && !ui->_markup && !ui->_pageConsent;
+}
+
+static BOOL EditingText(NSWindow *window) {
+    NSResponder *responder = window.firstResponder;
+    if (![responder isKindOfClass:NSTextView.class]) return NO;
+    NSTextView *editor = (NSTextView *)responder;
+    return editor.hasMarkedText || (editor.editable && editor.string.length);
+}
+
+// Blood processes one UI request at a time. Bind the reply to its caller
+// before yielding, including input that changes and returns to the same tab.
+// A completed save still belongs to its destination even after focus moves.
+static void RequestForWindow(CrabWindowController *ui, NSWindow *host, NSData *data, void (^reply)(NSDictionary *, BOOL)) {
+    if (!ui || ui->_retired || gLocked) return;
+    NSUInteger input = gInputRevision, intent = ui->_captureIntent;
+    NSDictionary *space = ui->_space;
+    NSString *profile = space[@"profileId"], *tab = ui->_activeTab;
+    NSResponder *responder = host.firstResponder;
+    NSTextView *editor = [responder isKindOfClass:NSTextView.class] ? (id)responder : nil;
+    NSRange selection = editor.selectedRange;
+    QueueUIRequest(data, ^(NSDictionary *result) {
+        if (ui->_retired || gClosed) return;
+        BOOL focus = responder == host.firstResponder &&
+            (!editor || (!editor.hasMarkedText && NSEqualRanges(selection, editor.selectedRange)));
+        // A field action can run between ending the edit and AppKit
+        // reselecting the address. Accept only that exact transition.
+        if (responder == host && host == ui->_window && ui->_address.currentEditor == host.firstResponder) {
+            NSTextView *field = (id)ui->_address.currentEditor;
+            focus = field && !field.hasMarkedText && NSEqualRanges(field.selectedRange, NSMakeRange(0, field.string.length));
+        }
+        BOOL current = focus && !gLocked && ui->_space == space && [profile isEqual:space[@"profileId"]] &&
+            (tab == ui->_activeTab || [tab isEqual:ui->_activeTab]) && input == gInputRevision && intent == ui->_captureIntent;
+        reply(result, current);
+    });
+}
+
+// A completion can run before AppKit has detached its sheet and handed
+// the key window back. Allow that transition once, never a later refocus.
+static void AfterSheet(CrabWindowController *ui, NSWindow *host, NSAlert *sheet, void (^confirmed)(void)) {
+    if (gLocked || gClosed || ui->_retired || !NSApp.active || ui->_window.miniaturized ||
+        (host.attachedSheet && host.attachedSheet != sheet.window) ||
+        (NSApp.keyWindow && NSApp.keyWindow != host && NSApp.keyWindow != sheet.window)) return;
+    NSUInteger intent = ui->_captureIntent, input = gInputRevision;
+    void (^finish)(void) = ^{
+        if (!ui->_retired && !ui->_window.miniaturized && ChosenWindow(host) &&
+            intent == ui->_captureIntent && input == gInputRevision) confirmed();
+    };
+    if (ChosenWindow(host)) finish();
+    else dispatch_async(dispatch_get_main_queue(), finish);
+}
+
 static void DispatchQuietEvent(void) {
     @autoreleasepool {
         NSEvent *event = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:[NSDate dateWithTimeIntervalSinceNow:0.2]
@@ -92,7 +145,7 @@ static void RefreshSiteRequests(CrabWindowController *ui) {
     // when the sidebar is hidden. The site icon remains the same width.
     ui->_recentPermission = @{};
     UpdateSiteButton(ui);
-    if (n && !before.count && ui->_window.isKeyWindow)
+    if (n && !before.count && BrowserWindowReady(ui) && !EditingText(ui->_window))
         NSAccessibilityPostNotificationWithUserInfo(ui->_siteButton, NSAccessibilityAnnouncementRequestedNotification,
             @{NSAccessibilityAnnouncementKey:@"Page waiting for a response. Review in the View menu.",
               NSAccessibilityPriorityKey:@(NSAccessibilityPriorityLow)});
@@ -100,14 +153,14 @@ static void RefreshSiteRequests(CrabWindowController *ui) {
 
 @implementation CrabWindowController (PageRequests)
 - (void)reviewPageRequest:(NSMenuItem *)sender {
-    if (gLocked || _retired || !NSApp.active || !_window.keyWindow || _window.attachedSheet) return;
+    if (!BrowserWindowReady(self)) return;
     NSDictionary *row = sender.representedObject;
     RefreshSiteRequests(self);
     if (![_pageRequests containsObject:row]) return;
     BNKReviewPageRequest(row[@"tab"], row[@"request"][@"id"], _window);
 }
 - (void)showPageRequests:(id)sender {
-    if (gLocked || _retired || !NSApp.active || !_window.keyWindow || _window.attachedSheet) return;
+    if (!BrowserWindowReady(self)) return;
     RefreshSiteRequests(self);
     if (!_pageRequests.count) return;
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Pages waiting for a response"];
