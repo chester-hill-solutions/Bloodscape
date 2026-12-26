@@ -10,7 +10,7 @@ its README).
 
 | Package | Path | Responsibility |
 |---|---|---|
-| `crab-protocol` | `blood/protocol` | Stable IDs, session grants/capabilities (including `use:media`), 75-tool catalogue (71 agent tools + 4 native media tools), MCP revision negotiation. |
+| `crab-protocol` | `blood/protocol` | Stable IDs, session grants/capabilities (including `use:media`), 76-tool catalogue (72 agent tools + 4 native media tools), MCP revision negotiation. |
 | `crab-state` | `blood/state` | Workspace v7 model, pane layout tree, profiles/spaces/tabs/folders transitions, history, bookmarks, downloads, settings, omnibox, atomic JSON stores. |
 | `crab-agent` | `blood/agent` | Policy engine, grant/session registry, MCP wire serialisation, digest-only audit, reading projections and validation. |
 | `crab-browser` | `blood/browser` | Native WebKit adapter over `kit.call` (`preview_*`): background tabs, navigation/stop, zoom, enriched snapshots/locators, actions, evaluate, capture, bounded page text and history metadata. |
@@ -278,7 +278,7 @@ Call `ask_user`, `request_permission` and `fill_secret` individually, outside `r
   DOM outline, console/frames/wait/history, screenshots (inline/file/downscaled),
   tables, grep, form field read/write/check, point clicks, file staging, page
   waits, tabs/splits/pin/move/pane-width/restore/bulk-close, plus the four native
-  media tools. All 75 catalogue descriptors have a dispatch path.
+  media tools. All 76 catalogue descriptors have a dispatch path.
 - **Native surfaces**: background WKWebView tabs, AppKit window + address bar,
   NSAlert approval prompt, tab-bound JS dialogs/file-chooser/HTTP-auth surfaces,
   Local MCP over stdio, Unix, loopback TCP and authenticated HTTP/SSE, with a read-only Unix observer socket and private discovery files.
@@ -769,14 +769,39 @@ a result. A client can send `notifications/cancelled` with the original
 `requestId`. Other sessions keep running between observations. A wait
 cannot satisfy the fresh page read required after handback.
 
+### Check the last browser action
+
+Call `explain_last_action` with `{}` on the same MCP connection. The reply
+names the most recent tab or page action, its browser-assigned call ID,
+status, elapsed time in milliseconds, and any delivery evidence or error
+code. Reads leave that receipt in place. A `run` reports the individual
+action step. A delayed approval keeps the original ID and includes the time
+spent waiting. Cancelling a quiet wait after a successful navigation still
+reports that WebKit finished navigating.
+
+Only one receipt lives in memory per connection. It excludes page text,
+URLs, input values, previews, arguments and error messages. Private work and
+disconnect clear it. A fresh connection, including each one-shot CLI call,
+returns `available: false`. The journal omits the explanation itself.
+
+Agent opens, splits and restores leave the selected pane alone. Repeating
+a pin, group, width, mute or zoom request reports `changed: false` when the
+state already matches. `close_tabs` refuses blank or malformed filters.
+If another process changes the workspace before a save, inspect the live
+tabs after `state_unavailable` before deciding whether to act again.
+A failed close keeps the original WebKit document and its writer. A `run`
+publishes each step before continuing, so earlier successful steps remain
+in effect if a later one fails.
+
 ### Check what a form action did
 
-`fill`, `type_text`, `check`, `set_field` and `select_option` return an
+`fill`, `type_text`, `check`, `set_field`, `upload_file` and `select_option` return an
 `outcome`. `delivered` tells you whether input reached WebKit. `changed`
 records an observed change to the control. `verified: "dom"` means the
 original field matched the request after its event handlers ran. A repeated
 value can match with `changed: false`. To confirm that a site saved an edit,
-check the site's response separately.
+check the site's response separately. `upload_file` checks that the original
+input retained the exact file. It does not verify an upload to a server.
 
 If the page restores the old value (`no_observable_effect`), changes it
 to something else (`value_mismatch`) or replaces the field (`outcome_unknown`),

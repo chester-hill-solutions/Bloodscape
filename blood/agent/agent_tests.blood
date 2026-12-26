@@ -169,7 +169,7 @@ test "wire revision gates" {
         .Some(v) => {
             let tools_val: Option<std.json.Value> = try { .Some(v.get("tools")?) } catch { NotFound { .. } => .None }
             match tools_val {
-                .Some(tools) => { assert tools.len() == 75 }
+                .Some(tools) => { assert tools.len() == 76 }
                 .None => assert false
             }
         }
@@ -280,8 +280,8 @@ test "journal keeps targets without form values, prompt responses or quoted jour
         let dir = t.path()
         let values = r#"{"tab_id":"si_agent","handle":"eh_1","text":"draft-one","value":"draft-two","characters":"draft-three","label":"draft-four","key":"draft-five","prompt_text":"draft-six","checked":true,"extra":{"token":"draft-seven"},"note":"draft-eight"}"#
         let echoed = r#"{"result":{"value":"draft-two"},"diff":{"after":"draft-one"},"characters":"draft-three"}"#
-        let fields = ["type_text","set_field","fill","get_field","check","select_option","press_key","handle_dialog","get_dialog"]
-        let metadata = ["get_journal","fill_secret","ask_user","answer_turn","get_person_turns","select_page_session",
+        let fields = ["type_text","set_field","fill","get_field","check","select_option","press_key","handle_dialog","get_dialog","upload_file"]
+        let metadata = ["get_journal","explain_last_action","fill_secret","ask_user","answer_turn","get_person_turns","select_page_session",
                         "report_activity","send_feedback","request_permission","submit_work","list_work"]
         for tool in fields {
             append_entry(dir,"s",tool,tool,values,"allowed",1.0,echoed)

@@ -12,20 +12,11 @@ priv fn ct_val_u64(v: std.json.Value) -> Option<u64> {
     x
 }
 
-priv fn ct_val_f64(v: std.json.Value) -> Option<f64> {
-    let x: Option<f64> = try { .Some(std.json.decode<f64>(std.json.encode(v))?) } catch { _ => .None }
-    x
-}
-
 priv fn ct_val_bool(v: std.json.Value) -> Option<bool> {
     match v {
         .Bool { value } => .Some(value)
         _ => .None
     }
-}
-
-priv fn ct_arg_is_present(args: Map<str, std.json.Value>, key: str) -> bool {
-    arg_value(args, key) is .Some(_)
 }
 
 priv fn ct_out_dir(p: LocalProvider, session_id: str) -> Option<str> needs { std.sys.Fs } {
@@ -130,7 +121,7 @@ priv fn ct_map_js_error(e: ProviderError) -> ProviderError {
     e.clone()
 }
 
-priv fn ct_resize(p: LocalProvider, item_id: str, width: u64, height: u64) needs { kit.Native } {
+priv fn ct_resize(item_id: str, width: u64, height: u64) -> Option<ProviderError> needs { kit.Native } {
     let a = "{\"tabId\":"
     a.push(std.json.encode(item_id.clone()))
     a.push(",\"width\":")
@@ -138,10 +129,10 @@ priv fn ct_resize(p: LocalProvider, item_id: str, width: u64, height: u64) needs
     a.push(",\"height\":")
     std.text.push_u64(mut a, height)
     a.push("}")
-    let _ = kit.call("preview_resize", a)
+    extra_native_error(kit.call("preview_resize", a))
 }
 
-priv fn ct_apply_viewport_width(p: LocalProvider, item_id: str, width: u64) needs { kit.Native } {
+priv fn ct_apply_viewport_width(p: LocalProvider, item_id: str, width: u64) -> Option<ProviderError> needs { kit.Native } {
     let hres = ct_eval_obj(p.clone(), item_id.clone(), "innerHeight")
     let h: u64 = 768
     match hres {
@@ -154,7 +145,7 @@ priv fn ct_apply_viewport_width(p: LocalProvider, item_id: str, width: u64) need
         .Err(_) => {}
     }
     let w = std.num.min(width, 4096)
-    ct_resize(p, item_id, w, h)
+    ct_resize(item_id, w, h)
 }
 
 priv fn ct_action_check(resp: str) -> Result<(), ProviderError> {
@@ -193,14 +184,14 @@ pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.
         let target_h = if full_page { std.num.min(page_h, 4096) } else { vh }
         // A screenshot must never resize the person's WebKit view.
         let did_resize = !shared && full_page && target_h > vh
-        if did_resize { ct_resize(p.clone(), item.clone(), target_w, target_h) }
+        if did_resize && ct_resize(item, target_w, target_h) is .Some(e) { return .Err(e) }
         let cap_args = "{\"tabId\":"
         cap_args.push(std.json.encode(item.clone()))
         cap_args.push(",\"maxSize\":")
         std.text.push_u64(mut cap_args, max_px)
         cap_args.push("}")
         let resp = kit.call("preview_capture", cap_args)
-        if did_resize { ct_resize(p.clone(), item.clone(), vw, vh) }
+        if did_resize && ct_resize(item, vw, vh) is .Some(e) { return .Err(e) }
         let root = match ct_native_json(resp) { .Ok(v) => v, .Err(e) => return .Err(e) }
         let shot = match obj_get_extra(root, "screenshot") {
             .Some(v) => v
@@ -509,41 +500,58 @@ pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.
             }
             source = own
         }
-        let bytes_res: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(source.clone())?) } catch { _ => .None }
-        let bytes = match bytes_res { .Some(b) => b, .None => return .Err(provider_error("unavailable", "could not read upload file")) }
-        if bytes.len() > 1048576 { return .Err(provider_error("out_of_range", "upload file exceeds the 1 MiB limit")) }
-        let b64 = std.enc.base64_str(std.Vec.view_of(bytes), .Standard)
-        let item = try { resolve_tab(p.clone(), grant.clone(), tab_id.clone())? } catch { e => return .Err(e) }
-        ensure_engine_tab(mut p, item.clone())
-        let js = "(() => { const all = document.querySelectorAll("
-        js.push(std.json.encode(selector.clone()))
-        js.push("); if (all.length === 0) return {error: 'no_such_handle'}; if (all.length > 1) return {error: 'selector_not_unique'}; const el = all[0]; if (el.tagName !== 'INPUT' || el.type !== 'file') return {error: 'not_a_file_input'}; try { const bin = atob(")
-        js.push(std.json.encode(b64.clone()))
-        js.push("); const bytes = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i); const file = new File([bytes], ")
-        js.push(std.json.encode(name.clone()))
-        js.push(", {type: 'application/octet-stream'}); const dt = new DataTransfer(); dt.items.add(file); el.files = dt.files; el.dispatchEvent(new Event('input', {bubbles: true})); el.dispatchEvent(new Event('change', {bubbles: true})); return {ok: true, files: el.files.length, name: el.files[0] ? el.files[0].name : '', size: el.files[0] ? el.files[0].size : 0}; } catch (e) { return {error: String(e)}; } })()")
+        let fd = std.sys.Fs.open(source, .ReadNonBlockNoFollow) ?? return .Err(provider_error("unavailable", "Could not open this file."))
+        defer std.sys.Fs.close_quiet(move fd)
+        let st = std.sys.Fs.stat_fd(fd) ?? return .Err(provider_error("unavailable", "Could not inspect this file."))
+        if st.kind != .File || st.nlink != 1 { return .Err(provider_error("unavailable", "Choose an ordinary file in the inbox.")) }
+        if st.len > 1048576 { return .Err(provider_error("out_of_range", "Upload file exceeds the 1 MiB limit.")) }
+        let bytes = std.sys.Fs.read_exact_at(fd, 0, st.len) ?? return .Err(provider_error("unavailable", "Could not read this file."))
+        let b64 = std.enc.base64_str(bytes.view_of(), .Standard)
+        let item = try { resolve_tab(p, grant, tab_id)? } catch { e => return .Err(e) }
+        ensure_engine_tab(mut p, item)
+        // Keep the previous selection inside WebKit. Comparing file identity
+        // catches replacement even when the name and byte length match.
+        let js = r#"(async (selector, name, encoded) => {
+          const all = document.querySelectorAll(selector);
+          if (!all.length) return {error:'no_such_handle'};
+          if (all.length!==1) return {error:'selector_not_unique'};
+          const el = all[0];
+          if (el.localName!=='input' || el.type!=='file') return {error:'not_a_file_input'};
+          if (el.matches(':disabled') || el.closest('[inert]')) return {error:'not_actionable'};
+          const before = [...el.files];
+          const data = Uint8Array.from(atob(encoded), c=>c.charCodeAt(0));
+          const file = new File([data], name, {type:'application/octet-stream'});
+          const transfer = new DataTransfer();
+          transfer.items.add(file);
+          el.files = transfer.files;
+          for (const type of ['input','change']) el.dispatchEvent(new Event(type,{bubbles:true}));
+          await Promise.resolve();
+          if (!el.isConnected || el.ownerDocument!==document || el.type!=='file') return {state:'detached',changed:false};
+          const after = el.files;
+          const changed = before.length!==after.length || before.some((old,i)=>old!==after[i]);
+          return {state:after.length===1 && after[0]===file?'matched':'mismatch',changed};
+        })("#
+        js.push("${std.json.encode(selector)},${std.json.encode(name)},${std.json.encode(b64)})")
         let res = match ct_eval_obj(p, item, js, frame_id) { .Ok(v) => v, .Err(e) => return .Err(ct_map_js_error(e)) }
-        match ct_json_error_field(res.clone(), "error") {
-            .Some(code) => {
-                if code == "no_such_handle" { return .Err(provider_error("no_such_handle", "No file input matches that selector.")) }
-                if code == "selector_not_unique" { return .Err(provider_error("invalid_selector", "Selector matched more than one element.")) }
-                if code == "not_a_file_input" { return .Err(provider_error("unknown_value", "Matched element is not input type=file.")) }
-                return .Err(provider_error("unavailable", code.clone()))
+        if ct_json_error_field(res, "error") is .Some(code) {
+            let issue = match code {
+                "no_such_handle" => provider_error("no_such_handle", "No file input matches that selector.")
+                "selector_not_unique" => provider_error("invalid_selector", "Selector matched more than one element.")
+                "not_actionable" => provider_error("not_actionable", "The file input is disabled or inert.")
+                _ => provider_error("unknown_value", "Matched element is not input type=file.")
             }
-            .None => {}
+            return .Err(issue)
         }
-        let out = "{\"tab_id\":"
-        out.push(std.json.encode(item.clone()))
-        out.push(",\"selector\":")
-        out.push(std.json.encode(selector.clone()))
-        out.push(",\"name\":")
-        out.push(std.json.encode(name.clone()))
-        out.push(",\"bytes\":")
-        std.text.push_u64(mut out, bytes.len())
-        out.push(",\"result\":")
-        out.push(std.json.encode(res))
-        out.push(",\"verified\":true}")
-        return .Ok(.Some(extra_result(call, out, "File staged into the page file input.", .PageContent)))
+        let receipt = std.json.decode<crab.browser.FieldReceipt>(std.json.encode(res)) ?? return .Err(provider_error("outcome_unknown", "WebKit returned no file receipt."))
+        let out = "{\"tab_id\":${std.json.encode(item)},\"selector\":${std.json.encode(selector)},\"delivered\":true,\"name\":${std.json.encode(name)},\"bytes\":${st.len}"
+        out.push(",\"result\":{\"ok\":true,\"files\":1,\"name\":${std.json.encode(name)},\"size\":${st.len}},\"verified\":true,\"verification_scope\":\"file_input\"}")
+        match field_result(call, out, receipt) {
+            .Ok(tr) => {
+                tr.note = .Some("The file remained selected in the input after the page handled the change. A server upload was not verified.")
+                return .Ok(.Some(tr))
+            }
+            .Err(e) => return .Err(e)
+        }
     }
     if tool == "check" || tool == "set_field" {
         let tab_id = match required_str(args, "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
@@ -657,7 +665,7 @@ pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.
         let new_pane = try { next_workspace_id(p.workspace, "pn_split")? } catch { e => return .Err(e) }
         let open_res: Result<crab.browser.TabState, ProviderError> = try { .Ok(p.engine.open_tab(new_item.clone(), url.clone(), .None)?) } catch { e => .Err(map_engine_error(e)) }
         match open_res { .Ok(_) => {}, .Err(e) => return .Err(e) }
-        let split_res: Result<bool, ProviderError> = try { .Ok(crab.state.split_pane(mut p.workspace, crab.protocol.id(wid.clone()), crab.protocol.id(sid.clone()), crab.protocol.id(source_pane.clone()), crab.protocol.id(new_pane.clone()), crab.protocol.id(new_item.clone()), .None, .Some(url.clone()), .Row, false)?) } catch { e => .Err(map_state_error(e)) }
+        let split_res: Result<bool, ProviderError> = try { .Ok(crab.state.split_pane(mut p.workspace, crab.protocol.id(wid.clone()), crab.protocol.id(sid.clone()), crab.protocol.id(source_pane.clone()), crab.protocol.id(new_pane.clone()), crab.protocol.id(new_item.clone()), .None, .Some(url.clone()), .Row, false, false)?) } catch { e => .Err(map_state_error(e)) }
         match split_res {
             .Ok(_) => {}
             .Err(e) => {
@@ -681,39 +689,35 @@ pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.
         return .Ok(.Some(extra_result(call, out, "Split pane opened.", .AppState)))
     }
     if tool == "close_split" {
-        let tab_id = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
-        let item = try { resolve_tab(p.clone(), grant.clone(), tab_id.clone())? } catch { e => return .Err(e) }
-        ensure_engine_tab(mut p, item.clone())
-        let loc = match crab.state.item_location(p.workspace.clone(), item.clone()) { .Some(l) => l, .None => return .Err(provider_error("no_such_tab", "No tab with that id.")) }
-        let space = p.workspace.windows[loc.0].spaces[loc.1].clone()
-        let pane_idx = match crab.state.pane_index_for_item(space.clone(), item.clone()) { .Some(i) => i, .None => return .Err(provider_error("state_unavailable", "The tab has no open pane.")) }
-        let pane_id = space.content[pane_idx].id.raw_value.clone()
-        let wid = p.workspace.windows[loc.0].id.raw_value.clone()
-        let sid = space.id.raw_value.clone()
-        let res: Result<bool, ProviderError> = try { .Ok(crab.state.close_tab(mut p.workspace, crab.protocol.id(wid), crab.protocol.id(sid), crab.protocol.id(item.clone()), true, 0.0)?) } catch { e => .Err(map_state_error(e)) }
-        match res { .Ok(_) => {}, .Err(e) => return .Err(e) }
-        if crab.state.item_location(p.workspace.clone(), item.clone()) is .None {
-            let _ = p.engine.close_tab(item.clone())
-        }
-        let out = "{\"tab_id\":"
-        out.push(std.json.encode(item.clone()))
-        out.push(",\"pane_id\":")
-        out.push(std.json.encode(pane_id))
-        out.push(",\"closed\":true,\"archived\":true}")
-        return .Ok(.Some(extra_result(call, out, "Split pane closed and archived.", .AppState)))
+        let raw = match required_str(args, "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let item = try { resolve_tab(p, grant, raw)? } catch { e => return .Err(e) }
+        let loc = crab.state.item_location(p.workspace, item) ?? return .Err(provider_error("no_such_tab", "No tab with that id."))
+        let space = p.workspace.windows[loc.0].spaces[loc.1]
+        let index = crab.state.pane_index_for_item(space, item) ?? return .Err(provider_error("state_unavailable", "The tab has no open pane."))
+        let pane = space.content[index].id.raw_value.clone()
+        let archived = try { close_own_tab(mut p, item, true)? } catch { e => return .Err(e) }
+        let out = "{\"tab_id\":${std.json.encode(item)},\"pane_id\":${std.json.encode(pane)},\"closed\":true,\"archived\":$archived}"
+        let note = if archived { "Split pane closed and archived." } else { "Pane closed. The tab is still open in another pane." }
+        return .Ok(.Some(state_result(call, out, note, "pane_closed", true)))
     }
     if tool == "close_tabs" {
-        let url_prefix = arg_str(args.clone(), "url_prefix") ?? ""
-        let title_contains = arg_str(args.clone(), "title_contains") ?? ""
-        let filter_space = arg_str(args.clone(), "space_id") ?? ""
+        // A malformed filter must not silently widen a destructive request.
+        for key in ["url_prefix", "title_contains", "space_id"] {
+            if args.contains(key) && (arg_str(args, key) ?? "").trim().is_empty() {
+                return .Err(provider_error("invalid_argument", "Send a nonempty string for $key or omit it."))
+            }
+        }
+        let url_prefix = arg_str(args, "url_prefix") ?? ""
+        let title_contains = arg_str(args, "title_contains") ?? ""
+        let filter_space = arg_str(args, "space_id") ?? ""
         if url_prefix.is_empty() && title_contains.is_empty() && filter_space.is_empty() {
             return .Err(provider_error("unknown_value", "At least one filter is required."))
         }
         if url_prefix.len() > 4096 { return .Err(provider_error("unknown_value", "url_prefix is too long")) }
         if title_contains.len() > 1024 { return .Err(provider_error("unknown_value", "title_contains is too long")) }
-        let limit = match arg_u64(args.clone(), "limit", 50, 1, 50) { .Ok(x) => x, .Err(e) => return .Err(e) }
-        let needle = crab.state.lower_ascii(title_contains.trim().clone())
-        let candidates: Vec<(str, str, str)> = []
+        let limit = match arg_u64(args, "limit", 50, 1, 50) { .Ok(n) => n, .Err(e) => return .Err(e) }
+        let needle = crab.state.lower_ascii(title_contains.trim())
+        let candidates: Vec<str> = []
         for w in p.workspace.windows.clone() {
             for s in w.spaces.clone() {
                 if s.profile_id.raw_value != own_pid { continue }
@@ -729,7 +733,7 @@ pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.
                             if t.item_id == it.id.raw_value && !t.title.is_empty() { title = t.title.clone() }
                         }
                         if !needle.is_empty() && !crab.state.lower_ascii(title.clone()).contains(needle.clone()) { continue }
-                        candidates.push((it.id.raw_value.clone(), w.id.raw_value.clone(), s.id.raw_value.clone()))
+                        candidates.push(it.id.raw_value.clone())
                     }
                 }
             }
@@ -739,33 +743,29 @@ pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.
         let closed_count: u64 = 0
         let skipped_count: u64 = 0
         let before = load_provider_cooperation(p)
-        for i in 0..candidates.len() {
-            let c = candidates[i].clone()
-            let eligible = closed_count < limit && change_writer(p.support_dir, call.session_id, c.0, .Claim)
+        for item in candidates {
+            let eligible = closed_count < limit && change_writer(p.support_dir, call.session_id, item, .Claim)
             if !eligible {
                 if skipped_count > 0 { skipped_json.push(",") }
                 skipped_json.push("{\"tab_id\":")
-                skipped_json.push(std.json.encode(c.0.clone()))
+                skipped_json.push(std.json.encode(item.clone()))
                 skipped_json.push(if closed_count >= limit { ",\"reason\":\"limit\"}" } else { ",\"reason\":\"foreign_item\"}" })
                 skipped_count += 1
                 continue
             }
-            let res: Result<bool, ProviderError> = try { .Ok(crab.state.close_tab(mut p.workspace, crab.protocol.id(c.1.clone()), crab.protocol.id(c.2.clone()), crab.protocol.id(c.0.clone()), true, 0.0)?) } catch { e => .Err(map_state_error(e)) }
-            match res {
+            match (try close_own_tab(mut p, item)) {
                 .Ok(_) => {
-                    let _ = p.engine.close_tab(c.0.clone())
-                    let _ = change_writer(p.support_dir, call.session_id, c.0, .Close)
                     if closed_count > 0 { closed_json.push(",") }
-                    closed_json.push(std.json.encode(c.0.clone()))
+                    closed_json.push(std.json.encode(item.clone()))
                     closed_count += 1
                 }
                 .Err(e) => {
-                    if before.writer(c.0) is .None {
-                        let _ = change_writer(p.support_dir, call.session_id, c.0, .Rollback { unclaimed: before.unclaimed_tabs.contains(c.0) })
+                    if before.writer(item) is .None {
+                        let _ = change_writer(p.support_dir, call.session_id, item, .Rollback { unclaimed: before.unclaimed_tabs.contains(item) })
                     }
                     if skipped_count > 0 { skipped_json.push(",") }
                     skipped_json.push("{\"tab_id\":")
-                    skipped_json.push(std.json.encode(c.0.clone()))
+                    skipped_json.push(std.json.encode(item.clone()))
                     skipped_json.push(",\"reason\":")
                     skipped_json.push(std.json.encode(e.code.clone()))
                     skipped_json.push("}")
@@ -782,159 +782,60 @@ pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.
         out.push(",\"count\":")
         std.text.push_u64(mut out, closed_count)
         out.push("}")
-        return .Ok(.Some(extra_result(call, out, "Matching tabs closed and archived.", .AppState)))
+        let note = if closed_count > 0 { "Matching tabs closed and archived." } else { "No tabs closed." }
+        return .Ok(.Some(state_result(call, out, note, "tabs_closed", closed_count > 0)))
     }
-    if tool == "pin_tab" {
-        let tab_id = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
-        if !ct_arg_is_present(args.clone(), "pinned") { return .Err(provider_error("missing", "Supply required argument pinned.")) }
-        let pinned = arg_bool(args.clone(), "pinned", false)
-        let item = try { resolve_tab(p.clone(), grant.clone(), tab_id.clone())? } catch { e => return .Err(e) }
-        let loc = match crab.state.item_location(p.workspace.clone(), item.clone()) { .Some(l) => l, .None => return .Err(provider_error("no_such_tab", "No tab with that id.")) }
-        let wi = loc.0
-        let si = loc.1
-        let tier = loc.2
-        let idx = loc.3
-        let space = p.workspace.windows[wi].spaces[si].clone()
-        let it = match crab.state.space_item(space.clone(), tier, idx) { .Some(x) => x, .None => return .Err(provider_error("no_such_tab", "No tab with that id.")) }
-        if !(it.content.kind is .Tab) { return .Err(provider_error("unknown_value", "Only tabs can be pinned.")) }
-        if crab.state.item_in_any_folder(space, item.clone()) { return .Err(provider_error("state_unavailable", "Tab is in a folder; move it out before pinning.")) }
-        for t in 0..3 {
-            let list = if t == 0 { p.workspace.windows[wi].spaces[si].top_apps.clone() } else if t == 1 { p.workspace.windows[wi].spaces[si].pinned.clone() } else { p.workspace.windows[wi].spaces[si].unpinned.clone() }
-            let keep: Vec<crab.state.SidebarItem> = []
-            for x in list { if x.id.raw_value != item { keep.push(x.clone()) } }
-            if t == 0 { p.workspace.windows[wi].spaces[si].top_apps = keep }
-            else if t == 1 { p.workspace.windows[wi].spaces[si].pinned = keep }
-            else { p.workspace.windows[wi].spaces[si].unpinned = keep }
-        }
-        let target = it.clone()
-        if pinned {
-            let next: Vec<crab.state.SidebarItem> = [target]
-            for x in p.workspace.windows[wi].spaces[si].pinned.clone() { next.push(x.clone()) }
-            p.workspace.windows[wi].spaces[si].pinned = next
+    if tool == "pin_tab" || tool == "move_tab" {
+        let raw = match required_str(args, "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let pin = tool == "pin_tab"
+        let group: crab.state.TabGroup = if pin {
+            let on = try { action_flag(args, "pinned", true)? } catch { e => return .Err(e) }
+            if on { .Pinned } else { .Unpinned }
         } else {
-            let next: Vec<crab.state.SidebarItem> = [target]
-            for x in p.workspace.windows[wi].spaces[si].unpinned.clone() { next.push(x.clone()) }
-            p.workspace.windows[wi].spaces[si].unpinned = next
-        }
-        let out = "{\"tab_id\":"
-        out.push(std.json.encode(item.clone()))
-        out.push(",\"pinned\":")
-        out.push(if pinned { "true" } else { "false" })
-        out.push("}")
-        return .Ok(.Some(extra_result(call, out, "Tab pin state updated.", .AppState)))
-    }
-    if tool == "move_tab" {
-        let tab_id = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
-        let dest = match required_str(args.clone(), "to") { .Ok(s) => s, .Err(e) => return .Err(e) }
-        if dest != "favourites" && dest != "pinned" && dest != "unpinned" { return .Err(provider_error("unknown_value", "to must be favourites, pinned or unpinned")) }
-        let item = try { resolve_tab(p.clone(), grant.clone(), tab_id.clone())? } catch { e => return .Err(e) }
-        let loc = match crab.state.item_location(p.workspace.clone(), item.clone()) { .Some(l) => l, .None => return .Err(provider_error("no_such_tab", "No tab with that id.")) }
-        let wi = loc.0
-        let si = loc.1
-        let tier = loc.2
-        let idx = loc.3
-        let space = p.workspace.windows[wi].spaces[si].clone()
-        let it = match crab.state.space_item(space, tier, idx) { .Some(x) => x, .None => return .Err(provider_error("no_such_tab", "No tab with that id.")) }
-        if !(it.content.kind is .Tab) { return .Err(provider_error("unknown_value", "Only tabs can be moved.")) }
-        // Remove from all tiers and folders.
-        for t in 0..3 {
-            let list = if t == 0 { p.workspace.windows[wi].spaces[si].top_apps.clone() } else if t == 1 { p.workspace.windows[wi].spaces[si].pinned.clone() } else { p.workspace.windows[wi].spaces[si].unpinned.clone() }
-            let keep: Vec<crab.state.SidebarItem> = []
-            for x in list { if x.id.raw_value != item { keep.push(x.clone()) } }
-            if t == 0 { p.workspace.windows[wi].spaces[si].top_apps = keep }
-            else if t == 1 { p.workspace.windows[wi].spaces[si].pinned = keep }
-            else { p.workspace.windows[wi].spaces[si].unpinned = keep }
-        }
-        for fi in 0..p.workspace.windows[wi].spaces[si].folders.len() {
-            let keep: Vec<crab.protocol.StableId> = []
-            for member in p.workspace.windows[wi].spaces[si].folders[fi].item_ids.clone() {
-                if member.raw_value != item { keep.push(member.clone()) }
+            match arg_str(args, "to") ?? "" {
+                "favourites" => .Favourites
+                "pinned" => .Pinned
+                "unpinned" => .Unpinned
+                _ => return .Err(provider_error("unknown_value", "to must be favourites, pinned or unpinned"))
             }
-            p.workspace.windows[wi].spaces[si].folders[fi].item_ids = keep
         }
-        let target = it.clone()
-        if dest == "favourites" {
-            let next: Vec<crab.state.SidebarItem> = [target]
-            for x in p.workspace.windows[wi].spaces[si].top_apps.clone() { next.push(x.clone()) }
-            p.workspace.windows[wi].spaces[si].top_apps = next
-        } else if dest == "pinned" {
-            let next: Vec<crab.state.SidebarItem> = [target]
-            for x in p.workspace.windows[wi].spaces[si].pinned.clone() { next.push(x.clone()) }
-            p.workspace.windows[wi].spaces[si].pinned = next
-        } else {
-            let next: Vec<crab.state.SidebarItem> = [target]
-            for x in p.workspace.windows[wi].spaces[si].unpinned.clone() { next.push(x.clone()) }
-            p.workspace.windows[wi].spaces[si].unpinned = next
-        }
-        let out = "{\"tab_id\":"
-        out.push(std.json.encode(item.clone()))
-        out.push(",\"to\":")
-        out.push(std.json.encode(dest.clone()))
-        out.push(",\"moved\":true}")
-        return .Ok(.Some(extra_result(call, out, "Tab moved to the requested group.", .AppState)))
+        let item = try { resolve_tab(p, grant, raw)? } catch { e => return .Err(e) }
+        let loc = crab.state.item_location(p.workspace, item) ?? return .Err(provider_error("no_such_tab", "No tab with that id."))
+        let changed = try { crab.state.set_tab_group(mut p.workspace.windows[loc.0].spaces[loc.1], item, group, !pin)? }
+            catch { e => return .Err(map_state_error(e)) }
+        let fields = if pin { "\"pinned\":${group is .Pinned}" } else { "\"to\":${std.json.encode(arg_str(args, "to"))},\"moved\":$changed" }
+        let out = "{\"tab_id\":${std.json.encode(item)},$fields}"
+        let note = if changed { "Tab group updated." } else { "The tab was already in the requested group." }
+        return .Ok(.Some(state_result(call, out, note, "tab_group", changed)))
     }
-    if tool == "set_pane_width" {
-        let tab_id = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
-        let width_s = match required_str(args.clone(), "width") { .Ok(s) => s, .Err(e) => return .Err(e) }
-        let mode = match crab.state.width_mode_parse(width_s.clone()) { .Some(m) => m, .None => return .Err(provider_error("unknown_value", "width must be contain, 1024, 1280 or 1440")) }
+    if tool == "set_pane_width" || tool == "cycle_pane_width" {
+        let raw = match required_str(args, "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let item = try { resolve_tab(p, grant, raw)? } catch { e => return .Err(e) }
+        let loc = crab.state.item_location(p.workspace, item) ?? return .Err(provider_error("no_such_tab", "No tab with that id."))
+        let idx = crab.state.pane_index_for_item(p.workspace.windows[loc.0].spaces[loc.1], item) ?? return .Err(provider_error("state_unavailable", "The tab has no open pane."))
+        let pane = p.workspace.windows[loc.0].spaces[loc.1].content[idx].clone()
+        let cycle = tool == "cycle_pane_width"
+        let mode: crab.state.PaneWidthMode = if cycle {
+            match pane.width_mode { .Contain => .W1024, .W1024 => .W1280, .W1280 => .W1440, .W1440 => .Contain }
+        } else {
+            crab.state.width_mode_parse(arg_str(args, "width") ?? "") ?? return .Err(provider_error("unknown_value", "width must be contain, 1024, 1280 or 1440"))
+        }
         let custom: Option<f64> = .None
-        if ct_arg_is_present(args.clone(), "width_px") {
-            let px = match arg_u64(args.clone(), "width_px", 0, 320, 2400) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        if !cycle && args.contains("width_px") {
+            let px = match arg_u64(args, "width_px", 0, 320, 2400) { .Ok(x) => x, .Err(e) => return .Err(e) }
             custom = .Some(px.to_f64())
         }
-        let item = try { resolve_tab(p.clone(), grant.clone(), tab_id.clone())? } catch { e => return .Err(e) }
-        let loc = match crab.state.item_location(p.workspace.clone(), item.clone()) { .Some(l) => l, .None => return .Err(provider_error("no_such_tab", "No tab with that id.")) }
-        let space = p.workspace.windows[loc.0].spaces[loc.1].clone()
-        let pane_idx = match crab.state.pane_index_for_item(space.clone(), item.clone()) { .Some(i) => i, .None => return .Err(provider_error("state_unavailable", "The tab has no open pane.")) }
-        let pane_id = space.content[pane_idx].id.raw_value.clone()
-        let target_w = match custom {
+        let target: u64 = match custom {
             .Some(px) => px.to_u64()
-            .None => match mode {
-                .Contain => 1024
-                .W1024 => 1024
-                .W1280 => 1280
-                .W1440 => 1440
-            }
+            .None => match mode { .Contain | .W1024 => 1024, .W1280 => 1280, .W1440 => 1440 }
         }
-        p.workspace.windows[loc.0].spaces[loc.1].content[pane_idx].width_mode = mode
-        p.workspace.windows[loc.0].spaces[loc.1].content[pane_idx].custom_width = custom
-        ct_apply_viewport_width(p.clone(), item.clone(), target_w)
-        let out = "{\"tab_id\":"
-        out.push(std.json.encode(item.clone()))
-        out.push(",\"pane_id\":")
-        out.push(std.json.encode(pane_id))
-        out.push(",\"width\":")
-        out.push(std.json.encode(width_s.clone()))
-        out.push(",\"width_px\":")
-        match custom {
-            .Some(px) => out.push(std.text.show(px))
-            .None => out.push("null")
-        }
-        out.push("}")
-        return .Ok(.Some(extra_result(call, out, "Pane width updated.", .AppState)))
-    }
-    if tool == "cycle_pane_width" {
-        let tab_id = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
-        let item = try { resolve_tab(p.clone(), grant.clone(), tab_id.clone())? } catch { e => return .Err(e) }
-        let loc = match crab.state.item_location(p.workspace.clone(), item.clone()) { .Some(l) => l, .None => return .Err(provider_error("no_such_tab", "No tab with that id.")) }
-        let space = p.workspace.windows[loc.0].spaces[loc.1].clone()
-        let pane_idx = match crab.state.pane_index_for_item(space.clone(), item.clone()) { .Some(i) => i, .None => return .Err(provider_error("state_unavailable", "The tab has no open pane.")) }
-        let pane_id = space.content[pane_idx].id.raw_value.clone()
-        let cur = space.content[pane_idx].width_mode
-        let next = if cur is .Contain { crab.state.PaneWidthMode.W1024 } else if cur is .W1024 { crab.state.PaneWidthMode.W1280 } else if cur is .W1280 { crab.state.PaneWidthMode.W1440 } else { crab.state.PaneWidthMode.Contain }
-        let next_s = if next is .Contain { "contain" } else if next is .W1024 { "1024" } else if next is .W1280 { "1280" } else { "1440" }
-        let target_w = if next is .Contain { 1024 } else if next is .W1024 { 1024 } else if next is .W1280 { 1280 } else { 1440 }
-        p.workspace.windows[loc.0].spaces[loc.1].content[pane_idx].width_mode = next
-        p.workspace.windows[loc.0].spaces[loc.1].content[pane_idx].custom_width = .None
-        ct_apply_viewport_width(p.clone(), item.clone(), target_w)
-        let out = "{\"tab_id\":"
-        out.push(std.json.encode(item.clone()))
-        out.push(",\"pane_id\":")
-        out.push(std.json.encode(pane_id))
-        out.push(",\"width\":")
-        out.push(std.json.encode(next_s.clone()))
-        out.push("}")
-        return .Ok(.Some(extra_result(call, out, "Pane width cycled.", .AppState)))
+        let changed = pane.width_mode != mode || pane.custom_width != custom
+        ensure_engine_tab(mut p, item)
+        if ct_apply_viewport_width(p, item, target) is .Some(e) { return .Err(e) }
+        p.workspace.windows[loc.0].spaces[loc.1].content[idx].width_mode = mode
+        p.workspace.windows[loc.0].spaces[loc.1].content[idx].custom_width = custom
+        let out = "{\"tab_id\":${std.json.encode(item)},\"pane_id\":${std.json.encode(pane.id.raw_value)},\"width\":${std.json.encode(mode)},\"width_px\":${std.json.encode(custom)}}"
+        return .Ok(.Some(state_result(call, out, "Pane width applied.", "pane_width", changed)))
     }
     if tool == "restore_last_closed" {
         if p.workspace.archive.is_empty() { return .Err(provider_error("empty_archive", "No closed tab is available to restore.")) }
@@ -962,7 +863,7 @@ pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.
             }
         }
         let new_pane = try { next_workspace_id(p.workspace, "pn_restore")? } catch { e => return .Err(e) }
-        let restored: Result<str, ProviderError> = try { .Ok(crab.state.restore_last_closed_tab(mut p.workspace, crab.protocol.id(wid.clone()), crab.protocol.id(sid.clone()), crab.protocol.id(new_pane.clone()))?.raw_value.clone()) } catch { e => .Err(map_state_error(e)) }
+        let restored: Result<str, ProviderError> = try { .Ok(crab.state.restore_last_closed_tab(mut p.workspace, crab.protocol.id(wid.clone()), crab.protocol.id(sid.clone()), crab.protocol.id(new_pane.clone()), false)?.raw_value.clone()) } catch { e => .Err(map_state_error(e)) }
         let tab_id = match restored { .Ok(id) => id, .Err(e) => return .Err(e) }
         ensure_engine_tab(mut p, tab_id.clone())
         let out = "{\"tab_id\":"

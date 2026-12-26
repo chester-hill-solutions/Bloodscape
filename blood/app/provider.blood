@@ -41,6 +41,7 @@ pub enum ApprovalDecision {
 pub struct ParkedCall {
     pub request: ApprovalRequest
     pub call: CallContext
+    started_ms: f64
     pub tab_url: Option<str> = .None
     pub share_key: Option<str> = .None
     pub control_revision: u64 = 0
@@ -55,7 +56,7 @@ pub fn person_agent_grant() -> crab.protocol.SessionGrant {
 }
 
 priv fn now_ms() -> f64 needs { std.sys.Clock } {
-    std.time.wall_ns().to_f64() / 1000000.0
+    std.sys.Clock.now().to_f64() / 1000000.0
 }
 
 priv fn now_seconds() -> f64 needs { std.sys.Clock } {
@@ -137,6 +138,7 @@ pub struct CallContext {
     pub arguments: str
     batch_step: bool = false
     private_at_start: bool = false
+    publish_steps: bool = false
 }
 
 pub struct LocalProvider {
@@ -147,6 +149,7 @@ pub struct LocalProvider {
     pub parked: Vec<ParkedCall>
     prompts: Map<str, PersonPrompt> = Map.new()
     waits: Map<str, PageWait> = Map.new()
+    last_actions: Map<str, ActionReceipt> = Map.new()
     pub next_approval_id: u64
     pub session_allowed: Set<str>
     pub session_approved: Vec<(str, Vec<crab.protocol.Capability>)>
@@ -215,30 +218,8 @@ priv fn arg_bool(args: Map<str, std.json.Value>, key: str, fallback: bool) -> bo
     }
 }
 
-// An omitted flag can take its default. A malformed flag must never turn
-// "add one option" into "replace the selection" or skip a requested commit.
-priv fn action_flag(args: Map<str, std.json.Value>, key: str) -> bool fails { ProviderError } {
-    let value = args.lookup(key) ?? return false
-    value.as_bool() ?? fail provider_error("invalid_argument", "Send $key as true or false.")
-}
-
-priv fn wants_diff(args: Map<str, std.json.Value>) -> bool fails { ProviderError } {
-    if !args.contains("diff") { return true }
-    match arg_str(args, "diff") ?? "" {
-        "none" => false
-        "summary" | "full" => true
-        _ => fail provider_error("unknown_value", "diff must be none, summary or full")
-    }
-}
-
-priv fn character_count(text: str) -> u64 {
-    let count: u64 = 0
-    for _ in text.chars() { count += 1 }
-    count
-}
-
 priv fn arg_u64(args: Map<str, std.json.Value>, key: str, fallback: u64, min: u64, max: u64) -> Result<u64, ProviderError> {
-    match arg_value(args, key) {
+    match args.lookup(key) {
         .Some(v) => {
             let n = match v.as_u64() {
                 .Some(x) => x
@@ -250,19 +231,6 @@ priv fn arg_u64(args: Map<str, std.json.Value>, key: str, fallback: u64, min: u6
             .Ok(n)
         }
         .None => .Ok(fallback)
-    }
-}
-
-priv fn arg_f64(args: Map<str, std.json.Value>, key: str, fallback: f64, min: f64, max: f64) -> f64 {
-    match arg_value(args, key) {
-        .Some(v) => {
-            let n = v.as_f64() ?? fallback
-            if !(n == n) { return fallback }
-            if n < min { return min }
-            if n > max { return max }
-            n
-        }
-        .None => fallback
     }
 }
 
@@ -449,6 +417,7 @@ pub fn detach_session_tabs(mut provider: LocalProvider, session_id: str) needs {
     let _ = provider.page_selections.remove(session_id)
     let _ = provider.work_pages.remove(session_id)
     let _ = provider.waits.remove(session_id)
+    let _ = provider.last_actions.remove(session_id)
     let _ = provider.private_selections.remove(session_id)
     let prefix = "$session_id|"
     for key in provider.shared_fresh.clone().items_view() {
@@ -691,51 +660,16 @@ priv fn check_page_work(p: LocalProvider, tool: str, args: Map<str, std.json.Val
     blocking_surface(canonical_tab_id(p, raw), false)
 }
 
-// Only observations from the original control count. A DOM match does not
-// establish that a site accepted or saved the change.
-priv fn field_result(call: CallContext, data: str, receipt: crab.browser.FieldReceipt) -> Result<crab.protocol.ToolResult, ProviderError> {
-    let outcome = crab.protocol.ToolCallOutcome { delivered:true, changed:receipt.changed, verified:.None, evidence:"" }
-    let note = match receipt.state {
-        .Matched => {
-            outcome.verified = .Dom
-            outcome.evidence = if receipt.changed { "field_matched" } else { "field_already_matched" }
-            if receipt.changed { "The field matched after the page handled the input." } else { "The field already matched the request." }
-        }
-        .Protected => {
-            outcome.evidence = "protected_input_delivered"
-            "Input delivered. The protected value was not read back."
-        }
-        .Mismatch => {
-            outcome.evidence = "field_mismatch"
-            let code = if receipt.changed { "value_mismatch" } else { "no_observable_effect" }
-            let message = if receipt.changed { "The resulting value differed from the request. Read the field before continuing." }
-                else { "The field kept its previous value. Check the control before retrying." }
-            return .Err(ProviderError { code, message, outcome:.Some(outcome) })
-        }
-        .Detached => {
-            outcome.evidence = "field_replaced"
-            return .Err(ProviderError { code:"outcome_unknown", message:"The original control disappeared after input. Inspect the page before retrying.", outcome:.Some(outcome) })
-        }
-    }
-    let result = extra_result(call, data, note, .PageContent)
-    result.outcome = .Some(outcome)
-    .Ok(result)
-}
-
-priv fn field_diff(receipt: crab.browser.FieldReceipt, after: str, bytes: u64, added: Option<u64>) -> str {
-    let preview = if after.len() > 120 { after[..after.floor_char_boundary(120)].clone() } else { after.clone() }
-    let out = ",\"diff\":{\"changed\":${receipt.changed},\"after\":${std.json.encode(preview)},\"after_bytes\":$bytes"
-    if added is .Some(count) { out.push(",\"added_chars\":$count,\"removed_chars\":0") }
-    out.push("}")
-    out
-}
-
 priv fn dispatch(mut p: LocalProvider, call: CallContext, args: Map<str, std.json.Value>, confirmed: Option<ParkedCall>, frame_id: str, frame_url: str, share_key: Option<str>, deferred: bool) -> Result<crab.protocol.ToolResult, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
     let grant = call.grant.clone()
     let own_pid = grant.profile_id.raw_value.clone()
     if check_page_work(p, call.tool, args) is .Some(e) { return .Err(e) }
     if call.tool == "capabilities" {
         return .Ok(capabilities_result(call.clone(), grant))
+    }
+    if call.tool == "explain_last_action" {
+        if !args.is_empty() { return .Err(provider_error("invalid_argument", "This tool takes no arguments.")) }
+        return .Ok(explain_action(p, call))
     }
     if call.tool == "get_tab" {
         let tid = canonical_tab_id(p, arg_str(args, "tab_id") ?? "")
@@ -798,7 +732,7 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext, args: Map<str, std.jso
             .Ok(_) => {}
             .Err(e) => return .Err(e)
         }
-        let res_tmp: Result<bool, ProviderError> = try { .Ok(crab.state.open_tab(mut p.workspace, crab.protocol.id(window_id.clone()), crab.protocol.id(space_id.clone()), crab.protocol.id(pane_id.clone()), crab.protocol.id(item_id.clone()), .None, .Some(url.clone()), true)?) } catch { e => .Err(map_state_error(e)) };
+        let res_tmp: Result<bool, ProviderError> = try { .Ok(crab.state.open_tab(mut p.workspace, crab.protocol.id(window_id.clone()), crab.protocol.id(space_id.clone()), crab.protocol.id(pane_id.clone()), crab.protocol.id(item_id.clone()), .None, .Some(url.clone()), false)?) } catch { e => .Err(map_state_error(e)) };
             match res_tmp {
             .Ok(_) => {}
             .Err(e) => {
@@ -840,7 +774,15 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext, args: Map<str, std.jso
             .Err(e) => return .Err(e)
             .Ok(pg) => {
                 if item_owned_by_profile(p.workspace, own_pid, item_id) { sync_url(mut p, item_id, pg.url) }
-                if quiet is .Some(w) { return run_wait(mut p, w, deferred) }
+                if quiet is .Some(w) {
+                    match run_wait(mut p, w, deferred) {
+                        .Ok(r) => return .Ok(r)
+                        .Err(e) => {
+                            if e.code != "wait_pending" { e.outcome = browser_outcome("navigate") }
+                            return .Err(e)
+                        }
+                    }
+                }
                 let data = "{\"tab_id\":"
                 data.push(std.json.encode(item_id.clone()))
                 data.push(",\"url\":")
@@ -854,17 +796,7 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext, args: Map<str, std.jso
     if call.tool == "close_tab" {
         let tab_id_raw = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
         let item_id = try { resolve_tab(p.clone(), grant.clone(), tab_id_raw.clone())? } catch { e => return .Err(e) }
-        ensure_engine_tab(mut p, item_id.clone())
-        let _ = p.engine.close_tab(item_id.clone())
-        match crab.state.item_location(p.workspace.clone(), item_id.clone()) {
-            .Some(loc) => {
-                let wid = p.workspace.windows[loc.0].id.raw_value.clone()
-                let sid = p.workspace.windows[loc.0].spaces[loc.1].id.raw_value.clone()
-                let close_res: Option<bool> = try { .Some(crab.state.close_tab(mut p.workspace, crab.protocol.id(wid), crab.protocol.id(sid), crab.protocol.id(item_id.clone()), true, 0.0)?) } catch { _ => .None }
-                let _ = close_res
-            }
-            .None => {}
-        }
+        let _ = try { close_own_tab(mut p, item_id)? } catch { e => return .Err(e) }
         let data = "{\"tab_id\":"
         data.push(std.json.encode(item_id.clone()))
         data.push(",\"closed\":true}")
@@ -1092,9 +1024,9 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext, args: Map<str, std.jso
     if call.tool == "scroll" {
         let tab_id_raw = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
         let item_id = try { resolve_tab(p.clone(), grant.clone(), tab_id_raw.clone())? } catch { e => return .Err(e) }
+        let dx = try { action_number(args, "delta_x", 5000.0)? } catch { e => return .Err(e) }
+        let dy = try { action_number(args, "delta_y", 5000.0)? } catch { e => return .Err(e) }
         ensure_engine_tab(mut p, item_id.clone())
-        let dx = arg_f64(args.clone(), "delta_x", 0.0, -5000.0, 5000.0)
-        let dy = arg_f64(args.clone(), "delta_y", 0.0, -5000.0, 5000.0)
         let tmp_page: Result<crab.browser.TabState, ProviderError> = try { .Ok(crab.browser.Engine.scroll(mut p.engine, item_id.clone(), dx, dy)?) } catch { e => .Err(map_engine_error(e)) }
         let page = match tmp_page {
             .Ok(pg) => pg
@@ -1164,54 +1096,35 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext, args: Map<str, std.jso
         let out = "{\"tab_id\":${std.json.encode(item)},\"url\":${std.json.encode(page.url)}}"
         return .Ok(extra_result(call, out, "Navigation history updated.", .AppState))
     }
-    if call.tool == "stop" {
-        let tab_id_raw = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
-        let item_id = try { resolve_tab(p.clone(), grant.clone(), tab_id_raw.clone())? } catch { e => return .Err(e) }
-        ensure_engine_tab(mut p, item_id.clone())
-        let res: Result<crab.browser.TabState, ProviderError> = try { .Ok(p.engine.stop(item_id.clone())?) } catch { e => .Err(map_engine_error(e)) }
-        match res {
-            .Err(e) => return .Err(e)
-            .Ok(tab) => {
-                let out = "{\"tab_id\":"
-                out.push(std.json.encode(item_id.clone()))
-                out.push(",\"stopped\":true,\"loading\":")
-                out.push(if tab.loading { "true" } else { "false" })
-                out.push("}")
-                return .Ok(crab.protocol.ToolResult { tool: call.tool.clone(), provenance: .AppState, data: out, note: .Some("Load stopped."), call_id: .None })
-            }
-        }
-    }
-    if call.tool == "set_muted" {
-        let raw = match required_str(args, "tab_id") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    if call.tool == "stop" || call.tool == "set_muted" || call.tool == "set_zoom" {
+        let raw = match required_str(args, "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
         let item = try { resolve_tab(p, grant, raw)? } catch { e => return .Err(e) }
-        let invalid = provider_error("invalid_argument", "Send muted as true or false.")
-        let value = arg_value(args, "muted") ?? return .Err(invalid)
-        let muted = value.as_bool() ?? return .Err(invalid)
+        // Refuse malformed requests before materializing a lazy tab.
+        let muted = if call.tool == "set_muted" {
+            try { action_flag(args, "muted", true)? } catch { e => return .Err(e) }
+        } else { false }
+        let level = if call.tool == "set_zoom" {
+            try { action_number(args, "level", 2.0, true)? } catch { e => return .Err(e) }
+        } else { 0.0 }
         ensure_engine_tab(mut p, item)
-        let live = try { p.engine.set_muted(item, muted)? } catch { e => return .Err(map_engine_error(e)) }
-        let out = "{\"tab_id\":${std.json.encode(item)},\"is_muted\":${std.json.encode(live.muted)},\"playback_state\":${std.json.encode(live.playback)}}"
-        return .Ok(extra_result(call, out, "Muting suspends all media playback in this tab, including video.", .AppState))
-    }
-    if call.tool == "set_zoom" {
-        let tab_id_raw = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
-        let item_id = try { resolve_tab(p.clone(), grant.clone(), tab_id_raw.clone())? } catch { e => return .Err(e) }
-        ensure_engine_tab(mut p, item_id.clone())
-        let level = arg_f64(args.clone(), "level", 0.0, -2.0, 2.0)
-        let factor = 1.0 + level * 0.2
-        let res: Result<crab.browser.TabState, ProviderError> = try { .Ok(p.engine.set_zoom(item_id.clone(), factor)?) } catch { e => .Err(map_engine_error(e)) }
-        match res {
-            .Err(e) => return .Err(e)
-            .Ok(tab) => {
-                let out = "{\"tab_id\":"
-                out.push(std.json.encode(item_id.clone()))
-                out.push(",\"level\":")
-                out.push(std.text.show(level))
-                out.push(",\"zoom\":")
-                out.push(std.text.show(tab.zoom))
-                out.push("}")
-                return .Ok(crab.protocol.ToolResult { tool: call.tool.clone(), provenance: .AppState, data: out, note: .Some("Zoom applied."), call_id: .None })
-            }
+        let before = try { p.engine.status(item)? } catch { e => return .Err(map_engine_error(e)) }
+        let target = std.json.encode(item)
+        if call.tool == "stop" {
+            let live = try { p.engine.stop(item)? } catch { e => return .Err(map_engine_error(e)) }
+            let out = "{\"tab_id\":$target,\"stopped\":${!live.loading},\"loading\":${live.loading}}"
+            let changed = before.loading && !live.loading
+            let note = if live.loading { "Stop requested. WebKit still reports a load." }
+                else if changed { "Loading stopped." } else { "No load was in progress." }
+            return .Ok(state_result(call, out, note, "loading_state", changed))
         }
+        if call.tool == "set_muted" {
+            let live = try { p.engine.set_muted(item, muted)? } catch { e => return .Err(map_engine_error(e)) }
+            let out = "{\"tab_id\":$target,\"is_muted\":${live.muted},\"playback_state\":${std.json.encode(live.playback)}}"
+            return .Ok(state_result(call, out, "Muting suspends all media playback in this tab, including video.", "mute_state", before.muted != live.muted))
+        }
+        let live = try { p.engine.set_zoom(item, 1.0 + level * 0.2)? } catch { e => return .Err(map_engine_error(e)) }
+        let out = "{\"tab_id\":$target,\"level\":$level,\"zoom\":${live.zoom}}"
+        return .Ok(state_result(call, out, "WebKit reported the resulting page zoom.", "page_zoom", before.zoom != live.zoom))
     }
     if call.tool == "media_probe" || call.tool == "film_frames" || call.tool == "media_transcode" || call.tool == "image_thumbnails" {
         if call.tool == "image_thumbnails" {
@@ -1251,12 +1164,12 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext, args: Map<str, std.jso
     .Err(provider_error("state_unavailable", "This tool is not implemented by the Blood browser preview."))
 }
 
-pub fn LocalProvider.execute(mut p: LocalProvider, call: CallContext) -> Result<crab.protocol.ToolResult, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
-    execute_checked(mut p, call, .None)
+pub fn LocalProvider.execute(mut p: LocalProvider, call: CallContext, publish: bool = false, deferred: bool = false) -> Result<crab.protocol.ToolResult, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
+    execute_checked(mut p, call, .None, deferred, publish)
 }
 
-priv fn execute_checked(mut p: LocalProvider, call: CallContext, confirmed: Option<ParkedCall>, deferred: bool = false) -> Result<crab.protocol.ToolResult, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
-    let started_ms = now_ms()
+priv fn execute_checked(mut p: LocalProvider, call: CallContext, confirmed: Option<ParkedCall>, deferred: bool = false, publish: bool = false) -> Result<crab.protocol.ToolResult, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
+    let started_ms = if confirmed is .Some(parked) { parked.started_ms } else { now_ms() }
     p.current_session_id = call.session_id.clone()
     // A revoked provider cannot write anything to the workspace.
     let coop = load_provider_cooperation(p)
@@ -1271,14 +1184,71 @@ priv fn execute_checked(mut p: LocalProvider, call: CallContext, confirmed: Opti
     let ecall = call.clone()
     ecall.grant = effective_grant(p, call.session_id, call.grant)
     ecall.private_at_start = call.private_at_start || p.private_selections.contains(call.session_id)
-    // Capture refusals here, including any recheck that returns before
-    // dispatch. A deferred wait accounts for itself when it completes.
-    match authorize_and_dispatch(mut p, ecall, capability, coop, confirmed, deferred) {
+    // A batch can change both the transient tabs and the durable work
+    // inbox. Commit each step to its own store before counting it.
+    ecall.publish_steps = publish && call.tool == "run"
+    let opening = call.tool == "open_tab" || call.tool == "open_split" || call.tool == "restore_last_closed"
+    let closing = call.tool == "close_tab" || call.tool == "close_split" || call.tool == "close_tabs"
+    let snapshot: Option<crab.state.Workspace> = if opening || closing || (publish && !ecall.publish_steps) {
+        .Some(p.workspace.clone())
+    } else { .None }
+    let result = authorize_and_dispatch(mut p, ecall, capability, coop, confirmed, deferred)
+    if snapshot is .Some(before) {
+        if opening && result.is_err() {
+            p.workspace = before.clone()
+        } else if publish && !publish_workspace(p, before) {
+            let _ = p.waits.remove(call.session_id)
+            let latest = load_provider_cooperation(p)
+            if latest.schema_version != 1 || latest.agent_epoch != p.agent_epoch {
+                let _ = p.last_actions.remove(call.session_id)
+                return .Err(provider_error("session_ended", "The person ended this agent session."))
+            }
+            if opening || closing {
+                finish_tab_changes(mut p, ecall, before, .Some(coop.clone()))
+            }
+            // Keep a changed WebKit address until refresh can compare it to
+            // the published address and retire the stale document.
+            if opening || closing || call.tool == "pin_tab" || call.tool == "move_tab" ||
+                call.tool == "set_pane_width" || call.tool == "cycle_pane_width" || call.tool == "submit_work" {
+                p.workspace = before.clone()
+            }
+            // WebKit may already have handled input. A failed workspace
+            // publication must not erase that fact or advertise a saved edit.
+            let error = provider_error("state_unavailable", "Workspace changes could not be saved. Check the current state before retrying.")
+            if browser_action(call.tool) {
+                error.outcome = if call.tool == "navigate" || call.tool == "reload" || call.tool == "go_back" || call.tool == "go_forward" {
+                    browser_outcome(call.tool)
+                } else if result is .Ok(r) && r.outcome is .Some(o) && capability is .ActPage {
+                    .Some(o)
+                } else { .Some(delivered("workspace_not_saved")) }
+            }
+            result = .Err(error)
+        } else {
+            if closing { finish_tab_changes(mut p, ecall, before, .None) }
+            if publish { workspace_notices(mut p, before) }
+        }
+    }
+    // A completed navigation can have a deferred observation. Announce it
+    // only after publishing, like any other successful action.
+    let pending = call.tool == "navigate" && result is .Err(err) && err.code == "wait_pending"
+    if (result.is_ok() || pending) && !closing && !p.event_outboxes.is_empty() && page_write(ecall.tool, capability) {
+        let id = canonical_tab_id(p, (std.json.Cursor.new(ecall.arguments).opt_str("tab_id") ?? .None) ?? "")
+        if coop.find_share(id).is_none() && item_owned_by_profile(p.workspace, ecall.grant.profile_id.raw_value, id) {
+            collect_native_notices(mut p)
+            queue_notice(mut p, "agent_action_completed", EventData {
+                profile_id:ecall.grant.profile_id.raw_value.clone(), tab_id:.Some(id), tool:.Some(ecall.tool.clone())
+            }, false)
+        }
+    }
+    // Include refusals that returned before dispatch. Deferred waits
+    // account for themselves exactly once when they complete.
+    match result {
         .Ok(tr) => .Ok(finish_tool(mut p, ecall, tr, started_ms))
         .Err(e) => {
             if e.code == "person_pending" {
                 record_audit(mut p, ecall, .Requested)
             } else if e.code == "confirmation_required" && approval_id_from_target(e.target).is_some() {
+                remember_action(mut p, ecall, "pending_approval", started_ms)
                 record_audit(mut p, ecall, .Requested)
                 journal_call(p, ecall, e.code, started_ms, e.message)
             } else if e.code != "wait_pending" {
@@ -1296,6 +1266,7 @@ priv fn record_failure(mut p: LocalProvider, call: CallContext, e: ProviderError
         _ => false
     }
     record_audit(mut p, call, if denied { .Denied } else { .Failed })
+    remember_action(mut p, call, if denied { "denied" } else { "failed" }, started_ms, e.outcome, .Some(e.code.clone()))
     // Error messages can echo arguments or page content. The browser's
     // stable error code explains a refusal without quoting either.
     journal_call(p, call, if denied { "denied" } else { "failed" }, started_ms, e.code)
@@ -1480,7 +1451,7 @@ priv fn authorize_and_dispatch(mut p: LocalProvider, call: CallContext, capabili
                 }
                 let target = "approval:"
                 std.text.push_u64(mut target, id)
-                p.parked.push(ParkedCall { request: req, call: call.clone(), tab_url: tab_url.clone(), share_key: share_key.clone(), control_revision: coop.control_revision })
+                p.parked.push(ParkedCall { request: req, call: call.clone(), started_ms:now_ms(), tab_url: tab_url.clone(), share_key: share_key.clone(), control_revision: coop.control_revision })
                 let err = ProviderError { code: "confirmation_required", message: reason.clone(), retryable: false, target: .Some(target) }
                 return .Err(err)
             }
@@ -1514,14 +1485,7 @@ priv fn authorize_and_dispatch(mut p: LocalProvider, call: CallContext, capabili
     if result is .Err(e) && e.code == "wait_pending" {
         // The navigation has already happened. Keep its writer reservation
         // while the follow-up observation yields to other sessions.
-        if tool == "navigate" {
-            if share_key is .Some(key) { let _ = p.shared_fresh.remove(key) }
-            else if own {
-                queue_notice(mut p, "agent_action_completed", EventData {
-                    profile_id: grant.profile_id.raw_value.clone(), tab_id: .Some(tab_id.clone()), tool: .Some(tool.clone())
-                }, false)
-            }
-        }
+        if tool == "navigate" && share_key is .Some(key) { let _ = p.shared_fresh.remove(key) }
         return result
     }
     if result is .Err(e) {
@@ -1549,23 +1513,15 @@ priv fn authorize_and_dispatch(mut p: LocalProvider, call: CallContext, capabili
                 }
             }
             if p.sessions.live.contains(call.session_id) {
-                if tool == "close_tab" || tool == "close_split" {
-                    let _ = change_writer(p.support_dir, call.session_id, tab_id, .Close)
-                } else if tool == "open_tab" || tool == "open_split" || tool == "restore_last_closed" {
+                if tool == "open_tab" || tool == "open_split" || tool == "restore_last_closed" {
                     let data = parse_args(tr.data) ?? Map.new()
                     if arg_str(data, "tab_id") is .Some(created) {
                         if !change_writer(p.support_dir, call.session_id, created, .Claim) {
-                            let _ = close_own_tab(mut p, created)
+                            let _ = p.engine.close_tab(created)
                             return .Err(tab_refusal(created, "state_unavailable", "Could not record ownership of the new tab."))
                         }
                     }
                 }
-            }
-            if own && write && share is .None && tool != "close_tab" && tool != "close_split" {
-                if !p.event_outboxes.is_empty() { collect_native_notices(mut p) }
-                queue_notice(mut p, "agent_action_completed", EventData {
-                    profile_id: grant.profile_id.raw_value.clone(), tab_id: .Some(tab_id.clone()), tool: .Some(tool.clone())
-                }, false)
             }
             .Ok(tr)
         }
@@ -1579,6 +1535,13 @@ priv fn finish_tool(mut p: LocalProvider, ecall: CallContext, tr: crab.protocol.
     // run_steps combines the original results' sources and warnings and
     // records receipts with the actual status, even for an in-band failure.
     if ecall.tool == "run" { return out }
+    if browser_action(ecall.tool) {
+        if out.outcome.is_none() { out.outcome = browser_outcome(ecall.tool) }
+        // Successful tools supply their own canonical target. Never take a
+        // caller's proposed selector, URL or unverified ID as a target.
+        let tab = std.json.Cursor.new(out.data).opt_str("tab_id") ?? .None
+        remember_action(mut p, ecall, "ok", started_ms, out.outcome, .None, tab)
+    }
     out.provenance_classes = .Some([out.provenance])
     if out.provenance is .PageContent { out.injection_signal = crab.agent.detect_injection(out.data) }
     record_audit(mut p, ecall, .Allowed)
@@ -1616,13 +1579,14 @@ pub fn approval_id_from_target(target: Option<str>) -> Option<u64> {
     }
 }
 
-pub fn LocalProvider.resolve_approval(mut p: LocalProvider, id: u64, decision: ApprovalDecision) -> Result<Option<crab.protocol.ToolResult>, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
+pub fn LocalProvider.resolve_approval(mut p: LocalProvider, id: u64, decision: ApprovalDecision, publish: bool = false) -> Result<Option<crab.protocol.ToolResult>, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
     let idx: u64 = match find_parked(p.parked.clone(), id) { .Some(i) => i, .None => return .Err(provider_error("unknown_approval", "No pending approval with that id.")) }
     let parked = p.parked[idx].clone()
     let _ = p.parked.try_remove(idx)
     if parked.request.expires_at > 0.0 && now_seconds() >= parked.request.expires_at {
+        remember_action(mut p, parked.call, "expired", parked.started_ms, .None, .Some("confirmation_required"))
         record_audit(mut p, parked.call.clone(), .Failed)
-        journal_call(p.clone(), parked.call.clone(), "expired", now_ms(), "The approval window closed.")
+        journal_call(p, parked.call, "expired", parked.started_ms, "The approval window closed.")
         let target = "approval:"
         std.text.push_u64(mut target, id)
         return .Err(ProviderError { code: "confirmation_required", message: "The approval window closed; no input was delivered.", retryable: false, target: .Some(target) })
@@ -1630,11 +1594,12 @@ pub fn LocalProvider.resolve_approval(mut p: LocalProvider, id: u64, decision: A
     if decision == .Deny || (decision == .AllowSession && !parked.request.can_allow_session) {
         let reason = if decision == .Deny { "The person denied this action in the browser." }
             else { "This action requires an individual approval." }
+        remember_action(mut p, parked.call, "denied", parked.started_ms, .None, .Some("denied"))
         record_audit(mut p, parked.call, .Denied)
-        journal_call(p, parked.call, "denied", now_ms(), reason)
+        journal_call(p, parked.call, "denied", parked.started_ms, reason)
         return .Err(provider_error("denied", reason))
     }
-    let result = match execute_checked(mut p, parked.call, .Some(parked.clone())) {
+    let result = match execute_checked(mut p, parked.call, .Some(parked.clone()), false, publish) {
         .Ok(tr) => tr
         .Err(e) => return .Err(e)
     }

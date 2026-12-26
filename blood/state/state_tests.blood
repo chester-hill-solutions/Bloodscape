@@ -48,6 +48,28 @@ test "split, resize, equalize, move, remove" {
     assert doc.windows[0].spaces[0].content.len() == 3
 }
 
+test "background grouping keeps sibling order, selection and folder membership intact on refusal" {
+    let doc = sample_doc()?
+    let _ = open_tab(mut doc, sid("ws_1"), sid("sp_1"), sid("pn_2"), sid("si_2"), .None, .None, false)?
+    let active = doc.windows[0].spaces[0].active_pane_id.clone()
+    let before = doc.clone()
+    assert !set_tab_group(mut doc.windows[0].spaces[0], "si_2", .Unpinned, false)?
+    assert doc == before
+    let _ = create_folder(mut doc, sid("ws_1"), sid("sp_1"), sid("fd_1"), "Reading", false)?
+    let _ = move_tab_into_folder(mut doc, sid("ws_1"), sid("sp_1"), sid("si_2"), sid("fd_1"))?
+    let grouped = doc.clone()
+    assert (try set_tab_group(mut doc.windows[0].spaces[0], "si_2", .Pinned, false)).is_err()
+    assert doc == grouped
+    assert set_tab_group(mut doc.windows[0].spaces[0], "si_2", .Unpinned, true)?
+    assert doc.windows[0].spaces[0].folders[0].item_ids.is_empty()
+    assert doc.windows[0].spaces[0].unpinned[0].id == sid("si_1")
+    assert set_tab_group(mut doc.windows[0].spaces[0], "si_2", .Favourites, true)?
+    assert !set_tab_group(mut doc.windows[0].spaces[0], "si_2", .Favourites, true)?
+    assert doc.windows[0].spaces[0].top_apps[0].id == sid("si_2")
+    assert set_tab_group(mut doc.windows[0].spaces[0], "si_2", .Pinned, true)?
+    assert doc.windows[0].spaces[0].active_pane_id == active
+}
+
 test "rename, pin, folder, move" {
     let doc = sample_doc()?
     let _ = open_tab(mut doc, sid("ws_1"), sid("sp_1"), sid("pn_2"), sid("si_2"), .None, .Some("https://two.example"), true)?

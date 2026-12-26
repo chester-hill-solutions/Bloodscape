@@ -1,0 +1,345 @@
+namespace crab.app
+
+priv fn explanation(mut p: LocalProvider, session: str) -> std.json.Value needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } fails { ProviderError, std.json.Bad } {
+    let result = p.execute(CallContext { tool:"explain_last_action", session_id:session.clone(), call_id:"explain", grant:local_agent_grant(), arguments:"{}" })?
+    assert result.provenance == .AppState && result.outcome.is_none()
+    std.json.Value.parse(result.data)?
+}
+
+test "background tab requests preserve the current pane and report actual changes" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let _ = mode_session(mut p, "test")
+        let win = p.workspace.windows[0]
+        let active = win.spaces[1].active_pane_id.clone()
+        let tab = "si_agent"
+        let _ = p.engine.open_tab(tab, "about:blank", .None)?
+        defer p.engine.close_tab(tab)
+        let open = call(mut p, "open_tab", "{}", "open")?
+        let second = std.json.Value.parse(open.data)?.get("tab_id")?.as_str() ?? ""
+        defer p.engine.close_tab(second)
+        assert p.workspace.windows[0].spaces[1].active_pane_id == active
+        assert open.outcome is .Some(o) && o.changed && o.delivered
+        let split = call(mut p, "open_split", r#"{"tab_id":"si_agent"}"#, "split")?
+        let third = std.json.Value.parse(split.data)?.get("tab_id")?.as_str() ?? ""
+        defer p.engine.close_tab(third)
+        assert p.workspace.windows[0].spaces[1].active_pane_id == active
+        let _ = call(mut p, "close_split", "{\"tab_id\":\"$third\"}", "close")?
+        let _ = call(mut p, "restore_last_closed", "{}", "restore")?
+        assert p.workspace.windows[0].spaces[1].active_pane_id == active
+        let instructions = [
+            ("pin_tab", "{\"tab_id\":\"$second\",\"pinned\":true}"),
+            ("move_tab", "{\"tab_id\":\"$second\",\"to\":\"unpinned\"}"),
+            ("set_pane_width", "{\"tab_id\":\"$second\",\"width\":\"1280\"}"),
+            ("set_zoom", "{\"tab_id\":\"$second\",\"level\":1}"),
+            ("set_muted", "{\"tab_id\":\"$second\",\"muted\":true}"),
+        ]
+        for (tool, args) in instructions {
+            let initial = call(mut p, tool, args, "initial")?
+            assert initial.outcome is .Some(o) && o.changed && o.delivered
+            let repeated = call(mut p, tool, args, "again")?
+            assert repeated.outcome is .Some(o) && !o.changed && o.delivered
+            assert p.workspace.windows[0].spaces[1].active_pane_id == active
+        }
+        let stop = call(mut p, "stop", r#"{"tab_id":"si_agent"}"#, "stop")?
+        assert stop.outcome is .Some(o) && !o.changed
+        let none = call(mut p, "close_tabs", r#"{"title_contains":"no-such-title"}"#, "close-none")?
+        assert none.outcome is .Some(o) && !o.changed
+        let bad = "{\"tab_id\":\"$second\",\"level\":\"not a number\"}"
+        assert call(mut p, "set_zoom", bad, "bad-number").is_err()
+        assert p.engine.status(second)?.zoom > 1.1
+        let old = p.workspace.clone()
+        assert call(mut p, "pin_tab", r#"{"tab_id":"si_agent","pinned":"false"}"#, "bad-flag").is_err()
+        for filters in [r#"{"title_contains":"  "}"#,r#"{"space_id":"sp_agent","title_contains":1}"#,
+                r#"{"space_id":"sp_agent","limit":null}"#,r#"{"space_id":"sp_agent","url_prefix":""}"#] {
+            assert call(mut p, "close_tabs", filters, "unsafe-filter").is_err()
+        }
+        assert p.workspace == old
+    }
+}
+
+test "closing one pane keeps the sibling live and closing a tab archives it once" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let _ = mode_session(mut p, "test")
+        let tab = "si_agent"
+        let _ = p.engine.open_tab(tab, "about:blank", .None)?
+        defer p.engine.close_tab(tab)
+        p.workspace.windows[0].spaces[1].content.push(crab.state.ContentPane { id:pid("pn_other"), item_id:pid("si_agent") })
+        let args = r#"{"tab_id":"si_agent"}"#
+        let close = call(mut p, "close_split", args, "split")?
+        assert close.data.contains("\"archived\":false") && p.workspace.archive.is_empty()
+        assert p.engine.status(tab)?.item_id == tab
+        assert p.workspace.windows[0].spaces[1].active_pane_id == .Some(pid("pn_other"))
+        p.workspace.windows[0].spaces[1].content.push(crab.state.ContentPane { id:pid("pn_more"), item_id:pid("si_agent") })
+        let closed = call(mut p, "close_tab", args, "close")?
+        assert closed.outcome is .Some(o) && o.changed && p.workspace.archive.len() == 1
+        assert crab.state.item_location(p.workspace, tab).is_none()
+        assert crab.browser.tab_by_id(p.engine, tab).is_none()
+        assert call(mut p, "close_tab", args, "again").is_err()
+    }
+}
+
+test "an unpublished tab action fails on the wire and in its explanation" {
+    provide { std.sys.Host, kit.Native } {
+        let t = std.test.TempDir.with_prefix("crab-action-publish")?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = make_provider(t.path())?
+        defer kit.Native.transient_close()
+        let _ = mode_session(mut p, "writer")
+        let other = LocalProvider.new(p.workspace)
+        other.support_dir = t.path()
+        let _ = crab.state.open_tab(mut other.workspace, pid("ws_1"), pid("sp_agent"), pid("pn_new"), pid("si_new"), .None, .None, false)?
+        assert publish_workspace(other, p.workspace)
+        let ctx = CallContext { tool:"pin_tab", session_id:"writer", call_id:"pin", grant:local_agent_grant(),
+            arguments:r#"{"tab_id":"si_agent","pinned":true}"# }
+        // The other provider published between this call's read and save.
+        let .Err(e) = p.execute(ctx, true) else { assert false; return }
+        assert e.code == "state_unavailable" && !e.retryable
+        assert e.outcome is .Some(o) && !o.changed && o.evidence == "workspace_not_saved"
+        let notices: Vec<str> = []
+        drain_notices(mut p, "writer", load_provider_cooperation(p), mut notices)
+        assert notices.is_empty()
+        assert refresh_workspace(mut p)
+        assert crab.state.item_location(p.workspace, "si_new").is_some()
+        assert p.workspace.windows[0].spaces[1].pinned.is_empty()
+        let failure = explanation(mut p, "writer")?
+        assert failure.get("status")?.as_str() == .Some("failed")
+        assert failure.get("code")?.as_str() == .Some(e.code.clone())
+        assert failure.get("outcome")? == std.json.Value.parse(std.json.encode(e.outcome))?
+        let entries = crab.agent.read_entries(t.path(), "writer", 20)
+        assert entries.len() == 2 && entries[0].tool == "pin_tab" && entries[0].outcome == "failed"
+        let wire = failure_envelope(e.message, e.code, ctx.tool, e.retryable, e.target, e.outcome)
+        assert std.json.Value.parse(wire)?.get("structuredContent")?.get("outcome")? == failure.get("outcome")?
+    }
+}
+
+test "a conflicting open retires only the uncommitted view and writer" {
+    provide { std.sys.Host, kit.Native } {
+        let t = std.test.TempDir.with_prefix("crab-refused-open")?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = make_provider(t.path())?
+        defer kit.Native.transient_close()
+        let _ = mode_session(mut p, "writer")
+        let other = LocalProvider.new(p.workspace)
+        other.support_dir = t.path()
+        let _ = crab.state.open_tab(mut other.workspace, pid("ws_1"), pid("sp_agent"), pid("pn_new"), pid("si_new"), .None, .None, false)?
+        assert publish_workspace(other, p.workspace)
+        let ctx = CallContext { tool:"open_tab", session_id:"writer", call_id:"open", grant:local_agent_grant(), arguments:"{}" }
+        let .Err(e) = p.execute(ctx, true) else { assert false; return }
+        assert e.code == "state_unavailable"
+        assert p.engine.tabs.is_empty() && load_provider_cooperation(p).writers.is_empty()
+        assert refresh_workspace(mut p) && p.workspace == other.workspace
+    }
+}
+
+test "a refused close preserves the live document and its writer" {
+    provide { std.sys.Host, kit.Native } {
+        let t = std.test.TempDir.with_prefix("crab-refused-close")?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = make_provider(t.path())?
+        defer kit.Native.transient_close()
+        let _ = mode_session(mut p, "writer")
+        let tab = "si_agent"
+        let _ = p.engine.open_tab(tab, "about:blank", .None)?
+        defer p.engine.close_tab(tab)
+        let _ = p.engine.evaluate_value(tab, "document.body.id='original'")?
+        assert change_writer(t.path(), "writer", tab, .Claim)
+        for tool in ["close_tab","close_split","close_tabs"] {
+            let other = LocalProvider.new(p.workspace)
+            other.support_dir = t.path()
+            let _ = crab.state.open_tab(mut other.workspace, pid("ws_1"), pid("sp_agent"), pid("pn_$tool"), pid("si_$tool"), .None, .None, false)?
+            assert publish_workspace(other, p.workspace)
+            let args = if tool == "close_tabs" { r#"{"space_id":"sp_agent"}"# } else { r#"{"tab_id":"si_agent"}"# }
+            let ctx = CallContext { tool:tool.clone(), session_id:"writer", call_id:"close", grant:local_agent_grant(), arguments:args }
+            let .Err(e) = p.execute(ctx, true) else { assert false; return }
+            assert e.code == "state_unavailable" && e.outcome is .Some(o) && !o.changed
+            assert load_provider_cooperation(p).writer(tab) == .Some("writer")
+            assert refresh_workspace(mut p)
+            assert p.workspace.archive.is_empty()
+            assert p.engine.evaluate_value(tab, "document.body.id")?.as_str() == .Some("original")
+        }
+        let ctx = CallContext { tool:"close_tab", session_id:"writer", call_id:"close", grant:local_agent_grant(), arguments:r#"{"tab_id":"si_agent"}"# }
+        let _ = execute_mcp(mut p, ctx)?
+        assert load_provider_cooperation(p).writer(tab).is_none()
+        assert crab.browser.tab_by_id(p.engine, tab).is_none()
+        assert refresh_workspace(mut p) && p.workspace.archive.len() == 1
+    }
+}
+
+test "a batch publishes each successful tab and work step before reporting it" {
+    provide { std.sys.Host, kit.Native } {
+        let t = std.test.TempDir.with_prefix("crab-batch-publish")?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = make_provider(t.path())?
+        defer kit.Native.transient_close()
+        let _ = mode_session(mut p, "writer")
+        let steps = r#"[{"tool":"pin_tab","arguments":{"tab_id":"si_agent","pinned":true}},{"tool":"submit_work","arguments":{"title":"Review","summary":"One change"}}]"#
+        let ctx = CallContext { tool:"run", session_id:"writer", call_id:"batch", grant:person_grant(), arguments:"{\"steps\":${std.json.encode(steps)}}" }
+        let result = execute_mcp(mut p, ctx)?
+        assert result.data.contains("\"status\":\"ok\"")
+        assert refresh_workspace(mut p)
+        assert p.workspace.work_items.len() == 1
+        assert p.workspace.windows[0].spaces[1].pinned.len() == 1
+        let entries = crab.agent.read_entries(t.path(), "writer", 5)
+        assert entries.len() == 1 && entries[0].tool == "run" && entries[0].steps.len() == 2
+    }
+}
+
+test "file staging reports only the file retained by the original control" {
+    provide { std.sys.Host, kit.Native } {
+        let t = std.test.TempDir.with_prefix("crab-staging")?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = LocalProvider.new(test_workspace())
+        p.support_dir = t.path()
+        let inbox = std.path.join(t.path(), "agent-uploads")
+        std.sys.Fs.create_dir_mode(inbox, 0o700)?
+        std.sys.write_text(std.path.join(inbox, "private-note.txt"), "private-file")?
+        let _ = mode_session(mut p, "test")
+        let tab = "si_agent"
+        let _ = p.engine.open_tab(tab, "about:blank", .None)?
+        defer p.engine.close_tab(tab)
+        let _ = p.engine.evaluate_value(tab, r#"(() => {
+            document.body.innerHTML = '<input id="good" type="file"><input id="disabled" type="file" disabled>' +
+              '<input id="reset" type="file"><input id="other" type="file"><input id="gone" type="file">';
+            document.getElementById('reset').onchange = e => queueMicrotask(() => { e.target.value = ''; });
+            document.getElementById('gone').oninput = e => e.target.replaceWith(e.target.cloneNode());
+            document.getElementById('other').onchange = e => {
+              const transfer = new DataTransfer();
+              transfer.items.add(new File(['different!!!'], 'private-note.txt'));
+              e.target.files = transfer.files;
+            };
+            return true;
+        })()"#)?
+        let args = r##"{"tab_id":"si_agent","selector":"#good","name":"private-note.txt"}"##
+        let ok = call(mut p, "upload_file", args, "stage")?
+        assert ok.outcome is .Some(o) && o.verified == .Dom && o.changed && o.delivered
+        assert ok.data.contains("\"files\":1")
+        for (id, code) in [("disabled","not_actionable"), ("reset","no_observable_effect"), ("other","value_mismatch"), ("gone","outcome_unknown")] {
+            let .Err(e) = call(mut p, "upload_file", args.replace("good", id), id) else { assert false; return }
+            assert e.code == code && !e.retryable
+            if id == "disabled" { assert e.outcome.is_none() }
+            else { assert e.outcome is .Some(o) && o.delivered && o.verified == .None && o.changed == (id == "other") }
+            assert !std.json.encode(explanation(mut p, "test")?).contains("private-")
+        }
+        let log = std.sys.Fs.read_text(crab.agent.journal_path(t.path(), "test"))?
+        assert !log.contains("private-")
+    }
+}
+
+test "cancelling a navigation wait retains the completed navigation on its connection" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let session = mode_session(mut p, "test")
+        let request = r#"{"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"navigate","arguments":{"tab_id":"si_agent","url":"about:blank","wait_for":"content_quiet","quiet_ms":2000}}}"#
+        let cancel = r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":24}}"#
+        defer p.engine.close_tab("si_agent")
+        provide { std.sys.Clock.Test } {
+            assert mcp_handle_line(mut p, request, mut session, "").is_empty()
+            std.sys.Clock.Test.advance(std.time.nanos(305000000))
+            assert mcp_handle_line(mut p, cancel, mut session, "").is_empty()
+            let response = poll_page_wait(mut p, mut session, crab.state.CooperationFile {}) ?? ""
+            let error = std.json.Value.parse(response)?.get("result")?.get("structuredContent")?
+            assert error.get("code")?.as_str() == .Some("cancelled")
+            assert error.get("outcome")?.get("verified")?.as_str() == .Some("navigation")
+            let receipt = explanation(mut p, "test")?
+            assert receipt.get("tool")?.as_str() == .Some("navigate")
+            assert receipt.get("elapsed_ms")?.as_u64() == .Some(305)
+            assert receipt.get("outcome")? == error.get("outcome")?
+        }
+    }
+}
+
+test "the last action is a content-free receipt for just one live connection" {
+    provide { std.sys.Host, kit.Native } {
+        let t = std.test.TempDir.with_prefix("crab-action")?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = LocalProvider.new(test_workspace())
+        p.support_dir = t.path()
+        let session = mode_session(mut p, "test")
+        let other = mode_session(mut p, "observer")
+        let tab = "si_agent"
+        let _ = p.engine.open_tab(tab, "about:blank", .None)?
+        defer p.engine.close_tab(tab)
+        let _ = p.engine.evaluate_value(tab, r#"(() => {
+            document.body.innerHTML = '<input id="unlogged-name" value="unlogged-original">';
+            return true;
+        })()"#)?
+        let empty = explanation(mut p, session.session_id)?
+        assert empty.get("available")?.as_bool() == .Some(false)
+        let args = r##"{"tab_id":"si_agent","selector":"#unlogged-name","value":"unlogged-input"}"##
+        let write = call(mut p, "set_field", args, "field-1")?
+        assert write.data.contains("unlogged-input")
+        let _ = call(mut p, "get_page_text", r#"{"tab_id":"si_agent"}"#, "read")?
+        let first = explanation(mut p, "test")?
+        assert first.get("available")?.as_bool() == .Some(true)
+        assert first.get("tool")?.as_str() == .Some("set_field")
+        assert first.get("call_id")?.as_str() == .Some("field-1")
+        assert first.get("tab_id")?.as_str() == .Some(tab.clone())
+        assert first.get("status")?.as_str() == .Some("ok")
+        assert first.get("elapsed_ms")?.as_u64().is_some()
+        assert first.get("outcome")?.get("verified")?.as_str() == .Some("dom")
+        assert first.get("outcome")?.get("changed")?.as_bool() == .Some(true)
+        assert !std.json.encode(first).contains("unlogged-")
+        assert explanation(mut p, other.session_id)? == empty
+        assert explanation(mut p, session.session_id)? == first
+        assert call(mut p, "explain_last_action", r#"{"session_id":"observer"}"#, "cross").is_err()
+        assert explanation(mut p, session.session_id)? == first
+        let bad = r##"{"tab_id":"si_agent","selector":"#unlogged-missing","checked":true}"##
+        assert call(mut p, "check", bad, "missing").is_err()
+        let failure = explanation(mut p, "test")?
+        assert failure.get("status")?.as_str() == .Some("failed")
+        assert failure.get("code")?.as_str() == .Some("no_such_handle")
+        assert !std.json.encode(failure).contains("unlogged-")
+        let entries = crab.agent.read_entries(t.path(), "test", 50)
+        for e in entries {
+            if e.tool == "explain_last_action" { assert e.arguments == "{}" && e.result_preview.is_empty() }
+        }
+        detach_session_tabs(mut p, "test")
+        assert p.sessions.disconnect("test")
+        let _ = p.sessions.connect("test", "New client", local_agent_grant())
+        assert explanation(mut p, "test")? == empty
+    }
+}
+
+test "explanations follow the actual batch step and a denied approval, never private work" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let _ = mode_session(mut p, "test")
+        let tab = "si_agent"
+        let _ = p.engine.open_tab(tab, "about:blank", .None)?
+        defer p.engine.close_tab(tab)
+        let _ = p.engine.evaluate_value(tab, r#"(() => {
+            document.body.innerHTML = '<input id="field">';
+            const field = document.getElementById('field');
+            field.addEventListener('change', () => { field.value = ''; });
+            return true;
+        })()"#)?
+        let steps = r##"[{"tool":"get_tab","arguments":{"tab_id":"si_agent"}},{"tool":"set_field","arguments":{"tab_id":"si_agent","selector":"#field","value":"private-body"}}]"##
+        let _ = call(mut p, "run", "{\"steps\":${std.json.encode(steps)}}", "batch")?
+        let action = explanation(mut p, "test")?
+        assert action.get("call_id")?.as_str() == .Some("batch:step1")
+        assert action.get("code")?.as_str() == .Some("no_observable_effect")
+        assert action.get("outcome")?.get("delivered")?.as_bool() == .Some(true)
+        assert !std.json.encode(action).contains("private-")
+        let ask = r#"{"url":"file:///private/example.html"}"#
+        provide { std.sys.Clock.Test } {
+            let .Err(approval) = p.execute(CallContext { session_id:"test", grant:local_agent_grant(), call_id:"request", tool:"open_tab", arguments:ask }) else { assert false; return }
+            assert approval.code == "confirmation_required"
+            let id = approval_id_from_target(approval.target) ?? 0
+            assert explanation(mut p, "test")?.get("status")?.as_str() == .Some("pending_approval")
+            std.sys.Clock.Test.advance(std.time.nanos(2300000000))
+            assert id > 0 && p.resolve_approval(id, .Deny).is_err()
+        }
+        let refused = explanation(mut p, "test")?
+        assert refused.get("call_id")?.as_str() == .Some("request")
+        assert refused.get("status")?.as_str() == .Some("denied")
+        assert refused.get("elapsed_ms")?.as_u64() == .Some(2300)
+        assert !std.json.encode(refused).contains("example.html")
+        let _ = p.private_selections.insert("test")
+        let _ = call(mut p, "set_zoom", r#"{"tab_id":"si_agent","level":1}"#, "private-action")?
+        assert explanation(mut p, "test")?.get("available")?.as_bool() == .Some(false)
+        let _ = p.private_selections.remove("test")
+        assert explanation(mut p, "test")?.get("available")?.as_bool() == .Some(false)
+    }
+}

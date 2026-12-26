@@ -255,7 +255,7 @@ pub fn open_tab(mut doc: Workspace, window_id: crab.protocol.StableId, space_id:
     true
 }
 
-pub fn split_pane(mut doc: Workspace, window_id: crab.protocol.StableId, space_id: crab.protocol.StableId, source_pane: crab.protocol.StableId, pane_id: crab.protocol.StableId, item_id: crab.protocol.StableId, title: Option<str>, url: Option<str>, arrangement: PaneArrangement, leading: bool) -> bool fails { StateError } {
+pub fn split_pane(mut doc: Workspace, window_id: crab.protocol.StableId, space_id: crab.protocol.StableId, source_pane: crab.protocol.StableId, pane_id: crab.protocol.StableId, item_id: crab.protocol.StableId, title: Option<str>, url: Option<str>, arrangement: PaneArrangement, leading: bool, activate: bool = true) -> bool fails { StateError } {
     let loc = space_for_edit(doc, window_id, space_id.clone())?
     let wi = loc.0
     let si = loc.1
@@ -268,7 +268,7 @@ pub fn split_pane(mut doc: Workspace, window_id: crab.protocol.StableId, space_i
         .Some(x) => x
         .None => fail .NoPaneAvailable
     }
-    let _ = open_tab(mut doc, window_id, space_id, pane_id, item_id, title, url, true)?
+    let _ = open_tab(mut doc, window_id, space_id, pane_id, item_id, title, url, activate)?
     doc.windows[wi].spaces[si].pane_layout = .Some(PaneLayout.to_value(next))
     true
 }
@@ -476,7 +476,7 @@ pub fn item_in_workspace(doc: Workspace, id: crab.protocol.StableId) -> bool {
     false
 }
 
-pub fn restore_last_closed_tab(mut doc: Workspace, window_id: crab.protocol.StableId, space_id: crab.protocol.StableId, pane_id: crab.protocol.StableId) -> crab.protocol.StableId fails { StateError } {
+pub fn restore_last_closed_tab(mut doc: Workspace, window_id: crab.protocol.StableId, space_id: crab.protocol.StableId, pane_id: crab.protocol.StableId, activate: bool = true) -> crab.protocol.StableId fails { StateError } {
     let loc = space_for_edit(doc, window_id, space_id.clone())?
     let wi = loc.0
     let si = loc.1
@@ -491,7 +491,7 @@ pub fn restore_last_closed_tab(mut doc: Workspace, window_id: crab.protocol.Stab
     let id = doc.archive[index].id.clone()
     let _ = restore_archived_item(mut doc, window_id, space_id, id)?
     doc.windows[wi].spaces[si].content.push(ContentPane { id: pane_id.clone(), item_id: id.clone() })
-    doc.windows[wi].spaces[si].active_pane_id = .Some(pane_id.clone())
+    if activate { doc.windows[wi].spaces[si].active_pane_id = .Some(pane_id.clone()) }
     id
 }
 
@@ -578,41 +578,49 @@ pub fn rename_tab(mut doc: Workspace, window_id: crab.protocol.StableId, space_i
     true
 }
 
-pub fn set_tab_pinned(mut doc: Workspace, window_id: crab.protocol.StableId, space_id: crab.protocol.StableId, item_id: crab.protocol.StableId, pinned: bool) -> bool fails { StateError } {
-    let loc = space_for_active(doc, window_id, space_id)?
-    let wi = loc.0
-    let si = loc.1
-    for f in doc.windows[wi].spaces[si].folders.clone() {
-        for member in f.item_ids {
-            if member.raw_value == item_id.raw_value { fail .ItemIsInFolder }
+@derive(std.Eq, std.Show, Copy)
+pub enum TabGroup {
+    Favourites
+    Pinned
+    Unpinned
+}
+
+// Work on the supplied space without changing the window's selection.
+// Repeating a group assignment must not reorder unrelated tabs.
+pub fn set_tab_group(mut space: Space, item_id: str, group: TabGroup, leave_folder: bool) -> bool fails { StateError } {
+    let (tier, idx) = find_item_in_space(space, item_id) ?? fail .UnknownItem
+    let item = space_item(space, tier, idx) ?? fail .UnknownItem
+    if !(item.content.kind is .Tab) { fail .ItemIsNotTab }
+    let in_folder = item_in_any_folder(space, item_id)
+    if in_folder && !leave_folder { fail .ItemIsInFolder }
+    if in_folder { let _ = detach_from_folder(mut space, item_id) }
+    let current = if tier == 0 { TabGroup.Favourites } else if tier == 1 { TabGroup.Pinned } else { TabGroup.Unpinned }
+    if current == group { return in_folder }
+    if tier == 0 { let _ = space.top_apps.try_remove(idx) }
+    else if tier == 1 { let _ = space.pinned.try_remove(idx) }
+    else { let _ = space.unpinned.try_remove(idx) }
+    let next: Vec<SidebarItem> = [item]
+    match group {
+        .Favourites => {
+            for x in space.top_apps { next.push(x.clone()) }
+            space.top_apps = next
+        }
+        .Pinned => {
+            for x in space.pinned { next.push(x.clone()) }
+            space.pinned = next
+        }
+        .Unpinned => {
+            for x in space.unpinned { next.push(x.clone()) }
+            space.unpinned = next
         }
     }
-    let item_loc = match find_item_in_space(doc.windows[wi].spaces[si].clone(), item_id.raw_value.clone()) {
-        .Some(x) => x
-        .None => fail .UnknownItem
-    }
-    if item_loc.0 == 0 { fail .ItemIsNotTab }
-    let item = match space_item(doc.windows[wi].spaces[si].clone(), item_loc.0, item_loc.1) {
-        .Some(x) => x
-        .None => fail .UnknownItem
-    }
-    if !(item.content.kind is .Tab) { fail .ItemIsNotTab }
-    let tier = item_loc.0
-    if pinned && tier == 1 { return false }
-    if !pinned && tier == 2 { return false }
-    if tier == 0 { let _ = doc.windows[wi].spaces[si].top_apps.try_remove(item_loc.1) }
-    else if tier == 1 { let _ = doc.windows[wi].spaces[si].pinned.try_remove(item_loc.1) }
-    else { let _ = doc.windows[wi].spaces[si].unpinned.try_remove(item_loc.1) }
-    if pinned {
-        let next: Vec<SidebarItem> = [item]
-        for x in doc.windows[wi].spaces[si].pinned.clone() { next.push(x.clone()) }
-        doc.windows[wi].spaces[si].pinned = next
-    } else {
-        let next: Vec<SidebarItem> = [item]
-        for x in doc.windows[wi].spaces[si].unpinned.clone() { next.push(x.clone()) }
-        doc.windows[wi].spaces[si].unpinned = next
-    }
     true
+}
+
+pub fn set_tab_pinned(mut doc: Workspace, window_id: crab.protocol.StableId, space_id: crab.protocol.StableId, item_id: crab.protocol.StableId, pinned: bool) -> bool fails { StateError } {
+    let (wi, si) = space_for_active(doc, window_id, space_id)?
+    if find_item_in_space(doc.windows[wi].spaces[si], item_id.raw_value) is .Some((0, _)) { fail .ItemIsNotTab }
+    set_tab_group(mut doc.windows[wi].spaces[si], item_id.raw_value, if pinned { .Pinned } else { .Unpinned }, false)?
 }
 
 pub fn push_space(mut doc: Workspace, window_id: crab.protocol.StableId, profile_id: crab.protocol.StableId, space_id: crab.protocol.StableId, pane_id: crab.protocol.StableId, item_id: crab.protocol.StableId, space_title: str, tab_title: Option<str>, url: Option<str>, activate: bool) -> bool fails { StateError } {
@@ -859,17 +867,19 @@ pub fn move_tab_into_folder(mut doc: Workspace, window_id: crab.protocol.StableI
 }
 
 pub fn move_tab_out_of_folder(mut doc: Workspace, window_id: crab.protocol.StableId, space_id: crab.protocol.StableId, item_id: crab.protocol.StableId) -> bool fails { StateError } {
-    let loc = space_for_active(doc, window_id, space_id)?
-    let wi = loc.0
-    let si = loc.1
-    for fi in 0..doc.windows[wi].spaces[si].folders.len() {
+    let (wi, si) = space_for_active(doc, window_id, space_id)?
+    detach_from_folder(mut doc.windows[wi].spaces[si], item_id.raw_value)
+}
+
+priv fn detach_from_folder(mut space: Space, item_id: str) -> bool {
+    for fi in 0..space.folders.len() {
         let keep: Vec<crab.protocol.StableId> = []
         let found = false
-        for member in doc.windows[wi].spaces[si].folders[fi].item_ids.clone() {
-            if member.raw_value == item_id.raw_value { found = true } else { keep.push(member.clone()) }
+        for member in space.folders[fi].item_ids.clone() {
+            if member.raw_value == item_id { found = true } else { keep.push(member.clone()) }
         }
         if found {
-            doc.windows[wi].spaces[si].folders[fi].item_ids = keep
+            space.folders[fi].item_ids = keep
             return true
         }
     }

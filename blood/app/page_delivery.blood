@@ -140,6 +140,7 @@ priv fn select_conversation(mut p: LocalProvider, call: CallContext, args: Map<s
         id = crab.state.page_session_id_for_tab(item)
         detail = ",\"request_only\":false"
     }
+    if private || p.private_selections.contains(call.session_id) { let _ = p.last_actions.remove(call.session_id) }
     if private { let _ = p.private_selections.insert(call.session_id.clone()) }
     else { let _ = p.private_selections.remove(call.session_id) }
     p.page_selections.insert(call.session_id.clone(), id.clone())

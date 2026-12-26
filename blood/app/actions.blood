@@ -1,0 +1,149 @@
+namespace crab.app
+
+// A connection keeps one small receipt. Never retain raw arguments, error
+// messages or result data: even a successful diff can contain a form value.
+@derive(std.Json)
+priv struct ActionReceipt {
+    available: bool = true
+    tool: str
+    call_id: str
+    status: str
+    elapsed_ms: u64
+    @std.Json(omit_empty)
+    tab_id: Option<str> = .None
+    @std.Json(omit_empty)
+    code: Option<str> = .None
+    @std.Json(omit_empty)
+    outcome: Option<crab.protocol.ToolCallOutcome> = .None
+}
+
+priv fn browser_action(tool: str) -> bool {
+    if tool == "select_page_session" { return false }
+    match crab.protocol.capability_for_tool(tool) {
+        .Some(.ActPage) | .Some(.ActTabsOwn) | .Some(.UploadFile) | .Some(.UseSecret) => true
+        _ => false
+    }
+}
+
+priv fn remember_action(mut p: LocalProvider, call: CallContext, status: str, started_ms: f64,
+        outcome: Option<crab.protocol.ToolCallOutcome> = .None, code: Option<str> = .None, tab: Option<str> = .None) needs { std.sys.Clock } {
+    if !browser_action(call.tool) || !p.sessions.live.contains(call.session_id) { return }
+    if call.private_at_start || p.private_selections.contains(call.session_id) {
+        let _ = p.last_actions.remove(call.session_id)
+        return
+    }
+    // Call IDs come from the provider, never from the JSON-RPC request ID.
+    // Keep the same bound for direct callers and imported workspace IDs.
+    let id = if call.call_id.len() <= 128 { call.call_id.replace(":", "_") } else { "" }
+    let call_id = if crab.agent.sanitize_session_id(id) == id { call.call_id.clone() } else { "" }
+    let elapsed = std.num.max(0.0, now_ms() - started_ms)
+    let receipt = ActionReceipt { tool:call.tool.clone(), call_id, status:status.clone(),
+        elapsed_ms:elapsed.to_u64(), outcome:outcome.clone() }
+    if tab is .Some(t) && t.len() <= 128 && crab.agent.sanitize_session_id(t) == t { receipt.tab_id = .Some(t.clone()) }
+    if code is .Some(c) && c.len() <= 64 && crab.agent.sanitize_session_id(c) == c { receipt.code = .Some(c.clone()) }
+    p.last_actions.insert(call.session_id.clone(), move receipt)
+}
+
+priv fn explain_action(p: LocalProvider, call: CallContext) -> crab.protocol.ToolResult {
+    if !call.private_at_start && p.sessions.live.contains(call.session_id) && p.last_actions.lookup(call.session_id) is .Some(receipt) {
+        return extra_result(call, std.json.encode(receipt), "Most recent browser action on this connection. A missing outcome means delivery was not established.", .AppState)
+    }
+    extra_result(call, "{\"available\":false}", "No browser action is available for this connection.", .AppState)
+}
+
+priv fn delivered(evidence: str, changed: bool = false, verified: crab.protocol.Verification = .None) -> crab.protocol.ToolCallOutcome {
+    crab.protocol.ToolCallOutcome { delivered:true, changed, verified, evidence:evidence.clone() }
+}
+
+priv fn state_result(call: CallContext, data: str, note: str, evidence: str, changed: bool) -> crab.protocol.ToolResult {
+    let result = extra_result(call, data, note, .AppState)
+    result.outcome = .Some(delivered(evidence, changed))
+    result
+}
+
+// Only report observations established by the specific operation. An
+// accepted input event alone establishes neither a change nor a save.
+priv fn browser_outcome(tool: str) -> Option<crab.protocol.ToolCallOutcome> {
+    match tool {
+        "navigate" | "go_back" | "go_forward" | "reload" => .Some(delivered("navigation_finished", true, .Navigation))
+        "open_tab" | "open_split" => .Some(delivered("tab_opened", true))
+        "restore_last_closed" => .Some(delivered("tab_restored", true))
+        "close_tab" => .Some(delivered("tab_closed", true))
+        "scroll" | "scroll_into_view" => .Some(delivered("scroll_delivered"))
+        "press_key" => .Some(delivered("key_delivered"))
+        "click" | "click_at" => .Some(delivered("click_delivered"))
+        "handle_dialog" => .Some(delivered("dialog_answered", true))
+        "cancel_surface" => .Some(delivered("surface_cancelled", true))
+        _ => .None
+    }
+}
+
+// An omitted flag can take its default. A malformed flag must never turn
+// "add one option" into "replace the selection" or skip a requested commit.
+priv fn action_flag(args: Map<str, std.json.Value>, key: str, required: bool = false) -> bool fails { ProviderError } {
+    if required && !args.contains(key) { fail provider_error("missing", "Supply required argument $key.") }
+    let value = args.lookup(key) ?? return false
+    value.as_bool() ?? fail provider_error("invalid_argument", "Send $key as true or false.")
+}
+
+priv fn action_number(args: Map<str, std.json.Value>, key: str, limit: f64, required: bool = false) -> f64 fails { ProviderError } {
+    if required && !args.contains(key) { fail provider_error("missing", "Supply required argument $key.") }
+    let value = args.lookup(key) ?? return 0.0
+    let n = value.as_f64() ?? fail provider_error("invalid_argument", "Send a number for $key.")
+    if !(n == n) { fail provider_error("invalid_argument", "Send a finite number for $key.") }
+    std.num.clamp(n, -limit, limit)
+}
+
+priv fn wants_diff(args: Map<str, std.json.Value>) -> bool fails { ProviderError } {
+    if !args.contains("diff") { return true }
+    match arg_str(args, "diff") ?? "" {
+        "none" => false
+        "summary" | "full" => true
+        _ => fail provider_error("unknown_value", "diff must be none, summary or full")
+    }
+}
+
+priv fn character_count(text: str) -> u64 {
+    let count: u64 = 0
+    for _ in text.chars() { count += 1 }
+    count
+}
+
+// Only observations from the original control count. A DOM match does not
+// establish that a site accepted or saved the change.
+priv fn field_result(call: CallContext, data: str, receipt: crab.browser.FieldReceipt) -> Result<crab.protocol.ToolResult, ProviderError> {
+    let outcome = crab.protocol.ToolCallOutcome { delivered:true, changed:receipt.changed, verified:.None, evidence:"" }
+    let note = match receipt.state {
+        .Matched => {
+            outcome.verified = .Dom
+            outcome.evidence = if receipt.changed { "field_matched" } else { "field_already_matched" }
+            if receipt.changed { "The field matched after the page handled the input." } else { "The field already matched the request." }
+        }
+        .Protected => {
+            outcome.evidence = "protected_input_delivered"
+            "Input delivered. The protected value was not read back."
+        }
+        .Mismatch => {
+            outcome.evidence = "field_mismatch"
+            let code = if receipt.changed { "value_mismatch" } else { "no_observable_effect" }
+            let message = if receipt.changed { "The resulting value differed from the request. Read the field before continuing." }
+                else { "The field kept its previous value. Check the control before retrying." }
+            return .Err(ProviderError { code, message, outcome:.Some(outcome) })
+        }
+        .Detached => {
+            outcome.evidence = "field_replaced"
+            return .Err(ProviderError { code:"outcome_unknown", message:"The original control disappeared after input. Inspect the page before retrying.", outcome:.Some(outcome) })
+        }
+    }
+    let result = extra_result(call, data, note, .PageContent)
+    result.outcome = .Some(outcome)
+    .Ok(result)
+}
+
+priv fn field_diff(receipt: crab.browser.FieldReceipt, after: str, bytes: u64, added: Option<u64>) -> str {
+    let preview = if after.len() > 120 { after[..after.floor_char_boundary(120)].clone() } else { after.clone() }
+    let out = ",\"diff\":{\"changed\":${receipt.changed},\"after\":${std.json.encode(preview)},\"after_bytes\":$bytes"
+    if added is .Some(count) { out.push(",\"added_chars\":$count,\"removed_chars\":0") }
+    out.push("}")
+    out
+}

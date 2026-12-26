@@ -58,16 +58,26 @@ priv fn wait_for_browser_approval(p: LocalProvider, mut state: McpState, rpc_id:
     true
 }
 
+// A withdrawn request, a changed page or a failed refresh is not a
+// decision by the person. Keep the reason returned on the wire.
+priv fn withdraw_approval(mut p: LocalProvider, id: u64, error: ProviderError) needs { std.sys.Fs, std.sys.Clock } {
+    let index = find_parked(p.parked, id) ?? return
+    let parked = p.parked[index].clone()
+    let _ = p.parked.try_remove(index)
+    if error.code == "session_ended" {
+        let _ = p.last_actions.remove(parked.call.session_id)
+        return
+    }
+    record_failure(mut p, parked.call, error, parked.started_ms)
+}
+
 priv fn complete_approval(mut p: LocalProvider, id: u64, decision: ApprovalDecision) -> Result<Option<crab.protocol.ToolResult>, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
     if !(decision is .Deny) && !refresh_workspace(mut p) {
-        let _ = p.resolve_approval(id, .Deny)
-        return .Err(provider_error("state_unavailable", "The workspace could not be loaded. No input was delivered."))
+        let error = provider_error("state_unavailable", "The workspace could not be loaded. No input was delivered.")
+        withdraw_approval(mut p, id, error)
+        return .Err(error)
     }
-    let before = p.workspace.clone()
-    let result = p.resolve_approval(id, decision)
-    if !publish_workspace(p, before) { return .Err(provider_error("state_unavailable", "Workspace changes could not be saved. Check the result before retrying.")) }
-    workspace_notices(mut p, before)
-    result
+    p.resolve_approval(id, decision, true)
 }
 
 priv fn approval_response(result: Result<Option<crab.protocol.ToolResult>, ProviderError>, tool: str, revision: str) -> str {
@@ -117,8 +127,9 @@ priv fn poll_approval(mut p: LocalProvider, mut state: McpState, coop: crab.stat
     state.waiting = .None
     let _ = update_approval_queue(p.support_dir, state.session_id, .None)
     if !cancel.is_empty() {
-        let _ = p.resolve_approval(id, .Deny)
-        let env = failure_envelope("The approval was cancelled. No input was delivered.", cancel, waiting.tool, false, .None)
+        let error = provider_error(cancel, "The approval was cancelled. No input was delivered.")
+        withdraw_approval(mut p, id, error)
+        let env = failure_envelope(error.message, error.code, waiting.tool, false, .None)
         return .Some(rpc_result(waiting.rpc_id, env))
     }
     let decision: ApprovalDecision = match choice {

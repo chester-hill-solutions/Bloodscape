@@ -221,16 +221,10 @@ priv fn client_label(params: Map<str, std.json.Value>) -> str {
 
 priv fn execute_mcp(mut p: LocalProvider, call: CallContext, deferred: bool = false) -> Result<crab.protocol.ToolResult, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
     if !refresh_workspace(mut p) {
+        remember_action(mut p, call, "failed", now_ms(), .None, .Some("state_unavailable"))
         return .Err(provider_error("state_unavailable", "Could not safely load the workspace."))
     }
-    let before = p.workspace.clone()
-    let result = execute_checked(mut p, call, .None, deferred)
-    if !publish_workspace(p, before) {
-        let _ = p.waits.remove(call.session_id)
-        return .Err(provider_error("state_unavailable", "The workspace changed or could not be saved. Check the current state before retrying."))
-    }
-    workspace_notices(mut p, before)
-    result
+    p.execute(call, true, deferred)
 }
 
 pub fn mcp_handle_line(mut p: LocalProvider, line: str, mut state: McpState, support: str) -> str needs { std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Clock, kit.Native } {

@@ -107,6 +107,32 @@ priv fn refresh_workspace(mut p: LocalProvider) -> bool needs { std.sys.Fs, kit.
     true
 }
 
+// Keep live documents and their original writers until a close commits.
+// On a conflict discard only the new views and reservations made by this call.
+priv fn finish_tab_changes(mut p: LocalProvider, call: CallContext, before: crab.state.Workspace,
+        rollback: Option<crab.state.CooperationFile>) needs { std.sys.Fs, kit.Native } {
+    let prior = agent_tabs(before, call.grant.profile_id.raw_value)
+    let current = agent_tabs(p.workspace, call.grant.profile_id.raw_value)
+    for id in prior.keys_view() {
+        if current.contains(id) { continue }
+        if rollback is .Some(control) {
+            if control.writer(id).is_none() {
+                let _ = change_writer(p.support_dir, call.session_id, id, .Rollback { unclaimed:control.unclaimed_tabs.contains(id) })
+            }
+        } else {
+            if crab.browser.tab_by_id(p.engine, id).is_some() { let _ = p.engine.close_tab(id) }
+            let _ = change_writer(p.support_dir, call.session_id, id, .Close)
+        }
+    }
+    if rollback.is_some() {
+        for id in current.keys_view() {
+            if prior.contains(id) { continue }
+            let _ = p.engine.close_tab(id)
+            let _ = change_writer(p.support_dir, call.session_id, id, .Close)
+        }
+    }
+}
+
 priv fn publish_workspace(p: LocalProvider, before: crab.state.Workspace) -> bool needs { std.sys.Fs, kit.Native } {
     if p.support_dir.is_empty() || p.workspace == before { return true }
     let path = workspace_path(p.support_dir)

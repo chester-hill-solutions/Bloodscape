@@ -31,16 +31,16 @@ priv fn find_text_from(text: str, needle: str, from: u64) -> Option<u64> {
     (try text.find_from(needle, from)).ok()
 }
 
-priv fn close_own_tab(mut p: LocalProvider, item_id: str) -> bool needs { std.sys.Fs, kit.Native } {
-    let _ = p.engine.close_tab(item_id.clone())
-    match crab.state.item_location(p.workspace.clone(), item_id.clone()) {
-        .Some(loc) => {
-            let wid = p.workspace.windows[loc.0].id.raw_value.clone()
-            let sid = p.workspace.windows[loc.0].spaces[loc.1].id.raw_value.clone()
-            let res: Result<bool, crab.state.StateError> = try { .Ok(crab.state.close_tab(mut p.workspace, crab.protocol.id(wid), crab.protocol.id(sid), crab.protocol.id(item_id), true, 0.0)?) } catch { e => .Err(e) }
-            res is .Ok(true)
-        }
-        .None => false
+// Stage the sidebar edit without loading a lazy tab or dropping a live one.
+priv fn close_own_tab(mut p: LocalProvider, item: str, pane_only: bool = false) -> bool fails { ProviderError } {
+    let loc = crab.state.item_location(p.workspace, item) ?? fail provider_error("no_such_tab", "No tab with that id.")
+    let wid = p.workspace.windows[loc.0].id.clone()
+    let sid = p.workspace.windows[loc.0].spaces[loc.1].id.clone()
+    loop {
+        let _ = try { crab.state.close_tab(mut p.workspace, wid, sid, crab.protocol.id(item.clone()), true, 0.0)? }
+            catch { e => fail map_state_error(e) }
+        if crab.state.item_location(p.workspace, item).is_none() { return true }
+        if pane_only { return false }
     }
 }
 
@@ -293,8 +293,10 @@ priv fn extra_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.j
         let item = try { resolve_tab(p.clone(), grant.clone(), tab_id.clone())? } catch { e => return .Err(e) }
         ensure_engine_tab(mut p, item.clone())
         let dialog_id = match required_str(args.clone(), "dialog_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
-        let accept = arg_bool(args.clone(), "accept", false)
+        let accept = try { action_flag(args, "accept", true)? } catch { e => return .Err(e) }
         let prompt_text = arg_str(args.clone(), "prompt_text")
+        if args.contains("prompt_text") && prompt_text.is_none() { return .Err(provider_error("invalid_argument", "Send prompt_text as a string.")) }
+        if prompt_text is .Some(text) && text.len() > 4096 { return .Err(provider_error("out_of_range", "Prompt text exceeds 4096 bytes.")) }
         let nat = "{\"tabId\":"
         nat.push(std.json.encode(item.clone()))
         nat.push(",\"id\":")
@@ -558,7 +560,7 @@ priv fn run_steps(mut p: LocalProvider, call: CallContext, args: Map<str, std.js
         let res: Result<crab.protocol.ToolResult, ProviderError> = if preflight is .Some(err) {
             record_failure(mut p, step_call, err, now_ms())
             .Err(err.clone())
-        } else { p.execute(step_call) }
+        } else { p.execute(step_call, call.publish_steps) }
         if count > 0 { out.push(",") }
         if preflight.is_none() { count += 1 }
         out.push("{\"index\":")

@@ -75,11 +75,11 @@ priv fn collect_tab_ids(mut tabs: Map<str, str>, space_id: str, items: Vec<crab.
     }
 }
 
-priv fn agent_tabs(ws: crab.state.Workspace) -> Map<str, str> {
+priv fn agent_tabs(ws: crab.state.Workspace, profile: str = "pf_agent") -> Map<str, str> {
     let tabs: Map<str, str> = Map.new()
     for win in ws.windows {
         for space in win.spaces {
-            if space.profile_id.raw_value != "pf_agent" { continue }
+            if space.profile_id.raw_value != profile { continue }
             collect_tab_ids(mut tabs, space.id.raw_value, space.top_apps)
             collect_tab_ids(mut tabs, space.id.raw_value, space.pinned)
             collect_tab_ids(mut tabs, space.id.raw_value, space.unpinned)
