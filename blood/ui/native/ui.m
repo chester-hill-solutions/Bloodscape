@@ -3361,6 +3361,7 @@ static void DocumentChanged(CrabWindowController *ui, NSString *tab) {
     NSString *tab = self.tabId;
     NSString *key = keyPath ?: @"";
     BOOL nowLoading = NO;
+    id oldValue = change[NSKeyValueChangeOldKey];
     id newValue = change[NSKeyValueChangeNewKey];
     if ([newValue isKindOfClass:NSNumber.class]) nowLoading = [newValue boolValue];
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -3389,7 +3390,7 @@ static void DocumentChanged(CrabWindowController *ui, NSString *tab) {
             NSURL *url = [newValue isKindOfClass:NSURL.class] ? newValue : nil;
             if (share && (url.user || url.password || TransientAddress(url.absoluteString) || ![WebOrigin(url) isEqual:share[@"origin"]]))
                 RevokeShare(share);
-            else if (share && ![change[NSKeyValueChangeOldKey] isEqual:newValue])
+            else if (share && ![oldValue isEqual:newValue])
                 InvalidateSharedRead((id)self.web);
         }
         SyncWebViewState(ui, tab);

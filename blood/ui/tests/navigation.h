@@ -78,7 +78,9 @@ static void TestNavigation(CrabWindowController *ui) {
     CHECK(page && page.window == window && ![tid isEqual:initial]);
     Until(^BOOL{ return [page.title isEqual:@"First"] && !page.loading && gHistory.count; });
     CHECK(gHistory.count == 1 && [gHistory[0][@"url"] isEqual:dest] && [gHistory[0][@"visitCount"] isEqual:@1]);
-    CHECK([ui->_address.stringValue isEqual:dest] && ui->_statusBanner.hidden);
+    // The delegate saves the visit synchronously. The toolbar observes
+    // the redirect and loading state on a later main-queue turn.
+    Until(^BOOL{ return [ui->_address.stringValue isEqual:dest] && ui->_statusBanner.hidden && !ui->_stopButton.enabled; });
     CHECK(!page.canGoBack && !ui->_backButton.enabled && !ui->_forwardButton.enabled);
     // A new history entry need not change URL, title or loading state.
     CHECK([PageString(page,@"history.pushState({part:2}, '', location.href); String(history.state.part)") isEqual:@"2"]);
