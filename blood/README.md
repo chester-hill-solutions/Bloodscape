@@ -578,6 +578,10 @@ window that opened Library. If you’re editing an address or a message,
 The page loads when you select the tab. Switching profiles closes Library
 and clears its search. The shell never receives an unsubmitted address.
 
+Press **⌘D** to add or remove a bookmark. In **Library → Bookmarks**,
+select a page and choose **Rename…** to change its label without changing
+the address. Other windows in the same profile show the new label.
+
 **⌘K** opens the command palette for the current window. Search by command
 or menu name. For equally good matches, frequently used commands rise, with
 their weight halving every two weeks. `command-usage.json` stores action
@@ -657,12 +661,18 @@ file selection retain their separate approval rules.
 
 ## Saving and recovery
 
+Blood saves history and bookmark changes as you browse. A busy file waits
+five seconds for another attempt while other lists keep saving. Removing
+a visit or renaming a bookmark applies only to the entry you saw. A later
+visit or a replacement bookmark survives. New profiles and any edits still
+waiting to be saved go into the normal quit handoff.
+
 On quit, AppKit writes the public window state and pending edits to a private
 `ui-patch.json`. Blood checks the window and profile relationships, applies
 the edits and removes the file after the workspace save succeeds. If a save
 fails, leave the patch in place, check permissions and free space, and open
 CrabScape again. It retries the pending save before opening a window.
-The history and workspace files record the batch ID with the change, so a
+The history, bookmarks and workspace files record the batch ID with the change, so a
 retry after a partial save does not count visits twice or undo a later
 workspace edit. An older build's unnumbered handoff is copied aside for
 manual recovery because it may already have been applied.

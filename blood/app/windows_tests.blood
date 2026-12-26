@@ -235,6 +235,117 @@ test "Library opens only the reviewed saved conversation and distinguishes a tra
     }
 }
 
+test "live Library saves require one validated store, a durable profile and an available lock" {
+    provide { std.sys.Host, kit.Native, crab.ui.Ui } {
+        let t = std.test.TempDir.with_prefix("crab-live-library")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let workspace = workspace_path(dir)
+        assert crab.state.save_workspace(workspace, test_workspace())?
+        let inbox = WorkInbox {}
+        let google = GoogleLink {}
+        for store in ["history", "bookmarks"] {
+            let path = std.path.join(dir, "$store.json")
+            let add = if store == "history" { "history_add" } else { "bookmark_add" }
+            let op = "{\"kind\":\"$add\",\"url\":\"https://local.test/\",\"profile_id\":\"pf_personal\",\"title\":\"https://login.test/callback?code=private\",\"at\":9.5}"
+            let batch = "{\"kind\":\"library_sync\",\"store\":\"$store\",\"batch_id\":\"first\",\"ops\":[$op]}"
+            for bad in [batch.replace("first", ""), batch.replace("pf_personal", "missing"), batch.replace("pf_personal", "pf_agent"),
+                        batch.replace("local.test/", "login.test/?code=private"), batch.replace("9.5", "0"),
+                        batch.replace(add, "history_clear"), batch.replace(add, "history_remove"),
+                        batch.replace(op, "$op,${op.replace("pf_personal", "missing")}"),
+                        batch.replace(op, "$op,${op.replace(add, "bookmark_remove")}"),
+                        batch.replace(op, "$op,${op.replace("https://local", "file://local")}") ] {
+                assert ui_response(mut inbox, mut google, dir, bad) == "{}"
+                assert !std.sys.Fs.exists(path)?
+            }
+            for held in [workspace.clone(), path.clone()] {
+                assert std.sys.Fs.with_lock("$held.lock", .Exclusive, || -> bool { !sync_library(dir, batch) })?
+                assert !std.sys.Fs.exists(path)?
+            }
+            assert crab.state.write_text_atomic(path, "{broken")?
+            assert !sync_library(dir, batch) && std.sys.Fs.read_text(path)? == "{broken"
+            assert !std.sys.Fs.exists(std.path.join(dir, "$store.recovery-1.json"))?
+            std.sys.Fs.remove(path)?
+            assert ui_response(mut inbox, mut google, dir, batch) == r#"{"saved":true}"#
+            let saved = std.sys.Fs.read_text(path)?
+            assert (std.sys.Fs.stat(path)?.mode & 0o777) == 0o600
+            assert saved.contains("Sign in") && !saved.contains("private")
+            assert sync_library(dir, batch) && std.sys.Fs.read_text(path)? == saved
+        }
+    }
+}
+
+test "live Library retries preserve later visits, identical timestamps, replacement bookmarks and other profiles" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("crab-live-rows")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let history = std.path.join(dir,"history.json")
+        let bookmarks = std.path.join(dir,"bookmarks.json")
+        assert crab.state.save_workspace(workspace_path(dir), test_workspace())?
+        let profile = Option.Some(pid("pf_personal"))
+        let other = Option.Some(pid("pf_agent"))
+        let url = "https://shared.test/"
+        let at = "1765656789.1234567"
+        let add = "{\"kind\":\"library_sync\",\"store\":\"history\",\"batch_id\":\"first\",\"ops\":[{\"kind\":\"history_add\",\"url\":\"$url\",\"profile_id\":\"pf_personal\",\"title\":\"Original\",\"at\":$at}]}"
+        let remove = "{\"kind\":\"library_sync\",\"store\":\"history\",\"batch_id\":\"remove\",\"ops\":[{\"kind\":\"history_remove\",\"url\":\"$url\",\"profile_id\":\"pf_personal\",\"id\":\"ui\",\"seen_at\":$at,\"seen_count\":1}]}"
+        assert sync_library(dir, add)
+        assert crab.state.update_history(history, "", [
+            .Visit { profile: profile.clone(), url: url.clone(), at: std.num.parse_f64(at)?, title: "Later" },
+            .Visit { profile: other.clone(), url: url.clone(), at: 1770000000.0, title: "Other" }
+        ])
+        assert sync_library(dir, add) && sync_library(dir, remove)
+        let before = crab.state.load_history(history, 10)?
+        assert before.entries.len() == 2 && before.entries[1].visit_count == 2 && before.entries[1].title == "Later"
+        assert sync_library(dir, remove.replace("\"remove\"", "\"again\"").replace("count\":1", "count\":2"))
+        let after = crab.state.load_history(history, 10)?
+        assert after.entries.len() == 1 && after.entries[0].profile_id == other
+
+        let save = add.replace("\"history\"", "\"bookmarks\"").replace("history_add", "bookmark_add")
+        let forget = remove.replace("\"history\"", "\"bookmarks\"").replace("history_remove", "bookmark_remove").replace("\"seen_count\":1", "\"seen_title\":\"Replacement\"")
+        assert !sync_library(dir, save.replace("bookmark_add", "history_add"))
+        assert sync_library(dir, save)
+        assert crab.state.update_bookmarks(bookmarks, "", [
+            .Remove { id: "", url: url.clone(), profile: profile.clone(), seen_at: .None, seen_title: .None },
+            .Add { url: url.clone(), profile: profile.clone(), title: "Replacement", at: 1770000000.0 },
+            .Add { url: url.clone(), profile: other.clone(), title: "Other", at: 1770000000.0 }
+        ])
+        assert sync_library(dir, save) && sync_library(dir, forget)
+        let b = crab.state.load_bookmarks(bookmarks, 10)?
+        assert b.rows.len() == 2 && b.rows[1].title == "Replacement" && b.rows[0].id != b.rows[1].id
+        assert sync_library(dir, forget.replace("\"remove\"", "\"again\"").replace(at,"1770000000"))
+        let left = crab.state.load_bookmarks(bookmarks, 10)?
+        assert left.rows.len() == 1 && left.rows[0].profile_id == other
+    }
+}
+
+test "live Library renames the displayed bookmark without recreating it or replacing a later name" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("crab-rename-bookmark")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let path = std.path.join(dir, "bookmarks.json")
+        assert crab.state.save_workspace(workspace_path(dir), test_workspace())?
+        let add = r#"{"kind":"bookmark_add","profile_id":"pf_personal","url":"https://read.test/","title":"First","at":1.25}"#
+        let rename = r#"{"kind":"bookmark_rename","profile_id":"pf_personal","url":"https://read.test/","title":"Reading 📖","seen_at":1.25,"seen_title":"First"}"#
+        let batch = "{\"kind\":\"library_sync\",\"store\":\"bookmarks\",\"batch_id\":\"one\",\"ops\":[$add,$rename]}"
+        for invalid in [batch.replace("Reading 📖", " "), batch.replace("Reading 📖", "https://login.test/?code=private"),
+                        batch.replace("seen_at", "missing"), batch.replace("seen_title", "missing")] {
+            assert !sync_library(dir, invalid) && !std.sys.Fs.exists(path)?
+        }
+        assert sync_library(dir, batch)
+        let first = crab.state.load_bookmarks(path, 10)?.rows[0].clone()
+        assert first.title == "Reading 📖" && first.created_at == 1.25
+        let stale = "{\"kind\":\"library_sync\",\"store\":\"bookmarks\",\"batch_id\":\"two\",\"ops\":[$rename]}".replace("Reading 📖", "Stale")
+        assert sync_library(dir, stale)
+        assert crab.state.load_bookmarks(path, 10)?.rows[0] == first
+        let old_remove = stale.replace("two", "three").replace("bookmark_rename", "bookmark_remove").replace("\"title\":", "\"id\":")
+        assert sync_library(dir, old_remove) && crab.state.load_bookmarks(path, 10)?.rows.len() == 1
+        assert sync_library(dir, old_remove.replace("three","four").replace("First","Reading 📖"))
+        assert sync_library(dir, stale.replace("two","five")) && crab.state.load_bookmarks(path, 10)?.rows.is_empty()
+    }
+}
+
 test "live download batches save finished transfers and preserve busy, damaged and newer stores" {
     provide { std.sys.Host, kit.Native, crab.ui.Ui } {
         let tmp = std.test.TempDir.with_prefix("crab-live-download")?
@@ -245,7 +356,7 @@ test "live download batches save finished transfers and preserve busy, damaged a
         let inbox = WorkInbox {}
         let google = GoogleLink {}
         let file = r#"{"kind":"download_record","id":"first","file_name":"receipt.txt","source_url":"https://example.test/oauth?code=secret","destination":"/folder/receipt.txt","state":"completed","started_at":1500000000.125,"file_identity":"local","profile_id":"pf_personal","received_bytes":7,"total_bytes":7}"#
-        let batch = "{\"kind\":\"download_sync\",\"ops\":[$file]}"
+        let batch = "{\"kind\":\"library_sync\",\"store\":\"downloads\",\"batch_id\":\"initial\",\"ops\":[$file]}"
         for bad in [batch.replace("pf_personal", "missing"), batch.replace("pf_personal", "pf_agent"),
                     batch.replace("completed", "receiving"), batch.replace("state", "unknown"),
                     batch.replace("download_record", "history_add"), batch.replace("first", ""),
@@ -273,7 +384,7 @@ test "live download batches save finished transfers and preserve busy, damaged a
         let other = crab.state.Download { id: "first", file_name: "agent", profile_id: .Some(pid("pf_agent")), state: .Completed }
         assert crab.state.update_downloads(path, [.Record { row: other.clone() }]).is_some()
         let remove = r#"{"kind":"downloads_remove","id":"first","profile_id":"pf_personal","started_at":1500000000.125}"#
-        let changed = "{\"kind\":\"download_sync\",\"ops\":[$remove,${file.replace("first", "second")}]}"
+        let changed = "{\"kind\":\"library_sync\",\"store\":\"downloads\",\"batch_id\":\"next\",\"ops\":[$remove,${file.replace("first", "second")}]}"
         assert ui_response(mut inbox, mut google, dir, changed.replace("completed", "receiving")) == "{}"
         assert crab.state.load_downloads(path, 10)?.rows.len() == 2
         assert ui_response(mut inbox, mut google, dir, changed) == ok

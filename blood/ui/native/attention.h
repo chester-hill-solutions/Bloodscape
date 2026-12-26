@@ -106,7 +106,7 @@ static void AfterSheet(CrabWindowController *ui, NSWindow *host, NSWindow *sheet
 
 // Keep invalid input editable in the original sheet. Revalidate on Save:
 // another window may have taken the name while this one was open.
-typedef NS_ENUM(NSInteger, CrabNameKind) { TabName, SpaceName, ProfileName };
+typedef NS_ENUM(NSInteger, CrabNameKind) { TabName, SpaceName, ProfileName, BookmarkName };
 @interface CrabNameField : NSTextField <NSTextFieldDelegate>
 @property(nonatomic) CrabNameKind kind;
 @property(nonatomic,weak) NSDictionary *profile;
@@ -136,16 +136,19 @@ typedef NS_ENUM(NSInteger, CrabNameKind) { TabName, SpaceName, ProfileName };
 - (void)controlTextDidChange:(NSNotification *)notification { [self validName]; }
 @end
 
+static BOOL LibraryReady(CrabWindowController *ui);
+
 static void NameSheet(CrabWindowController *ui, CrabNameKind kind, NSString *initial, void (^apply)(NSString *)) {
-    if (!BrowserWindowReady(ui)) return;
-    NSWindow *host = ui->_window;
+    BOOL bookmark = kind == BookmarkName;
+    if (!(bookmark ? LibraryReady(ui) : BrowserWindowReady(ui))) return;
+    NSWindow *host = bookmark ? ui->_libraryPanel : ui->_window;
     if ([host.firstResponder isKindOfClass:NSTextView.class] && [(NSTextView *)host.firstResponder hasMarkedText]) return;
     BOOL create = initial == nil;
     NSDictionary *profile = ProfileForId(ui->_space[@"profileId"]);
     NSString *oldProfile = profile[@"name"], *oldSpace = ui->_space[@"title"];
     InteractionCheck current = TrackTab(ui);
     NSUInteger intent = ++ui->_captureIntent;
-    NSString *noun = kind == TabName ? @"Tab" : kind == SpaceName ? @"Space" : @"Profile";
+    NSString *noun = bookmark ? @"Bookmark" : kind == TabName ? @"Tab" : kind == SpaceName ? @"Space" : @"Profile";
     NSAlert *sheet = [NSAlert new];
     sheet.messageText = [NSString stringWithFormat:@"%@ %@", create ? @"New" : @"Rename", noun];
     NSView *box = [[NSView alloc] initWithFrame:NSMakeRect(0,0,320,51)];
@@ -170,7 +173,7 @@ static void NameSheet(CrabWindowController *ui, CrabNameKind kind, NSString *ini
     [sheet beginSheetModalForWindow:host completionHandler:^(NSModalResponse result) {
         if (result != NSAlertFirstButtonReturn || !field.validName) return;
         AfterSheet(ui, host, sheet.window, ^{
-            if (!current() || !BrowserWindowReady(ui) || intent != ui->_captureIntent ||
+            if (!current() || !(bookmark ? LibraryReady(ui) : BrowserWindowReady(ui)) || intent != ui->_captureIntent ||
                 ![oldProfile isEqual:profile[@"name"]] || ![oldSpace isEqual:ui->_space[@"title"]]) return;
             NSString *name = field.validName;
             if (name && ![name isEqual:initial]) apply(name);

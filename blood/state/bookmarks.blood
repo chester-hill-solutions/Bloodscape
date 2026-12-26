@@ -16,11 +16,14 @@ pub struct Bookmark {
 @derive(std.Json, std.Eq, std.Show)
 pub struct BookmarksSnapshot {
     pub bookmarks: Vec<Bookmark>
+    @std.Json(rename: "lastBatch", omit_empty)
+    pub last_batch: str = ""
 }
 
 pub struct Bookmarks {
     pub limit: u64
     pub rows: Vec<Bookmark>
+    pub last_batch: str = ""
 }
 
 pub fn Bookmarks.new(limit: u64) -> Bookmarks {
@@ -44,16 +47,50 @@ pub fn Bookmarks.add(mut b: Bookmarks, url: str, title: str, profile: Option<cra
     if !is_bookmarkable(url) { return false }
     for i in 0..b.rows.len() {
         if b.rows[i].url == url && b.rows[i].profile_id == profile {
-            if !title.is_empty() { b.rows[i].title = saved_page_title(title) }
+            if at >= b.rows[i].created_at && !title.is_empty() { b.rows[i].title = saved_page_title(title) }
             return true
         }
     }
-    let row = Bookmark { id: fresh_id("b", at), url: url.clone(), title: saved_page_title(title), created_at: at, profile_id: profile.clone() }
-    let next: Vec<Bookmark> = [row]
-    for r in b.rows.clone() { next.push(r.clone()) }
-    b.rows = next
-    if b.rows.len() > b.limit { b.rows = b.rows.slice(0, b.limit) }
+    let id = library_id("b", at, { candidate =>
+        for r in b.rows { if r.id == candidate { return true } }
+        false
+    })
+    let row = Bookmark { id, url: url.clone(), title: saved_page_title(title), created_at: at, profile_id: profile.clone() }
+    b.rows.insert(0, move row) ?? return false
+    if b.rows.len() > b.limit { let _ = b.rows.pop() ?? return false }
     true
+}
+
+pub enum BookmarkEdit {
+    Add { url: str, title: str, profile: Option<crab.protocol.StableId>, at: f64 }
+    Rename { url: str, profile: Option<crab.protocol.StableId>, seen_at: f64, seen_title: str, title: str }
+    Remove { url: str, id: str, profile: Option<crab.protocol.StableId>, seen_at: Option<f64>, seen_title: Option<str> }
+}
+
+priv fn apply_bookmark_edit(mut b: Bookmarks, edit: BookmarkEdit) -> bool {
+    match edit {
+        .Add { url, title, profile, at } => b.add(url, title, profile, at)
+        .Rename { url, profile, seen_at, seen_title, title } => {
+            let name = title.trim()
+            if name.is_empty() || is_sign_in_title(name) || !is_bookmarkable(url) { return false }
+            for c in name.chars() { if c < 32 || c == 127 { return false } }
+            for row in mut b.rows {
+                if row.profile_id == profile && row.url == url && row.created_at == seen_at && row.title == seen_title {
+                    row.title = name
+                    break
+                }
+            }
+            true
+        }
+        .Remove { url, id, profile, seen_at, seen_title } => {
+            b.rows = b.rows.filter { row =>
+                row.profile_id != profile || (seen_at.is_some() && seen_at != .Some(row.created_at)) ||
+                    (seen_title.is_some() && seen_title != .Some(row.title.clone())) ||
+                    if !url.is_empty() { row.url != url } else { row.id != id }
+            }
+            true
+        }
+    }
 }
 
 pub fn Bookmarks.remove_url(mut b: Bookmarks, url: str) -> bool {

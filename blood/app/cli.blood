@@ -557,6 +557,9 @@ priv struct LibraryEdit {
     title: str = ""
     url: str = ""
     at: f64 = 0.0
+    seen_at: Option<f64> = .None
+    seen_count: Option<u64> = .None
+    seen_title: Option<str> = .None
     file_name: str = "Download"
     file_identity: str = ""
     source_url: str = ""
@@ -568,7 +571,9 @@ priv struct LibraryEdit {
 }
 
 @derive(std.Json)
-priv struct DownloadBatch {
+priv struct LibraryBatch {
+    store: str
+    batch_id: str
     ops: Vec<LibraryEdit>
 }
 
@@ -593,22 +598,9 @@ priv fn download_edit(move e: LibraryEdit) -> Option<crab.state.DownloadEdit> {
     } })
 }
 
-priv fn sync_downloads(support: str, input: str) -> bool needs { std.sys.Fs } {
-    let batch = std.json.decode<DownloadBatch>(input) ?? return false
-    if batch.ops.is_empty() || batch.ops.len() > 100 { return false }
-    let w = (crab.state.load_workspace(workspace_path(support)) ?? return false) ?? return false
-    let edits: Vec<crab.state.DownloadEdit> = []
-    for e in batch.ops {
-        let pi = crab.state.profile_index(w, e.profile_id) ?? return false
-        if w.profiles[pi].is_incognito || w.profiles[pi].is_agent_profile || e.started_at.is_none() { return false }
-        edits.push(download_edit(e.clone()) ?? return false)
-    }
-    crab.state.update_downloads(std.path.join(support, "downloads.json"), edits, true).is_some()
-}
-
 priv struct UiChanges {
     history: Vec<crab.state.HistoryEdit> = []
-    bookmarks: Vec<LibraryEdit> = []
+    bookmarks: Vec<crab.state.BookmarkEdit> = []
     downloads: Vec<crab.state.DownloadEdit> = []
     // Only older builds put preferences in a pending quit patch.
     legacy_preferences: Option<crab.state.Preferences> = .None
@@ -618,29 +610,73 @@ priv fn edit_profile(edit: LibraryEdit) -> Option<crab.protocol.StableId> {
     if edit.profile_id.is_empty() { .None } else { .Some(pf_id(edit.profile_id)) }
 }
 
-priv fn commit_ui_stores(changes: UiChanges, scene: UiScene, support: str) -> bool needs { std.sys.Fs } {
+// A live batch targets a single atomic replacement. Legacy quit handoffs
+// share the same decoder, but may predate revision-checked row removals.
+priv fn UiChanges.collect(mut changes: UiChanges, move e: LibraryEdit, store: str = "") -> bool {
+    let profile = edit_profile(e)
+    let live = !store.is_empty()
+    if e.kind == "download_record" || e.kind == "downloads_remove" {
+        if live && (store != "downloads" || e.started_at.is_none()) { return false }
+        changes.downloads.push(download_edit(move e) ?? return false)
+        return true
+    }
+    if e.kind == "history_clear" {
+        if live || profile.is_none() { return false }
+        changes.history.push(.Clear { profile })
+        return true
+    }
+    if e.kind == "bookmark_rename" {
+        if (live && store != "bookmarks") || profile.is_none() { return false }
+        changes.bookmarks.push(.Rename { url: e.url, title: e.title, profile,
+            seen_at: e.seen_at ?? return false, seen_title: e.seen_title ?? return false })
+        return true
+    }
+    let history = e.kind == "history_add" || e.kind == "history_remove"
+    if !history && e.kind != "bookmark_add" && e.kind != "bookmark_remove" { return false }
+    if live && store != (if history { "history" } else { "bookmarks" }) { return false }
+    if e.kind == "history_add" || e.kind == "bookmark_add" {
+        if crab.state.is_sign_in_address(e.url) { return !live }
+        if live && e.at <= 0.0 { return false }
+        if history { changes.history.push(.Visit { url: e.url, title: e.title, profile, at: e.at }) }
+        else { changes.bookmarks.push(.Add { url: e.url, title: e.title, profile, at: e.at }) }
+    } else {
+        if live && (e.id.is_empty() || e.url.is_empty() || e.seen_at.is_none() ||
+            (if history { e.seen_count.is_none() } else { e.seen_title.is_none() })) { return false }
+        if history { changes.history.push(.Remove { id: e.id, url: e.url, profile, seen_at: e.seen_at, seen_count: e.seen_count }) }
+        else { changes.bookmarks.push(.Remove { id: e.id, url: e.url, profile, seen_at: e.seen_at, seen_title: e.seen_title }) }
+    }
+    true
+}
+
+priv fn sync_library(support: str, input: str) -> bool needs { std.sys.Fs } {
+    let batch = std.json.decode<LibraryBatch>(input) ?? return false
+    if batch.store.is_empty() || batch.batch_id.is_empty() || batch.batch_id.len() > 100 ||
+        batch.ops.is_empty() || batch.ops.len() > 100 { return false }
+    let path = workspace_path(support)
+    std.sys.Fs.with_lock("$path.lock", .SharedNonBlocking, || -> bool {
+        let w = (crab.state.load_workspace(path) ?? return false) ?? return false
+        let changes = UiChanges {}
+        for e in batch.ops {
+            let pi = crab.state.profile_index(w, e.profile_id) ?? return false
+            if w.profiles[pi].is_incognito || w.profiles[pi].is_agent_profile { return false }
+            if !changes.collect(e.clone(), batch.store) { return false }
+        }
+        commit_ui_stores(changes, UiScene { batch_id: batch.batch_id.clone() }, support, true)
+    }) ?? false
+}
+
+priv fn commit_ui_stores(changes: UiChanges, scene: UiScene, support: str, live: bool = false) -> bool needs { std.sys.Fs } {
     if !changes.bookmarks.is_empty() {
         let path = std.path.join(support, "bookmarks.json")
-        let b = crab.state.load_bookmarks(path, crab.state.DEFAULT_BOOKMARK_LIMIT) ?? return false
-        for e in changes.bookmarks {
-            let profile = edit_profile(e)
-            if e.kind == "bookmark_add" {
-                if !b.add(e.url, e.title, profile, e.at) { return false }
-            } else {
-                b.rows = b.rows.filter { row =>
-                    row.profile_id != profile || if !e.url.is_empty() { row.url != e.url } else { row.id != e.id }
-                }
-            }
-        }
-        if !(crab.state.save_bookmarks(path, b) ?? false) { return false }
+        if !crab.state.update_bookmarks(path, scene.batch_id, changes.bookmarks, live) { return false }
     }
     if !changes.history.is_empty() {
         let path = std.path.join(support, "history.json")
-        if !crab.state.update_history(path, scene.batch_id, changes.history) { return false }
+        if !crab.state.update_history(path, scene.batch_id, changes.history, live) { return false }
     }
     if !changes.downloads.is_empty() {
         let path = std.path.join(support, "downloads.json")
-        if crab.state.update_downloads(path, changes.downloads).is_none() { return false }
+        if crab.state.update_downloads(path, changes.downloads, live).is_none() { return false }
     }
     if changes.legacy_preferences.is_some() || (!scene.window_placements.is_empty() && !support.is_empty()) {
         let path = std.path.join(support, "settings.json")
@@ -774,24 +810,11 @@ priv fn apply_ui_ops(mut w: crab.state.Workspace, root: std.json.Value, support:
             if !(crab.state.Settings.validate(s) ?? false) { return false }
             changes.legacy_preferences = .Some(s.preferences())
         }
-        if kind == "bookmark_add" || kind == "bookmark_remove" || kind == "history_add" ||
+        if kind == "bookmark_add" || kind == "bookmark_remove" || kind == "bookmark_rename" || kind == "history_add" ||
            kind == "history_remove" || kind == "history_clear" || kind == "download_record" || kind == "downloads_remove" {
             let e = std.json.decode<LibraryEdit>(std.json.encode(entry)) ?? return false
             if ui_profile_incognito(w, e.profile_id) { continue }
-            if (kind == "history_add" || kind == "bookmark_add") && crab.state.is_sign_in_address(e.url) { continue }
-            if kind.starts_with("bookmark_") { changes.bookmarks.push(e) }
-            else if kind.starts_with("history_") {
-                let profile = edit_profile(e)
-                if kind == "history_add" {
-                    changes.history.push(.Visit { url: e.url, title: e.title, profile, at: e.at })
-                } else if kind == "history_clear" {
-                    // Only pre-review recovery patches can contain this edit.
-                    if profile.is_none() { return false }
-                    changes.history.push(.Clear { profile })
-                }
-                else { changes.history.push(.Remove { id: e.id, url: e.url, profile }) }
-            }
-            else { changes.downloads.push(download_edit(move e) ?? return false) }
+            if !changes.collect(move e) { return false }
         }
     }
     if scene is .Some(snapshot) {
@@ -836,8 +859,8 @@ priv fn ui_response(mut inbox: WorkInbox, mut google: GoogleLink, support: str, 
         return agent_tab_request(support, input, kind == .Some("keep_agent_tab"))
     }
     if kind == .Some("link") { return link_response(input) }
-    if kind == .Some("download_sync") {
-        return if sync_downloads(support, input) { r#"{"saved":true}"# } else { "{}" }
+    if kind == .Some("library_sync") {
+        return if sync_library(support, input) { r#"{"saved":true}"# } else { "{}" }
     }
     if kind == .Some("settings_read") || kind == .Some("settings_save") {
         let edit: Option<crab.state.SettingsEdit> = if kind == .Some("settings_save") {
@@ -928,11 +951,11 @@ priv fn run_workspace_ui(support: str, url_override: str, shell_control: bool) -
     let w = load_workspace_or_report(support) ?? return ui_store_blocked(support, "workspace.json")
     if !enter_runtime(support) { ui_storage_notice(support, "Agent tabs are unavailable", "Check the permissions on agent-tabs.lock and reopen CrabScape.") }
     let patch_path = std.path.join(support, "ui-patch.json")
-    let history = crab.state.inspect_history(std.path.join(support, "history.json"), 500) ?? {
+    let history = crab.state.inspect_history(std.path.join(support, "history.json"), crab.state.DEFAULT_HISTORY_LIMIT) ?? {
         ui_storage_notice(support, "History is unavailable", "CrabScape couldn’t read or back up history.json. Visits won’t be recorded this session. Check permissions and free space, then reopen CrabScape.")
         crab.state.StoreRead { value: crab.state.History.new(0) }
     }
-    let bookmarks = crab.state.inspect_bookmarks(std.path.join(support, "bookmarks.json"), 500) ?? return ui_store_blocked(support, "bookmarks.json")
+    let bookmarks = crab.state.inspect_bookmarks(std.path.join(support, "bookmarks.json"), crab.state.DEFAULT_BOOKMARK_LIMIT) ?? return ui_store_blocked(support, "bookmarks.json")
     let downloads = crab.state.inspect_downloads(std.path.join(support, "downloads.json"), 500) ?? return ui_store_blocked(support, "downloads.json")
     let loaded = crab.state.inspect_settings(std.path.join(support, "settings.json")) ?? return ui_store_blocked(support, "settings.json")
     let backups: Vec<str> = []

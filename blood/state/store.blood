@@ -239,15 +239,18 @@ pub struct StoreRead<T> {
     pub recovery: str = ""
 }
 
-priv fn read_snapshot<T: std.Json>(path: str, move empty: T, valid: (T) -> bool) -> StoreRead<T> needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn read_snapshot<T: std.Json>(path: str, move empty: T, valid: (T) -> bool, recover: bool = true) -> StoreRead<T> needs { std.sys.Fs } fails { std.sys.IoError } {
     let raw = read_store_bytes(path)? ?? return StoreRead { value: empty }
     let snap: Option<T> = try { .Some(std.json.decode<T>(std.text.from_utf8_slice(raw)?)?) } catch { _ => .None }
     if snap is .Some(value) && valid(value) { return StoreRead { value } }
+    // Idle saves must not turn a damaged file into an empty list, or create
+    // another recovery copy on each retry. Leave recovery to startup or quit.
+    if !recover { fail std.sys.IoError { kind: .Invalid, path: path.clone() } }
     StoreRead { value: empty, recovery: backup_bytes(path, raw)? }
 }
 
-pub fn inspect_history(path: str, limit: u64) -> StoreRead<History> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let snap = read_snapshot(path, HistorySnapshot { entries: [] }, { _ => true })?
+pub fn inspect_history(path: str, limit: u64, recover: bool = true) -> StoreRead<History> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let snap = read_snapshot(path, HistorySnapshot { entries: [] }, { _ => true }, recover)?
     let h = History.new(limit)
     h.entries = snap.value.entries.filter { row => !is_sign_in_address(row.url) }
     for row in mut h.entries { if is_sign_in_title(row.title) { row.title = "Sign in" } }
@@ -296,9 +299,9 @@ pub fn review_history(path: str, profile: crab.protocol.StableId, expected: Opti
 
 // The UI can replay a pending quit after another store failed. The receipt
 // belongs in the same atomic write as the visits. CLI updates preserve it.
-pub fn update_history(path: str, batch: str, edits: Vec<HistoryEdit>) -> bool needs { std.sys.Fs } {
-    std.sys.Fs.with_lock("$path.lock", .Exclusive, || -> bool {
-        let h = load_history(path, DEFAULT_HISTORY_LIMIT) ?? return false
+pub fn update_history(path: str, batch: str, edits: Vec<HistoryEdit>, live: bool = false) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.with_lock("$path.lock", if live { .ExclusiveNonBlocking } else { .Exclusive }, || -> bool {
+        let h = (inspect_history(path, DEFAULT_HISTORY_LIMIT, !live) ?? return false).value
         if !batch.is_empty() && h.last_batch == batch { return true }
         for edit in edits { if !apply_history_edit(mut h, edit) { return false } }
         if !batch.is_empty() { h.last_batch = batch.clone() }
@@ -313,9 +316,10 @@ priv fn saved_bookmarks(rows: Vec<Bookmark>) -> Vec<Bookmark> {
     saved
 }
 
-pub fn inspect_bookmarks(path: str, limit: u64) -> StoreRead<Bookmarks> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let snap = read_snapshot(path, BookmarksSnapshot { bookmarks: [] }, { _ => true })?
+pub fn inspect_bookmarks(path: str, limit: u64, recover: bool = true) -> StoreRead<Bookmarks> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let snap = read_snapshot(path, BookmarksSnapshot { bookmarks: [] }, { _ => true }, recover)?
     let b = Bookmarks.new(limit)
+    b.last_batch = snap.value.last_batch
     b.rows = saved_bookmarks(snap.value.bookmarks)
     if b.rows.len() > limit { b.rows = b.rows.slice(0, limit) }
     StoreRead { value: b, recovery: snap.recovery }
@@ -326,12 +330,22 @@ pub fn load_bookmarks(path: str, limit: u64) -> Bookmarks needs { std.sys.Fs } f
 }
 
 pub fn save_bookmarks(path: str, b: Bookmarks) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    let snap = BookmarksSnapshot { bookmarks: saved_bookmarks(b.rows) }
+    let snap = BookmarksSnapshot { bookmarks: saved_bookmarks(b.rows), last_batch: b.last_batch.clone() }
     write_text_atomic(path, std.json.encode(snap))?
 }
 
-pub fn inspect_downloads(path: str, limit: u64) -> StoreRead<Downloads> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let snap = read_snapshot(path, DownloadsSnapshot { downloads: [] }, { _ => true })?
+pub fn update_bookmarks(path: str, batch: str, edits: Vec<BookmarkEdit>, live: bool = false) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.with_lock("$path.lock", if live { .ExclusiveNonBlocking } else { .Exclusive }, || -> bool {
+        let b = (inspect_bookmarks(path, DEFAULT_BOOKMARK_LIMIT, !live) ?? return false).value
+        if !batch.is_empty() && b.last_batch == batch { return true }
+        for edit in edits { if !apply_bookmark_edit(mut b, edit) { return false } }
+        if !batch.is_empty() { b.last_batch = batch.clone() }
+        save_bookmarks(path, b) ?? false
+    }) ?? false
+}
+
+pub fn inspect_downloads(path: str, limit: u64, recover: bool = true) -> StoreRead<Downloads> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let snap = read_snapshot(path, DownloadsSnapshot { downloads: [] }, { _ => true }, recover)?
     let d = Downloads.new(limit)
     d.rows = snap.value.downloads
     for row in mut d.rows { omit_sign_in_source(mut row) }
@@ -353,15 +367,7 @@ pub fn save_downloads(path: str, d: Downloads) -> bool needs { std.sys.Fs } fail
 // A browser and several local agents can finish downloads at the same time.
 pub fn update_downloads(path: str, edits: Vec<DownloadEdit>, live: bool = false) -> Option<Downloads> needs { std.sys.Fs } {
     std.sys.Fs.with_lock("$path.lock", if live { .ExclusiveNonBlocking } else { .Exclusive }, || -> Option<Downloads> {
-        // A live window can retry on the next idle turn. Leave recovery of a
-        // damaged snapshot to the normal startup or quit handoff.
-        let d = if live {
-            let latest = Downloads.new(DEFAULT_DOWNLOAD_LIMIT)
-            if (read_optional_text(path) ?? return .None) is .Some(raw) {
-                latest.rows = (std.json.decode<DownloadsSnapshot>(raw) ?? return .None).downloads
-            }
-            latest
-        } else { load_downloads(path, DEFAULT_DOWNLOAD_LIMIT) ?? return .None }
+        let d = (inspect_downloads(path, DEFAULT_DOWNLOAD_LIMIT, !live) ?? return .None).value
         let changed = false
         for edit in edits {
             match edit {

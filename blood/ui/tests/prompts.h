@@ -176,6 +176,30 @@ static void TestHistoryReview(void) {
     Choose(other->_window, ^{ CompleteCommand(cleared); });
     CHECK(gHistory.count == 2 && [gHistory.firstObject[@"title"] isEqual:@"Newer"] && gOps.count == 2);
     CHECK(!panel.subtitle.length && !other->_window.attachedSheet);
+    [gOps removeObjectIdenticalTo:bookmark];
+    SyncLibrary(10);
+    NSDictionary *visit = PendingCommand(@"library_sync");
+    CHECK([visit[@"store"] isEqual:@"history"] && [visit[@"ops"] isEqual:gOps]);
+    CompleteCommand(@{});
+    CHECK([panel.subtitle containsString:@"retry"]);
+    confirm();
+    Choose(panel, ^{ CompleteCommand(cleared); });
+    CHECK(!gLibraryRetries.count && !gOps.count);
+    RecordHistoryVisit(other->_activeTab, @"https://new.test", @"New");
+    SyncLibrary(16);
+    NSDictionary *next = PendingCommand(@"library_sync");
+    CHECK(![visit[@"batch_id"] isEqual:next[@"batch_id"]] && [next[@"ops"] isEqual:gOps]);
+    CHECK([next[@"ops"][0][@"url"] isEqual:@"https://new.test"] && ![next.description containsString:@"first.test"]);
+    RecordHistoryVisit(ui->_activeTab, @"https://new.test", @"Updated");
+    CompleteCommand(@{@"saved":@YES});
+    CHECK(gOps.count == 1 && [gHistory.firstObject[@"visitCount"] isEqual:@2]);
+    NSDictionary *updated = gHistory.firstObject;
+    LibraryRemoveRow(ui,updated,@"history");
+    SyncLibrary(17);
+    NSArray *edits = PendingCommand(@"library_sync")[@"ops"];
+    CHECK(edits.count == 2 && [edits[1][@"seen_count"] isEqual:@2] && [edits[1][@"seen_at"] isEqual:updated[@"visitedAt"]]);
+    CompleteCommand(@{@"saved":@YES});
+    CHECK(!gOps.count && gHistory.count == 1 && gHistory.firstObject == unrelated);
     gOps = ops;
     gHistory = history;
     ui->_libraryPanel = previous;
@@ -224,7 +248,7 @@ static void TestLibraryActions(void) {
     NSDictionary *profile = @{@"rawValue":@"sample"};
     NSString *target = @"https://library.example.test/read?a=one%20two#part";
     NSDictionary *a = @{@"id":@"b-1", @"url":@"https://older.example.test", @"profileID":profile};
-    NSDictionary *b = @{@"id":@"b-1", @"url":target, @"profileID":profile};
+    NSMutableDictionary *b = [@{@"id":@"b-1", @"url":target, @"profileID":profile, @"createdAt":@1.25, @"title":@"Reading"} mutableCopy];
     gBookmarks = [@[a,b] mutableCopy];
     gOps = [NSMutableArray array];
     ui->_libraryQuery = @"";
@@ -235,6 +259,7 @@ static void TestLibraryActions(void) {
     void (^open)(void) = ^{ [ui libraryOpenSelected:ui->_libraryOpenButton]; };
     Choose(panel, ^{ [ui showBookmarks:nil]; });
     CHECK(ui->_libraryRows.count == 2 && !ui->_libraryOpenButton.enabled);
+    CHECK(!ui->_libraryRenameButton.hidden && !ui->_libraryRenameButton.enabled && ui->_libraryCancelButton.hidden);
     ui->_librarySearch.stringValue = @"missing";
     Choose(panel, ^{ [ui librarySearchChanged:nil]; });
     CHECK(!ui->_libraryRows.count && !ui->_libraryNotice.hidden && [ui->_libraryNotice.stringValue containsString:@"No matches"]);
@@ -277,6 +302,40 @@ static void TestLibraryActions(void) {
     Choose(panel, open);
     CHECK(!page.opened && !panel.dismissed && [panel.subtitle containsString:@"in progress"]);
     CompleteCommand(@{});
+    CHECK(ui->_libraryRenameButton.enabled);
+    void (^rename)(void) = ^{
+        Choose(panel, ^{ [ui libraryRenameSelected:ui->_libraryRenameButton]; });
+        CHECK([confirmation.messageText isEqual:@"Rename Bookmark"]);
+        CrabNameField *field = (id)confirmation.window.initialFirstResponder;
+        CHECK([field.stringValue isEqual:@"Reading"] && [field.accessibilityLabel isEqual:@"Bookmark name"]);
+        field.stringValue = @"https://review.example.test/oauth?code=example";
+        CHECK(!field.validName && !field.save.enabled);
+        field.stringValue = @"  Résumé 🦀  ";
+        CHECK(field.validName);
+    };
+    Choose(other, ^{ [ui libraryRenameSelected:nil]; });
+    CHECK(!confirmation);
+    rename();
+    AnswerPicker(panel,NSAlertSecondButtonReturn);
+    rename();
+    AnswerPicker(other,NSAlertFirstButtonReturn);
+    rename();
+    select(0);
+    AnswerPicker(panel,NSAlertFirstButtonReturn);
+    select(1);
+    rename();
+    b[@"title"] = @"Newer";
+    AnswerPicker(panel,NSAlertFirstButtonReturn);
+    CHECK([b[@"title"] isEqual:@"Newer"] && !gOps.count);
+    b[@"title"] = @"Reading";
+    rename();
+    AnswerPicker(panel,NSAlertFirstButtonReturn);
+    CHECK([b[@"title"] isEqual:@"Résumé 🦀"] && [b[@"url"] isEqual:target] && ui->_libraryTable.selectedRow == 1);
+    SyncLibrary(90);
+    NSDictionary *edit = PendingCommand(@"library_sync")[@"ops"][0];
+    CHECK([edit[@"kind"] isEqual:@"bookmark_rename"] && [edit[@"seen_title"] isEqual:@"Reading"] &&
+          [edit[@"title"] isEqual:b[@"title"]] && [edit[@"seen_at"] isEqual:@1.25] && [edit[@"profile_id"] isEqual:@"sample"]);
+    CompleteCommand(@{@"saved":@YES});
 
     CHECK([window makeFirstResponder:ui->_address]);
     NSTextView *editor = (id)ui->_address.currentEditor;
@@ -294,6 +353,20 @@ static void TestLibraryActions(void) {
     NSDictionary *background = ui->_tabs.lastObject;
     CHECK(!page.opened && !gUiRequest && !panel.dismissed && ui->_tabs.count == count+1);
     CHECK([ui->_activeTab isEqual:tab] && [background[@"url"] isEqual:target] && !gViews[background[@"id"]]);
+    CHECK(editor == window.firstResponder && [editor.string isEqual:draft] && editor.hasMarkedText);
+    CHECK(NSEqualRanges(editor.markedRange,mark) && NSEqualRanges(editor.selectedRange,selection));
+    Choose(window, ^{ [ui toggleBookmark:nil]; });
+    CHECK(ProfileHasBookmark(before.absoluteString,pid) && ui->_libraryTable.selectedRow == 2 && ui->_libraryRows[2] == b);
+    SyncLibrary(100);
+    NSDictionary *packet = PendingCommand(@"library_sync");
+    CHECK([packet[@"store"] isEqual:@"bookmarks"] && [packet[@"ops"] isEqual:gOps]);
+    Choose(window, ^{ [ui toggleBookmark:nil]; });
+    CompleteCommand(@{@"saved":@YES});
+    CHECK(gOps.count == 1 && [gOps.lastObject[@"seen_at"] isEqual:packet[@"ops"][0][@"at"]]);
+    SyncLibrary(101);
+    CHECK([PendingCommand(@"library_sync")[@"ops"] isEqual:gOps]);
+    CompleteCommand(@{@"saved":@YES});
+    CHECK(!gOps.count && !ProfileHasBookmark(before.absoluteString,pid));
     CHECK(editor == window.firstResponder && [editor.string isEqual:draft] && editor.hasMarkedText);
     CHECK(NSEqualRanges(editor.markedRange,mark) && NSEqualRanges(editor.selectedRange,selection));
     [editor unmarkText];
@@ -321,6 +394,7 @@ static void TestLibraryActions(void) {
     gDownloads = [NSMutableArray arrayWithObject:record];
     Choose(panel, ^{ [ui showDownloads:nil]; });
     select(0);
+    CHECK(ui->_libraryRenameButton.hidden && !ui->_libraryCancelButton.hidden);
     CHECK(!ui->_libraryOpenButton.enabled && !ui->_libraryRemoveButton.enabled);
     Choose(panel, ^{ [ui libraryRemoveSelected:nil]; });
     CHECK(gDownloads.count == 1 && !gOps.count && !RevealableDownload(record));
@@ -342,7 +416,7 @@ static void TestLibraryActions(void) {
     CHECK([window makeFirstResponder:original]);
     UpdateAddress(ui);
     RefreshLibraryTable(ui);
-    puts("Library: exact selection, profile, duplicate IDs, IME, background tab, explicit open and finished files passed.");
+    puts("Library: exact selection, rename, profile, duplicate IDs, IME, background tab, explicit open and finished files passed.");
 }
 
 static void TestSavedConversations(NSString *executable) {

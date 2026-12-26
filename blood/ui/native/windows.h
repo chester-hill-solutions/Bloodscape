@@ -150,7 +150,7 @@ static void RetireWindow(CrabWindowController *ui) {
         }
         [profile[@"spaces"] removeObjectIdenticalTo:space];
         if ([profile[@"isIncognito"] boolValue] && ![profile[@"spaces"] count]) {
-            EndPrivateDownloads(profile[@"id"]);
+            EndPrivateLibrary(profile[@"id"]);
             BNKEndPrivateSession();
             [gProfiles removeObject:profile];
         }

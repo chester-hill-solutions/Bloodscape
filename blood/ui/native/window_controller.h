@@ -43,6 +43,7 @@
     NSSegmentedControl *_libraryTabs;
     NSButton *_libraryOpenButton;
     NSButton *_libraryRemoveButton;
+    NSButton *_libraryRenameButton;
     NSButton *_libraryClearButton;
     NSButton *_libraryCancelButton;
     NSButton *_workApproveButton;
@@ -176,6 +177,7 @@
 - (void)openLibraryKind:(NSString *)kind;
 - (void)libraryOpenSelected:(id)sender;
 - (void)libraryRemoveSelected:(id)sender;
+- (void)libraryRenameSelected:(id)sender;
 - (void)libraryCancelSelected:(id)sender;
 - (void)libraryClearHistory:(id)sender;
 - (void)libraryKindChanged:(id)sender;

@@ -171,6 +171,20 @@ test "history search and record" {
     assert !is_recordable("about:blank")
 }
 
+test "delayed history changes preserve chronological order and the newest rows at capacity" {
+    let h = History.new(3)
+    assert h.record("https://first.test", "One", .None, 2.0)
+    assert h.record("https://latest.test", "Latest", .None, 4.0)
+    assert h.record("https://third.test", "Three", .None, 3.0)
+    assert h.record("https://first.test", "Updated", .None, 3.5)
+    assert h.record("https://first.test", "Old title", .None, 2.0)
+    assert h.record("https://older.test", "Expired", .None, 1.0)
+    assert h.entries.len() == 3 && h.entries[0].title == "Latest" && h.entries[1].title == "Updated"
+    assert h.entries[1].visit_count == 3 && h.entries[2].title == "Three"
+    assert h.record("https://latest.test/other", "Tie", .None, 4.0)
+    assert h.entries[0].title == "Tie" && h.entries[1].title == "Latest" && h.entries[0].id != h.entries[1].id
+}
+
 test "bookmarks and downloads" {
     let b = Bookmarks.new(10)
     let _ = b.add("https://example.com", "Example", .None, 1.0)
