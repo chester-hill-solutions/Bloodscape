@@ -167,7 +167,7 @@ pub struct LocalProvider {
     pub bookmarks: crab.state.Bookmarks
     pub downloads: crab.state.Downloads
     pub settings: crab.state.Settings
-    pub work_counter: u64
+    work_pages: Map<str, WorkPage> = Map.new()
     pub page_selections: Map<str, str>
     private_selections: Set<str> = Set.new()
     pub row_handles: Vec<(str, str)>
@@ -177,7 +177,7 @@ pub struct LocalProvider {
 }
 
 pub fn LocalProvider.new(workspace: crab.state.Workspace) -> LocalProvider {
-    LocalProvider { workspace: workspace.clone(), engine: crab.browser.Engine.new(), audit: crab.agent.AuditLog.memory(200), active_window_id: .None, elements_cache: [], parked: [], next_approval_id: 1, session_allowed: Set.new(), session_approved: [], sessions: crab.agent.SessionRegistry.new(), support_dir: "", history: crab.state.History.new(5000), bookmarks: crab.state.Bookmarks.new(5000), downloads: crab.state.Downloads.new(1000), settings: crab.state.Settings.default(), work_counter: 1, page_selections: Map.new(), row_handles: [], current_session_id: "", shared_fresh: Set.new() }
+    LocalProvider { workspace: workspace.clone(), engine: crab.browser.Engine.new(), audit: crab.agent.AuditLog.memory(200), active_window_id: .None, elements_cache: [], parked: [], next_approval_id: 1, session_allowed: Set.new(), session_approved: [], sessions: crab.agent.SessionRegistry.new(), support_dir: "", history: crab.state.History.new(5000), bookmarks: crab.state.Bookmarks.new(5000), downloads: crab.state.Downloads.new(1000), settings: crab.state.Settings.default(), page_selections: Map.new(), row_handles: [], current_session_id: "", shared_fresh: Set.new() }
 }
 
 priv fn is_read_tool(tool: str) -> bool {
@@ -434,6 +434,7 @@ pub fn detach_session_tabs(mut provider: LocalProvider, session_id: str) needs {
     provider.parked = provider.parked.filter { item => item.call.session_id != session_id }
     provider.session_approved = provider.session_approved.filter { pair => pair.0 != session_id }
     let _ = provider.page_selections.remove(session_id)
+    let _ = provider.work_pages.remove(session_id)
     let _ = provider.private_selections.remove(session_id)
     let prefix = "$session_id|"
     for key in provider.shared_fresh.clone().items_view() {
@@ -666,7 +667,7 @@ priv fn blocking_surface(p: LocalProvider, tool: str, args: Map<str, std.json.Va
     }
 }
 
-priv fn dispatch(mut p: LocalProvider, call: CallContext) -> Result<crab.protocol.ToolResult, ProviderError> needs { std.sys.Fs, std.sys.Clock, kit.Native } {
+priv fn dispatch(mut p: LocalProvider, call: CallContext) -> Result<crab.protocol.ToolResult, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
     let args_res: Result<Map<str, std.json.Value>, ProviderError> = try { .Ok(parse_args(call.arguments.clone())?) } catch { e => .Err(e) }
     let args = match args_res {
         .Ok(a) => a
@@ -1205,11 +1206,11 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext) -> Result<crab.protoco
     .Err(provider_error("state_unavailable", "This tool is not implemented by the Blood browser preview."))
 }
 
-pub fn LocalProvider.execute(mut p: LocalProvider, call: CallContext) -> Result<crab.protocol.ToolResult, ProviderError> needs { std.sys.Fs, std.sys.Clock, kit.Native } {
+pub fn LocalProvider.execute(mut p: LocalProvider, call: CallContext) -> Result<crab.protocol.ToolResult, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
     execute_checked(mut p, call, .None)
 }
 
-priv fn execute_checked(mut p: LocalProvider, call: CallContext, confirmed: Option<ParkedCall>) -> Result<crab.protocol.ToolResult, ProviderError> needs { std.sys.Fs, std.sys.Clock, kit.Native } {
+priv fn execute_checked(mut p: LocalProvider, call: CallContext, confirmed: Option<ParkedCall>) -> Result<crab.protocol.ToolResult, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
     let started_ms = now_ms()
     p.current_session_id = call.session_id.clone()
     let capability = match crab.protocol.capability_for_tool(call.tool.clone()) {
@@ -1450,7 +1451,7 @@ pub fn approval_id_from_target(target: Option<str>) -> Option<u64> {
     }
 }
 
-pub fn LocalProvider.resolve_approval(mut p: LocalProvider, id: u64, decision: ApprovalDecision) -> Result<Option<crab.protocol.ToolResult>, ProviderError> needs { std.sys.Fs, std.sys.Clock, kit.Native } {
+pub fn LocalProvider.resolve_approval(mut p: LocalProvider, id: u64, decision: ApprovalDecision) -> Result<Option<crab.protocol.ToolResult>, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
     let idx: u64 = match find_parked(p.parked.clone(), id) { .Some(i) => i, .None => return .Err(provider_error("unknown_approval", "No pending approval with that id.")) }
     let parked = p.parked[idx].clone()
     let _ = p.parked.try_remove(idx)
@@ -1485,7 +1486,7 @@ pub fn LocalProvider.resolve_approval(mut p: LocalProvider, id: u64, decision: A
     }
 }
 
-priv fn resolve_dispatch(mut p: LocalProvider, parked: ParkedCall) -> Result<Option<crab.protocol.ToolResult>, ProviderError> needs { std.sys.Fs, std.sys.Clock, kit.Native } {
+priv fn resolve_dispatch(mut p: LocalProvider, parked: ParkedCall) -> Result<Option<crab.protocol.ToolResult>, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
     match execute_checked(mut p, parked.call, .Some(parked.clone())) {
         .Ok(tr) => .Ok(.Some(tr))
         .Err(e) => .Err(e)

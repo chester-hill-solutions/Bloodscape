@@ -92,7 +92,7 @@ priv fn poll_drop_client(mut provider: LocalProvider, mut conns: Map<i32, ServeC
     poll_close_fd(fd)
 }
 
-pub fn serve_poll(mut provider: LocalProvider, move listener: std.os.Fd, support: str, required_token: Option<str>, unix: bool, disc_path: str, socket_cleanup: str, person: bool, read_listener_raw: i32) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Signals, std.sys.Clock, kit.Native } {
+pub fn serve_poll(mut provider: LocalProvider, move listener: std.os.Fd, support: str, required_token: Option<str>, unix: bool, disc_path: str, socket_cleanup: str, person: bool, read_listener_raw: i32) -> u8 needs { std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Signals, std.sys.Clock, kit.Native } {
     let raw_listener = std.os.into_raw(move listener)
     let poll_res: Result<std.sys.Poller, std.sys.IoError> = try { .Ok(std.sys.Poll.open()?) } catch { e => .Err(e) }
     let queue = match poll_res {
@@ -268,7 +268,7 @@ pub fn serve_poll(mut provider: LocalProvider, move listener: std.os.Fd, support
     0
 }
 
-pub fn cmd_serve(support: str, rest: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Signals, kit.Native, std.sys.Clock } fails { std.sys.IoError } {
+pub fn cmd_serve(support: str, rest: Vec<str>) -> u8 needs { std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Signals, kit.Native, std.sys.Clock } fails { std.sys.IoError } {
     let socket_path: Option<str> = .None
     let tcp_addr: Option<str> = .None
     let token_file: Option<str> = .None

@@ -126,6 +126,25 @@ static NSButton *gWorkChangesButton = nil;
 static NSButton *gWorkDiscardButton = nil;
 static NSButton *gWorkDoneButton = nil;
 static NSButton *gWorkCheckButton = nil;
+static NSMutableDictionary<NSString *, NSMutableArray *> *gPrivateWork;
+static NSData *gUiRequest;
+static NSDictionary *gWorkStamp, *gPendingReview;
+static NSButton *gKeepReply, *gSideReview;
+static NSSegmentedControl *gWorkSwitcher;
+static NSView *gSideWork;
+static NSScrollView *gChatScroll;
+static NSTextView *gSideWorkText;
+static NSPopUpButton *gSideWorkPicker;
+static NSString *gSelectedWorkId;
+static NSAlert *gReviewSheet;
+static NSButton *gShowCompleted;
+static NSTextField *gWorkAttention;
+static NSMenuItem *gDismissWork;
+static NSLayoutConstraint *gWorkDetailHeight, *gWorkAttentionHeight, *gWorkListBottom;
+static NSScrollView *gWorkDetails;
+static NSTextView *gWorkDetailText;
+static NSString *gWorkLoadError;
+static NSTimeInterval gWorkNextUpdate;
 static NSPanel *gObservationPanel = nil;
 static NSTextField *gObservationClaim = nil;
 static NSTextField *gObservationPhrase = nil;
@@ -367,7 +386,7 @@ static NSString *WorkGeneration(NSDictionary *item) {
     NSNumber *claim = [item[@"claimRevision"] isKindOfClass:NSNumber.class] ? item[@"claimRevision"] : @0;
     NSString *author = [item[@"authorSessionID"] isKindOfClass:NSString.class] ? item[@"authorSessionID"] : @"";
     BOOL priv = [item[@"isPrivate"] boolValue];
-    return [NSString stringWithFormat:@"%@|%@|%@|%@|%d|%@", item[@"id"] ?: @"", rev, claim, author, priv ? 1 : 0, tabJson];
+    return [NSString stringWithFormat:@"%@|%@|%@|%@|%d|%@", item[@"id"] ?: @"", item[@"submittedRevision"] ?: (claim.unsignedLongLongValue ? claim : rev), claim, author, priv ? 1 : 0, tabJson];
 }
 
 static NSDictionary *FindWorkItem(NSString *wid) {
@@ -714,7 +733,7 @@ static void RefreshChatPane(void) {
     }
     if (!events.count) {
         AppendChatBlock(out, @"AGENT",
-            @"No agent messages yet.\nQuestions, activity and submissions from an agent appear here; replies go back to the waiting tool.",
+            @"No agent messages yet.\nQuestions and activity appear here. Open Library → Work to review results.",
             NSColor.tertiaryLabelColor);
     }
     if (pending.length) {
@@ -2148,6 +2167,7 @@ static void RefreshPageThreadPanel(void) {
     gPageThreadCancelButton.enabled = (waiting > 0);
     NSDictionary *latest = LatestAnswer(turns);
     gLatestAnswerId = latest[@"id"];
+    gKeepReply.enabled = gLatestAnswerId.length && [tabId isEqual:gActiveTab] && ConversationString(latest, @"recipientSessionID").length;
     gLatestAnswerRange = NSMakeRange(NSNotFound, 0);
     gFollowUpButton.enabled = gReviseButton.enabled = [tabId isEqual:gActiveTab] && ConversationString(latest, @"recipientSessionID").length;
     NSMutableString *out = [NSMutableString string];
@@ -2209,12 +2229,12 @@ static void OpenPageThreadPanel(void) {
     if (!gActiveTab.length) return;
     gPageThreadTabId = gActiveTab;
     if (!gPageThreadPanel) {
-        gPageThreadPanel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 560, 500)
+        gPageThreadPanel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 660, 500)
             styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable)
             backing:NSBackingStoreBuffered defer:NO];
         gPageThreadPanel.title = @"Page Thread";
         gPageThreadPanel.releasedWhenClosed = NO;
-        gPageThreadPanel.minSize = NSMakeSize(500, 340);
+        gPageThreadPanel.minSize = NSMakeSize(614, 340);
         NSView *root = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 560, 500)];
         gPageThreadPanel.contentView = root;
         gPageThreadHeader = [NSTextField labelWithString:@""];
@@ -2260,7 +2280,8 @@ static void OpenPageThreadPanel(void) {
         gReviseButton = [NSButton buttonWithTitle:@"Revise Selection…" target:gDelegate action:@selector(followUp:)];
         gFollowUpButton.toolTip = @"Ask the same agent about the latest answer using the original excerpt";
         gReviseButton.toolTip = @"Select a passage in the latest answer, then request a replacement";
-        for (NSButton *button in @[gFollowUpButton, gReviseButton]) {
+        gKeepReply = [NSButton buttonWithTitle:@"Keep Reply…" target:gDelegate action:@selector(keepReply:)];
+        for (NSButton *button in @[gFollowUpButton, gReviseButton, gKeepReply]) {
             button.bezelStyle = NSBezelStyleTexturedRounded;
             button.translatesAutoresizingMaskIntoConstraints = NO;
             [root addSubview:button];
@@ -2268,6 +2289,7 @@ static void OpenPageThreadPanel(void) {
         }
         [gFollowUpButton.leadingAnchor constraintEqualToAnchor:gPageThreadCancelButton.trailingAnchor constant:8].active = YES;
         [gReviseButton.leadingAnchor constraintEqualToAnchor:gFollowUpButton.trailingAnchor constant:8].active = YES;
+        [gKeepReply.leadingAnchor constraintEqualToAnchor:gReviseButton.trailingAnchor constant:8].active = YES;
         NSButton *closeButton = [NSButton buttonWithTitle:@"Close" target:gDelegate action:@selector(closePageThread:)];
         closeButton.bezelStyle = NSBezelStyleTexturedRounded;
         closeButton.translatesAutoresizingMaskIntoConstraints = NO;
@@ -2335,6 +2357,7 @@ static void UpdateBookmarkState(void) {
     gBookmarkButton.enabled = (gActiveTab.length > 0 && IsWebURL(url));
 }
 
+static NSArray *ScopedWork(void);
 static NSArray *LibraryRowsForKind(NSString *kind) {
     NSMutableArray *out = [NSMutableArray array];
     NSString *pid = gSpace[@"profileId"] ?: @"";
@@ -2351,7 +2374,8 @@ static NSArray *LibraryRowsForKind(NSString *kind) {
         return out;
     }
     if ([kind isEqual:@"work"]) {
-        for (NSDictionary *row in gWorkItems) {
+        for (NSDictionary *row in ScopedWork()) {
+            if ([row[@"state"] isEqual:@"done"] && gShowCompleted.state != NSControlStateValueOn) continue;
             if (q.length) {
                 NSString *hay = [NSString stringWithFormat:@"%@ %@ %@", row[@"title"] ?: @"", row[@"summary"] ?: @"", row[@"state"] ?: @""];
                 if ([hay rangeOfString:q options:NSCaseInsensitiveSearch].location == NSNotFound) continue;
@@ -2373,6 +2397,89 @@ static NSArray *LibraryRowsForKind(NSString *kind) {
         [out addObject:row];
     }
     return out;
+}
+
+static NSDictionary *DisplayedWork(void) {
+    NSInteger row = gLibraryTable.selectedRow;
+    return [gLibraryKind isEqual:@"work"] && row >= 0 && (NSUInteger)row < gLibraryRows.count ? gLibraryRows[(NSUInteger)row] : nil;
+}
+
+static NSString *WorkStatus(NSDictionary *item) {
+    if ([item[@"state"] isEqual:@"drafted"] && [item[@"stalledAt"] isKindOfClass:NSNumber.class]) return @"Draft · Agent disconnected";
+    return @{@"drafted":@"Draft", @"running":@"Running", @"readyForReview":@"Ready for review",
+             @"changesRequested":@"Changes requested", @"approved":@"Approved", @"done":@"Done",
+             @"discarded":@"Discarded"}[ConversationString(item, @"state")] ?: @"Unknown";
+}
+
+static NSString *AgentName(NSDictionary *session);
+static NSArray *gAgentRows, *gApprovalRows;
+
+static NSAttributedString *WorkDetail(NSDictionary *item, BOOL side) {
+    NSMutableAttributedString *body = [NSMutableAttributedString new];
+    if (gWorkLoadError.length) {
+        AppendChatBlock(body, @"Work unavailable", gWorkLoadError, NSColor.systemOrangeColor);
+    } else if (!item) {
+        NSString *help = (!side && gLibraryRows.count) ? @"Select an item to read the agent’s claim and review it." :
+            !side && gLibraryQuery.length ? @"Try a different search or show completed work." :
+            @"Work appears here when an agent submits a draft or a result.";
+        AppendChatBlock(body, (!side && gLibraryRows.count) ? @"Work inbox" : @"No work to show", help, NSColor.secondaryLabelColor);
+    } else {
+        if (side) AppendChatBlock(body, WorkStatus(item), ConversationString(item, @"title"), NSColor.labelColor);
+        BOOL private = [item[@"isPrivate"] boolValue];
+        NSString *headline = [NSString stringWithFormat:@"%@Agent’s claim · Revision %@ · Unverified",
+            private ? @"Private · " : @"", item[@"claimRevision"] ?: item[@"revision"]];
+        AppendChatBlock(body, headline, ConversationString(item, @"summary"), NSColor.secondaryLabelColor);
+        if (private) AppendChatBlock(body, @"Only in this tab", @"Closing this private tab discards the work and your review. Page checks are unavailable.", NSColor.systemPurpleColor);
+        if (ConversationString(item, @"reviewComment").length) AppendChatBlock(body, @"Your note", item[@"reviewComment"], NSColor.systemBlueColor);
+        NSString *sid = ConversationString(item, @"authorSessionID");
+        NSString *author = nil;
+        for (NSDictionary *session in gAgentRows) {
+            if ([session[@"id"] isEqual:sid]) { author = AgentName(session); break; }
+        }
+        AppendChatBlock(body, author ? @"Submitted by" : @"Previous session",
+            author ? [NSString stringWithFormat:@"%@\n%@", author, sid] : sid, NSColor.secondaryLabelColor);
+    }
+    return body;
+}
+
+static NSArray *ScopedWork(void) {
+    NSString *key = [@"ps_" stringByAppendingString:gActiveTab ?: @""];
+    return ActiveProfileIncognito() ? gPrivateWork[key] ?: @[] : gWorkItems;
+}
+
+static void UpdateSideWork(void) {
+    if (!gSideWorkPicker) return;
+    NSString *selected = gSelectedWorkId ?: [gSideWorkPicker.selectedItem.representedObject objectForKey:@"id"];
+    [gSideWorkPicker removeAllItems];
+    gSideWorkText.string = @"";
+    if (gWorkSwitcher.selectedSegment != 1) return;
+    for (NSDictionary *item in ScopedWork().reverseObjectEnumerator) {
+        if ([item[@"state"] isEqual:@"done"]) continue;
+        NSMenuItem *entry = [[NSMenuItem alloc] initWithTitle:ConversationString(item, @"title") action:nil keyEquivalent:@""];
+        entry.representedObject = item;
+        [gSideWorkPicker.menu addItem:entry];
+        if ([selected isEqual:item[@"id"]]) { [gSideWorkPicker selectItem:entry]; gSelectedWorkId = nil; }
+    }
+    NSDictionary *item = gSideWorkPicker.selectedItem.representedObject;
+    gSideWorkPicker.enabled = item != nil;
+    gSideReview.enabled = item != nil && !gWorkLoadError;
+    if (!item) [gSideWorkPicker addItemWithTitle:@"No open work"];
+    [gSideWorkText.textStorage setAttributedString:WorkDetail(item, YES)];
+    [gSideWorkText scrollRangeToVisible:NSMakeRange(0, 0)];
+}
+
+static void UpdateWorkDetail(void) {
+    BOOL shown = [gLibraryKind isEqual:@"work"];
+    gWorkDetails.hidden = gShowCompleted.hidden = !shown;
+    gWorkDetailHeight.constant = shown ? 136 : 0;
+    gLibraryPanel.title = shown ? @"Library — Work" : @"Library";
+    if (!shown) { gWorkDetailText.string = @""; return; }
+    NSDictionary *item = DisplayedWork();
+    NSAttributedString *body = WorkDetail(item, NO);
+    if (![body.string isEqual:gWorkDetailText.string]) {
+        [gWorkDetailText.textStorage setAttributedString:body];
+        [gWorkDetailText scrollRangeToVisible:NSMakeRange(0, 0)];
+    }
 }
 
 static void UpdateLibraryButtons(void) {
@@ -2401,16 +2508,19 @@ static void UpdateLibraryButtons(void) {
         BOOL active = downloadsKind && has && [gLibraryRows[(NSUInteger)selected][@"state"] isEqual:@"receiving"];
         gLibraryCancelButton.enabled = active;
     }
+    UpdateWorkDetail();
+    gWorkListBottom.constant = workKind ? -27 : -1;
+    if (workKind && gWorkLoadError.length) has = NO;
     if (gWorkCheckButton) {
         gWorkCheckButton.hidden = !workKind;
-        gWorkCheckButton.enabled = workKind && has;
+        gWorkCheckButton.enabled = workKind && has && ![DisplayedWork()[@"isPrivate"] boolValue];
     }
     if (gLibraryClearButton) gLibraryClearButton.hidden = ![gLibraryKind isEqual:@"history"];
     NSString *state = @"";
     if (workKind && has) state = gLibraryRows[(NSUInteger)selected][@"state"] ?: @"";
     if (gWorkApproveButton) { gWorkApproveButton.hidden = !workKind; gWorkApproveButton.enabled = workKind && has && [state isEqual:@"readyForReview"]; }
     if (gWorkChangesButton) { gWorkChangesButton.hidden = !workKind; gWorkChangesButton.enabled = workKind && has && [state isEqual:@"readyForReview"]; }
-    if (gWorkDiscardButton) { gWorkDiscardButton.hidden = !workKind; gWorkDiscardButton.enabled = workKind && has && ([state isEqual:@"readyForReview"] || [state isEqual:@"changesRequested"]); }
+    if (gWorkDiscardButton) { gWorkDiscardButton.hidden = !workKind; gWorkDiscardButton.enabled = workKind && has && ([state isEqual:@"readyForReview"] || [state isEqual:@"changesRequested"] || [state isEqual:@"drafted"] || [state isEqual:@"running"]); }
     if (gWorkDoneButton) { gWorkDoneButton.hidden = !workKind; gWorkDoneButton.enabled = workKind && has && ([state isEqual:@"approved"] || [state isEqual:@"changesRequested"] || [state isEqual:@"discarded"]); }
     if (gLibrarySearch) gLibrarySearch.stringValue = gLibraryQuery ?: @"";
     if (gLibraryTabs) {
@@ -2440,6 +2550,89 @@ static void RefreshLibraryTable(void) {
         gUpdating = NO;
     }
     UpdateLibraryButtons();
+}
+
+// AppKit yields to the Blood owner of the review state machine. Watch atomic
+// replacements, including ones made by another local bridge or the CLI.
+static void SyncWorkInbox(BOOL acknowledge) {
+    if (gUiRequest || !gSupportPath.length) return;
+    NSString *path = [gSupportPath stringByAppendingPathComponent:@"workspace.json"];
+    NSDictionary *file = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil];
+    NSDictionary *stamp = file ? @{@"i":file[NSFileSystemFileNumber], @"size":file[NSFileSize], @"time":file[NSFileModificationDate]} : @{};
+    BOOL refresh = ![stamp isEqual:gWorkStamp] || (acknowledge && gWorkLoadError.length);
+    BOOL due = gWorkNextUpdate > 0 && NSDate.date.timeIntervalSince1970 >= gWorkNextUpdate;
+    if (!refresh && !acknowledge && !due) return;
+    gWorkStamp = stamp;
+    BOOL reading = ((gLibraryPanel.visible && [gLibraryKind isEqual:@"work"]) || (gWorkSwitcher.selectedSegment == 1 && !gChatPane.hidden)) && !ActiveProfileIncognito();
+    BOOL seen = acknowledge || reading;
+    gUiRequest = [NSJSONSerialization dataWithJSONObject:@{@"kind":@"work_sync", @"refresh":@(refresh), @"acknowledge":@(seen)} options:0 error:nil];
+}
+
+static void RefreshWorkScope(void) {
+    UpdateSideWork();
+    if ([gLibraryKind isEqual:@"work"]) RefreshLibraryTable();
+}
+
+static void PresentWorkResponse(NSDictionary *reply) {
+    if (reply[@"attention"]) {
+        NSUInteger count = [reply[@"attention"] unsignedIntegerValue];
+        gWorkAttention.stringValue = count ? [NSString stringWithFormat:@"●  %lu ready for review", (unsigned long)count] : @"";
+        gWorkAttention.hidden = count == 0;
+        gWorkAttentionHeight.constant = count ? 22 : 0;
+        gDismissWork.enabled = count != 0;
+        NSTimeInterval next = [reply[@"next"] doubleValue];
+        gWorkNextUpdate = next > NSDate.date.timeIntervalSince1970 ? next : 0;
+        BOOL recovered = gWorkLoadError.length && [reply[@"items"] isKindOfClass:NSArray.class];
+        if (recovered) gWorkLoadError = nil;
+        if ([reply[@"items"] isKindOfClass:NSArray.class] && (recovered || ![reply[@"items"] isEqual:gWorkItems])) {
+            gWorkItems = [reply[@"items"] mutableCopy];
+            for (NSString *wid in gWorkObservations.allKeys) {
+                if (![WorkGeneration(FindWorkItem(wid)) isEqual:gWorkObservations[wid][@"generation"]]) InvalidateWorkObservation(wid);
+            }
+            if (gObservationPanel.visible) RefreshObservationPanel();
+            RefreshWorkScope();
+        } else if (gLibraryPanel.visible) UpdateLibraryButtons();
+        return;
+    }
+    NSString *error = ConversationString(reply, @"error");
+    NSDictionary *item = reply[@"item"];
+    if (error.length || ![item isKindOfClass:NSDictionary.class]) {
+        if (!gPendingReview) {
+            gWorkLoadError = error.length ? error : @"Could not read the work inbox.";
+            gWorkNextUpdate = 0;
+            RefreshWorkScope();
+            return;
+        }
+        gWorkStamp = nil;
+        ShowError(error.length ? error : @"Couldn’t save your review. Read the latest work and try again.");
+    } else if (gPendingReview[@"keep"]) {
+        if ([item[@"isPrivate"] boolValue]) {
+            NSString *page = gPendingReview[@"page"];
+            NSMutableArray *items = [gPrivateWork[page] mutableCopy] ?: [NSMutableArray array];
+            BOOL duplicate = [[items valueForKey:@"id"] containsObject:item[@"id"]];
+            if (!duplicate) [items addObject:item];
+            if (items.count > 100 || [NSJSONSerialization dataWithJSONObject:items options:0 error:nil].length > 4 * 1024 * 1024) {
+                gPendingReview = nil;
+                ShowError(@"The private work inbox is full.");
+                return;
+            }
+            if (gPrivatePageSessions[page]) gPrivateWork[page] = items;
+        } else { gWorkStamp = nil; }
+        gSelectedWorkId = item[@"id"];
+        [gPageThreadPanel orderOut:nil];
+        gWorkSwitcher.selectedSegment = 1;
+        gChatScroll.hidden = YES;
+        gSideWork.hidden = NO;
+        RefreshWorkScope();
+    } else if ([item[@"isPrivate"] boolValue]) {
+        NSMutableArray *items = gPrivateWork[gPendingReview[@"page"]];
+        NSUInteger idx = [items indexOfObject:gPendingReview[@"item"]];
+        if (items && idx != NSNotFound) { items[idx] = item; RefreshWorkScope(); }
+    } else {
+        gWorkStamp = nil;
+    }
+    gPendingReview = nil;
+    SyncWorkInbox(NO);
 }
 
 static void UpdateNavigationBanner(void);
@@ -3337,7 +3530,6 @@ static NSTextField *gAgentSummary, *gAgentGrant, *gReviewSummary;
 static NSTextView *gAgentFeed;
 static NSAlert *gApprovalSheet;
 static NSTextField *gApprovalTimer;
-static NSArray *gAgentRows, *gApprovalRows;
 static NSSet *gCatalogueNames;
 static NSString *gVisibleRequest, *gActivitySignature;
 static NSMenuItem *gPauseMenu, *gEndMenu, *gReviewMenu;
@@ -3807,6 +3999,7 @@ static void RefreshAgentMode(void) {
     BOOL paused = [gCooperation[@"agentsPaused"] boolValue];
     BOOL changed = ![gAgentRows isEqual:sessions];
     gAgentRows = sessions;
+    if (changed && gWorkSwitcher.selectedSegment == 1) UpdateSideWork();
     if (gPrivateQuestions.count) ExpirePrivatePrompts([NSSet setWithArray:[sessions valueForKey:@"id"]]);
     RefreshPageRequests(changed);
     if (gPageConsent && gRecipientMenu.selectedItem.representedObject) gConsentSend.enabled = PersonRecipient(gRecipientMenu.selectedItem.representedObject) != nil;
@@ -4066,14 +4259,8 @@ static void OpenAgentPanel(void) {
                 NSString *draft = ConversationString(item, @"draft");
                 if (draft.length) label = [NSString stringWithFormat:@"%@ · Draft: %@", label, TruncateText(draft, 60)];
             } else if ([gLibraryKind isEqual:@"work"]) {
-                NSString *state = item[@"state"] ?: @"";
-                if ([state isEqual:@"readyForReview"]) state = @"Ready for review";
-                else if ([state isEqual:@"changesRequested"]) state = @"Changes requested";
-                else if ([state isEqual:@"approved"]) state = @"Approved";
-                else if ([state isEqual:@"discarded"]) state = @"Discarded";
-                else if ([state isEqual:@"done"]) state = @"Done";
-                NSString *comment = [item[@"reviewComment"] isKindOfClass:NSString.class] && ((NSString *)item[@"reviewComment"]).length ? [NSString stringWithFormat:@" — %@", item[@"reviewComment"]] : @"";
-                label = [NSString stringWithFormat:@"%@ — %@%@", item[@"title"] ?: @"Work", state, comment];
+                label = [NSString stringWithFormat:@"%@%@  ·  %@", [item[@"isPrivate"] boolValue] ? @"Private · " : @"",
+                    WorkStatus(item), ConversationString(item, @"title")];
             } else {
                 NSString *state = item[@"state"] ?: @"";
                 if ([state isEqual:@"receiving"]) state = @"Downloading";
@@ -4370,6 +4557,12 @@ static void OpenAgentPanel(void) {
         for (NSDictionary *t in gPrivatePageSessions[pageID][@"turns"]) [gSeenTurnIds removeObject:t[@"id"]];
         WakePrivateRecipients();
     }
+    if (gPrivateWork[pageID]) {
+        if (gReviewSheet) [gReviewSheet.window.sheetParent endSheet:gReviewSheet.window returnCode:NSAlertSecondButtonReturn];
+        [gPrivateWork removeObjectForKey:pageID];
+        gLibraryQuery = @"";
+        RefreshWorkScope();
+    }
     [gPrivatePageSessions removeObjectForKey:pageID];
     [gPrivateSharedContexts removeObjectForKey:pageID];
     [gChatDrafts removeObjectForKey:tid];
@@ -4461,6 +4654,7 @@ static void OpenAgentPanel(void) {
 }
 - (void)openLibraryKind:(NSString *)kind {
     gLibraryKind = kind ?: @"history";
+    if ([gLibraryKind isEqual:@"work"] && !ActiveProfileIncognito()) SyncWorkInbox(YES);
     if ([gLibraryKind isEqual:@"saved"]) {
         LoadSavedConversationsFromDisk();
         UpdateChatSaveButton();
@@ -4471,7 +4665,7 @@ static void OpenAgentPanel(void) {
             backing:NSBackingStoreBuffered defer:NO];
         gLibraryPanel.title = @"Library";
         gLibraryPanel.releasedWhenClosed = NO;
-        gLibraryPanel.minSize = NSMakeSize(580, 320);
+        gLibraryPanel.minSize = NSMakeSize(610, 380);
         NSView *root = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 640, 460)];
         gLibraryPanel.contentView = root;
         gLibraryTabs = [NSSegmentedControl segmentedControlWithLabels:@[@"History", @"Bookmarks", @"Downloads", @"Work", @"Saved"]
@@ -4502,6 +4696,19 @@ static void OpenAgentPanel(void) {
         gLibraryTable.doubleAction = @selector(libraryOpenSelected:);
         scroll.documentView = gLibraryTable;
         [root addSubview:scroll];
+        gWorkDetails = [NSTextView scrollableTextView];
+        gWorkDetails.translatesAutoresizingMaskIntoConstraints = NO;
+        gWorkDetails.borderType = NSBezelBorder;
+        gWorkDetails.hasVerticalScroller = YES;
+        gWorkDetailText = gWorkDetails.documentView;
+        gWorkDetailText.editable = NO;
+        gWorkDetailText.textContainerInset = NSMakeSize(8, 6);
+        gWorkDetailText.accessibilityLabel = @"Work summary and decision";
+        [root addSubview:gWorkDetails];
+        gShowCompleted = [NSButton checkboxWithTitle:@"Show completed" target:self action:@selector(showCompleted:)];
+        gShowCompleted.translatesAutoresizingMaskIntoConstraints = NO;
+        [root addSubview:gShowCompleted];
+        gWorkDetailHeight = [gWorkDetails.heightAnchor constraintEqualToConstant:0];
         gLibraryOpenButton = [NSButton buttonWithTitle:@"Open" target:self action:@selector(libraryOpenSelected:)];
         gLibraryCancelButton = [NSButton buttonWithTitle:@"Cancel" target:self action:@selector(libraryCancelSelected:)];
         gLibraryRemoveButton = [NSButton buttonWithTitle:@"Remove" target:self action:@selector(libraryRemoveSelected:)];
@@ -4517,6 +4724,14 @@ static void OpenAgentPanel(void) {
             [root addSubview:b];
         }
         [NSLayoutConstraint activateConstraints:@[
+            gWorkDetailHeight,
+            [gWorkDetails.leadingAnchor constraintEqualToAnchor:scroll.leadingAnchor],
+            [gWorkDetails.trailingAnchor constraintEqualToAnchor:scroll.trailingAnchor],
+            [gWorkDetails.bottomAnchor constraintEqualToAnchor:gLibraryOpenButton.topAnchor constant:-10],
+            [gShowCompleted.trailingAnchor constraintEqualToAnchor:scroll.trailingAnchor],
+            [gShowCompleted.bottomAnchor constraintEqualToAnchor:gWorkDetails.topAnchor constant:-5],
+        ]];
+        [NSLayoutConstraint activateConstraints:@[
             [gLibraryTabs.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:14],
             [gLibraryTabs.topAnchor constraintEqualToAnchor:root.topAnchor constant:12],
             [gLibraryTabs.heightAnchor constraintEqualToConstant:26],
@@ -4527,7 +4742,7 @@ static void OpenAgentPanel(void) {
             [scroll.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:14],
             [scroll.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-14],
             [scroll.topAnchor constraintEqualToAnchor:gLibraryTabs.bottomAnchor constant:10],
-            [scroll.bottomAnchor constraintEqualToAnchor:gLibraryOpenButton.topAnchor constant:-10],
+            (gWorkListBottom = [scroll.bottomAnchor constraintEqualToAnchor:gWorkDetails.topAnchor constant:-1]),
             [gLibraryOpenButton.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:14],
             [gLibraryOpenButton.bottomAnchor constraintEqualToAnchor:root.bottomAnchor constant:-12],
             [gLibraryCancelButton.leadingAnchor constraintEqualToAnchor:gLibraryOpenButton.trailingAnchor constant:8],
@@ -4554,6 +4769,7 @@ static void OpenAgentPanel(void) {
 }
 - (void)libraryKindChanged:(id)sender {
     NSInteger idx = gLibraryTabs.selectedSegment;
+    if (idx == 3 && !ActiveProfileIncognito()) SyncWorkInbox(YES);
     gLibraryKind = idx == 1 ? @"bookmarks" : (idx == 2 ? @"downloads" : (idx == 3 ? @"work" : (idx == 4 ? @"saved" : @"history")));
     if ([gLibraryKind isEqual:@"saved"]) {
         LoadSavedConversationsFromDisk();
@@ -5090,28 +5306,119 @@ static void OpenAgentPanel(void) {
     [gLibraryPanel orderOut:nil];
     RestoreSavedConversationThread(thread);
 }
-- (void)submitWorkReview:(NSString *)decision label:(NSString *)label {
-    NSInteger row = gLibraryTable.selectedRow;
-    if (row < 0 || (NSUInteger)row >= gLibraryRows.count) return;
-    NSDictionary *item = gLibraryRows[(NSUInteger)row];
-    NSString *wid = item[@"id"] ?: @"";
-    if (!wid.length) return;
-    NSString *note = PromptForNote([NSString stringWithFormat:@"%@ Work", label], @"Add an optional note for the agent.");
-    if (!note) return;
-    AppendOp(@{@"kind": @"work_review", @"id": wid, @"decision": decision, @"note": note});
-    for (NSMutableDictionary *rowItem in gWorkItems) {
-        if ([rowItem[@"id"] isEqual:wid]) {
-            rowItem[@"state"] = decision;
-            rowItem[@"reviewComment"] = note.length ? note : [NSNull null];
-            rowItem[@"revision"] = @([rowItem[@"revision"] integerValue] + 1);
-            rowItem[@"reviewer"] = @"person";
-            InvalidateWorkObservation(wid);
+- (void)switchAgentView:(id)sender {
+    BOOL work = gWorkSwitcher.selectedSegment == 1;
+    gChatScroll.hidden = work;
+    gSideWork.hidden = !work;
+    if (work && !ActiveProfileIncognito()) SyncWorkInbox(YES);
+    UpdateSideWork();
+}
+- (void)selectSideWork:(id)sender {
+    [gSideWorkText.textStorage setAttributedString:WorkDetail(gSideWorkPicker.selectedItem.representedObject, YES)];
+    [gSideWorkText scrollRangeToVisible:NSMakeRange(0, 0)];
+}
+- (void)reviewSideWork:(NSButton *)sender {
+    NSDictionary *item = gSideWorkPicker.selectedItem.representedObject;
+    NSString *state = ConversationString(item, @"state");
+    if (!item) return;
+    NSMenu *menu = [NSMenu new];
+    for (NSArray *choice in @[@[@"Approve", @"approved", @"readyForReview"],
+            @[@"Request Changes…", @"changesRequested", @"readyForReview"],
+            @[@"Discard…", @"discarded", @"drafted", @"running", @"readyForReview", @"changesRequested"],
+            @[@"Done", @"done", @"approved", @"changesRequested", @"discarded"]]) {
+        if (![choice containsObject:state]) continue;
+        NSMenuItem *option = [menu addItemWithTitle:choice[0] action:@selector(sideVerdict:) keyEquivalent:@""];
+        option.target = self;
+        option.representedObject = @{@"claim":item, @"decision":choice[1]};
+    }
+    if (menu.numberOfItems) [menu addItem:NSMenuItem.separatorItem];
+    [menu addItemWithTitle:@"Open in Library…" action:@selector(openSideClaim:) keyEquivalent:@""].target = self;
+    [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, sender.bounds.size.height) inView:sender];
+}
+- (void)sideVerdict:(NSMenuItem *)option {
+    NSDictionary *selection = option.representedObject;
+    [self reviewItem:selection[@"claim"] decision:selection[@"decision"]
+        label:[option.title stringByReplacingOccurrencesOfString:@"…" withString:@""] window:gWindow];
+}
+- (void)openSideClaim:(id)sender {
+    NSString *wid = [gSideWorkPicker.selectedItem.representedObject objectForKey:@"id"];
+    gLibraryQuery = @"";
+    [self showWork:nil];
+    for (NSUInteger i = 0; i < gLibraryRows.count; i++) {
+        if ([wid isEqual:gLibraryRows[i][@"id"]]) {
+            [gLibraryTable selectRowIndexes:[NSIndexSet indexSetWithIndex:i] byExtendingSelection:NO];
+            [gLibraryTable scrollRowToVisible:i];
             break;
         }
     }
-    RefreshLibraryTable();
+}
+- (void)keepReply:(id)sender {
+    if (gUiRequest || gPendingReview || ![gPageThreadTabId isEqual:gActiveTab]) return;
+    NSDictionary *turn = LatestAnswer(PageSessionRecordForTab(gActiveTab)[@"turns"]);
+    if (!gLatestAnswerId.length || ![turn[@"id"] isEqual:gLatestAnswerId]) { RefreshPageThreadPanel(); return; }
+    BOOL private = ActiveProfileIncognito();
+    NSString *page = [@"ps_" stringByAppendingString:gActiveTab];
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = private ? @"Keep this reply in the private tab?" : @"Keep this reply in Work?";
+    alert.informativeText = private ? @"Closing the tab discards the reply and any review." :
+        @"The work inbox saves your question as a title and the latest reply as an unverified claim on this Mac. The page excerpt is excluded.";
+    [alert addButtonWithTitle:@"Keep Reply"];
+    [alert addButtonWithTitle:@"Cancel"];
+    [alert beginSheetModalForWindow:gPageThreadPanel completionHandler:^(NSModalResponse result) {
+        if (result != NSAlertFirstButtonReturn) return;
+        if (![page isEqual:[@"ps_" stringByAppendingString:gActiveTab ?: @""]] || gUiRequest || gPendingReview ||
+            ![turn isEqual:LatestAnswer(PageSessionRecordForTab(gActiveTab)[@"turns"])]) {
+            ShowError(@"The reply or tab changed. Read it again before keeping it."); return;
+        }
+        NSString *title = TruncateText(ConversationString(turn, @"question"), 200);
+        NSDictionary *request = @{@"kind":@"keep_reply", @"turn":turn[@"id"], @"tab":gActiveTab,
+            @"author":ConversationString(turn, @"recipientSessionID"), @"title":title,
+            @"answer":ConversationString(turn, @"answer"), @"is_private":@(private)};
+        gPendingReview = @{@"keep":@YES, @"page":page};
+        gUiRequest = [NSJSONSerialization dataWithJSONObject:request options:0 error:nil];
+    }];
+}
+- (void)dismissWork:(id)sender { SyncWorkInbox(YES); }
+- (void)showCompleted:(id)sender { RefreshLibraryTable(); }
+- (void)submitWorkReview:(NSString *)decision label:(NSString *)label {
+    [self reviewItem:DisplayedWork() decision:decision label:label window:gLibraryPanel];
+}
+- (void)reviewItem:(NSDictionary *)item decision:(NSString *)decision label:(NSString *)label window:(NSWindow *)host {
+    if (!item || gUiRequest || gPendingReview || gWorkLoadError || gReviewSheet) return;
+    NSString *page = [@"ps_" stringByAppendingString:gActiveTab ?: @""];
+    BOOL private = [item[@"isPrivate"] boolValue];
+    NSAlert *sheet = [NSAlert new];
+    gReviewSheet = sheet;
+    sheet.messageText = [NSString stringWithFormat:@"%@ · Revision %@", label, item[@"claimRevision"] ?: item[@"revision"]];
+    sheet.informativeText = [NSString stringWithFormat:@"%@\n\n%@", TruncateText(ConversationString(item, @"title"), 200),
+        private ? @"The agent can read your decision and note until you close this private tab." :
+        [decision isEqual:@"discarded"] ? @"Discarding ends this review. The agent can no longer revise this item." :
+        @"The agent can read your decision and note. This does not perform any page action."];
+    NSTextField *note = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 310, 25)];
+    note.placeholderString = @"Note for the agent (optional)";
+    note.accessibilityLabel = @"Review note";
+    sheet.accessoryView = note;
+    sheet.window.initialFirstResponder = note;
+    NSButton *confirm = [sheet addButtonWithTitle:label];
+    if ([decision isEqual:@"discarded"]) confirm.hasDestructiveAction = YES;
+    [sheet addButtonWithTitle:@"Cancel"];
+    [sheet beginSheetModalForWindow:host completionHandler:^(NSModalResponse result) {
+        gReviewSheet = nil;
+        if (result != NSAlertFirstButtonReturn) return;
+        if (gUiRequest || gPendingReview || (private && ![gPrivateWork[page] containsObject:item])) {
+            ShowError(@"The work changed. Review the current claim and try again.");
+            return;
+        }
+        NSMutableDictionary *request = [@{@"id":item[@"id"], @"author":item[@"authorSessionID"] ?: @"",
+            @"decision":decision, @"note":note.stringValue, @"expected_revision":item[@"revision"],
+            @"claim_revision":item[@"claimRevision"] ?: item[@"revision"]} mutableCopy];
+        if (private) request[@"private_item"] = item;
+        gPendingReview = @{@"item":item, @"page":page};
+        gUiRequest = [NSJSONSerialization dataWithJSONObject:request options:0 error:nil];
+    }];
 }
 - (void)workCheckResult:(id)sender {
+    if ([DisplayedWork()[@"isPrivate"] boolValue]) return;
     NSInteger row = gLibraryTable.selectedRow;
     if (row < 0 || (NSUInteger)row >= gLibraryRows.count) return;
     NSDictionary *item = gLibraryRows[(NSUInteger)row];
@@ -5538,6 +5845,7 @@ static void SelectTab(NSString *tabId) {
     }
     if (![gActiveTab isEqual:tabId]) { gChatRaw = nil; gCaptureIntent++; }
     gActiveTab = tabId;
+    RefreshWorkScope();
     RefreshChatPane();
     NSDictionary *tab = TabForId(tabId);
     if (gActivePane.length && tab) gPaneItems[gActivePane] = tabId;
@@ -5673,6 +5981,10 @@ static void SwitchToSpace(NSMutableDictionary *space) {
         gChatDrafts[gActiveTab] = gChatInput.stringValue ?: @"";
     }
     ClearPagePresentation();
+    if (ActiveProfileIncognito() && [gLibraryKind isEqual:@"work"]) {
+        gLibraryQuery = @"";
+        if (gReviewSheet) [gReviewSheet.window.sheetParent endSheet:gReviewSheet.window returnCode:NSAlertSecondButtonReturn];
+    }
     gSpace = space;
     gTabs = gSpace[@"tabs"];
     gPaneItems = gSpace[@"panes"];
@@ -5681,6 +5993,7 @@ static void SwitchToSpace(NSMutableDictionary *space) {
     gNewIds = gSpace[@"newIds"];
     gClosedIds = gSpace[@"closedIds"];
     gActiveTab = nil;
+    RefreshWorkScope();
     gActivePane = gSpace[@"activePane"] ?: gPaneItems.allKeys.firstObject ?: @"";
     if (!gPaneItems.count) {
         NSString *pid = gActivePane.length ? gActivePane : @"pn_main";
@@ -5743,15 +6056,45 @@ static NSDictionary *PrivateRequestCommand(NSDictionary *args) {
         [gPrivateQuestions removeObjectForKey:key];
         return @{@"answer":event[@"reply"]};
     }
-    if ([op isEqual:@"prompt"]) {
+    if ([op isEqual:@"prompt"] || [op isEqual:@"list_work"] || [op isEqual:@"submit_work"]) {
         NSDictionary *page = gPrivatePageSessions[key];
         BOOL authorized = NO;
         for (NSDictionary *turn in page[@"turns"]) {
             if ([turn[@"recipientSessionID"] isEqual:sid] && (WaitingTurn(turn) || [turn[@"state"] isEqual:@"answered"])) authorized = YES;
         }
         if (!authorized || ![page[@"isPrivate"] boolValue]) return nil;
+        if ([op isEqual:@"list_work"]) {
+            NSMutableArray *own = [NSMutableArray array];
+            for (NSDictionary *item in gPrivateWork[key]) if ([item[@"authorSessionID"] isEqual:sid]) [own addObject:item];
+            return @{@"items":own};
+        }
         NSData *data = [ConversationString(args, @"changes") dataUsingEncoding:NSUTF8StringEncoding];
         id event = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if ([op isEqual:@"submit_work"]) {
+            if (![event isKindOfClass:NSDictionary.class] || ![event[@"authorSessionID"] isEqual:sid] ||
+                ![ConversationString(event, @"id") hasPrefix:@"work_private_"] || ![event[@"isPrivate"] isEqual:@YES] ||
+                ![@[@"drafted", @"running", @"readyForReview"] containsObject:event[@"state"]] ||
+                ![event[@"tabIDs"] isEqual:@[page[@"tabId"]]] || !ConversationString(event, @"title").length ||
+                ![event[@"summary"] isKindOfClass:NSString.class]) return nil;
+            NSMutableArray *items = [gPrivateWork[key] mutableCopy] ?: [NSMutableArray array];
+            NSUInteger idx = [items indexOfObjectPassingTest:^BOOL(NSDictionary *old, NSUInteger i, BOOL *stop) {
+                (void)i; (void)stop; return [old[@"id"] isEqual:event[@"id"]];
+            }];
+            if (idx == NSNotFound) {
+                if (![event[@"revision"] isEqual:@1] || items.count >= 100) return nil;
+                [items addObject:event];
+            } else {
+                NSDictionary *old = items[idx];
+                if (![old[@"authorSessionID"] isEqual:sid] ||
+                    [event[@"revision"] unsignedLongLongValue] != [old[@"revision"] unsignedLongLongValue] + 1 ||
+                    [event[@"claimRevision"] unsignedLongLongValue] != [old[@"claimRevision"] unsignedLongLongValue] + 1) return nil;
+                items[idx] = event;
+            }
+            if ([NSJSONSerialization dataWithJSONObject:items options:0 error:nil].length > 4 * 1024 * 1024) return @{@"full":@YES};
+            gPrivateWork[key] = items;
+            if ([page[@"tabId"] isEqual:gActiveTab]) RefreshWorkScope();
+            return @{@"accepted":@YES};
+        }
         if (![event isKindOfClass:NSDictionary.class] || ![event[@"sessionID"] isEqual:sid] ||
             ![event[@"page_session_id"] isEqual:key] || ![event[@"role"] isEqual:@"question"] ||
             ![ConversationString(event, @"id") hasPrefix:@"q_"] || !ConversationString(event, @"text").length ||
@@ -6437,6 +6780,10 @@ uint64_t crab_ui_open_workspace(const void *stateBytes, size_t stateLen) {
         showAgent.target = gDelegate;
         gReviewMenu = [agentMenu addItemWithTitle:@"Review Request…" action:@selector(reviewAgent:) keyEquivalent:@""];
         gReviewMenu.target = gDelegate;
+        [agentMenu addItemWithTitle:@"Review Work…" action:@selector(showWork:) keyEquivalent:@""].target = gDelegate;
+        gDismissWork = [agentMenu addItemWithTitle:@"Dismiss Agent Alert" action:@selector(dismissWork:) keyEquivalent:@""];
+        gDismissWork.target = gDelegate;
+        gDismissWork.enabled = NO;
         [agentMenu addItem:NSMenuItem.separatorItem];
         gPauseMenu = [agentMenu addItemWithTitle:@"Pause Agents" action:@selector(pauseAgents:) keyEquivalent:@""];
         gPauseMenu.target = gDelegate;
@@ -6489,6 +6836,7 @@ uint64_t crab_ui_open_workspace(const void *stateBytes, size_t stateLen) {
         gBookmarks = [NSMutableArray arrayWithArray:state[@"bookmarks"] ?: @[]];
         gDownloads = [NSMutableArray array];
         for (NSDictionary *row in state[@"downloads"] ?: @[]) [gDownloads addObject:[row mutableCopy]];
+        gPrivateWork = [NSMutableDictionary dictionary];
         gWorkItems = [NSMutableArray array];
         for (NSDictionary *row in state[@"workItems"] ?: @[]) [gWorkItems addObject:[row mutableCopy]];
         gSettings = [state[@"settings"] isKindOfClass:NSDictionary.class] ? state[@"settings"] : @{};
@@ -6668,6 +7016,53 @@ uint64_t crab_ui_open_workspace(const void *stateBytes, size_t stateLen) {
         gChatText.textContainer.containerSize = NSMakeSize(276, CGFLOAT_MAX);
         chatScroll.documentView = gChatText;
         [gChatPane addSubview:chatScroll];
+        gChatScroll = chatScroll;
+        gWorkSwitcher = [NSSegmentedControl segmentedControlWithLabels:@[@"Conversation", @"Work"]
+            trackingMode:NSSegmentSwitchTrackingSelectOne target:gDelegate action:@selector(switchAgentView:)];
+        gWorkSwitcher.selectedSegment = 0;
+        gWorkSwitcher.translatesAutoresizingMaskIntoConstraints = NO;
+        [gChatPane addSubview:gWorkSwitcher];
+        gSideWork = [NSView new];
+        gSideWork.hidden = YES;
+        gSideWork.translatesAutoresizingMaskIntoConstraints = NO;
+        [gChatPane addSubview:gSideWork];
+        gSideWorkPicker = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+        gSideWorkPicker.accessibilityLabel = @"Work item";
+        gSideWorkPicker.target = gDelegate;
+        gSideWorkPicker.action = @selector(selectSideWork:);
+        [gSideWorkPicker setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+        gSideReview = [NSButton buttonWithTitle:@"Review…" target:gDelegate action:@selector(reviewSideWork:)];
+        NSScrollView *detail = [NSTextView scrollableTextView];
+        detail.borderType = NSNoBorder;
+        detail.drawsBackground = NO;
+        detail.hasVerticalScroller = YES;
+        gSideWorkText = detail.documentView;
+        gSideWorkText.editable = NO;
+        gSideWorkText.drawsBackground = NO;
+        gSideWorkText.textContainerInset = NSMakeSize(4, 8);
+        gSideWorkText.accessibilityLabel = @"Agent work";
+        for (NSView *view in @[gSideWorkPicker, gSideReview, detail]) {
+            view.translatesAutoresizingMaskIntoConstraints = NO;
+            [gSideWork addSubview:view];
+        }
+        [NSLayoutConstraint activateConstraints:@[
+            [gWorkSwitcher.leadingAnchor constraintEqualToAnchor:gChatPane.leadingAnchor constant:12],
+            [gWorkSwitcher.trailingAnchor constraintEqualToAnchor:gChatPane.trailingAnchor constant:-12],
+            [gWorkSwitcher.topAnchor constraintEqualToAnchor:gChatContextStack.bottomAnchor constant:6],
+            [gSideWork.leadingAnchor constraintEqualToAnchor:gChatPane.leadingAnchor constant:10],
+            [gSideWork.trailingAnchor constraintEqualToAnchor:gChatPane.trailingAnchor constant:-10],
+            [gSideWork.topAnchor constraintEqualToAnchor:chatScroll.topAnchor],
+            [gSideWork.bottomAnchor constraintEqualToAnchor:chatScroll.bottomAnchor],
+            [gSideWorkPicker.leadingAnchor constraintEqualToAnchor:gSideWork.leadingAnchor],
+            [gSideWorkPicker.trailingAnchor constraintEqualToAnchor:gSideWork.trailingAnchor],
+            [gSideWorkPicker.topAnchor constraintEqualToAnchor:gSideWork.topAnchor constant:4],
+            [detail.topAnchor constraintEqualToAnchor:gSideWorkPicker.bottomAnchor constant:6],
+            [detail.leadingAnchor constraintEqualToAnchor:gSideWork.leadingAnchor],
+            [detail.trailingAnchor constraintEqualToAnchor:gSideWork.trailingAnchor],
+            [detail.bottomAnchor constraintEqualToAnchor:gSideReview.topAnchor constant:-6],
+            [gSideReview.leadingAnchor constraintEqualToAnchor:gSideWork.leadingAnchor],
+            [gSideReview.bottomAnchor constraintEqualToAnchor:gSideWork.bottomAnchor constant:-4],
+        ]];
         gChatInput = [[NSTextField alloc] initWithFrame:NSZeroRect];
         gChatInput.placeholderString = @"Message the agent…";
         gChatInput.target = gDelegate;
@@ -6700,7 +7095,7 @@ uint64_t crab_ui_open_workspace(const void *stateBytes, size_t stateLen) {
             [gChatContextStack.topAnchor constraintEqualToAnchor:gChatStatus.bottomAnchor constant:6],
             [chatScroll.leadingAnchor constraintEqualToAnchor:gChatPane.leadingAnchor],
             [chatScroll.trailingAnchor constraintEqualToAnchor:gChatPane.trailingAnchor],
-            [chatScroll.topAnchor constraintEqualToAnchor:gChatContextStack.bottomAnchor constant:6],
+            [chatScroll.topAnchor constraintEqualToAnchor:gWorkSwitcher.bottomAnchor constant:6],
             [chatScroll.bottomAnchor constraintEqualToAnchor:gChatInput.topAnchor constant:-8],
             [gChatInput.leadingAnchor constraintEqualToAnchor:gChatPane.leadingAnchor constant:12],
             [gChatInput.bottomAnchor constraintEqualToAnchor:gChatPane.bottomAnchor constant:-12],
@@ -6820,12 +7215,19 @@ uint64_t crab_ui_open_workspace(const void *stateBytes, size_t stateLen) {
         gAgentButton.lineBreakMode = NSLineBreakByTruncatingTail;
         gAgentButton.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
         [sidebar addSubview:gAgentButton];
+        gWorkAttention = [NSTextField labelWithString:@""];
+        gWorkAttention.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
+        gWorkAttention.textColor = NSColor.secondaryLabelColor;
+        gWorkAttention.hidden = YES;
+        gWorkAttention.translatesAutoresizingMaskIntoConstraints = NO;
+        gWorkAttentionHeight = [gWorkAttention.heightAnchor constraintEqualToConstant:0];
+        [sidebar addSubview:gWorkAttention];
         CrabSidebarFadeView *fade = [[CrabSidebarFadeView alloc] initWithFrame:NSZeroRect];
         fade.translatesAutoresizingMaskIntoConstraints = NO;
         [sidebar addSubview:fade];
         [fade.leadingAnchor constraintEqualToAnchor:sidebar.leadingAnchor].active = YES;
         [fade.trailingAnchor constraintEqualToAnchor:sidebar.trailingAnchor].active = YES;
-        [fade.bottomAnchor constraintEqualToAnchor:gAgentButton.topAnchor constant:-6].active = YES;
+        [fade.bottomAnchor constraintEqualToAnchor:gWorkAttention.topAnchor constant:-6].active = YES;
         [fade.heightAnchor constraintEqualToConstant:18].active = YES;
 
         NSView *bar = [[NSView alloc] initWithFrame:NSMakeRect(0, 816, 1030, 44)];
@@ -6974,7 +7376,11 @@ uint64_t crab_ui_open_workspace(const void *stateBytes, size_t stateLen) {
             [scroll.leadingAnchor constraintEqualToAnchor:sidebar.leadingAnchor],
             [scroll.trailingAnchor constraintEqualToAnchor:sidebar.trailingAnchor],
             [scroll.topAnchor constraintEqualToAnchor:gProfilePopup.bottomAnchor constant:8],
-            [scroll.bottomAnchor constraintEqualToAnchor:gAgentButton.topAnchor constant:-8],
+            [scroll.bottomAnchor constraintEqualToAnchor:gWorkAttention.topAnchor constant:-8],
+            gWorkAttentionHeight,
+            [gWorkAttention.bottomAnchor constraintEqualToAnchor:gAgentButton.topAnchor constant:-2],
+            [gWorkAttention.leadingAnchor constraintEqualToAnchor:sidebar.leadingAnchor constant:16],
+            [gWorkAttention.trailingAnchor constraintEqualToAnchor:sidebar.trailingAnchor constant:-12],
             [gAgentButton.leadingAnchor constraintEqualToAnchor:sidebar.leadingAnchor constant:10],
             [gAgentButton.trailingAnchor constraintEqualToAnchor:sidebar.trailingAnchor constant:-10],
             [gAgentButton.heightAnchor constraintEqualToConstant:34],
@@ -7036,15 +7442,30 @@ uint64_t crab_ui_open_workspace(const void *stateBytes, size_t stateLen) {
     }
 }
 
-void crab_ui_run(void) {
+uint64_t crab_ui_read_request(void *out, size_t capacity) {
+    if (!gUiRequest || gUiRequest.length != capacity) return 0;
+    [gUiRequest getBytes:out length:capacity];
+    return capacity;
+}
+
+void crab_ui_complete(const void *bytes, size_t length) {
+    @autoreleasepool {
+        gUiRequest = nil;
+        id result = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:bytes length:length] options:0 error:nil];
+        PresentWorkResponse([result isKindOfClass:NSDictionary.class] ? result : nil);
+    }
+}
+
+uint64_t crab_ui_run(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
         if (!gLaunched) {
             [NSApp finishLaunching];
             gLaunched = YES;
         }
-        NSTimeInterval lastDownloadPoll = 0;
+        static NSTimeInterval lastDownloadPoll;
         while (!gClosed) {
+            if (gUiRequest) return gUiRequest.length;
             @autoreleasepool {
                 NSTimeInterval wait = (gShellListenFd >= 0 || gAgentProxyListenFd >= 0) ? 0.05 : 0.2;
                 NSEvent *event = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:[NSDate dateWithTimeIntervalSinceNow:wait]
@@ -7058,6 +7479,7 @@ void crab_ui_run(void) {
                     RefreshChatPane();
                     RefreshCooperation();
                     RefreshAgentMode();
+                    SyncWorkInbox(NO);
                     ProcessTabDownloads();
                 }
             }
@@ -7065,6 +7487,7 @@ void crab_ui_run(void) {
         RegisterAgentWindow(NO);
         ShutdownShellControl();
         ShutdownAgentProxy();
+        return 0;
     }
 }
 

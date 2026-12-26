@@ -2,7 +2,19 @@ namespace crab.ui
 
 pub extern service Ui {
     fn open_workspace(state: [u8]) -> u64 = "crab_ui_open_workspace";
-    fn run() -> () = "crab_ui_run";
+    fn run() -> u64 = "crab_ui_run";
+    fn read_request(mut bytes: [u8]) -> u64 = "crab_ui_read_request";
+    fn complete(response: [u8]) -> () = "crab_ui_complete";
     fn stop() -> () = "crab_ui_stop";
     fn confirm(title: [u8], message: [u8]) -> u64 = "crab_ui_confirm";
+}
+
+// Return to Blood for person commands that share the CLI's transaction.
+// The AppKit loop remains on the main thread and resumes after complete.
+pub fn next_request() -> Option<str> needs { Ui } {
+    let n = Ui.run()
+    if n == 0 { return .None }
+    let bytes = std.bytes.Bytes.zeroed(n)
+    if Ui.read_request(mut bytes.slice_mut(0, n)) != n { return .Some("") }
+    .Some(bytes.to_str() ?? "")
 }

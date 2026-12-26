@@ -69,7 +69,8 @@ through our [Blood Native Kit fork](https://github.com/wra-sol/native-kit) — *
   notifications, private in-memory delivery, unread counts and cancellation,
   follow-ups and exact-passage revisions, explicit
   shared page-context snapshots with stale/remove UI and
-  person audit rows, reviewable work items (`crab work review`), the
+  person audit rows, a count-only work alert, a live **Work** pane and Library inbox
+  with revision checks, private tab-only work and `crab work review`, the
   opt-in bounded `conversations.json` archive (`crab conversations`),
   camera/microphone permission surfaces/site memory, Keychain-backed write-only
   credentials (`crab credentials`), explicit shared-tab cooperation over the
@@ -111,6 +112,6 @@ catalogue tool descriptors, approval parking/UI, and Unix/TCP MCP endpoints
 including the `--person` opt-in, sensitive-site approvals, session grants,
 redacted journal and prompt-injection signals. Remaining gaps reconciled against
 the original ADRs/docs/plans are tracked in
-[blood/RECONCILIATION.md](blood/RECONCILIATION.md): request-addressed notifications,
+[blood/RECONCILIATION.md](blood/RECONCILIATION.md):
 geolocation/clear-permission UI, MCP notifications/SSE, multi-window and settings/chrome parity, download pause/resume,
 full-page screenshot stitching, and distribution signing/notarization/real-profile acceptance.

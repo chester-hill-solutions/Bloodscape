@@ -110,17 +110,28 @@ Call `ask_user` and `request_permission` individually, outside `run`.
 - **Native surfaces**: background WKWebView tabs, AppKit window + address bar,
   NSAlert approval prompt, tab-bound JS dialogs/file-chooser/HTTP-auth surfaces,
   Unix/TCP MCP server with read-only observer socket, discovery files, `crab mcp` stdio.
-- **Work review**: `submit_work` creates/updates typed work items with
-  tab references and claim revisions; `list_work` pages with opaque cursors;
-  Library → **Work** and `crab work list|show|review` let the person
-  approve/request changes/discard/mark done with a note, persisted in
-  `workspace.json` and echoed to chat. **Check Result…** reads referenced pages
-  already open in the window, supports an optional exact confirmation phrase,
-  shows captured address/title/time/text with found/missing and
-  unavailable/changed/historical states, and stays entirely in the UI session
-  (never workspace, agent or audit; private profiles skipped; captures are
-  invalidated on work revision, navigation, reload, tab close or profile
-  deletion).
+- **Work review**: `submit_work` can start with `drafted`, continue through
+  `running` and finish at `readyForReview` (the default for a new result).
+  The sidebar displays a quiet, count-only notice. **Agent → Dismiss Agent
+  Alert** acknowledges the current claims. Choose **Work** in the Agent pane
+  to read a claim, approve it, ask for changes or discard it. **Library → Work**
+  adds search, completed results and local page checks. **Thread → Keep Reply…**
+  keeps a question title and reply in Work without copying the page excerpt.
+  Marking work done hides it until **Show completed** is checked. A verdict
+  saves immediately and is rejected if the displayed claim changed.
+  `crab work review ID approve|changes|discard|done --revision N [--note TEXT]`
+  uses the same transaction. `list_work` returns only that connection’s
+  results; follow its signed cursor to continue the snapshot. Use the returned
+  `revision` as `expected_revision` on updates. After disconnect, unfinished
+  running work becomes a stalled draft.
+- **Check Result…** reads up to five referenced pages already open in the
+  window. An optional phrase check reports matches in captured text. Page
+  changes mark the capture historical; a new claim invalidates it. Verdicts
+  retain checks of an unchanged claim. The observation stays in this UI
+  session. Private pages and private work cannot be checked.
+- **Private work**: when a private request is selected, work belongs to that
+  page and can be reviewed only from its private tab. Closing the tab discards
+  the work and verdicts. Private results, notes and ids stay off disk.
 - **Saved conversations**: opt-in local `conversations.json` schema v1
   (100 threads / 100 requests / 16 MiB encoded, 0600 atomic writes). The chat
   **Save** button archives the active nonprivate page thread; **Stop Saving**
@@ -217,7 +228,7 @@ request. Persistent shares live in `page-sessions.json`; private-profile shares
 stay in memory; cross-profile sharing is refused. Person audit rows record
 `person_turn`, `share_page_context`, `remove_page_context` and
 `invalidate_page_context` with page-session/tab ids and digests only.
-`report_activity`, `send_feedback` and `submit_work` also appear in the chat log.
+`report_activity` and `send_feedback` appear in the nonprivate chat log. Work claims are shown in the inbox.
 `request_permission` asks the person through the same channel and returns an
 approve/decline/cancel decision; an approval extends that session's grant in
 memory. `fill_secret` reads the credential from the macOS Keychain in-process
@@ -256,7 +267,7 @@ written to the shared stores, and private profiles/spaces are stripped from
 ## Deliberate gaps in this pass
 
 - **Documented parity gaps**: [RECONCILIATION.md](RECONCILIATION.md) is the
-  authoritative matrix. Major open areas: request-addressed notifications,
+  authoritative matrix. Major open areas:
   geolocation and clear-permission settings UI, MCP notifications/SSE,
   multi-window support, and settings, omnibox and command-palette parity.
   Agent event delivery stays local to this Mac.
@@ -288,9 +299,10 @@ written to the shared stores, and private profiles/spaces are stripped from
   digest is for tamper-evident logging, not a security boundary).
 - Local builds need no signing; Developer ID signing/notarization is only for
   distribution and real-profile acceptance remains open.
+
 ## Tests
 
-57 tests pass across protocol (catalogue/wire/grant/negotiation), state
+`blood test` covers protocol (catalogue/wire/grant/negotiation), state
 (document/layout/profiles/libraries/omnibox/stores/unknown-field round-trip,
 shared-context, saved-conversation archive and cooperation round-trip),
 agent (policy/audit/wire/reads, sensitive-site gate, injection detector,
@@ -302,7 +314,7 @@ approvals, media policy, sensitive-site parking and approval expiry,
 corrupt-store recovery, settings/setup config, MCP tool calls/approvals/person/
 read-only opt-in, session registry wiring, page-session select/pull/answer,
 disconnected and cancelled restored-turn refusal, work submit/update/cursor
-listing, UI work-review op and review transitions,
+listing, live revision-bound verdicts, scoped work cursors, attention coalescing and review transitions,
 person-channel
 chat/ask_user timeout, and UI patch operations for tab rename/pin,
 profile/space creation, terminal download records and stripping session-only

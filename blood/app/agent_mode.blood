@@ -58,7 +58,7 @@ priv fn wait_for_browser_approval(p: LocalProvider, mut state: McpState, rpc_id:
     true
 }
 
-priv fn complete_approval(mut p: LocalProvider, id: u64, decision: ApprovalDecision) -> Result<Option<crab.protocol.ToolResult>, ProviderError> needs { std.sys.Fs, std.sys.Clock, kit.Native } {
+priv fn complete_approval(mut p: LocalProvider, id: u64, decision: ApprovalDecision) -> Result<Option<crab.protocol.ToolResult>, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
     if !(decision is .Deny) && !refresh_workspace(mut p) {
         let _ = p.resolve_approval(id, .Deny)
         return .Err(provider_error("state_unavailable", "The workspace could not be loaded. No input was delivered."))
@@ -79,7 +79,7 @@ priv fn approval_response(result: Result<Option<crab.protocol.ToolResult>, Provi
 
 // Polling happens on the connection's event loop. One waiting client never
 // blocks other clients and the eventual response keeps the original RPC id.
-priv fn poll_approval(mut p: LocalProvider, mut state: McpState, coop: crab.state.CooperationFile) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, kit.Native } {
+priv fn poll_approval(mut p: LocalProvider, mut state: McpState, coop: crab.state.CooperationFile) -> Option<str> needs { std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Clock, kit.Native } {
     let waiting = state.waiting.clone() ?? return .None
     let id = waiting.approval_id
     let cancel = ""
@@ -157,7 +157,7 @@ priv fn poll_person_prompt(mut p: LocalProvider, mut state: McpState, coop: crab
     .Some(rpc_result(rpc_id, crab.agent.success_json(result, state.revision)))
 }
 
-priv fn mcp_background(mut p: LocalProvider, mut state: McpState, coop: crab.state.CooperationFile) -> Vec<str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, kit.Native } {
+priv fn mcp_background(mut p: LocalProvider, mut state: McpState, coop: crab.state.CooperationFile) -> Vec<str> needs { std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Clock, kit.Native } {
     let messages: Vec<str> = []
     if !state.initialized { return messages }
     if poll_person_prompt(mut p, mut state, coop) is .Some(reply) { messages.push(reply) }

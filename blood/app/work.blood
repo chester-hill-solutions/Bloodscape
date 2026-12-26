@@ -1,0 +1,326 @@
+namespace crab.app
+
+// The provider holds one membership snapshot per connected session. A cursor
+// identifies the next position in that snapshot, never a workspace offset.
+priv struct WorkPage {
+    ids: Vec<str>
+    scope: str
+    key: Vec<u8>
+    offset: u64 = 0
+}
+
+priv fn WorkPage.cursor(page: WorkPage, session: str) -> str {
+    let wire = "${std.json.encode(session)}:${std.json.encode(page.scope)}:${page.offset}"
+    let tag = std.crypto.hmac_sha256(page.key, std.bytes.of_str(wire))
+    "wcur_${std.enc.hex_str(tag)}"
+}
+
+priv fn work_scope(p: LocalProvider, sid: str) -> str {
+    if !p.private_selections.contains(sid) { return "" }
+    p.page_selections.lookup(sid) ?? ""
+}
+
+@derive(std.Json)
+priv struct PrivateWork {
+    items: Vec<crab.state.WorkItem>
+}
+
+priv fn visible_work(p: LocalProvider, sid: str, scope: str) -> Result<Vec<crab.state.WorkItem>, ProviderError> needs { kit.Native } {
+    if scope.is_empty() {
+        return .Ok(p.workspace.work_items.filter { item => !item.is_private && item.author_session_id == sid })
+    }
+    let raw = private_exchange(p, sid, "list_work", scope, "")
+    let batch = std.json.decode<PrivateWork>(raw) ?? return .Err(no_turn())
+    .Ok(batch.items.filter { item => item.is_private && item.author_session_id == sid })
+}
+
+priv fn list_session_work(mut p: LocalProvider, call: CallContext, args: Map<str, std.json.Value>) -> Result<Option<crab.protocol.ToolResult>, ProviderError> needs { std.sys.Random, kit.Native } {
+    let limit = match arg_u64(args, "limit", 20, 1, 50) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let sid = call.session_id
+    let scope = work_scope(p, sid)
+    let items = match visible_work(p, sid, scope) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let missing = provider_error("invalid_cursor", "Start a fresh work listing. This cursor is stale or belongs to another session.")
+    let page = if args.contains("cursor") {
+        let cursor = arg_str(args, "cursor") ?? return .Err(missing)
+        let prev = p.work_pages.lookup(sid) ?? return .Err(missing)
+        if prev.scope != scope || cursor != prev.cursor(sid) { return .Err(missing) }
+        prev
+    } else {
+        let key = std.sys.Random.bytes(32) ?? return .Err(provider_error("state_unavailable", "Could not start a work listing."))
+        let ids: Vec<str> = []
+        for item in items { ids.push(item.id.clone()) }
+        WorkPage { ids, scope: scope.clone(), key }
+    }
+    let index: Map<str, u64> = Map.new()
+    for i in 0..items.len() { index.insert(items[i].id.clone(), i) }
+    let rows: Vec<str> = []
+    let budget: u64 = 1000000
+    while page.offset < page.ids.len() {
+        let id = page.ids[page.offset]
+        let i = index.lookup(id) ?? { page.offset += 1; continue }
+        if rows.len() >= limit { break }
+        let row = std.json.encode(items[i])
+        // Newer MCP clients receive structuredContent as well as content.text.
+        let encoded = std.json.encode(row)
+        let cost = encoded.len() + std.json.encode(encoded).len() + 4
+        if cost > budget {
+            if rows.is_empty() { return .Err(provider_error("out_of_range", "A saved work item exceeds the response limit.")) }
+            break
+        }
+        budget -= cost
+        rows.push(row)
+        page.offset += 1
+    }
+    let more = page.offset < page.ids.len()
+    let cursor = if more { page.cursor(sid) } else { "" }
+    if more { p.work_pages.insert(sid.clone(), page) } else { let _ = p.work_pages.remove(sid) }
+    let data = "{\"items\":[${std.text.join(rows, ",")}],\"count\":${rows.len()},\"next_cursor\":${std.json.encode(cursor)},\"has_more\":$more}"
+    .Ok(.Some(extra_result(call, data, "Summaries are agent claims. Review decisions belong to the person.", .AgentAuthored)))
+}
+
+priv fn work_tabs(p: LocalProvider, call: CallContext, args: Map<str, std.json.Value>, scope: str) -> Result<Vec<str>, ProviderError> needs { std.sys.Fs } {
+    let tabs: Vec<str> = []
+    if args.contains("tab_ids") {
+        let invalid = provider_error("unknown_value", "tab_ids must be a JSON array of strings.")
+        let raw = arg_str(args, "tab_ids") ?? return .Err(invalid)
+        let ids = std.json.decode<Vec<str>>(raw) ?? return .Err(invalid)
+        if ids.len() > 50 { return .Err(provider_error("out_of_range", "tab_ids allows at most 50 tabs.")) }
+        if !scope.is_empty() && !ids.is_empty() { return .Err(provider_error("private_session", "Private work stays with its original page.")) }
+        for id in ids {
+            let item = try { resolve_tab(p, call.grant, id)? } catch { e => return .Err(e) }
+            if !tabs.contains(item) { tabs.push(item) }
+        }
+    }
+    if (!scope.is_empty() || !args.contains("tab_ids")) && p.page_selections.lookup(call.session_id) is .Some(page) && page.starts_with("ps_") {
+        // A sent excerpt references the source tab without granting control.
+        tabs.push(page[3..page.len()].clone())
+    }
+    .Ok(tabs)
+}
+
+priv fn submit_session_work(mut p: LocalProvider, call: CallContext, args: Map<str, std.json.Value>) -> Result<Option<crab.protocol.ToolResult>, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
+    let sid = call.session_id
+    let title = match required_str(args, "title") { .Ok(s) => s.trim(), .Err(e) => return .Err(e) }
+    let summary = match required_str(args, "summary") { .Ok(s) => s, .Err(e) => return .Err(e) }
+    if title.is_empty() { return .Err(provider_error("missing", "Provide a title for this work.")) }
+    let chars: u64 = 0
+    for _c in title.chars() { chars += 1 }
+    if chars > 200 || title.len() > 4096 || summary.len() > 32768 {
+        return .Err(provider_error("out_of_range", "Use a title of at most 200 characters and a summary of at most 32 KiB."))
+    }
+    let state = if args.contains("state") { arg_str(args, "state") ?? "" } else { "readyForReview" }
+    if state == "ready-for-review" { state = "readyForReview" }
+    if state != "drafted" && state != "running" && state != "readyForReview" {
+        return .Err(provider_error("invalid_transition", "Agents may submit drafted, running or readyForReview work. Only the person can review it."))
+    }
+    let scope = work_scope(p, sid)
+    let private = !scope.is_empty()
+    let rows = if private {
+        match visible_work(p, sid, scope) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    } else { p.workspace.work_items.clone() }
+    let now = now_seconds()
+    let tabs = match work_tabs(p, call, args, scope) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let id = arg_str(args, "work_id") ?? ""
+    let previous: Option<u64> = .None
+    let item = if args.contains("work_id") {
+        for i in 0..rows.len() { if rows[i].id == id { previous = .Some(i); break } }
+        let idx = previous ?? return .Err(provider_error("no_such_work", "No work item with that id."))
+        let old = rows[idx].clone()
+        if old.author_session_id != sid || old.is_private != private {
+            return .Err(provider_error("wrong_session", "Only the original session can update this work."))
+        }
+        if args.contains("expected_revision") {
+            let expected = match arg_u64(args, "expected_revision", 0, 1, std.u64.MAX) { .Ok(n) => n, .Err(e) => return .Err(e) }
+            if old.revision != expected { return .Err(provider_error("stale_revision", "The work changed. Read list_work before resubmitting.")) }
+        }
+        if !old.revise(state, now) { return .Err(provider_error("invalid_transition", "This change is unavailable from ${old.state}. Review list_work for the person's decision.")) }
+        old
+    } else {
+        if args.contains("expected_revision") { return .Err(provider_error("missing", "Provide work_id with expected_revision.")) }
+        if rows.len() >= 1000 || (private && rows.len() >= 100) { return .Err(provider_error("out_of_range", "The work inbox is full.")) }
+        let nonce = std.sys.Random.bytes(16) ?? return .Err(provider_error("state_unavailable", "Could not create a work ID."))
+        let prefix = if private { "work_private_" } else { "work_" }
+        id = "$prefix${std.enc.hex_str(nonce)}"
+        crab.state.WorkItem { id: id.clone(), author_session_id: sid.clone(), created_at: now, updated_at: now, is_private: private, state: state.clone() }
+    }
+    item.title = title.clone()
+    item.summary = summary.clone()
+    if args.contains("tab_ids") || previous is .None { item.tab_ids = tabs }
+    if state == "readyForReview" { item.submitted_revision = .Some(item.claim_revision) }
+    if private {
+        let raw = private_exchange(p, sid, "submit_work", scope, std.json.encode(item))
+        let result = parse_args(raw) ?? return .Err(no_turn())
+        if arg_bool(result, "full", false) { return .Err(provider_error("out_of_range", "The private work inbox is full.")) }
+        if !arg_bool(result, "accepted", false) { return .Err(provider_error("stale_revision", "The private page or its review changed. Read the current work before retrying.")) }
+    } else if previous is .Some(i) {
+        p.workspace.work_items[i] = item.clone()
+    } else { p.workspace.work_items.push(item.clone()) }
+    let data = "{\"work_id\":${std.json.encode(id)},\"revision\":${item.revision},\"claim_revision\":${item.claim_revision},\"state\":${std.json.encode(state)},\"is_private\":$private}"
+    .Ok(.Some(extra_result(call, data, if private { "Private work stays in this browser until its page closes." } else { "Work updated. Use list_work for review decisions." }, .AppState)))
+}
+
+@derive(std.Json)
+priv struct ReviewWork {
+    id: str
+    decision: str
+    note: str = ""
+    expected_revision: u64
+    claim_revision: u64
+    author: str
+    private_item: Option<crab.state.WorkItem> = .None
+}
+
+priv fn decide_work(mut item: crab.state.WorkItem, review: ReviewWork, now: f64) -> Option<str> {
+    if item.id != review.id || item.revision != review.expected_revision || item.claim_revision != review.claim_revision || item.author_session_id != review.author {
+        return .Some("This work changed while you were reviewing it. Read the latest claim before deciding.")
+    }
+    if review.note.len() > 8192 { return .Some("Shorten your review note to 8 KiB.") }
+    let note: Option<str> = if review.note.trim().is_empty() { .None } else { .Some(review.note.trim()) }
+    if !item.person_review(review.decision, note, now) { return .Some("That decision is unavailable for ${item.state} work.") }
+    .None
+}
+
+// The UI and CLI both submit the exact version the person was shown.
+// AppKit keeps private items locally and receives the same validated transition.
+priv fn review_work(support: str, review: ReviewWork) -> Result<crab.state.WorkItem, str> needs { std.sys.Fs, std.sys.Clock } {
+    if review.private_item is .Some(original) {
+        let item = original.clone()
+        if !item.is_private { return .Err("Missing private work.") }
+        if decide_work(mut item, review, now_seconds()) is .Some(message) { return .Err(message) }
+        return .Ok(item)
+    }
+    let path = workspace_path(support)
+    let unavailable = "Could not save the review. Check the workspace and try again."
+    std.sys.Fs.with_lock("$path.lock", .Exclusive, || -> Result<crab.state.WorkItem, str> {
+        let loaded = crab.state.load_workspace(path) ?? return .Err(unavailable)
+        let w = loaded ?? return .Err(unavailable)
+        let idx = w.find_work(review.id) ?? return .Err("This work is no longer in the inbox.")
+        let item = w.work_items[idx].clone()
+        if item.is_private { return .Err("Private work stays in the original window.") }
+        if decide_work(mut item, review, now_seconds()) is .Some(message) { return .Err(message) }
+        w.work_items[idx] = item.clone()
+        if item.state == "done" { w.trim_completed() }
+        if !(crab.state.save_workspace(path, w) ?? false) { return .Err(unavailable) }
+        append_chat_event(support, "work", "Work review: ${item.id} is now ${item.state}", ",\"work_id\":${std.json.encode(item.id)}")
+        .Ok(item)
+    }) ?? .Err(unavailable)
+}
+
+priv fn review_reply(support: str, input: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let result = if arg_str(parse_args(input) ?? Map.new(), "kind") == .Some("keep_reply") {
+        keep_reply(support, input)
+    } else {
+        let review = std.json.decode<ReviewWork>(input) ?? return "{\"error\":\"The work selection is incomplete. Select an item again.\"}"
+        review_work(support, review)
+    }
+    match result {
+        .Ok(item) => "{\"item\":${std.json.encode(item)}}"
+        .Err(message) => "{\"error\":${std.json.encode(message)}}"
+    }
+}
+
+// Only the count leaves the inbox. Keep a high-water mark until the person
+// acknowledges those exact submissions; a new revision can ask again.
+priv struct WorkAttention {
+    seen: Map<str, u64> = Map.new()
+    displayed: u64 = 0
+    next_change: f64 = 0.0
+}
+
+priv fn update_attention(mut a: WorkAttention, items: Vec<crab.state.WorkItem>, acknowledge: bool, now: f64) -> u64 {
+    let count: u64 = 0
+    let keep: Map<str, u64> = Map.new()
+    for item in items {
+        if item.is_private || item.state != "readyForReview" { continue }
+        if acknowledge || a.seen.lookup(item.id) == .Some(item.claim_revision) {
+            keep.insert(item.id.clone(), item.claim_revision)
+        } else { count += 1 }
+    }
+    a.seen = keep
+    if acknowledge || count < a.displayed { a.displayed = count }
+    else if count > a.displayed && now >= a.next_change {
+        a.displayed = count
+        a.next_change = now + 10.0
+    }
+    a.displayed
+}
+
+// A normal disconnect retires its own running claims. On UI launch, reconcile
+// abandoned runs without changing work still owned by another live process.
+priv fn stall_abandoned_work(support: str, departed: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if support.is_empty() { return true }
+    let path = workspace_path(support)
+    std.sys.Fs.with_lock("$path.lock", .Exclusive, || -> bool {
+        let loaded = crab.state.load_workspace(path) ?? return false
+        let w = loaded ?? return true
+        let changed = false
+        let now = now_seconds()
+        for item in mut w.work_items {
+            if item.state != "running" { continue }
+            if !departed.is_empty() && item.author_session_id != departed { continue }
+            if departed.is_empty() && connected_writer(support, item.author_session_id) { continue }
+            if item.stall(now) { changed = true }
+        }
+        if !changed { return true }
+        crab.state.save_workspace(path, w) ?? false
+    }) ?? false
+}
+
+priv struct WorkInbox {
+    items: Vec<crab.state.WorkItem> = []
+    attention: WorkAttention = WorkAttention {}
+}
+
+priv fn inbox_response(mut inbox: WorkInbox, support: str, input: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let command = parse_args(input) ?? Map.new()
+    if arg_str(command, "kind") != .Some("work_sync") { return review_reply(support, input) }
+    let refresh = arg_bool(command, "refresh", false)
+    if refresh {
+        let error = "{\"error\":\"Could not reload work. Check the workspace before reviewing.\"}"
+        let loaded = crab.state.load_workspace(workspace_path(support)) ?? return error
+        let w = loaded ?? return error
+        inbox.items = w.work_items
+    }
+    let now = now_seconds()
+    let count = update_attention(mut inbox.attention, inbox.items, arg_bool(command, "acknowledge", false), now)
+    let extra = if refresh { ",\"items\":${std.json.encode(inbox.items)}" } else { "" }
+    "{\"attention\":$count,\"next\":${inbox.attention.next_change}$extra}"
+}
+
+// Keeping a reply is a person action. Reuse the displayed text and the
+// original recipient, never the live page or the currently selected client.
+@derive(std.Json)
+priv struct KeepReply {
+    turn: str
+    tab: str
+    author: str
+    title: str
+    answer: str
+    is_private: bool
+}
+
+priv fn keep_reply(support: str, input: str) -> Result<crab.state.WorkItem, str> needs { std.sys.Fs, std.sys.Clock } {
+    let invalid = "The reply changed. Reopen the thread to review the latest answer."
+    let reply = std.json.decode<KeepReply>(input) ?? return .Err(invalid)
+    if !reply.turn.starts_with("pt_") || reply.turn.starts_with("pt_private_") != reply.is_private ||
+        reply.tab.is_empty() || reply.author.is_empty() || reply.answer.is_empty() || reply.answer.len() > 16384 { return .Err(invalid) }
+    let now = now_seconds()
+    let prefix = if reply.is_private { "work_private_kept_" } else { "work_kept_" }
+    let item = crab.state.WorkItem {
+        id: "$prefix${reply.turn}", author_session_id: reply.author.clone(), is_private: reply.is_private,
+        title: reply.title.clone(), summary: reply.answer.clone(), tab_ids: [reply.tab.clone()],
+        submitted_revision: .Some(1), created_at: now, updated_at: now
+    }
+    if reply.is_private { return .Ok(item) }
+    let path = workspace_path(support)
+    let error = "Could not keep this reply. Check the workspace and try again."
+    std.sys.Fs.with_lock("$path.lock", .Exclusive, || -> Result<crab.state.WorkItem, str> {
+        let loaded = crab.state.load_workspace(path) ?? return .Err(error)
+        let w = loaded ?? return .Err(error)
+        if w.find_work(item.id) is .Some(_) { return .Err("This reply is already in the work inbox.") }
+        if w.work_items.len() >= 1000 { return .Err("The work inbox is full.") }
+        w.work_items.push(item.clone())
+        if !(crab.state.save_workspace(path, w) ?? false) { return .Err(error) }
+        .Ok(item.clone())
+    }) ?? .Err(error)
+}

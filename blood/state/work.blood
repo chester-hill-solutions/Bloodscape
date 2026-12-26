@@ -27,6 +27,40 @@ pub struct WorkItem {
     pub reviewer: Option<str> = .None
     @std.Json(rename: "reviewedAt")
     pub reviewed_at: f64 = 0.0
+    @std.Json(rename: "stalledAt")
+    pub stalled_at: Option<f64> = .None
+}
+
+// A revision identifies the complete record shown in a review dialog.
+// Only a new agent claim changes claimRevision and invalidates a check.
+pub fn WorkItem.revise(mut w: WorkItem, to: str, now: f64) -> bool {
+    let allowed = match w.state {
+        "drafted" => to == "drafted" || to == "running"
+        "running" => to == "running" || to == "readyForReview"
+        "readyForReview" => to == "readyForReview"
+        "changesRequested" => to == "running" || to == "readyForReview"
+        _ => false
+    }
+    if !allowed || w.revision == std.u64.MAX || w.claim_revision == std.u64.MAX { return false }
+    w.state = to.clone()
+    w.claim_revision += 1
+    w.revision += 1
+    w.updated_at = now
+    w.stalled_at = .None
+    w.review_comment = .None
+    w.reviewer = .None
+    w.reviewed_at = 0.0
+    if to == "readyForReview" { w.submitted_revision = .Some(w.claim_revision) }
+    true
+}
+
+pub fn WorkItem.stall(mut w: WorkItem, now: f64) -> bool {
+    if w.state != "running" || w.revision == std.u64.MAX { return false }
+    w.state = "drafted"
+    w.stalled_at = .Some(now)
+    w.updated_at = now
+    w.revision += 1
+    true
 }
 
 pub fn WorkItem.is_terminal(w: WorkItem) -> bool {
@@ -34,6 +68,7 @@ pub fn WorkItem.is_terminal(w: WorkItem) -> bool {
 }
 
 pub fn WorkItem.can_person_transition(w: WorkItem, to: str) -> bool {
+    if w.state == "drafted" || w.state == "running" { return to == "discarded" }
     if w.state == "readyForReview" { return to == "approved" || to == "changesRequested" || to == "discarded" }
     if w.state == "changesRequested" { return to == "discarded" || to == "done" }
     if w.state == "approved" { return to == "done" }
@@ -42,7 +77,8 @@ pub fn WorkItem.can_person_transition(w: WorkItem, to: str) -> bool {
 }
 
 pub fn WorkItem.person_review(mut w: WorkItem, to: str, note: Option<str>, now: f64) -> bool {
-    if !w.can_person_transition(to.clone()) { return false }
+    if !w.can_person_transition(to) || w.revision == std.u64.MAX { return false }
+    if w.submitted_revision is .None { w.submitted_revision = .Some(w.claim_revision) }
     w.state = to.clone()
     w.review_comment = note.clone()
     w.reviewer = .Some("person")
@@ -57,4 +93,19 @@ pub fn Workspace.find_work(w: Workspace, id: str) -> Option<u64> {
         if w.work_items[i].id == id { return .Some(i) }
     }
     .None
+}
+
+// Keep recent completions inspectable without letting them fill the inbox.
+pub fn Workspace.trim_completed(mut w: Workspace) {
+    let finished: Vec<(f64, str)> = []
+    for item in w.work_items {
+        if item.state == "done" { finished.push((item.updated_at, item.id.clone())) }
+    }
+    if finished.len() <= 200 { return }
+    finished.sort_by { a, b =>
+        if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+    }
+    let remove: Set<str> = Set.new()
+    for i in 0..finished.len() - 200 { let _ = remove.insert(finished[i].1.clone()) }
+    w.work_items.retain { item => !remove.contains(item.id) }
 }

@@ -56,7 +56,7 @@ priv fn role_handle(data: str, role: str) -> str {
     ""
 }
 
-priv fn call(mut p: LocalProvider, tool: str, args: str, call_id: str) -> Result<crab.protocol.ToolResult, ProviderError> needs { std.sys.Fs, std.sys.Clock, kit.Native } {
+priv fn call(mut p: LocalProvider, tool: str, args: str, call_id: str) -> Result<crab.protocol.ToolResult, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
     let grant = crab.protocol.interaction_grant(pid("pf_agent"), .Stdio)
     p.execute(CallContext { session_id: "test", grant, call_id: call_id.clone(), tool: tool.clone(), arguments: args.clone() })
 }
@@ -742,8 +742,10 @@ test "person channel records chat and times out ask_user" {
         assert chat.contains("Ready?")
         assert chat.contains("Reading the timetable")
         assert chat.contains("The picker was cramped")
-        assert chat.contains("Trip summary")
-        assert p.workspace.work_items.len() == 1
+        // Submitted claims appear in the person-opened inbox, never as an
+        // unsolicited page title or summary in the visible chat.
+        assert !chat.contains("Trip summary") && !chat.contains("Two options")
+        assert p.workspace.work_items.len() == 1 && p.workspace.work_items[0].title == "Trip summary"
         let plain = LocalProvider.new(test_workspace())
         let denied = plain.execute(CallContext { session_id: "plain", grant: crab.protocol.interaction_grant(pid("pf_agent"), .Stdio), call_id: "x1", tool: "report_activity", arguments: "{\"status\":\"nope\"}" })
         match denied {
@@ -1072,21 +1074,25 @@ test "ui ops persist settings updates" {
     }
 }
 
-test "ui work review op persists transitions and chat event" {
-    provide { std.sys.Host, kit.Native } {
-        let t = std.test.TempDir.with_prefix("crab-ui-work")?
-        defer std.test.TempDir.close_quiet(move t)
-        let support = t.path()
+test "work decisions compare the displayed claim before persisting and echoing once" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("crab-review")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let support = temp.path()
         let w = test_workspace()
         w.work_items.push(crab.state.WorkItem { id: "work_ui", author_session_id: "agent", title: "Result", summary: "Done" })
-        let patch = "{\"ops\":[{\"kind\":\"work_review\",\"id\":\"work_ui\",\"decision\":\"changesRequested\",\"note\":\"Add sources\"}]}"
-        let root: std.json.Value = std.json.decode<std.json.Value>(patch)?
-        apply_ui_ops(mut w, root, support.clone())
-        assert w.work_items[0].state == "changesRequested"
-        assert w.work_items[0].review_comment == .Some("Add sources")
-        assert w.work_items[0].reviewer == .Some("person")
-        let chat = std.sys.Fs.read_text(std.path.join(support.clone(), "chat.jsonl")) ?? ""
-        assert chat.contains("Work review: work_ui is now changesRequested")
+        assert crab.state.save_workspace(workspace_path(support), w)?
+        let request = ReviewWork { id: "work_ui", author: "agent", expected_revision: 1, claim_revision: 1, decision: "changesRequested", note: "Add sources" }
+        let result = review_work(support, request)
+        assert result.is_ok()
+        assert review_work(support, request).is_err()
+        let loaded = crab.state.load_workspace(workspace_path(support))?
+        let after = loaded ?? { assert false; return }
+        assert after.work_items[0].review_comment == .Some("Add sources")
+        assert after.work_items[0].revision == 2 && after.work_items[0].claim_revision == 1
+        assert after.work_items[0].state == "changesRequested" && after.work_items[0].reviewer == .Some("person")
+        let chat = std.sys.Fs.read_text(std.path.join(support, "chat.jsonl"))?
+        assert chat.contains("Work review: work_ui is now changesRequested") && chat.lines().len() == 1
     }
 }
 
@@ -1202,12 +1208,13 @@ test "submit_work updates, lists with cursors and records claims" {
         let grant = person_grant()
         let first = p.execute(CallContext { session_id: "work1", grant: grant.clone(), call_id: "w1", tool: "submit_work", arguments: "{\"title\":\"Trip\",\"summary\":\"Two options\",\"tab_ids\":\"[\\\"si_agent\\\"]\"}" })
         match first {
-            .Ok(tr) => assert tr.data.contains("\"work_id\":\"work_1\"") && tr.data.contains("\"revision\":1")
+            .Ok(tr) => assert tr.data.contains("\"work_id\":\"work_") && tr.data.contains("\"revision\":1")
             .Err(e) => fail e
         }
         assert p.workspace.work_items.len() == 1
         assert p.workspace.work_items[0].tab_ids.len() == 1 && p.workspace.work_items[0].tab_ids[0] == "si_agent"
-        let updated = p.execute(CallContext { session_id: "work1", grant: grant.clone(), call_id: "w2", tool: "submit_work", arguments: "{\"work_id\":\"work_1\",\"title\":\"Trip v2\",\"summary\":\"Three options\"}" })
+        let first_id = p.workspace.work_items[0].id.clone()
+        let updated = p.execute(CallContext { session_id: "work1", grant: grant.clone(), call_id: "w2", tool: "submit_work", arguments: "{\"work_id\":\"$first_id\",\"title\":\"Trip v2\",\"summary\":\"Three options\"}" })
         match updated {
             .Ok(tr) => {
                 assert tr.data.contains("\"revision\":2")
@@ -1218,14 +1225,17 @@ test "submit_work updates, lists with cursors and records claims" {
         assert p.workspace.work_items[0].title == "Trip v2"
         assert p.workspace.work_items[0].claim_revision == 2
         let second = p.execute(CallContext { session_id: "work2", grant: grant.clone(), call_id: "w3", tool: "submit_work", arguments: "{\"title\":\"Second\",\"summary\":\"Another result\"}" })
-        match second { .Ok(tr) => assert tr.data.contains("work_2"), .Err(e) => fail e }
+        match second { .Ok(tr) => assert !tr.data.contains(first_id), .Err(e) => fail e }
+        let third = p.execute(CallContext { session_id: "work1", grant: grant.clone(), call_id: "w3b", tool: "submit_work", arguments: "{\"title\":\"Third\",\"summary\":\"More\"}" })
+        assert third.is_ok()
         let page = p.execute(CallContext { session_id: "work1", grant: grant.clone(), call_id: "w4", tool: "list_work", arguments: "{\"limit\":1}" })
         let cursor = ""
         match page {
             .Ok(tr) => {
                 assert tr.data.contains("\"has_more\":true")
-                assert tr.data.contains("\"next_cursor\":\"wcur_1\"")
-                cursor = "wcur_1"
+                assert !tr.data.contains("Second")
+                cursor = arg_str(parse_args(tr.data)?, "next_cursor") ?? ""
+                assert cursor.starts_with("wcur_") && cursor.len() > 32
             }
             .Err(e) => fail e
         }
@@ -1235,12 +1245,12 @@ test "submit_work updates, lists with cursors and records claims" {
         let next = p.execute(CallContext { session_id: "work1", grant: grant.clone(), call_id: "w5", tool: "list_work", arguments: next_args })
         match next {
             .Ok(tr) => {
-                assert tr.data.contains("work_2")
+                assert tr.data.contains("Third") && !tr.data.contains("Second")
                 assert tr.data.contains("\"has_more\":false")
             }
             .Err(e) => fail e
         }
-        let wrong = p.execute(CallContext { session_id: "work3", grant: grant, call_id: "w6", tool: "submit_work", arguments: "{\"work_id\":\"work_1\",\"title\":\"Hack\",\"summary\":\"No\"}" })
+        let wrong = p.execute(CallContext { session_id: "work3", grant: grant, call_id: "w6", tool: "submit_work", arguments: "{\"work_id\":\"$first_id\",\"title\":\"Hack\",\"summary\":\"No\"}" })
         match wrong { .Ok(_) => assert false, .Err(e) => assert e.code == "wrong_session" }
     }
 }
@@ -1426,7 +1436,7 @@ test "cooperation invalidates parked approvals, resume reads and stale reshares"
     }
 }
 
-priv fn mode_session(mut p: LocalProvider, id: str) -> McpState needs { std.sys.Process, std.sys.Fs, std.sys.Clock, kit.Native } {
+priv fn mode_session(mut p: LocalProvider, id: str) -> McpState needs { std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Clock, kit.Native } {
     let state = McpState.new()
     state.session_id = id.clone()
     state.person = true
@@ -1646,5 +1656,113 @@ test "page delivery refuses private snapshots on disk" {
         let snapshot = crab.state.PageSessionsFile { sessions: [crab.state.PageSessionRecord { id: "ps_private", tab_id: "private", profile_id: "pf", is_private: true }] }
         assert !crab.state.save_page_sessions(path, snapshot)?
         assert !std.sys.Fs.exists(path)?
+    }
+}
+
+test "work attention coalesces, acknowledges exact submissions and excludes private results" {
+    let a = WorkAttention {}
+    let items: Vec<crab.state.WorkItem> = [crab.state.WorkItem { id: "private", is_private: true }]
+    assert update_attention(mut a, items, false, 1.0) == 0
+    items.push(crab.state.WorkItem { id: "a" })
+    assert update_attention(mut a, items, false, 2.0) == 1
+    for i in 1..5 { items.push(crab.state.WorkItem { id: "burst_$i" }) }
+    assert update_attention(mut a, items, false, 11.0) == 1
+    assert update_attention(mut a, items, false, 12.0) == 5
+    items[2].state = "approved"
+    assert update_attention(mut a, items, false, 12.5) == 4
+    assert update_attention(mut a, items, true, 13.0) == 0
+    assert update_attention(mut a, items, false, 24.0) == 0
+    items[1].claim_revision += 1
+    assert update_attention(mut a, items, false, 25.0) == 1
+    items[1].state = "approved"
+    assert update_attention(mut a, items, false, 26.0) == 0
+}
+
+test "work private data never enters durable workspace and running claims stall on departure" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("crab-work-state")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let support = temp.path()
+        let path = workspace_path(support)
+        let w = test_workspace()
+        w.work_items.push(crab.state.WorkItem { id: "only-in-memory", is_private: true, title: "Private claim" })
+        w.work_items.push(crab.state.WorkItem { id: "a", state: "running", author_session_id: "owner" })
+        w.work_items.push(crab.state.WorkItem { id: "b", state: "running", author_session_id: "another" })
+        assert crab.state.save_workspace(path, w)?
+        let raw = std.sys.Fs.read_text(path)?
+        assert !raw.contains("only-in-memory") && !raw.contains("Private claim")
+        assert stall_abandoned_work(support, "owner")
+        let loaded = crab.state.load_workspace(path)?
+        let after = loaded ?? { assert false; return }
+        assert after.work_items.len() == 2 && after.work_items[0].state == "drafted"
+        assert after.work_items[0].stalled_at.is_some() && after.work_items[0].claim_revision == 1
+        assert after.work_items[1].state == "running"
+        assert stall_abandoned_work(support, "")
+        let board = WorkInbox {}
+        let response = inbox_response(mut board, support, "{\"kind\":\"work_sync\",\"refresh\":true}")
+        assert response.contains("drafted") && !response.contains("running")
+    }
+}
+
+test "work listing pins membership, binds cursors and budgets the full MCP response" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let call = CallContext { session_id: "a", grant: person_grant(), call_id: "pages", tool: "list_work", arguments: "{}" }
+        let text = ""
+        for _i in 0..8192 { text.push("\"\\\n\t") }
+        for i in 0..12 {
+            p.workspace.work_items.push(crab.state.WorkItem { id: "old_$i", title: "Item $i", summary: text.clone(), author_session_id: "a" })
+        }
+        let cursor = ""
+        match p.execute(call) {
+            .Ok(tr) => {
+                let rpc = rpc_result("1", crab.agent.success_json(tr, "2025-11-25"))
+                assert rpc.len() <= 1048576 && tr.data.contains("\"has_more\":true")
+                let data = parse_args(tr.data)?
+                cursor = arg_str(data, "next_cursor") ?? ""
+            }
+            .Err(e) => fail e
+        }
+        assert !cursor.is_empty()
+        call.arguments = "{\"cursor\":\"${cursor}x\"}"
+        assert p.execute(call).is_err()
+        call.arguments = "{\"cursor\":\"$cursor\"}"
+        call.session_id = "b"
+        assert p.execute(call).is_err()
+        call.session_id = "a"
+        p.workspace.work_items.push(crab.state.WorkItem { id: "later", author_session_id: "a" })
+        let _ = p.workspace.work_items.remove(9)?
+        for row in mut p.workspace.work_items { row.summary = "revised" }
+        match p.execute(call) {
+            .Ok(tr) => {
+                assert tr.data.contains("old_11") && tr.data.contains("revised")
+                assert !tr.data.contains("old_9") && !tr.data.contains("later")
+                assert tr.data.contains("\"has_more\":false")
+            }
+            .Err(e) => fail e
+        }
+        assert p.execute(call).is_err()
+    }
+}
+
+test "work kept replies are idempotent and private source ids cannot be downgraded" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("crab-kept")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let support = temp.path()
+        assert crab.state.save_workspace(workspace_path(support), test_workspace())?
+        let reply = KeepReply { turn: "pt_private_a", author: "peer", tab: "si_x", title: "A question", answer: "Hidden reply", is_private: true }
+        assert keep_reply(support, std.json.encode(reply)).is_ok()
+        reply.is_private = false
+        assert keep_reply(support, std.json.encode(reply)).is_err()
+        assert !std.sys.Fs.read_text(workspace_path(support))?.contains("Hidden reply")
+        reply.turn = "pt_b"
+        reply.answer = "Saved reply"
+        assert keep_reply(support, std.json.encode(reply)).is_ok()
+        assert keep_reply(support, std.json.encode(reply)).is_err()
+        let loaded = crab.state.load_workspace(workspace_path(support))?
+        let w = loaded ?? { assert false; return }
+        assert w.work_items.len() == 1 && w.work_items[0].summary == "Saved reply"
+        assert w.work_items[0].author_session_id == "peer" && w.work_items[0].tab_ids[0] == "si_x"
     }
 }

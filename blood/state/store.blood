@@ -2,6 +2,7 @@ namespace crab.state
 
 pub fn Workspace.to_envelope_json(w: Workspace) -> str {
     let env = WorkspaceEnvelope { schema_version: WORKSPACE_SCHEMA_VERSION, document: w.clone() }
+    env.document.work_items = w.work_items.filter { item => !item.is_private }
     std.json.encode(env)
 }
 
@@ -18,6 +19,7 @@ pub fn parse_workspace(text: str) -> Workspace fails { StateError } {
     }
     if ver != WORKSPACE_SCHEMA_VERSION { fail .UnsupportedSchemaVersion(ver) }
     let env = try { std.json.decode<WorkspaceEnvelope>(text)? } catch { std.json.Bad { .. } => fail .InvalidDocument { message: "invalid workspace document" } }
+    env.document.work_items = env.document.work_items.filter { item => !item.is_private }
     env.document
 }
 
