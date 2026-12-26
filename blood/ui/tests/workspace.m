@@ -434,6 +434,25 @@ static NSString *PageString(WKWebView *page, NSString *script) {
     return value;
 }
 
+// Let the real NSTableView, NSMenu and actions run. Supply only the row
+// AppKit would identify during a secondary click, without opening a menu.
+static void InspectTabMenu(CrabWindowController *ui, NSInteger row) {
+    Method clicked = class_getInstanceMethod(NSTableView.class,@selector(clickedRow));
+    IMP signal = imp_implementationWithBlock(^NSInteger(NSTableView *table) {
+        return table == ui->_table ? row : -1;
+    });
+    IMP original = method_setImplementation(clicked,signal);
+    [ui menuNeedsUpdate:ui->_tabMenu];
+    method_setImplementation(clicked,original);
+    imp_removeBlock(signal);
+}
+
+static NSMenuItem *TabMenuItem(CrabWindowController *ui, SEL action) {
+    for (NSMenuItem *item in ui->_tabMenu.itemArray) if (item.action == action) return item;
+    CHECK(!"missing tab action");
+    return nil;
+}
+
 #import "commands.h"
 #import "prompts.h"
 #import "cooperation.h"
@@ -986,7 +1005,7 @@ static void TestInterruptedLaunch(NSString *support, BOOL recovered) {
         name.stringValue = @"Reference 📚";
         AnswerPicker(first->_window,NSAlertFirstButtonReturn);
         [first togglePinTab:nil];
-        SplitActive(first, YES);
+        [first splitRight:nil];
         CHECK(first->_paneItems.count == 2);
         SetSidebarCollapsedState(first,YES);
         NewBrowserTab(first,@"https://read.example.test/later",YES);
@@ -1100,6 +1119,7 @@ static void TestInterruptedLaunch(NSString *support, BOOL recovered) {
     TestWebsiteSignIn(FrontWindow());
     TestFind(FrontWindow());
     TestShellTabs(FrontWindow());
+    TestTabMenu(FrontWindow());
     TestUnsupportedTab(first);
     TestBrowserTabCapacity(first);
     RegisterAgentWindow(NO);

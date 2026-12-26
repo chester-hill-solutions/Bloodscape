@@ -22,11 +22,6 @@ static void TestTabConsent(CrabWindowController *ui, CrabWebView *web) {
         Choose(window, ^{ packet = PendingCommand(kind); });
         return packet;
     };
-    NSMenuItem *(^item)(SEL) = ^NSMenuItem *(SEL action) {
-        for (NSMenuItem *row in ui->_tabMenu.itemArray) if (row.action == action) return row;
-        CHECK(!"missing tab action");
-        return nil;
-    };
     void (^review)(void) = ^{
         Choose(window, ^{ [ui shareTabWithAgent:nil]; });
         CHECK(confirmation && [confirmation.informativeText containsString:origin]);
@@ -105,8 +100,8 @@ static void TestTabConsent(CrabWindowController *ui, CrabWebView *web) {
     }));
     Choose(other, ^{ CompleteCommand(@{@"saved":@YES}); });
     Choose(window, ^{ [ui menuNeedsUpdate:ui->_tabMenu]; });
-    NSMenuItem *take = item(@selector(takeOverTab:)), *stop = item(@selector(stopSharingTab:));
-    NSMenuItem *pause = item(@selector(togglePauseAgentShares:));
+    NSMenuItem *take = TabMenuItem(ui,@selector(takeOverTab:)), *stop = TabMenuItem(ui,@selector(stopSharingTab:));
+    NSMenuItem *pause = TabMenuItem(ui,@selector(togglePauseAgentShares:));
     Choose(other, ^{ [ui takeOverTab:take]; [ui stopSharingTab:stop]; [ui togglePauseAgentShares:pause]; });
     CHECK(!gUiRequest && [ShareInRoot(LoadCooperationRoot(),tid) isEqual:share] && ![gCooperation[@"paused"] boolValue]);
     Choose(window, ^{ [ui takeOverTab:take]; });

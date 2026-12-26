@@ -133,6 +133,9 @@
     BOOL _sidebarCollapsed;
     NSVisualEffectView *_statusBanner;
     NSMenu *_tabMenu;
+    __weak NSDictionary *_menuTab;
+    NSUInteger _menuIntent;
+    BOOL _trackingTabMenu;
     NSProgressIndicator *_statusSpinner;
     NSImageView *_statusIcon;
     NSTextField *_statusLabel;
@@ -174,6 +177,7 @@
 - (void)openAddress:(NSURL *)url;
 - (void)newTab:(id)sender;
 - (void)closeTab:(id)sender;
+- (void)showTab:(id)sender;
 - (void)reopenTab:(id)sender;
 - (void)renameTab:(id)sender;
 - (void)togglePinTab:(id)sender;

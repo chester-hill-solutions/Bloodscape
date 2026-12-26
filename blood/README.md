@@ -504,6 +504,13 @@ session-only. New Window from a private space opens a blank regular window.
 - **⌘⇧W** closes one window. **⌘⇧N**, **File → Reopen Closed Window** and Dock
   reopen bring back a recently closed window during the same run. The browser
   keeps up to ten such windows, excluding private tabs. Pages reload on reopen.
+- Right-click a sidebar tab to pin, rename or close it without switching
+  pages. Opening the menu leaves unloaded tabs asleep. You can mute a loaded
+  tab or stop sharing it here. Choose **Show Tab** before granting access.
+- For a page in another tab, **Show Tab on Right** or **Show Tab Below**
+  puts that tab beside the current page, with its history and form edits.
+  On the selected tab, **Split Right** and **Split Down** open a new copy
+  of the address. Recognized sign-in links open as blank tabs.
 - Drag a sidebar tab to another sidebar or pane, drag it out to make a new
   window, or use **Move Tab to Window** in the tab menu. Moves within a regular
   profile keep the running WebKit view, tab ID, draft and sharing state. Private,

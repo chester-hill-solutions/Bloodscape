@@ -2939,7 +2939,7 @@ static void LibraryRemoveRow(CrabWindowController *ui, NSDictionary *row, NSStri
 
 static void SelectTab(CrabWindowController *ui, NSString *tabId);
 static void AssignTabToPane(CrabWindowController *ui, NSString *paneId, NSString *tabId);
-static void SplitActive(CrabWindowController *ui, BOOL rowSplit);
+static void SplitTab(CrabWindowController *ui, NSString *tid, BOOL rowSplit);
 static void SwitchToSpace(CrabWindowController *ui, NSMutableDictionary *space);
 
 static void ProjectActiveSpace(CrabWindowController *ui, NSMutableDictionary *space) {
@@ -3214,8 +3214,10 @@ static void LayoutNode(CrabWindowController *ui, NSDictionary *node, NSRect rect
         double lead = span * fraction;
         NSRect a = NSMakeRect(rect.origin.x, rect.origin.y + span - lead + gap, rect.size.width, lead);
         NSRect b = NSMakeRect(rect.origin.x, rect.origin.y, rect.size.width, span - lead);
-        LayoutNode(ui, first, b);
-        LayoutNode(ui, second, a);
+        // AppKit's origin is at the bottom. Blood's first pane is the
+        // top one and owns the leading fraction of the available height.
+        LayoutNode(ui, first, a);
+        LayoutNode(ui, second, b);
     }
 }
 
@@ -4910,7 +4912,7 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
 }
 - (void)toggleMute:(id)sender {
     if (!BrowserWindowReady(self)) return;
-    NSString *tid = [sender isKindOfClass:NSButton.class] ? [sender identifier] : self->_activeTab;
+    NSString *tid = [sender isKindOfClass:NSButton.class] ? [sender identifier] : TabForAction(self,sender);
     if (!tid.length || !TabForId(self,tid)) return;
     CrabWebView *web = (CrabWebView *)gViews[tid];
     if ([web isKindOfClass:CrabWebView.class]) ReadPlayback(tid,web.muted ? @NO : @YES);
@@ -5181,33 +5183,58 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     return cell;
 }
 - (void)menuNeedsUpdate:(NSMenu *)menu {
-    if (menu == self->_tabMenu) {
-        if (self->_table.clickedRow >= 0 && self->_table.clickedRow < (NSInteger)self->_tabs.count) {
-            SelectTab(self, self->_tabs[(NSUInteger)self->_table.clickedRow][@"id"]);
-        }
-        NSDictionary *tab = TabForId(self, self->_activeTab);
-        UpdateMoveMenu(self);
+    // A repeat update during tracking must keep the exact row and grant
+    // that were shown, even if the sidebar has since been reordered.
+    if (menu == _tabMenu && !_trackingTabMenu) {
+        NSInteger row = _table.clickedRow;
+        NSDictionary *tab = row >= 0 && row < (NSInteger)_tabs.count ? _tabs[row] : nil;
+        // Keyboard invocation has a selection but no clicked row. A click
+        // below the last row must never offer to close the selected page.
+        NSEventType event = NSApp.currentEvent.type;
+        if (row == -1 && event != NSEventTypeRightMouseDown && event != NSEventTypeLeftMouseDown)
+            tab = TabForId(self,_activeTab);
+        _menuTab = tab;
+        _menuIntent = _captureIntent;
+        NSString *tid = tab[@"id"];
+        BOOL selected = [tid isEqual:_activeTab];
+        BOOL split = _activeTab.length && (selected || (tid && ![_paneItems.allValues containsObject:tid]));
+        BOOL ready = tid.length && BrowserWindowReady(self) && !ComposingText(_window);
         BOOL pinned = [tab[@"pinned"] boolValue];
         RefreshCooperation();
-        NSDictionary *share = ShareInRoot(gCooperation, self->_activeTab);
+        NSDictionary *share = tid ? ShareInRoot(gCooperation,tid) : nil;
         BOOL paused = [gCooperation[@"paused"] boolValue];
         BOOL taken = [share[@"takenOver"] boolValue];
-        CrabWebView *page = ShareablePage(self);
+        CrabWebView *page = selected ? ShareablePage(self) : nil;
         NSArray *writers = page ? TabWriters() : @[];
         for (NSMenuItem *item in menu.itemArray) {
-            if (item.action == @selector(toggleMute:)) {
-                CrabWebView *web = (CrabWebView *)gViews[self->_activeTab];
+            if (item.separatorItem) {
+                if (item.tag == 901) item.hidden = !split;
+                continue;
+            }
+            item.enabled = ready;
+            if (item.action == @selector(showTab:)) {
+                item.hidden = selected;
+            } else if (item.action == @selector(showPageThread:) || item.action == @selector(shareActivePageWithChat:)) {
+                item.hidden = !selected;
+            } else if (item.action == @selector(splitRight:) || item.action == @selector(splitDown:)) {
+                item.hidden = !split;
+                BOOL right = item.action == @selector(splitRight:);
+                item.title = selected ? (right ? @"Split Right" : @"Split Down") :
+                    (right ? @"Show Tab on Right" : @"Show Tab Below");
+            } else if (item.action == @selector(toggleMute:)) {
+                CrabWebView *web = tid ? (id)gViews[tid] : nil;
                 item.title = MediaCommand(web);
-                item.enabled = web && !web.changingPlayback;
+                item.enabled = ready && web && !web.changingPlayback;
             } else if (item.action == @selector(togglePinTab:)) {
                 item.title = pinned ? @"Unpin Tab" : @"Pin Tab";
             } else if (item.tag == 900) {
                 item.hidden = !share;
-                item.title = CooperationBadgeForTab(self->_activeTab);
-                item.toolTip = CooperationDetailForTab(self->_activeTab);
+                item.title = share ? CooperationBadgeForTab(tid) : @"";
+                item.toolTip = share ? CooperationDetailForTab(tid) : nil;
                 item.enabled = NO;
             } else if (item.action == @selector(shareTabWithAgent:)) {
-                item.enabled = writers.count > 0;
+                item.hidden = !selected;
+                item.enabled = ready && writers.count > 0;
                 item.title = share ? @"Share with Another Session…" : @"Share with Agent Session…";
             } else if (item.action == @selector(takeOverTab:)) {
                 item.hidden = !share || taken;
@@ -5216,17 +5243,20 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
                 item.hidden = !share;
                 item.representedObject = TabControlRequest(@"stop",share);
             } else if (item.action == @selector(handbackTabWithNote:)) {
-                item.hidden = !share;
-                item.enabled = [[writers valueForKey:@"id"] containsObject:share[@"sessionID"]] && [WebOrigin(page.URL) isEqual:share[@"origin"]];
+                item.hidden = !selected || !share;
+                item.enabled = ready && share && [[writers valueForKey:@"id"] containsObject:share[@"sessionID"]] &&
+                    [WebOrigin(page.URL) isEqual:share[@"origin"]];
             } else if (item.action == @selector(togglePauseAgentShares:)) {
                 item.title = paused ? @"Resume Agent Sharing" : @"Pause Agent Sharing";
                 item.representedObject = TabControlRequest(paused ? @"resume" : @"pause",nil);
                 item.hidden = !paused && ![gCooperation[@"shares"] count];
             }
         }
+        UpdateMoveMenu(self,ready ? tid : nil);
     }
 }
 - (void)menuWillOpen:(NSMenu *)menu {
+    if (menu == _tabMenu) _trackingTabMenu = YES;
     if (menu == self->_profilePopup.menu) {
         self->_updating = YES;
         [self->_table deselectAll:nil];
@@ -5234,6 +5264,8 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     }
 }
 - (void)menuDidClose:(NSMenu *)menu {
+    // AppKit can dispatch the chosen action after closing its menu.
+    if (menu == _tabMenu) _trackingTabMenu = NO;
     if (menu == self->_profilePopup.menu) SyncTabSelection(self,NO);
 }
 - (void)tableViewSelectionDidChange:(NSNotification *)notification {
@@ -5357,13 +5389,16 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     return YES;
 }
 - (void)moveTabToWindow:(NSMenuItem *)sender {
+    NSString *tid = TabForAction(self,_moveToWindow);
+    if (!tid.length || sender.menu != _moveToWindow.submenu) return;
     NSString *wid = sender.representedObject;
-    if (!wid.length) { NewBrowserWindow(self, self->_activeTab, nil); return; }
-    if (!MoveBrowserTab(self, self->_activeTab, WindowWithID(wid), nil, -1))
+    if (!wid.length) { NewBrowserWindow(self,tid,nil); return; }
+    if (!MoveBrowserTab(self, tid, WindowWithID(wid), nil, -1))
         PanelNotice(_window, @"This tab can’t be moved to that window.");
 }
 - (void)windowDidResignKey:(NSNotification *)note {
     if (note.object != self->_window) return;
+    _menuTab = nil;
     ++gInputRevision;
     // Dismissing suggestions on blur is not a request to cancel the edit.
     DismissChooser(self,NO);
@@ -5416,8 +5451,9 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     UpdateControlAvailability(self);
 }
 - (void)newTab:(id)sender { NewBrowserTab(self,nil,NO); }
+- (void)showTab:(id)sender { SelectTab(self,TabForAction(self,sender)); }
 - (void)closeTab:(id)sender {
-    CloseBrowserTab(self, _activeTab);
+    CloseBrowserTab(self,TabForAction(self,sender));
 }
 - (void)reopenTab:(id)sender {
     NSMutableArray *closed = self->_space[@"recentlyClosed"];
@@ -5429,34 +5465,35 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     SelectTab(self, tab[@"id"]);
 }
 - (void)renameTab:(id)sender {
-    if (!BrowserWindowReady(self) || !_activeTab.length) return;
-    NSString *tid = _activeTab;
+    if (!BrowserWindowReady(self)) return;
+    NSString *tid = TabForAction(self,sender);
     NSMutableDictionary *tab = (id)TabForId(self, tid);
+    if (!tab) return;
     WKWebView *web = gViews[tid];
-    if (!tab || !web) return;
-    NSDictionary *source = PageSource(self, web);
+    NSNumber *version = gTabDocumentVersions[tid] ?: @0;
+    NSString *address = web.URL.absoluteString ?: tab[@"url"] ?: @"";
     NSString *title = tab[@"title"] ?: @"";
     NameSheet(self, TabName, title, ^(NSString *name) {
         if (tab != TabForId(self,tid) || ![title isEqual:tab[@"title"] ?: @""] || web != gViews[tid] ||
-            ![source[@"documentVersion"] isEqual:gTabDocumentVersions[tid] ?: @0] ||
-            ![source[@"url"] isEqual:web.URL.absoluteString ?: @""]) return;
+            ![version isEqual:gTabDocumentVersions[tid] ?: @0] ||
+            ![address isEqual:web.URL.absoluteString ?: tab[@"url"] ?: @""]) return;
         tab[@"title"] = name;
         tab[@"renamed"] = @YES;
         AppendOp(@{@"kind":@"tab_title", @"tab_id":tid, @"title":name});
         [self->_table reloadDataForRowIndexes:[NSIndexSet indexSetWithIndex:[self->_tabs indexOfObjectIdenticalTo:tab]]
             columnIndexes:[NSIndexSet indexSetWithIndex:0]];
-        UpdateWindowTitle(self);
+        if ([self->_activeTab isEqual:tid]) UpdateWindowTitle(self);
     });
 }
 - (void)togglePinTab:(id)sender {
-    if (!self->_activeTab.length) return;
-    NSMutableDictionary *tab = (NSMutableDictionary *)TabForId(self, self->_activeTab);
+    NSString *tid = TabForAction(self,sender);
+    NSMutableDictionary *tab = (id)TabForId(self,tid);
     if (!tab) return;
     BOOL pinned = ![tab[@"pinned"] boolValue];
     tab[@"pinned"] = @(pinned);
-    AppendOp(@{@"kind": @"tab_pin", @"tab_id": self->_activeTab, @"pinned": @(pinned)});
-    [self->_table reloadData];
-    SelectTab(self, self->_activeTab);
+    AppendOp(@{@"kind": @"tab_pin", @"tab_id":tid, @"pinned": @(pinned)});
+    [self->_table reloadDataForRowIndexes:[NSIndexSet indexSetWithIndex:TabIndex(self,tid)]
+        columnIndexes:[NSIndexSet indexSetWithIndex:0]];
 }
 - (void)toggleBookmark:(id)sender {
     if (!BrowserWindowReady(self) || !self->_activeTab.length) return;
@@ -5862,7 +5899,7 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     }
 }
 - (void)shareActivePageWithChat:(id)sender {
-    if (self->_activeTab.length) ShareTabWithPageChat(self, self->_activeTab, self->_activeTab);
+    if ([TabForAction(self,sender) isEqual:_activeTab]) ShareTabWithPageChat(self,_activeTab,_activeTab);
 }
 - (void)removeSharedContext:(id)sender {
     if (!BrowserWindowReady(self)) return;
@@ -5913,8 +5950,8 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     DismissFind(self);
     if (editing && web.window == _window) [_window makeFirstResponder:web];
 }
-- (void)splitRight:(id)sender { SplitActive(self, YES); }
-- (void)splitDown:(id)sender { SplitActive(self, NO); }
+- (void)splitRight:(id)sender { SplitTab(self,TabForAction(self,sender),YES); }
+- (void)splitDown:(id)sender { SplitTab(self,TabForAction(self,sender),NO); }
 - (void)profileChanged:(id)sender {
     if (self->_switching || !BrowserWindowReady(self)) return;
     NSInteger idx = self->_profilePopup.indexOfSelectedItem;
@@ -6879,10 +6916,10 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
     if (self->_observationPanel) [self->_observationPanel orderOut:nil];
 }
 - (void)showPageThread:(id)sender {
-    OpenPageThreadPanel(self);
+    if ([TabForAction(self,sender) isEqual:_activeTab]) OpenPageThreadPanel(self);
 }
 - (void)shareTabWithAgent:(id)sender {
-    ReviewTabConsent(self, NO);
+    if ([TabForAction(self,sender) isEqual:_activeTab]) ReviewTabConsent(self, NO);
 }
 - (void)takeOverTab:(id)sender {
     ApplyTabControl(self, sender, @"takeover");
@@ -6891,7 +6928,7 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
     ApplyTabControl(self, sender, @"stop");
 }
 - (void)handbackTabWithNote:(id)sender {
-    ReviewTabConsent(self, YES);
+    if ([TabForAction(self,sender) isEqual:_activeTab]) ReviewTabConsent(self, YES);
 }
 - (void)togglePauseAgentShares:(id)sender {
     ApplyTabControl(self, sender, nil);
@@ -7056,24 +7093,30 @@ static void AssignTabToPane(CrabWindowController *ui, NSString *paneId, NSString
     SelectTab(ui, tabId);
 }
 
-static void SplitActive(CrabWindowController *ui, BOOL rowSplit) {
+static void SplitTab(CrabWindowController *ui, NSString *tid, BOOL rowSplit) {
+    if (!tid.length || !ui->_activeTab.length || !TabForId(ui,tid)) return;
     if (!ui->_activePane.length || !ui->_paneViews[ui->_activePane]) {
         PanelNotice(ui->_window, @"Select a pane to split");
         return;
     }
-    WKWebView *current = ui->_activeTab ? gViews[ui->_activeTab] : nil;
-    NSString *url = current.URL.absoluteString ?: TabForId(ui, ui->_activeTab)[@"url"] ?: @"about:blank";
-    if (TransientAddress(url)) url = @"about:blank";
-    NSMutableDictionary *tab = BlankTab(url);
+    // Splitting the selected page opens a copy. Placing a different tab
+    // beside it reuses the original view, history and form state.
+    BOOL duplicate = [tid isEqual:ui->_activeTab];
+    if (duplicate) {
+        NSString *url = CommittedAddress(gViews[tid]) ?: TabForId(ui,tid)[@"url"] ?: @"about:blank";
+        NSMutableDictionary *tab = BlankTab(TransientAddress(url) ? @"about:blank" : url);
+        [ui->_tabs addObject:tab];
+        [ui->_table noteNumberOfRowsChanged];
+        tid = tab[@"id"];
+    } else if ([ui->_paneItems.allValues containsObject:tid]) return;
     NSString *newPane = UniqueUIId(@"pn");
-    [ui->_tabs addObject:tab];
-    ui->_paneItems[newPane] = tab[@"id"];
+    ui->_paneItems[newPane] = tid;
     ui->_layout = InsertSplit(ui->_layout, ui->_activePane, newPane, rowSplit);
     ui->_space[@"layout"] = ui->_layout;
     CreatePaneView(ui, newPane);
-    ui->_activePane = newPane;
-    [ui->_table reloadData];
-    SelectTab(ui, tab[@"id"]);
+    if (duplicate) SelectTab(ui,tid);
+    else AttachPaneItems(ui);
+    SaveActiveSpaceState(ui);
 }
 
 static void BuildAndSelectForSpace(CrabWindowController *ui) {
@@ -7889,6 +7932,7 @@ static NSString *HandleShellControlRequest(CrabWindowController *ui, NSString *l
         return ShellSnapshotJSON(ui->_retired ? FrontWindow() : ui, op, closed, closed ? @"" : @"Couldn’t close the tab.");
     }
     if ([op isEqualToString:@"split"]) {
+        if (!ui->_activeTab.length) return ShellSnapshotJSON(ui, op, NO, @"No active tab");
         NSString *arr = ShellArgString(req, @[@"arrangement", @"orientation", @"direction", @"axis"]);
         BOOL rowSplit = !([arr isEqualToString:@"column"] || [arr isEqualToString:@"down"]);
         if (rowSplit) [ui splitRight:nil]; else [ui splitDown:nil];
@@ -8517,49 +8561,26 @@ static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace) {
         ctxCoopStatus.hidden = YES;
         ui->_tabMenu.autoenablesItems = NO;
         [ui->_tabMenu addItem:ctxCoopStatus];
-        NSMenuItem *ctxThread = [[NSMenuItem alloc] initWithTitle:@"Page Thread…" action:@selector(showPageThread:) keyEquivalent:@""];
-        ctxThread.target = ui;
-        [ui->_tabMenu addItem:ctxThread];
-        NSMenuItem *ctxShareAgent = [[NSMenuItem alloc] initWithTitle:@"Share with Agent Session…" action:@selector(shareTabWithAgent:) keyEquivalent:@""];
-        ctxShareAgent.target = ui;
-        [ui->_tabMenu addItem:ctxShareAgent];
-        NSMenuItem *ctxStopShare = [[NSMenuItem alloc] initWithTitle:@"Stop Sharing" action:@selector(stopSharingTab:) keyEquivalent:@""];
-        ctxStopShare.target = ui;
-        [ui->_tabMenu addItem:ctxStopShare];
-        NSMenuItem *ctxTakeOver = [[NSMenuItem alloc] initWithTitle:@"Take Over Tab" action:@selector(takeOverTab:) keyEquivalent:@""];
-        ctxTakeOver.target = ui;
-        [ui->_tabMenu addItem:ctxTakeOver];
-        NSMenuItem *ctxHandback = [[NSMenuItem alloc] initWithTitle:@"Hand Back Tab with Note…" action:@selector(handbackTabWithNote:) keyEquivalent:@""];
-        ctxHandback.target = ui;
-        [ui->_tabMenu addItem:ctxHandback];
-        NSMenuItem *ctxPause = [[NSMenuItem alloc] initWithTitle:@"Pause / Resume Agent Sharing" action:@selector(togglePauseAgentShares:) keyEquivalent:@""];
-        ctxPause.target = ui;
-        [ui->_tabMenu addItem:ctxPause];
-        NSMenuItem *ctxShare = [[NSMenuItem alloc] initWithTitle:@"Share with This Page's Chat" action:@selector(shareActivePageWithChat:) keyEquivalent:@""];
-        ctxShare.target = ui;
-        [ui->_tabMenu addItem:ctxShare];
-        [ui->_tabMenu addItem:[NSMenuItem separatorItem]];
-        NSMenuItem *ctxSplitRight = [[NSMenuItem alloc] initWithTitle:@"Split Right" action:@selector(splitRight:) keyEquivalent:@""];
-        ctxSplitRight.target = ui;
-        [ui->_tabMenu addItem:ctxSplitRight];
-        NSMenuItem *ctxSplitDown = [[NSMenuItem alloc] initWithTitle:@"Split Down" action:@selector(splitDown:) keyEquivalent:@""];
-        ctxSplitDown.target = ui;
-        [ui->_tabMenu addItem:ctxSplitDown];
-        [ui->_tabMenu addItem:[NSMenuItem separatorItem]];
+        [ui->_tabMenu addItemWithTitle:@"Show Tab" action:@selector(showTab:) keyEquivalent:@""].target = ui;
+        [ui->_tabMenu addItemWithTitle:@"Page Thread…" action:@selector(showPageThread:) keyEquivalent:@""].target = ui;
+        [ui->_tabMenu addItemWithTitle:@"Share with Agent Session…" action:@selector(shareTabWithAgent:) keyEquivalent:@""].target = ui;
+        [ui->_tabMenu addItemWithTitle:@"Stop Sharing" action:@selector(stopSharingTab:) keyEquivalent:@""].target = ui;
+        [ui->_tabMenu addItemWithTitle:@"Take Over Tab" action:@selector(takeOverTab:) keyEquivalent:@""].target = ui;
+        [ui->_tabMenu addItemWithTitle:@"Hand Back Tab with Note…" action:@selector(handbackTabWithNote:) keyEquivalent:@""].target = ui;
+        [ui->_tabMenu addItemWithTitle:@"Pause Agent Sharing" action:@selector(togglePauseAgentShares:) keyEquivalent:@""].target = ui;
+        [ui->_tabMenu addItemWithTitle:@"Share with This Page's Chat" action:@selector(shareActivePageWithChat:) keyEquivalent:@""].target = ui;
+        [ui->_tabMenu addItem:NSMenuItem.separatorItem];
+        [ui->_tabMenu addItemWithTitle:@"Split Right" action:@selector(splitRight:) keyEquivalent:@""].target = ui;
+        [ui->_tabMenu addItemWithTitle:@"Split Down" action:@selector(splitDown:) keyEquivalent:@""].target = ui;
+        NSMenuItem *splitDivider = NSMenuItem.separatorItem;
+        splitDivider.tag = 901;
+        [ui->_tabMenu addItem:splitDivider];
         [ui->_tabMenu addItemWithTitle:@"Mute Tab and Pause Media" action:@selector(toggleMute:) keyEquivalent:@""].target = ui;
-        NSMenuItem *ctxRename = [[NSMenuItem alloc] initWithTitle:@"Rename Tab…" action:@selector(renameTab:) keyEquivalent:@""];
-        ctxRename.target = ui;
-        ctxRename.tag = 11;
-        [ui->_tabMenu addItem:ctxRename];
-        NSMenuItem *ctxPin = [[NSMenuItem alloc] initWithTitle:@"Pin Tab" action:@selector(togglePinTab:) keyEquivalent:@""];
-        ctxPin.target = ui;
-        ctxPin.tag = 12;
-        [ui->_tabMenu addItem:ctxPin];
+        [ui->_tabMenu addItemWithTitle:@"Rename Tab…" action:@selector(renameTab:) keyEquivalent:@""].target = ui;
+        [ui->_tabMenu addItemWithTitle:@"Pin Tab" action:@selector(togglePinTab:) keyEquivalent:@""].target = ui;
         ui->_moveToWindow = [ui->_tabMenu addItemWithTitle:@"Move Tab to Window" action:nil keyEquivalent:@""];
-        [ui->_tabMenu addItem:[NSMenuItem separatorItem]];
-        NSMenuItem *ctxCloseTab = [[NSMenuItem alloc] initWithTitle:@"Close Tab" action:@selector(closeTab:) keyEquivalent:@""];
-        ctxCloseTab.target = ui;
-        [ui->_tabMenu addItem:ctxCloseTab];
+        [ui->_tabMenu addItem:NSMenuItem.separatorItem];
+        [ui->_tabMenu addItemWithTitle:@"Close Tab" action:@selector(closeTab:) keyEquivalent:@""].target = ui;
         ui->_tabMenu.delegate = ui;
         ui->_table.menu = ui->_tabMenu;
         [sidebar addSubview:scroll];

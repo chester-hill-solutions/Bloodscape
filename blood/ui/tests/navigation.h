@@ -375,7 +375,7 @@ static void TestShellTabs(CrabWindowController *ui) {
         CHECK(ui->_captureIntent == intent && ui->_window.firstResponder == responder && gViews[initial].superview == container);
     }
     CHECK(![ShellTab(@"close_tab",window,tid)[@"ok"] boolValue] && !NSApp.active);
-    SplitActive(ui,YES);
+    [ui splitRight:nil];
     NSString *split = ui->_activeTab;
     SelectTab(ui,initial);
     CHECK(ui->_paneItems.count == 2 && gViews[initial].superview == container);
@@ -390,6 +390,182 @@ static void TestShellTabs(CrabWindowController *ui) {
     CHECK(!((CrabPaneView *)container).dropOverlay.layer.borderWidth && ui->_window.firstResponder == responder && ui->_captureIntent == intent);
     CHECK([ShellTab(@"close_tab",window,lazy)[@"ok"] boolValue]);
     puts("Shell tabs: preserved drafts, attachments, pending reviews, lazy tabs and the current pane.");
+}
+
+static void TestTabMenu(CrabWindowController *ui) {
+    NSWindow *window = ui->_window, *other = WindowWithID(@"ws_1")->_window;
+    NSString *initial = ui->_activeTab;
+    CrabWebView *web = ActiveBrowserPage(ui);
+    NSView *container = web.superview;
+    NewBrowserTab(ui,nil,YES);
+    NSMutableDictionary *target = ui->_tabs.lastObject;
+    NSString *tid = target[@"id"];
+    NSMenuItem *pin = TabMenuItem(ui,@selector(togglePinTab:)), *rename = TabMenuItem(ui,@selector(renameTab:));
+    NSMenuItem *close = TabMenuItem(ui,@selector(closeTab:)), *share = TabMenuItem(ui,@selector(shareTabWithAgent:));
+    void (^act)(NSMenuItem *) = ^(NSMenuItem *item) {
+        CHECK([NSApp sendAction:item.action to:item.target from:item]);
+    };
+    Choose(window,^{
+        [ui focusLocation:nil];
+        NSTextView *editor = (id)ui->_address.currentEditor;
+        [editor setMarkedText:@"東京" selectedRange:NSMakeRange(1,0) replacementRange:editor.selectedRange];
+        NSRange marked = editor.markedRange, selection = editor.selectedRange;
+        NSUInteger intent = ui->_captureIntent;
+        InspectTabMenu(ui,TabIndex(ui,tid));
+        [ui menuDidClose:ui->_tabMenu];
+        CHECK(!gViews[tid] && ui->_captureIntent == intent && [ui->_activeTab isEqual:initial]);
+        CHECK(editor == window.firstResponder && editor.hasMarkedText && NSEqualRanges(editor.markedRange,marked));
+        CHECK(NSEqualRanges(editor.selectedRange,selection) && !confirmation && !gUiRequest);
+        CHECK(!close.enabled && !pin.enabled && !rename.enabled && !ui->_moveToWindow.enabled);
+        act(close);
+        CHECK(TabForId(ui,tid) == target);
+        [editor unmarkText];
+        [editor doCommandBySelector:@selector(cancelOperation:)];
+        CHECK(!ui->_chooser && !web.addressDraft);
+        [ui showFind:nil];
+        editor = (id)ui->_findField.currentEditor;
+        editor.string = @"Find this passage";
+        editor.selectedRange = NSMakeRange(5,4);
+        InspectTabMenu(ui,TabIndex(ui,tid));
+        CHECK(pin.enabled && [pin.title isEqual:@"Pin Tab"] && rename.enabled && close.enabled);
+        CHECK(share.hidden && !TabMenuItem(ui,@selector(toggleMute:)).enabled);
+        CHECK(!ui->_findBar.hidden && [editor.string isEqual:@"Find this passage"] && window.firstResponder == editor);
+        CHECK(NSEqualRanges(editor.selectedRange,NSMakeRange(5,4)));
+        [ui closeFind:nil];
+    });
+    Choose(other,^{ act(close); act(pin); act(rename); });
+    CHECK(TabForId(ui,tid) == target && ![target[@"pinned"] boolValue] && !confirmation);
+    Choose(window,^{
+        // A reordered row keeps its identity. No menu action may silently
+        // fall back to the selected page, including after the target closes.
+        [ui menuWillOpen:ui->_tabMenu];
+        NSInteger clicked = TabIndex(ui,tid);
+        ReorderTab(ui,TabIndex(ui,tid),0);
+        InspectTabMenu(ui,clicked);
+        [ui menuDidClose:ui->_tabMenu];
+        act(pin);
+        CHECK([target[@"pinned"] boolValue] && ![TabForId(ui,initial)[@"pinned"] boolValue]);
+        CHECK(!gViews[tid] && [ui->_activeTab isEqual:initial] && [ui->_tabs[ui->_table.selectedRow][@"id"] isEqual:initial]);
+        // View → Pin Tab and keyboard equivalents still act on the selection.
+        NSMenuItem *mainPin = nil;
+        for (NSMenuItem *section in NSApp.mainMenu.itemArray)
+            for (NSMenuItem *item in section.submenu.itemArray)
+                if (item.action == @selector(togglePinTab:)) mainPin = item;
+        CHECK(mainPin.target == ui && [ui validateMenuItem:mainPin]);
+        act(mainPin);
+        CHECK([target[@"pinned"] boolValue] && [TabForId(ui,initial)[@"pinned"] boolValue]);
+        act(mainPin);
+        CHECK(![TabForId(ui,initial)[@"pinned"] boolValue]);
+        InspectTabMenu(ui,0);
+        CHECK([pin.title isEqual:@"Unpin Tab"]);
+        [ui windowDidResignKey:[NSNotification notificationWithName:NSWindowDidResignKeyNotification object:window]];
+        act(close);
+        CHECK(TabForId(ui,tid) == target);
+        InspectTabMenu(ui,0);
+        act(rename);
+    });
+    CHECK(confirmation && [confirmation.messageText isEqual:@"Rename Tab"]);
+    ((CrabNameField *)confirmation.window.initialFirstResponder).stringValue = @"Read later";
+    AnswerPicker(window,NSAlertFirstButtonReturn);
+    CHECK([target[@"title"] isEqual:@"Read later"] && !gViews[tid] && [ui->_activeTab isEqual:initial]);
+    Choose(window,^{
+        CHECK([window makeFirstResponder:web]);
+        NSResponder *responder = window.firstResponder;
+        NSUInteger intent = ui->_captureIntent;
+        InspectTabMenu(ui,0);
+        act(close);
+        act(close);
+        CHECK(!gViews[tid] && !TabForId(ui,tid) && TabForId(ui,initial));
+        CHECK([ui->_space[@"recentlyClosed"] lastObject] == target && ui->_captureIntent == intent);
+        CHECK([ui->_activeTab isEqual:initial] && web.superview == container && window.firstResponder == responder);
+        InspectTabMenu(ui,ui->_tabs.count+1);
+        CHECK(!close.enabled && !pin.enabled);
+        InspectTabMenu(ui,TabIndex(ui,initial));
+        CHECK([pin.title isEqual:@"Pin Tab"] && close.enabled && !share.hidden);
+        NewBrowserTab(ui,nil,YES);
+        NSString *side = ui->_tabs.lastObject[@"id"];
+        NSMenuItem *split = TabMenuItem(ui,@selector(splitRight:));
+        InspectTabMenu(ui,TabIndex(ui,side));
+        CHECK(split.enabled && !split.hidden && [split.title isEqual:@"Show Tab on Right"]);
+        NSUInteger count = ui->_tabs.count;
+        act(split);
+        CHECK(ui->_tabs.count == count && ui->_paneItems.count == 2 && gViews[side].window == window);
+        CHECK(NSMinX(gViews[side].superview.frame) > NSMaxX(container.frame));
+        CHECK([ui->_activeTab isEqual:initial] && web.superview == container && window.firstResponder == responder);
+        InspectTabMenu(ui,TabIndex(ui,side));
+        CHECK(split.hidden);
+        act(TabMenuItem(ui,@selector(showTab:)));
+        CHECK([ui->_activeTab isEqual:side] && web.window == window);
+        act(close);
+        CHECK(TabForId(ui,side));
+        InspectTabMenu(ui,TabIndex(ui,side));
+        CHECK([split.title isEqual:@"Split Right"] && !split.hidden);
+        act(close);
+        CHECK([ui->_activeTab isEqual:initial] && !gViews[side] && ui->_paneItems.count == 1);
+    });
+    // Reuse a detached live view instead of cloning a URL. The view holds
+    // a real edited field and keeps it across both placements and a move.
+    Choose(window,^{ [ui newTab:nil]; });
+    NSString *live = ui->_activeTab;
+    CrabWebView *page = ActiveBrowserPage(ui);
+    [page loadHTMLString:@"<input id='edit'>" baseURL:[NSURL URLWithString:@"https://form.example.test/work"]];
+    Until(^BOOL{ return !page.loading && [page.URL.path isEqual:@"/work"]; });
+    CHECK([PageString(page,@"edit.value='Still writing'") isEqual:@"Still writing"]);
+    SelectTab(ui,initial);
+    BOOL hidden = ui->_chatPane.hidden;
+    ui->_chatPane.hidden = NO;
+    CHECK(!page.window && [window makeFirstResponder:ui->_chatInput]);
+    NSTextView *chat = (id)ui->_chatInput.currentEditor;
+    [chat insertText:@"Check this later" replacementRange:chat.selectedRange];
+    chat.selectedRange = NSMakeRange(6,4);
+    NSMenuItem *mute = TabMenuItem(ui,@selector(toggleMute:));
+    for (NSNumber *paused in @[@YES, @NO]) {
+        Choose(window,^{
+            InspectTabMenu(ui,TabIndex(ui,live));
+            CHECK(mute.enabled && [mute.title isEqual:MediaCommand(page)]);
+            act(mute);
+        });
+        Until(^BOOL{ return !page.changingPlayback; });
+        CHECK(page.muted == paused.boolValue && !web.muted && !page.window && [ui->_activeTab isEqual:initial]);
+        CHECK(chat == window.firstResponder && [chat.string isEqual:@"Check this later"]);
+        CHECK(NSEqualRanges(chat.selectedRange,NSMakeRange(6,4)) && [gChatDrafts[initial] isEqual:chat.string]);
+    }
+    [chat insertText:@"" replacementRange:NSMakeRange(0,chat.string.length)];
+    CHECK([window makeFirstResponder:web]);
+    ui->_chatPane.hidden = hidden;
+    Choose(window,^{
+        NSResponder *responder = window.firstResponder;
+        InspectTabMenu(ui,TabIndex(ui,live));
+        NSMenuItem *below = TabMenuItem(ui,@selector(splitDown:));
+        CHECK([below.title isEqual:@"Show Tab Below"] && !below.hidden && below.enabled);
+        act(below);
+        CHECK(!ui->_paneHost.isFlipped && page.window == window && gViews[live] == page);
+        CHECK(NSMaxY(page.superview.frame) < NSMinY(container.frame));
+        BOOL resized = NO;
+        ui->_layout = ResizeLayoutNode(ui->_layout,ui->_activePane,0.75,&resized);
+        LayoutPanes(ui);
+        CHECK(resized && fabs(NSHeight(container.frame)-3*NSHeight(page.superview.frame)) < 1);
+        CHECK([ui->_activeTab isEqual:initial] && window.firstResponder == responder);
+        InspectTabMenu(ui,TabIndex(ui,live));
+        NSMenuItem *move = ui->_moveToWindow.submenu.itemArray.lastObject;
+        CHECK(ui->_moveToWindow.enabled && [move.representedObject isEqual:@"ws_1"]);
+        minimized = other;
+        act(move);
+        minimized = nil;
+        CHECK(page.window == window && [ui->_activeTab isEqual:initial]);
+        expectedHandoff = other;
+        act(move);
+        CHECK(!expectedHandoff && page.window == other && gViews[live] == page);
+        CHECK(ui->_paneItems.count == 1 && web.superview == container && [ui->_activeTab isEqual:initial]);
+    });
+    CHECK([PageString(page,@"edit.value") isEqual:@"Still writing"]);
+    CrabWindowController *destination = WindowWithID(@"ws_1");
+    CHECK([destination->_activeTab isEqual:live] && MoveBrowserTab(destination,live,ui,nil,-1));
+    CHECK(page.window == window && [ui->_activeTab isEqual:live] && [PageString(page,@"edit.value") isEqual:@"Still writing"]);
+    Choose(window,^{ [ui closeTab:nil]; });
+    CHECK([ui->_activeTab isEqual:initial] && !gViews[live]);
+    CHECK(!NSApp.active && !gUiRequest && !confirmation);
+    puts("Tab menu: IME, Find, chat drafts, pin, rename, close, playback, pane placement, move and stale targets passed.");
 }
 
 // Exercise the actual menu targets, WebKit delegate, KVO, history and

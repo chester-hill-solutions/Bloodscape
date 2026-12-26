@@ -10,7 +10,8 @@ static NSDictionary *TabControlRequest(NSString *action, NSDictionary *share) {
 
 static void SubmitTabChange(CrabWindowController *ui, NSDictionary *request, InteractionCheck valid) {
     if (!valid()) return;
-    CrabWebView *web = (id)gViews[ui->_activeTab];
+    NSString *tid = request[@"previous"][@"tabID"] ?: ui->_activeTab;
+    CrabWebView *web = tid ? (id)gViews[tid] : nil;
     NSData *data = [NSJSONSerialization dataWithJSONObject:request options:0 error:nil];
     if (QueueUIRequest(data, ^(NSDictionary *result) {
         RefreshCooperation();
@@ -24,14 +25,16 @@ static void SubmitTabChange(CrabWindowController *ui, NSDictionary *request, Int
 }
 
 static void ApplyTabControl(CrabWindowController *ui, NSMenuItem *item, NSString *action) {
-    if (!BrowserWindowReady(ui) || !ui->_activeTab.length) return;
+    NSString *tid = TabForAction(ui,item);
+    NSDictionary *tab = TabForId(ui,tid);
+    if (!tab || !BrowserWindowReady(ui)) return;
     NSDictionary *request = item.representedObject;
     if (![request isKindOfClass:NSDictionary.class] || ![request[@"kind"] isEqual:@"tab_control"]) return;
     if (action) {
-        if (![request[@"action"] isEqual:action] || ![request[@"previous"][@"tabID"] isEqual:ui->_activeTab]) return;
+        if (![request[@"action"] isEqual:action] || ![request[@"previous"][@"tabID"] isEqual:tid]) return;
     } else if (![request[@"action"] isEqual:@"pause"] && ![request[@"action"] isEqual:@"resume"]) return;
     InteractionCheck same = TrackTab(ui);
-    SubmitTabChange(ui, request, ^BOOL{ return same() && BrowserWindowReady(ui); });
+    SubmitTabChange(ui, request, ^BOOL{ return same() && BrowserWindowReady(ui) && tab == TabForId(ui,tid); });
 }
 
 // The same owner, regular profile and loaded document must be present

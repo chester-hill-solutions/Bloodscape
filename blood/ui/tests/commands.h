@@ -137,6 +137,20 @@ static void TestSharedPage(CrabWindowController *ui, NSDictionary *writer,
     SelectTab(ui,prior);
     CHECK(!web.window && ui->_resumeAddress.hidden);
     CHECK([call(@"set_field",edit)[@"code"] isEqual:@"person_busy"]);
+    // Withdrawing access must be possible without loading or selecting the
+    // shared page. Starting a new grant requires reviewing the visible page.
+    Choose(window,^{
+        InspectTabMenu(ui,TabIndex(ui,tid));
+        NSMenuItem *stop = TabMenuItem(ui,@selector(stopSharingTab:));
+        CHECK(!stop.hidden && stop.enabled && TabMenuItem(ui,@selector(handbackTabWithNote:)).hidden);
+        [ui shareTabWithAgent:TabMenuItem(ui,@selector(shareTabWithAgent:))];
+        CHECK(!confirmation && !gUiRequest);
+        [ui stopSharingTab:stop];
+        NSDictionary *control = PendingCommand(@"tab_control");
+        CHECK([control[@"action"] isEqual:@"stop"] && [control[@"previous"] isEqual:ShareInRoot(LoadCooperationRoot(),tid)]);
+        CompleteCommand(@{@"saved":@NO});
+        CHECK(!web.window && [ui->_activeTab isEqual:prior] && !ActiveBrowserPage(ui).pageError);
+    });
     SelectTab(ui,tid);
     Choose(window,^{
         [ui focusLocation:nil];

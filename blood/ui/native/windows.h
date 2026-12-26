@@ -234,22 +234,38 @@ static BOOL CanMoveBrowserTab(CrabWindowController *from, NSString *tid, CrabWin
     NSDictionary *tab = TabForId(from, tid);
     if (!tab || (tab[@"movable"] && ![tab[@"movable"] boolValue])) return NO;
     if (!to) return YES;
-    return from != to && !to->_retired && !to->_handoff && !to->_window.attachedSheet &&
+    return from != to && !to->_retired && !to->_handoff && !to->_window.attachedSheet && !to->_window.miniaturized &&
+        !to->_chooser && !to->_markup && !to->_pageConsent && !EditingText(to->_window) && !to->_setupPanel.question.stringValue.length &&
         [from->_space[@"profileId"] isEqual:to->_space[@"profileId"]];
 }
 
-static void UpdateMoveMenu(CrabWindowController *ui) {
+// Menu tracking can outlive a row, or the row can move under the pointer.
+// Keep the exact tab the person inspected. Main-menu commands still act
+// on the selected page, independent of the last secondary click.
+static NSString *TabForAction(CrabWindowController *ui, id sender) {
+    if (!sender) return ui->_activeTab;
+    if (!ChosenWindow(ui->_window) || ComposingText(ui->_window)) return nil;
+    if (![sender isKindOfClass:NSMenuItem.class]) return ui->_activeTab;
+    NSMenuItem *item = sender;
+    if (item.hidden || (item.target != ui && item != ui->_moveToWindow)) return nil;
+    if (item.menu != ui->_tabMenu) return item.menu.supermenu == NSApp.mainMenu ? ui->_activeTab : nil;
+    if (!item.enabled || !BrowserWindowReady(ui) || ui->_menuIntent != ui->_captureIntent) return nil;
+    NSDictionary *row = ui->_menuTab;
+    return row && row == TabForId(ui,row[@"id"]) ? row[@"id"] : nil;
+}
+
+static void UpdateMoveMenu(CrabWindowController *ui, NSString *tid) {
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Move Tab to Window"];
     [menu addItemWithTitle:@"New Window" action:@selector(moveTabToWindow:) keyEquivalent:@""].target = ui;
     for (CrabWindowController *other in gWindows) {
-        if (!CanMoveBrowserTab(ui, ui->_activeTab, other)) continue;
+        if (!CanMoveBrowserTab(ui, tid, other)) continue;
         NSString *name = [NSString stringWithFormat:@"%@ · %@", other->_space[@"title"], SingleLineLabel(other->_window.title, 50)];
         NSMenuItem *item = [menu addItemWithTitle:name action:@selector(moveTabToWindow:) keyEquivalent:@""];
         item.target = ui;
         item.representedObject = other->_windowId;
     }
     ui->_moveToWindow.submenu = menu;
-    ui->_moveToWindow.enabled = CanMoveBrowserTab(ui, ui->_activeTab, nil);
+    ui->_moveToWindow.enabled = tid.length && CanMoveBrowserTab(ui, tid, nil);
 }
 
 static NSDictionary *LayoutWithoutPane(NSDictionary *node, NSString *pid) {
