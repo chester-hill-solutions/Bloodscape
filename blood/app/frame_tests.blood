@@ -1,0 +1,110 @@
+namespace crab.app
+
+test "document-scoped tools reject malformed frames and mismatched handles" {
+    let id = "fr_0123456789abcdef0123456789abcdef"
+    let other = "fr_0123456789abcdef0123456789abcde0"
+    let handle = "aria-ref=$id:eh_9"
+    assert crab.browser.handle_frame(handle) == id
+    assert requested_frame("click", parse_args("{\"handle\":\"$handle\"}")?)? == id
+    assert requested_frame("read_table", parse_args("{\"frame_id\":\"$id\"}")?)? == id
+    assert requested_frame("get_page_text", parse_args("{}")?)?.is_empty()
+    assert (try requested_frame("click", parse_args("{\"handle\":\"$handle\",\"frame_id\":\"$other\"}")?)).is_err()
+    assert (try requested_frame("fill", parse_args("{\"handle\":\"#first\"}")?)).is_err()
+    assert (try requested_frame("screenshot", parse_args("{\"frame_id\":\"$id\"}")?)).is_err()
+    for arg in ["null", "2", "\"\"", "\"main\"", "\"fr_0123456789ABCDEF0123456789abcdef\""] {
+        assert (try requested_frame("get_field", parse_args("{\"frame_id\":$arg}")?)).is_err()
+    }
+    assert frame_approval("https://mail.google.com", .ActPage).is_some()
+    assert frame_approval("https://td.com", .UploadFile).is_some()
+    assert frame_approval("https://mail.google.com", .ReadPage).is_none()
+    assert frame_approval("https://example.com", .ActPage).is_none()
+}
+
+// A real WebKit fixture. No external site or installed server; the two local
+// host names deliberately have different origins. Bound every listener wait.
+priv fn fixture_ready(fd: i32) -> bool needs { std.sys.Poll } {
+    let poll = std.sys.Poll.open() ?? return false
+    defer std.sys.Poll.close(mut poll) ?? ()
+    if !poll_watch_token(mut poll, fd, 1, std.sys.Interest.of(.Readable)) { return false }
+    let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+    (std.sys.Poll.wait(mut poll, mut ready, .Some(5_000_000_000)) ?? 0) > 0
+}
+
+priv fn serve_frame_pages(raw: i32, port: u16) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let listener = std.os.from_raw(raw)
+    defer std.sys.Net.close_quiet(move listener)
+    for page in 0..2 {
+        if !fixture_ready(raw) { return false }
+        let client = std.sys.Net.accept_nonblocking(listener) ?? return false
+        let fd = std.os.into_raw(move client)
+        let conn = std.os.from_raw(fd)
+        defer std.sys.Net.close_quiet(move conn)
+        if !fixture_ready(fd) { return false }
+        let rx = std.bytes.Bytes.new()
+        if (std.sys.Net.recv_upto(conn, mut rx, 8192) ?? 0) == 0 { return false }
+        let body = if page == 0 {
+            "<!doctype html><title>Frames</title><input id='value' value='main'><iframe name='remote' width='520' height='180' src='http://localhost:$port/child'></iframe><iframe name='local' srcdoc='<p>Same origin</p>'></iframe><iframe sandbox='allow-scripts' srcdoc='<p>Sandbox</p>'></iframe>"
+        } else {
+            "<!doctype html><title>Remote</title><h1>Child content</h1><input id='value' value='child'><button onclick='this.textContent=event.isTrusted'>Press</button><input type='password' value='never-return'><table><tbody><tr><td>Songbird</td></tr></tbody></table>"
+        }
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")
+        if (std.sys.Net.send_from(conn, bytes, 0) ?? 0) != bytes.len() { return false }
+    }
+    true
+}
+
+priv fn frame_call(mut p: LocalProvider, tool: str, args: str) -> str needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } fails { ProviderError } {
+    match call(mut p, tool, args, "frame-test") {
+        .Ok(reply) => reply.data.clone()
+        .Err(e) => fail e
+    }
+}
+
+test "WebKit frame tree reads and trusted actions bind the exact tab document and DOM node" {
+    provide { std.sys.Host, kit.Native, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let p = LocalProvider.new(test_workspace())
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        let port = std.sys.Net.local_port(listener) ?? 0
+        let fd = std.os.into_raw(move listener)
+        let tab = "si_frame_test"
+        scope {
+            let server = fork { serve_frame_pages(fd, port) }
+            let result = try p.engine.open_tab(tab, "http://127.0.0.1:$port/", .None)
+            assert std.tasks.Task.join(move server).ok() == .Some(true)
+            assert result.is_ok()
+        }
+        defer { let _ = p.engine.close_tab(tab) }
+        let _ = crab.state.open_tab(mut p.workspace, pid("ws_1"), pid("sp_agent"), pid("pn_frame_test"), pid(tab), .None, .Some("http://127.0.0.1:$port/"), false)?
+        let top = "{\"tab_id\":\"$tab\"}"
+        let tree = std.json.Value.parse(frame_call(mut p, "list_frames", top)?)?
+        let frames = tree.get("frames")?
+        assert frames.len() == 4 && tree.get("truncated")?.as_bool() == .Some(false)
+        let id = frames.at(1)?.get("frame_id")?.as_str() ?? ""
+        let main = frames.at(0)?.get("frame_id")?.as_str() ?? ""
+        let opaque = frames.at(3)?.get("frame_id")?.as_str() ?? ""
+        assert frames.at(1)?.get("parent_frame_id")?.as_str() == .Some(main.clone())
+        assert frames.at(1)?.get("relation")?.as_str() == .Some("cross-origin")
+        assert frames.at(2)?.get("relation")?.as_str() == .Some("same-origin")
+        assert frames.at(3)?.get("accessible")?.as_bool() == .Some(false)
+        assert (try frame_call(mut p, "get_page_text", "{\"tab_id\":\"$tab\",\"frame_id\":\"$opaque\"}")).is_err()
+        let args = "{\"tab_id\":\"$tab\",\"frame_id\":\"$id\""
+        assert frame_call(mut p, "get_page_text", "$args}")?.contains("Child content")
+        assert !frame_call(mut p, "get_page_text", top)?.contains("Child content")
+        let handles = frame_call(mut p, "get_element_handles", "$args}")?
+        let button = role_handle(handles, "button")
+        assert !handles.contains("never-return") && crab.browser.handle_frame(button) == id
+        let field = "$args,\"selector\":\"#value\""
+        assert frame_call(mut p, "set_field", "$field,\"value\":\"changed\"}")?.contains("changed")
+        assert frame_call(mut p, "get_field", "$field}")?.contains("changed")
+        assert frame_call(mut p, "get_field", "{\"tab_id\":\"$tab\",\"selector\":\"#value\"}")?.contains("main")
+        assert frame_call(mut p, "read_table", "$args,\"include_row_handles\":true}")?.contains("ehrow_")
+        let click = "{\"tab_id\":\"$tab\",\"handle\":\"$button\"}"
+        let _ = frame_call(mut p, "click", click)?
+        assert frame_call(mut p, "get_page_text", "$args}")?.contains("true")
+        let _ = p.engine.evaluate_value(tab, "document.querySelector('iframe').remove(),true")?
+        assert (try frame_call(mut p, "click", click)).is_err()
+        assert (try frame_call(mut p, "get_page_text", "$args}")).is_err()
+        assert frame_call(mut p, "get_field", "{\"tab_id\":\"$tab\",\"selector\":\"#value\"}")?.contains("main")
+    }
+}

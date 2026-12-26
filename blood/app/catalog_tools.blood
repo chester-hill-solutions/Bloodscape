@@ -103,13 +103,14 @@ priv fn ct_native_json(resp: str) -> Result<std.json.Value, ProviderError> {
     }
 }
 
-priv fn ct_eval_obj(p: LocalProvider, item_id: str, js: str) -> Result<std.json.Value, ProviderError> needs { kit.Native } {
-    eval_js(p, item_id, js)
+priv fn ct_eval_obj(p: LocalProvider, item_id: str, js: str, frame: str = "") -> Result<std.json.Value, ProviderError> needs { kit.Native } {
+    try { .Ok(p.engine.evaluate_value(item_id, js, frame, true)?) } catch { e => .Err(map_engine_error(e)) }
 }
 
-priv fn ct_wait_native(p: LocalProvider, item_id: str, condition: str, value: str, timeout_ms: u64) -> Result<bool, ProviderError> needs { kit.Native } {
+priv fn ct_wait_native(p: LocalProvider, item_id: str, condition: str, value: str, timeout_ms: u64, frame: str = "") -> Result<bool, ProviderError> needs { kit.Native } {
     let a = "{\"tabId\":"
     a.push(std.json.encode(item_id.clone()))
+    a.push(crab.browser.frame_args(frame))
     a.push(",\"condition\":")
     a.push(std.json.encode(condition.clone()))
     if !value.is_empty() {
@@ -129,13 +130,6 @@ priv fn ct_wait_native(p: LocalProvider, item_id: str, condition: str, value: st
         }
         .None => .Ok(true)
     }
-}
-
-priv fn ct_handle_to_selector(p: LocalProvider, handle: str) -> str {
-    for pair in p.row_handles.clone() {
-        if pair.0 == handle { return pair.1.clone() }
-    }
-    handle.clone()
 }
 
 priv fn ct_coord(args: Map<str, std.json.Value>, key: str) -> Result<f64, ProviderError> {
@@ -200,7 +194,7 @@ priv fn ct_action_check(resp: str) -> Result<(), ProviderError> {
     }
 }
 
-pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.json.Value>, grant: crab.protocol.SessionGrant) -> Result<Option<crab.protocol.ToolResult>, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
+pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.json.Value>, grant: crab.protocol.SessionGrant, frame_id: str) -> Result<Option<crab.protocol.ToolResult>, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
     let tool = call.tool.clone()
     let own_pid = grant.profile_id.raw_value.clone()
     if tool == "screenshot" {
@@ -276,9 +270,6 @@ pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.
         let tab_id = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
         let item = try { resolve_tab(p.clone(), grant.clone(), tab_id.clone())? } catch { e => return .Err(e) }
         ensure_engine_tab(mut p, item.clone())
-        if ct_arg_is_present(args.clone(), "frame_id") {
-            return .Err(provider_error("unavailable", "frame_id is unavailable in this engine"))
-        }
         let selector = arg_str(args.clone(), "selector") ?? ""
         let row_selector = arg_str(args.clone(), "row_selector") ?? ""
         let offset = match arg_u64(args.clone(), "offset", 0, 0, 1000000) { .Ok(x) => x, .Err(e) => return .Err(e) }
@@ -287,14 +278,15 @@ pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.
         let base_sel = if selector.is_empty() { "table" } else { selector.clone() }
         let js = "(() => { const base = "
         js.push(std.json.encode(base_sel.clone()))
-        js.push("; const table = document.querySelector(base); if (!table) return {error: 'no_such_table'}; if (table.tagName !== 'TABLE') return {error: 'not_a_table'}; const allRows = [...table.querySelectorAll('tbody tr')]; let rows = allRows; const rs = ")
+        js.push("; const table = document.querySelector(base); if (!table) return {error: 'no_such_table'}; if (table.tagName !== 'TABLE') return {error: 'not_a_table'}; const allRows = [...table.tBodies].flatMap(b => [...b.rows]); let rows = allRows; const rs = ")
         if row_selector.is_empty() { js.push("\"\"") } else { js.push(std.json.encode(row_selector.clone())) }
         js.push("; if (rs) rows = allRows.filter(r => r.matches(rs)); const total = rows.length; const off = ")
         std.text.push_u64(mut js, offset)
         js.push("; const lim = ")
         std.text.push_u64(mut js, limit)
-        js.push("; const pageRows = rows.slice(off, off + lim); const headers = [...table.querySelectorAll('thead th')].map(c => (c.innerText || '').trim()); return {headers, rows: pageRows.map(r => { const cells = [...r.querySelectorAll('th,td')].map(c => (c.innerText || '').trim()); const idx = allRows.indexOf(r); return {cells, selector: base + ' tbody tr:nth-child(' + (idx + 1) + ')'}; }), total, offset: off, next_offset: Math.min(total, off + pageRows.length), truncated: off + pageRows.length < total}; })()")
-        let res = match ct_eval_obj(p.clone(), item.clone(), js) { .Ok(v) => v, .Err(e) => return .Err(ct_map_js_error(e)) }
+        js.push("; const handles = ${std.json.encode(include_handles)}")
+        js.push("; const pageRows = rows.slice(off, off + lim); const headers = [...table.querySelectorAll('thead th')].map(c => (c.innerText || '').trim()); return {headers, rows: pageRows.map(r => { const cells = [...r.cells].map(c => (c.innerText || '').trim()); return {cells, handle: handles ? globalThis.__bnkFrame.remember(r,true) : null}; }), total, offset: off, next_offset: Math.min(total, off + pageRows.length), truncated: off + pageRows.length < total}; })()")
+        let res = match ct_eval_obj(p, item, js, frame_id) { .Ok(v) => v, .Err(e) => return .Err(ct_map_js_error(e)) }
         match ct_json_error_field(res.clone(), "error") {
             .Some(code) => {
                 let msg = code.clone()
@@ -309,38 +301,7 @@ pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.
         let next_offset = match obj_get_extra(res.clone(), "next_offset") { .Some(v) => ct_val_u64(v) ?? 0, .None => 0 }
         let truncated = match obj_get_extra(res.clone(), "truncated") { .Some(v) => ct_val_bool(v) ?? false, .None => false }
         let headers = match obj_get_extra(res.clone(), "headers") { .Some(v) => v, .None => std.json.Value.Null }
-        let rows_json = "["
-        let handle_token = "ehrow_"
-        std.text.push_u64(mut handle_token, p.row_handles.len())
-        handle_token.push("_")
-        let ri: u64 = 0
-        match rows_val {
-            .List { items } => {
-                let arr = std.buf.view_of(items)
-                for i in 0..arr.len() {
-                    let row = own_json_value_extra(arr[i])
-                    let cells_v = match obj_get_extra(row.clone(), "cells") { .Some(v) => v, .None => std.json.Value.Null }
-                    let sel_v = match obj_get_extra(row, "selector") { .Some(v) => v, .None => std.json.Value.Null }
-                    let sel_s = ct_val_str(sel_v) ?? ""
-                    if ri > 0 { rows_json.push(",") }
-                    rows_json.push("{\"cells\":")
-                    rows_json.push(std.json.encode(cells_v))
-                    if include_handles {
-                        let h = handle_token.clone()
-                        h.push(std.text.show(ri + 1))
-                        p.row_handles.push((h.clone(), sel_s.clone()))
-                        rows_json.push(",\"handle\":")
-                        rows_json.push(std.json.encode(h))
-                    } else {
-                        rows_json.push(",\"handle\":null")
-                    }
-                    rows_json.push("}")
-                    ri += 1
-                }
-            }
-            _ => {}
-        }
-        rows_json.push("]")
+        let rows_json = std.json.encode(rows_val)
         let out = "{\"tab_id\":"
         out.push(std.json.encode(item.clone()))
         out.push(",\"headers\":")
@@ -369,7 +330,7 @@ pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.
         let max_matches = match arg_u64(args.clone(), "max_matches", 20, 1, 50) { .Ok(x) => x, .Err(e) => return .Err(e) }
         let output = arg_str(args.clone(), "output") ?? "inline"
         if output != "inline" && output != "file" { return .Err(provider_error("unknown_value", "output must be inline or file")) }
-        let page_res: Result<crab.browser.PageText, crab.browser.EngineError> = try { .Ok(p.engine.page_text(item.clone())?) } catch { e => .Err(e) }
+        let page_res: Result<crab.browser.PageText, crab.browser.EngineError> = try { .Ok(p.engine.page_text(item, frame_id)?) } catch { e => .Err(e) }
         let page = match page_res { .Ok(x) => x, .Err(e) => return .Err(map_engine_error(e)) }
         let hay = page.text.clone()
         let matches = "["
@@ -444,10 +405,10 @@ pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.
         let max_bytes = match arg_u64(args.clone(), "max_bytes", 65536, 1, 262144) { .Ok(x) => x, .Err(e) => return .Err(e) }
         let js = "(() => { const all = document.querySelectorAll("
         js.push(std.json.encode(selector.clone()))
-        js.push("); if (all.length === 0) return {error: 'no_such_handle'}; if (all.length > 1) return {error: 'selector_not_unique'}; const el = all[0]; const tag = el.tagName; if (!(tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable)) return {error: 'not_a_field'}; if (tag === 'INPUT' && (el.type === 'password' || el.type === 'file')) return {error: 'forbidden_field'}; const boolField = tag === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio'); let raw = ''; if (boolField) raw = String(!!el.checked); else if (el.isContentEditable) raw = el.innerText || ''; else if (tag === 'SELECT') raw = JSON.stringify([...el.selectedOptions].map(o => o.value)); else raw = String(el.value ?? ''); const bytes = new TextEncoder().encode(raw); const limit = ")
+        js.push("); if (all.length === 0) return {error: 'no_such_handle'}; if (all.length > 1) return {error: 'selector_not_unique'}; const el = all[0]; const tag = el.tagName; if (!(tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable)) return {error: 'not_a_field'}; if (tag === 'INPUT' && (el.type === 'password' || el.type === 'file')) return {error: 'forbidden_field'}; const boolField = tag === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio'); let raw = ''; if (boolField) raw = String(!!el.checked); else if (el.isContentEditable) raw = el.innerText || ''; else if (tag === 'SELECT' && el.multiple) raw = JSON.stringify([...el.selectedOptions].map(o => o.value)); else raw = String(el.value ?? ''); const bytes = new TextEncoder().encode(raw); const limit = ")
         std.text.push_u64(mut js, max_bytes)
         js.push("; let value = raw, truncated = false; if (bytes.length > limit) { value = new TextDecoder().decode(bytes.slice(0, limit)); truncated = true; } return {tag: tag.toLowerCase(), type: el.type || '', id: el.id || '', name: el.getAttribute('name') || '', value, value_bytes: bytes.length, truncated, checked: boolField ? !!el.checked : null, multiple: tag === 'SELECT' && el.multiple, readonly: !!el.readOnly, disabled: !!el.disabled}; })()")
-        let res = match ct_eval_obj(p.clone(), item.clone(), js) { .Ok(v) => v, .Err(e) => return .Err(ct_map_js_error(e)) }
+        let res = match ct_eval_obj(p, item, js, frame_id) { .Ok(v) => v, .Err(e) => return .Err(ct_map_js_error(e)) }
         match ct_json_error_field(res.clone(), "error") {
             .Some(code) => {
                 let msg = code.clone()
@@ -475,7 +436,7 @@ pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.
         let x = match ct_coord(args.clone(), "x") { .Ok(v) => v, .Err(e) => return .Err(e) }
         let y = match ct_coord(args.clone(), "y") { .Ok(v) => v, .Err(e) => return .Err(e) }
         let js = crab.browser.element_at_point_script(x, y)
-        let res = match ct_eval_obj(p.clone(), item.clone(), js) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let res = match ct_eval_obj(p, item, js, frame_id) { .Ok(v) => v, .Err(e) => return .Err(e) }
         let out = "{\"tab_id\":"
         out.push(std.json.encode(item.clone()))
         out.push(",\"x\":")
@@ -491,23 +452,22 @@ pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.
         let tab_id = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
         let item = try { resolve_tab(p.clone(), grant.clone(), tab_id.clone())? } catch { e => return .Err(e) }
         ensure_engine_tab(mut p, item.clone())
-        if ct_arg_is_present(args.clone(), "frame_id") { return .Err(provider_error("unavailable", "frame_id is unavailable in this engine")) }
         let selector = match required_str(args.clone(), "selector") { .Ok(s) => s, .Err(e) => return .Err(e) }
         let timeout_ms = match arg_u64(args.clone(), "timeout_ms", 30000, 1, 120000) { .Ok(x) => x, .Err(e) => return .Err(e) }
-        let matched = match ct_wait_native(p.clone(), item.clone(), "selector", selector.clone(), timeout_ms) { .Ok(b) => b, .Err(e) => return .Err(e) }
+        let matched = match ct_wait_native(p.clone(), item.clone(), "selector", selector.clone(), timeout_ms, frame_id) { .Ok(b) => b, .Err(e) => return .Err(e) }
         let addressable = false
         if matched {
             let js = "(() => { const el = document.querySelector("
             js.push(std.json.encode(selector.clone()))
             js.push("); if (!el) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; })()")
-            match ct_eval_obj(p.clone(), item.clone(), js) {
+            match ct_eval_obj(p, item, js, frame_id) {
                 .Ok(v) => {
                     match v {
                         .Bool { value } => { addressable = value }
                         _ => {}
                     }
                 }
-                .Err(_) => {}
+                .Err(e) => return .Err(e)
             }
         }
         let out = "{\"tab_id\":"
@@ -581,11 +541,11 @@ pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.
         if diff_mode != "none" && diff_mode != "summary" && diff_mode != "full" { return .Err(provider_error("unknown_value", "diff must be none, summary or full")) }
         let item = try { resolve_tab(p.clone(), grant.clone(), tab_id.clone())? } catch { e => return .Err(e) }
         ensure_engine_tab(mut p, item.clone())
-        let locator = ct_handle_to_selector(p.clone(), handle.clone())
         let act = "{\"action\":\"type\",\"tabId\":"
         act.push(std.json.encode(item.clone()))
         act.push(",\"locator\":")
-        act.push(std.json.encode(locator.clone()))
+        act.push(std.json.encode(handle.clone()))
+        act.push(crab.browser.frame_args(frame_id))
         act.push(",\"text\":")
         act.push(std.json.encode(text.clone()))
         act.push("}")
@@ -598,8 +558,8 @@ pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.
         out.push(",\"delivered\":true,\"character_count\":")
         std.text.push_u64(mut out, text.len())
         if diff_mode != "none" {
-            let after_js = "(() => { const el = document.activeElement; if (!el) return ''; return el.isContentEditable ? (el.innerText || '') : String(el.value ?? ''); })()"
-            let after_s = match ct_eval_obj(p.clone(), item.clone(), after_js) { .Ok(v) => ct_val_str(v) ?? "", .Err(_) => "" }
+            let after_js = "(() => { const el = document.activeElement; if (!el || ['password','file','hidden'].includes(el.type)) return ''; return el.isContentEditable ? (el.innerText || '') : String(el.value ?? ''); })()"
+            let after_s = match ct_eval_obj(p, item, after_js, frame_id) { .Ok(v) => ct_val_str(v) ?? "", .Err(_) => "" }
             let preview = if after_s.len() > 120 { after_s[..after_s.floor_char_boundary(120)].clone() } else { after_s.clone() }
             out.push(",\"diff\":{\"changed\":true,\"added_chars\":")
             std.text.push_u64(mut out, text.len())
@@ -695,7 +655,7 @@ pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.
         js.push("); const bytes = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i); const file = new File([bytes], ")
         js.push(std.json.encode(name.clone()))
         js.push(", {type: 'application/octet-stream'}); const dt = new DataTransfer(); dt.items.add(file); el.files = dt.files; el.dispatchEvent(new Event('input', {bubbles: true})); el.dispatchEvent(new Event('change', {bubbles: true})); return {ok: true, files: el.files.length, name: el.files[0] ? el.files[0].name : '', size: el.files[0] ? el.files[0].size : 0}; } catch (e) { return {error: String(e)}; } })()")
-        let res = match ct_eval_obj(p.clone(), item.clone(), js) { .Ok(v) => v, .Err(e) => return .Err(ct_map_js_error(e)) }
+        let res = match ct_eval_obj(p, item, js, frame_id) { .Ok(v) => v, .Err(e) => return .Err(ct_map_js_error(e)) }
         match ct_json_error_field(res.clone(), "error") {
             .Some(code) => {
                 if code == "no_such_handle" { return .Err(provider_error("no_such_handle", "No file input matches that selector.")) }
@@ -730,7 +690,7 @@ pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.
         js.push("); if (all.length === 0) return {error: 'no_such_handle'}; if (all.length > 1) return {error: 'selector_not_unique'}; const el = all[0]; if (el.tagName !== 'INPUT' || !(el.type === 'checkbox' || el.type === 'radio')) return {error: 'not_checkable'}; el.checked = ")
         js.push(if checked { "true" } else { "false" })
         js.push("; el.dispatchEvent(new Event('input', {bubbles: true})); el.dispatchEvent(new Event('change', {bubbles: true})); return {ok: true, checked: !!el.checked, tag: 'input', type: el.type, id: el.id || '', name: el.getAttribute('name') || ''}; })()")
-        let res = match ct_eval_obj(p.clone(), item.clone(), js) { .Ok(v) => v, .Err(e) => return .Err(ct_map_js_error(e)) }
+        let res = match ct_eval_obj(p, item, js, frame_id) { .Ok(v) => v, .Err(e) => return .Err(ct_map_js_error(e)) }
         match ct_json_error_field(res.clone(), "error") {
             .Some(code) => {
                 if code == "no_such_handle" { return .Err(provider_error("no_such_handle", "No checkbox matches that selector.")) }
@@ -765,7 +725,7 @@ pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.
         js.push("; try { if (tag === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio')) { el.checked = raw === 'true'; } else if (tag === 'SELECT' && el.multiple) { const want = JSON.parse(raw); if (!Array.isArray(want)) return {error: 'bad_value'}; for (const o of el.options) o.selected = want.includes(o.value); if (want.some(v => ![...el.options].some(o => o.value === v))) return {error: 'missing_option'}; } else if (tag === 'SELECT') { if (![...el.options].some(o => o.value === raw)) return {error: 'missing_option'}; el.value = raw; } else { el.value = raw; } el.dispatchEvent(new Event('input', {bubbles: true})); el.dispatchEvent(new Event('change', {bubbles: true})); ")
         if commit { js.push("el.blur(); ") }
         js.push("const out = tag === 'SELECT' && el.multiple ? JSON.stringify([...el.selectedOptions].map(o => o.value)) : (tag === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio')) ? String(!!el.checked) : String(el.value ?? ''); return {ok: true, tag: tag.toLowerCase(), type: el.type || '', value: out, value_bytes: new TextEncoder().encode(out).length}; } catch (e) { return {error: String(e)}; } })()")
-        let res = match ct_eval_obj(p.clone(), item.clone(), js) { .Ok(v) => v, .Err(e) => return .Err(ct_map_js_error(e)) }
+        let res = match ct_eval_obj(p, item, js, frame_id) { .Ok(v) => v, .Err(e) => return .Err(ct_map_js_error(e)) }
         match ct_json_error_field(res.clone(), "error") {
             .Some(code) => {
                 if code == "no_such_handle" { return .Err(provider_error("no_such_handle", "No form field matches that selector.")) }

@@ -16,7 +16,8 @@ BOOL Permitted(NSURL *url, NSURL *origin, BOOL local) {
 @implementation BNKTab (Network)
 - (void)webView:(WKWebView *)view decidePolicyForNavigationAction:(WKNavigationAction *)action
         decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
-    BOOL safe = Permitted(action.request.URL,self.origin,self.local);
+    BOOL inlineFrame = action.targetFrame && !action.targetFrame.isMainFrame && [action.request.URL.absoluteString isEqual:@"about:srcdoc"];
+    BOOL safe = inlineFrame || Permitted(action.request.URL,self.origin,self.local);
     if (safe && action.shouldPerformDownload && self.downloadDirectory) return decide(WKNavigationActionPolicyDownload);
     if (!action.targetFrame && safe && [action.request.HTTPMethod isEqual:@"GET"]) Popup(self,action.request.URL);
     BOOL allow = action.targetFrame && !action.shouldPerformDownload && safe;
@@ -30,7 +31,7 @@ BOOL Permitted(NSURL *url, NSURL *origin, BOOL local) {
     NSHTTPURLResponse *http = [r isKindOfClass:NSHTTPURLResponse.class] ? (id)r : nil;
     Append(self.network, @{@"url":r.URL.absoluteString ?: @"", @"status":@(http.statusCode), @"type":@"navigation"});
     BOOL attachment = [[[http valueForHTTPHeaderField:@"Content-Disposition"] lowercaseString] hasPrefix:@"attachment"];
-    BOOL safe = Permitted(r.URL,self.origin,self.local);
+    BOOL safe = (!response.isForMainFrame && [r.URL.absoluteString isEqual:@"about:srcdoc"]) || Permitted(r.URL,self.origin,self.local);
     if (safe && self.downloadDirectory && (attachment || !response.canShowMIMEType)) return decide(WKNavigationResponsePolicyDownload);
     BOOL allow = response.canShowMIMEType && !attachment && safe;
     if (!allow && response.isForMainFrame)
@@ -84,6 +85,9 @@ BOOL Permitted(NSURL *url, NSURL *origin, BOOL local) {
 }
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)view {
     [self resetPermissionRequest];
+    [self.documents removeAllObjects];
+    self.frameRoutes = nil;
+    self.mainDocument = nil;
     [self event:@"process.terminated" data:@{}];
     if (self.navigation) self.navigation(Failure(@"Web content process terminated"));
 }

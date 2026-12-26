@@ -1,9 +1,24 @@
 #import "tab.h"
 
 void PageScript(BNKTab *tab, NSString *body, Object args, BOOL isolated, Reply done) {
-    WKContentWorld *world = isolated ? WKContentWorld.defaultClientWorld : WKContentWorld.pageWorld;
-    [tab.web callAsyncJavaScript:body arguments:@{@"options":args} inFrame:nil inContentWorld:world
+    NSString *wanted = args[@"frameId"];
+    WKFrameInfo *frame = wanted ? tab.documents[wanted] : nil;
+    if (wanted && (!frame || frame.webView != tab.web))
+        return done(Problem(@"no_such_frame",@"The frame no longer exists. Call list_frames again."));
+    WKContentWorld *world = (isolated || wanted) ? WKContentWorld.defaultClientWorld : WKContentWorld.pageWorld;
+    // Verify inside the same script invocation as the operation, including
+    // on every wait retry. Never fall back to the main document on failure.
+    if (wanted) body = [@"if (!globalThis.__bnkFrame?.current(options.frameId)) throw Error('BNK_FRAME_GONE');\n" stringByAppendingString:body];
+    if (args[@"sharedOrigin"] && (isolated || wanted)) body = [@"if (globalThis.origin === 'null' || globalThis.origin !== options.sharedOrigin) throw Error('BNK_ORIGIN_CHANGED');\n" stringByAppendingString:body];
+    [tab.web callAsyncJavaScript:body arguments:@{@"options":args} inFrame:frame inContentWorld:world
         completionHandler:^(id value, NSError *error) {
+            NSString *message = error.userInfo[@"WKJavaScriptExceptionMessage"];
+            if (wanted && (error.code == WKErrorJavaScriptInvalidFrameTarget || [message containsString:@"BNK_FRAME_GONE"]))
+                return done(Problem(@"no_such_frame",@"The frame document changed. Call list_frames again."));
+            if ([message containsString:@"BNK_FRAME_TARGET"]) return done(Problem(@"not_actionable",@"Choose the target inside the frame with list_frames and get_element_handles."));
+            if ([message containsString:@"BNK_MISSING_HANDLE"]) return done(Problem(@"no_such_handle",@"That element no longer exists. Read the document again."));
+            if ([message containsString:@"BNK_INVALID_SELECTOR"]) return done(Problem(@"invalid_selector",@"The CSS selector is invalid."));
+            if ([message containsString:@"BNK_ORIGIN_CHANGED"]) return done(Problem(@"origin_changed",@"The frame origin changed."));
             if (error) return done(Problem(@"javascript",error.userInfo[@"WKJavaScriptExceptionMessage"] ?: error.localizedDescription));
             Object result = @{@"value":value ?: NSNull.null};
             if (![NSJSONSerialization isValidJSONObject:result] || Encoded(result).length > 1048576)
@@ -112,6 +127,7 @@ void Perceive(BNKTab *tab, NSString *name, Object args, NSString *script, Reply 
             if ([args[@"clear"] boolValue]) { [tab.console removeAllObjects]; [tab.network removeAllObjects]; }
             return done(trace);
         }
+        if ([args[@"compact"] boolValue]) return done(js[@"value"]);
         NSMutableDictionary *snapshot = [tab.status mutableCopy];
         [snapshot addEntriesFromDictionary:js[@"value"]];
         snapshot[@"consoleEntries"] = tab.console.copy;

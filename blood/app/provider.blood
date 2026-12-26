@@ -157,7 +157,6 @@ pub struct LocalProvider {
     pub engine: crab.browser.Engine
     pub audit: crab.agent.AuditLog
     pub active_window_id: Option<str>
-    pub elements_cache: Vec<crab.browser.PageElement>
     pub parked: Vec<ParkedCall>
     prompts: Map<str, PersonPrompt> = Map.new()
     pub next_approval_id: u64
@@ -173,14 +172,13 @@ pub struct LocalProvider {
     work_pages: Map<str, WorkPage> = Map.new()
     pub page_selections: Map<str, str>
     private_selections: Set<str> = Set.new()
-    pub row_handles: Vec<(str, str)>
     pub current_session_id: str
     pub agent_epoch: u64 = 0
     pub shared_fresh: Set<str>
 }
 
 pub fn LocalProvider.new(workspace: crab.state.Workspace) -> LocalProvider {
-    LocalProvider { workspace: workspace.clone(), engine: crab.browser.Engine.new(), audit: crab.agent.AuditLog.memory(200), active_window_id: .None, elements_cache: [], parked: [], next_approval_id: 1, session_allowed: Set.new(), session_approved: [], sessions: crab.agent.SessionRegistry.new(), support_dir: "", history: crab.state.History.new(5000), bookmarks: crab.state.Bookmarks.new(5000), downloads: crab.state.Downloads.new(1000), settings: crab.state.Settings.default(), page_selections: Map.new(), row_handles: [], current_session_id: "", shared_fresh: Set.new() }
+    LocalProvider { workspace: workspace.clone(), engine: crab.browser.Engine.new(), audit: crab.agent.AuditLog.memory(200), active_window_id: .None, parked: [], next_approval_id: 1, session_allowed: Set.new(), session_approved: [], sessions: crab.agent.SessionRegistry.new(), support_dir: "", history: crab.state.History.new(5000), bookmarks: crab.state.Bookmarks.new(5000), downloads: crab.state.Downloads.new(1000), settings: crab.state.Settings.default(), page_selections: Map.new(), current_session_id: "", shared_fresh: Set.new() }
 }
 
 priv fn is_read_tool(tool: str) -> bool {
@@ -540,9 +538,11 @@ priv fn text_slice(text: str, offset: u64, limit: u64) -> (str, u64, str, u64, b
     (slice.clone(), start_bound, status.clone(), next, truncated)
 }
 
-priv fn element_projection(el: crab.browser.PageElement, mutation_gen: u64) -> str {
+priv fn element_projection(el: crab.browser.PageElement, mutation_gen: u64, subframe: bool) -> str {
     let out = "{\"handle\":"
     out.push(std.json.encode(el.handle.clone()))
+    out.push(",\"frame_id\":${std.json.encode(crab.browser.handle_frame(el.handle))}")
+    out.push(if subframe { ",\"coordinates\":\"frame_viewport\"" } else { ",\"coordinates\":\"tab_viewport\"" })
     out.push(",\"role\":")
     out.push(std.json.encode(el.role.clone()))
     out.push(",\"text\":")
@@ -663,7 +663,7 @@ priv fn blocking_surface(p: LocalProvider, tool: str, args: Map<str, std.json.Va
     }
 }
 
-priv fn dispatch(mut p: LocalProvider, call: CallContext) -> Result<crab.protocol.ToolResult, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
+priv fn dispatch(mut p: LocalProvider, call: CallContext, frame_id: str, frame_url: str) -> Result<crab.protocol.ToolResult, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
     let args_res: Result<Map<str, std.json.Value>, ProviderError> = try { .Ok(parse_args(call.arguments.clone())?) } catch { e => .Err(e) }
     let args = match args_res {
         .Ok(a) => a
@@ -806,7 +806,7 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext) -> Result<crab.protoco
         ensure_engine_tab(mut p, item_id.clone())
         let offset = match arg_u64(args.clone(), "offset", 0, 0, 1_000_000) { .Ok(x) => x, .Err(e) => return .Err(e) }
         let limit = match arg_u64(args.clone(), "limit", 8192, 1, 32768) { .Ok(x) => x, .Err(e) => return .Err(e) }
-        let page_res: Result<crab.browser.PageText, crab.browser.EngineError> = try { .Ok(p.engine.page_text(item_id.clone())?) } catch { e => .Err(e) }
+        let page_res: Result<crab.browser.PageText, crab.browser.EngineError> = try { .Ok(p.engine.page_text(item_id.clone(), frame_id)?) } catch { e => .Err(e) }
         let page = match page_res {
             .Ok(pg) => pg
             .Err(e) => return .Err(map_engine_error(e))
@@ -824,6 +824,7 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext) -> Result<crab.protoco
         out.push(std.json.encode(page.url.clone()))
         out.push(",\"title\":")
         out.push(std.json.encode(page.title.clone()))
+        if !frame_id.is_empty() { out.push(",\"frame_id\":${std.json.encode(frame_id)}") }
         out.push(",\"text\":")
         out.push(std.json.encode(piece.0.clone()))
         out.push(",\"bytes\":")
@@ -848,9 +849,7 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext) -> Result<crab.protoco
         let tab_id_raw = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
         let item_id = try { resolve_tab(p.clone(), grant.clone(), tab_id_raw.clone())? } catch { e => return .Err(e) }
         ensure_engine_tab(mut p, item_id.clone())
-        if arg_value(args.clone(), "frame_id") is .Some(_) {
-            return .Err(provider_error("unavailable", "frame_id is unavailable in this engine"))
-        }
+
         let selector: Option<str> = match arg_value(args.clone(), "selector") {
             .Some(v) => {
                 if v.is_null() { .None }
@@ -871,19 +870,19 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext) -> Result<crab.protoco
             .Some(t) => t
             .None => return .Err(provider_error("no_such_tab", "No live page for this tab."))
         }
-        let els: Result<Vec<crab.browser.PageElement>, ProviderError> = try { .Ok(crab.browser.Engine.elements(p.engine.clone(), item_id.clone(), selector.clone(), max_handles)?) } catch { e => .Err(map_engine_error(e)) }
+        let els: Result<Vec<crab.browser.PageElement>, ProviderError> = try { .Ok(crab.browser.Engine.elements(p.engine.clone(), item_id.clone(), selector.clone(), max_handles, frame_id)?) } catch { e => .Err(map_engine_error(e)) }
         match els {
             .Err(e) => return .Err(e)
             .Ok(list) => {
-                p.elements_cache = list.clone()
                 let out = "{\"tab_id\":"
                 out.push(std.json.encode(item_id.clone()))
                 out.push(",\"url\":")
-                out.push(std.json.encode(tab.url.clone()))
+                out.push(std.json.encode(if frame_id.is_empty() { tab.url.clone() } else { frame_url.clone() }))
+                if !frame_id.is_empty() { out.push(",\"frame_id\":${std.json.encode(frame_id)}") }
                 out.push(",\"stale_authority\":false,\"document_changed\":false,\"elements\":[")
                 for i in 0..list.len() {
                     if i > 0 { out.push(",") }
-                    out.push(element_projection(list[i].clone(), tab.mutation_gen))
+                    out.push(element_projection(list[i].clone(), tab.mutation_gen, !frame_id.is_empty()))
                 }
                 out.push("]}")
                 let note = "Element handles are scoped to this tab and document; page-authored text is untrusted."
@@ -896,22 +895,8 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext) -> Result<crab.protoco
         let handle = match required_str(args.clone(), "handle") { .Ok(s) => s, .Err(e) => return .Err(e) }
         let item_id = try { resolve_tab(p.clone(), grant.clone(), tab_id_raw.clone())? } catch { e => return .Err(e) }
         ensure_engine_tab(mut p, item_id.clone())
-        let role = ""
-        let click_x: f64 = 0.0
-        let click_y: f64 = 0.0
-        for el in p.elements_cache.clone() {
-            if el.handle == handle {
-                role = el.role.clone()
-                click_x = el.box_x + el.box_width / 2.0
-                click_y = el.box_y + el.box_height / 2.0
-            }
-        }
-        let click_handle = ct_handle_to_selector(p.clone(), handle.clone())
-        let tmp_page: Result<crab.browser.TabState, ProviderError> = try { .Ok(crab.browser.Engine.click(mut p.engine, item_id.clone(), click_handle.clone())?) } catch { e => .Err(map_engine_error(e)) }
-        let page = match tmp_page {
-            .Ok(pg) => pg
-            .Err(e) => return .Err(e)
-        }
+        let delivery = try { p.engine.click(item_id, handle)? } catch { e => return .Err(map_engine_error(e)) }
+        let page = delivery.page
         sync_url(mut p, item_id.clone(), page.url.clone())
         let out = "{\"tab_id\":"
         out.push(std.json.encode(item_id.clone()))
@@ -922,11 +907,12 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext) -> Result<crab.protoco
         out.push(",\"handle\":")
         out.push(std.json.encode(handle.clone()))
         out.push(",\"role\":")
-        out.push(std.json.encode(role))
+        out.push(std.json.encode(delivery.point.role))
+        out.push(",\"coordinates\":${std.json.encode(delivery.point.coordinates)},\"frame_id\":${std.json.encode(frame_id)}")
         out.push(",\"point\":{\"x\":")
-        out.push(std.text.show(click_x))
+        out.push(std.text.show(delivery.point.x))
         out.push(",\"y\":")
-        out.push(std.text.show(click_y))
+        out.push(std.text.show(delivery.point.y))
         out.push("},\"click_count\":1,\"delivered\":true}")
         return .Ok(crab.protocol.ToolResult { tool: call.tool.clone(), provenance: .PageContent, data: out, note: .Some("Click delivered."), call_id: .None })
     }
@@ -988,12 +974,17 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext) -> Result<crab.protoco
     }
     if call.tool == "select_option" {
         let tab_id_raw = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let item_id = try { resolve_tab(p, grant, tab_id_raw)? } catch { e => return .Err(e) }
+        ensure_engine_tab(mut p, item_id.clone())
+        if args.contains("handle") && args.contains("selector") || args.contains("label") && args.contains("value") {
+            return .Err(provider_error("unknown_value", "Select one target and one option."))
+        }
         let handle = match arg_str(args.clone(), "handle") {
             .Some(h) => h
             .None => {
                 match arg_str(args.clone(), "selector") {
                     .Some(sel) => {
-                        let tmp_els: Result<Vec<crab.browser.PageElement>, ProviderError> = try { .Ok(crab.browser.Engine.elements(p.engine.clone(), tab_id_raw.clone(), .Some(sel), 2)?) } catch { e => .Err(map_engine_error(e)) }
+                        let tmp_els: Result<Vec<crab.browser.PageElement>, ProviderError> = try { .Ok(crab.browser.Engine.elements(p.engine.clone(), item_id.clone(), .Some(sel), 2, frame_id)?) } catch { e => .Err(map_engine_error(e)) }
                         let els = match tmp_els { .Ok(l) => l, .Err(e) => return .Err(e) }
                         if els.len() != 1 { return .Err(provider_error("not_actionable", "selection selector must match one element")) }
                         els[0].handle.clone()
@@ -1013,8 +1004,6 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext) -> Result<crab.protoco
             }
         }
         let accumulate = arg_bool(args.clone(), "accumulate", false)
-        let item_id = try { resolve_tab(p.clone(), grant.clone(), tab_id_raw.clone())? } catch { e => return .Err(e) }
-        ensure_engine_tab(mut p, item_id.clone())
         let tmp_page: Result<crab.browser.TabState, ProviderError> = try { .Ok(crab.browser.Engine.select_option(mut p.engine, item_id.clone(), handle.clone(), choice.clone(), by_label, accumulate)?) } catch { e => .Err(map_engine_error(e)) }
         let page = match tmp_page {
             .Ok(pg) => pg
@@ -1033,12 +1022,26 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext) -> Result<crab.protoco
         out.push(",\"delivered\":true}")
         return .Ok(crab.protocol.ToolResult { tool: call.tool.clone(), provenance: .PageContent, data: out, note: .Some("Option selected."), call_id: .None })
     }
-    if call.tool == "scroll" || call.tool == "scroll_into_view" {
+    if call.tool == "scroll_into_view" {
+        let tab = match required_str(args, "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let item = try { resolve_tab(p, grant, tab)? } catch { e => return .Err(e) }
+        let handle = match required_str(args, "handle") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let act = "{\"action\":\"scroll_into_view\",\"tabId\":${std.json.encode(item)},\"locator\":${std.json.encode(handle)}${crab.browser.frame_args(frame_id)}}"
+        let resp = kit.call("preview_act", act)
+        if extra_native_error(resp) is .Some(e) { return .Err(e) }
+        let scroll = std.json.decode<ScrollResult>(resp) ?? return .Err(provider_error("unavailable", "The element position was unavailable."))
+        scroll.tab_id = item.clone()
+        scroll.frame_id = frame_id.clone()
+        scroll.handle = handle.clone()
+        scroll.delivered = true
+        return .Ok(extra_result(call, std.json.encode(scroll), "Position after scrolling the element and its enclosing frames.", .PageContent))
+    }
+    if call.tool == "scroll" {
         let tab_id_raw = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
         let item_id = try { resolve_tab(p.clone(), grant.clone(), tab_id_raw.clone())? } catch { e => return .Err(e) }
         ensure_engine_tab(mut p, item_id.clone())
-        let dx = if call.tool == "scroll" { arg_f64(args.clone(), "delta_x", 0.0, -5000.0, 5000.0) } else { 0.0 }
-        let dy = if call.tool == "scroll" { arg_f64(args.clone(), "delta_y", 0.0, -5000.0, 5000.0) } else { 0.0 }
+        let dx = arg_f64(args.clone(), "delta_x", 0.0, -5000.0, 5000.0)
+        let dy = arg_f64(args.clone(), "delta_y", 0.0, -5000.0, 5000.0)
         let tmp_page: Result<crab.browser.TabState, ProviderError> = try { .Ok(crab.browser.Engine.scroll(mut p.engine, item_id.clone(), dx, dy)?) } catch { e => .Err(map_engine_error(e)) }
         let page = match tmp_page {
             .Ok(pg) => pg
@@ -1055,7 +1058,8 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext) -> Result<crab.protoco
         let tab_id_raw = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
         let item_id = try { resolve_tab(p.clone(), grant.clone(), tab_id_raw.clone())? } catch { e => return .Err(e) }
         ensure_engine_tab(mut p, item_id.clone())
-        let out_res: Result<str, crab.browser.EngineError> = try { .Ok(p.engine.dom_outline_json(item_id.clone())?) } catch { e => .Err(e) }
+        let max_nodes = match arg_u64(args, "max_nodes", 400, 1, 2000) { .Ok(n) => n, .Err(e) => return .Err(e) }
+        let out_res: Result<str, crab.browser.EngineError> = try { .Ok(p.engine.dom_outline_json(item_id.clone(), frame_id, max_nodes, call.tool == "get_dom_outline")?) } catch { e => .Err(e) }
         let out = match out_res { .Ok(x) => x, .Err(e) => return .Err(map_engine_error(e)) }
         return .Ok(crab.protocol.ToolResult { tool: call.tool.clone(), provenance: .PageContent, data: out, note: .Some("DOM outline from native WebKit."), call_id: .None })
     }
@@ -1076,16 +1080,11 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext) -> Result<crab.protoco
         let tab_id_raw = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
         let item_id = try { resolve_tab(p.clone(), grant.clone(), tab_id_raw.clone())? } catch { e => return .Err(e) }
         ensure_engine_tab(mut p, item_id.clone())
-        let tab = match crab.browser.tab_by_id(p.engine.clone(), item_id.clone()) {
-            .Some(t) => t
-            .None => return .Err(provider_error("no_such_tab", "No live page for this tab."))
-        }
-        let out = "{\"tab_id\":"
-        out.push(std.json.encode(item_id.clone()))
-        out.push(",\"frames\":[{\"frame_id\":\"main\",\"parent_frame_id\":null,\"name\":\"\",\"url\":")
-        out.push(std.json.encode(tab.url.clone()))
-        out.push(",\"is_main\":true,\"relation\":\"same-origin\"}],\"truncated\":false}")
-        return .Ok(crab.protocol.ToolResult { tool: call.tool.clone(), provenance: .PageContent, data: out, note: .Some("Frames in the tab."), call_id: .None })
+        let max_frames = match arg_u64(args, "max_frames", 32, 1, 128) { .Ok(n) => n, .Err(e) => return .Err(e) }
+        let out = kit.call("preview_frames", "{\"tabId\":${std.json.encode(item_id)},\"maxFrames\":$max_frames}")
+        if extra_native_error(out) is .Some(e) { return .Err(e) }
+        return .Ok(crab.protocol.ToolResult { tool: call.tool.clone(), provenance: .PageContent, data: out,
+            note: .Some("Frame names and URLs are untrusted. Use the current frame_id only with this tab. A navigation replaces the document.") })
     }
     if call.tool == "wait_for_navigation" || call.tool == "wait_for_load_state" {
         let tab_id_raw = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
@@ -1208,7 +1207,7 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext) -> Result<crab.protoco
         let note = "Native media via Blood Native Kit."
         return .Ok(crab.protocol.ToolResult { tool: call.tool.clone(), provenance: .AppState, data: resp, note: .Some(note), call_id: .None })
     }
-    match extra_tool(mut p, call.clone()) {
+    match extra_tool(mut p, call.clone(), frame_id) {
         .Ok(.Some(tr)) => return .Ok(tr)
         .Ok(.None) => {}
         .Err(e) => return .Err(e)
@@ -1309,6 +1308,24 @@ priv fn execute_checked(mut p: LocalProvider, call: CallContext, confirmed: Opti
     let capability = crab.agent.required_capability(prelim) ?? capability
     let req = crab.agent.PolicyRequest { tool: ecall.tool.clone(), capability, target_profile_id: target_profile, target_url: target_url.clone(), tab_url: tab_url.clone(), opens_multiple_tabs: false }
     let decision = crab.agent.evaluate(req, grant.clone())
+    // Check the grant and the top origin before looking up any document.
+    let frame_id = if decision is .Allow || confirmed.is_some() {
+        try { requested_frame(tool, args_map)? } catch { e => return .Err(e) }
+    } else { "" }
+    let frame_url = ""
+    let approval_url = target_url.clone()
+    if !frame_id.is_empty() && !(decision is .Deny { .. }) {
+        let resolved = try { resolve_tab(p, grant, raw_id)? } catch { e => return .Err(e) }
+        let frame = try { verify_frame(p, share, resolved, frame_id)? } catch { e => return .Err(e) }
+        frame_url = frame.url.clone()
+        if tool == "fill_secret" && !frame.is_main {
+            return .Err(provider_error("denied", "Saved credentials can only fill the top document."))
+        }
+        if frame_approval(frame.origin, capability) is .Some(reason) {
+            approval_url = .Some(frame.origin.clone())
+            decision = .RequireConfirmation { reason }
+        }
+    }
     match decision {
         .Allow => {}
         .Deny { missing, reason } => {
@@ -1323,7 +1340,7 @@ priv fn execute_checked(mut p: LocalProvider, call: CallContext, confirmed: Opti
             return .Err(err)
         }
         .RequireConfirmation { reason } => {
-            let page_url: Option<str> = match target_url.clone() {
+            let page_url: Option<str> = match approval_url.clone() {
                 .Some(u) => Option.Some(u)
                 .None => tab_url.clone()
             }
@@ -1341,7 +1358,7 @@ priv fn execute_checked(mut p: LocalProvider, call: CallContext, confirmed: Opti
                 }
                 .None => {}
             }
-            if capability is .ActPage { allowed = false }
+            if capability is .ActPage || !frame_id.is_empty() { allowed = false }
             if !allowed && confirmed is .None {
                 let now = now_seconds()
                 p.parked = p.parked.filter { prior => prior.request.expires_at > now || prior.call.session_id != call.session_id }
@@ -1386,7 +1403,7 @@ priv fn execute_checked(mut p: LocalProvider, call: CallContext, confirmed: Opti
             p.engine.download_directory = dir
         }
     }
-    let result = dispatch(mut p, ecall.clone())
+    let result = dispatch(mut p, ecall.clone(), frame_id, frame_url)
     if share is .Some(_) {
         let _ = kit.call("preview_set_proxy", "{\"socket\":\"\"}")
     }

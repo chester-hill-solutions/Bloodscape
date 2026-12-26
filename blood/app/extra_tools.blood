@@ -31,14 +31,6 @@ priv fn find_text_from(text: str, needle: str, from: u64) -> Option<u64> {
     (try text.find_from(needle, from)).ok()
 }
 
-priv fn eval_js(p: LocalProvider, item_id: str, expr: str) -> Result<std.json.Value, ProviderError> needs { kit.Native } {
-    let res: Result<std.json.Value, crab.browser.EngineError> = try { .Ok(p.engine.evaluate_value(item_id.clone(), expr.clone())?) } catch { e => .Err(e) }
-    match res {
-        .Ok(v) => .Ok(v)
-        .Err(e) => .Err(map_engine_error(e))
-    }
-}
-
 priv fn close_own_tab(mut p: LocalProvider, item_id: str) -> bool needs { std.sys.Fs, kit.Native } {
     let _ = p.engine.close_tab(item_id.clone())
     match crab.state.item_location(p.workspace.clone(), item_id.clone()) {
@@ -78,7 +70,7 @@ priv struct CooperationSummary {
     tabs: Vec<CooperationTab>
 }
 
-pub fn extra_tool(mut p: LocalProvider, call: CallContext) -> Result<Option<crab.protocol.ToolResult>, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
+pub fn extra_tool(mut p: LocalProvider, call: CallContext, frame_id: str) -> Result<Option<crab.protocol.ToolResult>, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
     let args_res: Result<Map<str, std.json.Value>, ProviderError> = try { .Ok(parse_args(call.arguments.clone())?) } catch { e => .Err(e) }
     let args = match args_res { .Ok(a) => a, .Err(e) => return .Err(e) }
     let grant = call.grant.clone()
@@ -389,7 +381,7 @@ pub fn extra_tool(mut p: LocalProvider, call: CallContext) -> Result<Option<crab
         out.push(",\"delivered\":true}")
         return .Ok(.Some(extra_result(call, out, "Saved credential entered into the field; value not returned.", .PageContent)))
     }
-    match catalog_tool(mut p, call.clone(), args.clone(), grant.clone()) {
+    match catalog_tool(mut p, call.clone(), args.clone(), grant.clone(), frame_id) {
         .Ok(.Some(tr)) => return .Ok(.Some(tr))
         .Ok(.None) => {}
         .Err(e) => return .Err(e)

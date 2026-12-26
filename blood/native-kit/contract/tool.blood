@@ -9,8 +9,8 @@ pub struct Tool {
 
 priv fn kind(key: str) -> str {
     match key {
-        "includeImage" | "open" | "clear" | "lockOrigin" | "save" | "preferSpeed" | "offscreen" | "marks" | "show" | "media" | "muted" | "blockAssets" | "popups" | "safari" | "native" | "byLabel" | "accumulate" | "accept" => "boolean",
-        "width" | "height" | "count" | "maxSize" | "columns" | "bitrate" | "timeoutMs" | "maxBytes" => "integer",
+        "isolated" | "compact" | "includeImage" | "open" | "clear" | "lockOrigin" | "save" | "preferSpeed" | "offscreen" | "marks" | "show" | "media" | "muted" | "blockAssets" | "popups" | "safari" | "native" | "byLabel" | "accumulate" | "accept" => "boolean",
+        "width" | "height" | "count" | "maxSize" | "columns" | "bitrate" | "timeoutMs" | "maxBytes" | "maxFrames" | "maxHandles" => "integer",
         "x" | "y" | "deltaX" | "deltaY" | "level" => "number",
         "seconds" | "frames" | "paths" => "array",
         "message" | "cookies" => "any",
@@ -24,7 +24,7 @@ priv fn property(key: str) -> str {
         "message" => "{}",
         "cookies" => r#"{"type":"object","additionalProperties":{"type":"string"}}"#,
         "condition" => r#"{"type":"string","enum":["selector","text","url","network_idle"]}"#,
-        "action" => r#"{"type":"string","enum":["click","type","scroll","double_click","right_click","hover","press_key","select_option","upload_file"]}"#,
+        "action" => r#"{"type":"string","enum":["click","type","scroll","scroll_into_view","double_click","right_click","hover","press_key","select_option","upload_file"]}"#,
         "codec" => r#"{"type":"string","enum":["h264","hevc"]}"#,
         "count" => r#"{"type":"integer","minimum":1,"maximum":24}"#,
         "paths" => r#"{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":256}"#,

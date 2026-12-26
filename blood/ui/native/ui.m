@@ -44,7 +44,7 @@ static CrabWindowController *gRequestWindow;
 static NSMutableOrderedSet<NSString *> *gClosedWindows;
 static NSMutableArray<NSDictionary *> *gReopenWindows;
 static NSMutableDictionary<NSString *, NSArray *> *gDiscardedTabs;
-static NSString *gPageHook, *gSharePoint, *gFindCount;
+static NSString *gPageHook, *gFrameHook, *gSharePoint, *gFindCount;
 static NSMutableDictionary<NSString *, NSDictionary *> *gWindowPlacements;
 static BOOL gSaving;
 static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace);
@@ -3006,6 +3006,7 @@ static WKWebView *EmbeddedView(CrabWindowController *ui, NSDictionary *tab, NSSt
         @"downloadDirectory":DownloadsDirectory()} mutableCopy];
     if (ui->_profileUUID.length) args[@"profile"] = ui->_profileUUID;
     AttachPermissionArgs(ui, args);
+    args[@"frameHook"] = gFrameHook ?: @"";
     NSDictionary *result = BNKOpenEmbeddedTab(args, gPageHook, CrabWebView.class);
     CrabWebView *web = (CrabWebView *)BNKView(tid);
     if (result[@"error"] || !web) {
@@ -6543,7 +6544,7 @@ static NSDictionary *PrivateRequestCommand(NSDictionary *args) {
 static BOOL AgentProxyAllowedCall(NSString *name) {
     static NSArray<NSString *> *allowed = nil;
     if (!allowed) {
-        allowed = @[@"preview_status", @"preview_text", @"preview_snapshot", @"preview_act",
+        allowed = @[@"preview_status", @"preview_text", @"preview_snapshot", @"preview_act", @"preview_frames",
                     @"preview_wait_for", @"preview_navigate", @"preview_back", @"preview_forward",
                     @"preview_reload", @"preview_stop", @"preview_zoom", @"preview_trace",
                     @"preview_capture", @"preview_evaluate", @"preview_events", @"preview_dialog",
@@ -6738,7 +6739,10 @@ static void ProcessAgentProxy(void) {
             AgentProxySendAndClose(cfd, stale);
             continue;
         }
-        WebCall(name, args, script, ^(Object result) {
+        // The provider cannot broaden a personal share to a third-party iframe.
+        NSMutableDictionary *scopedArgs = [args mutableCopy];
+        scopedArgs[@"sharedOrigin"] = WebOrigin(gViews[tid].URL) ?: @"";
+        WebCall(name, scopedArgs, script, ^(Object result) {
             void (^finish)(void) = ^{
                 AgentProxySendAndClose(cfd, ProxyMayAccess(scope, tid, nil) ? @{@"ok": @YES, @"result": result ?: @{}} : stale);
             };
@@ -7893,6 +7897,7 @@ uint64_t crab_ui_open_workspace(const void *stateBytes, size_t stateLen) {
         gDiscardedTabs = [NSMutableDictionary dictionary];
         gWindowPlacements = [NSMutableDictionary dictionary];
         gPageHook = state[@"pageHook"] ?: @"";
+        gFrameHook = state[@"frameHook"] ?: @"";
         gSharePoint = state[@"sharePoint"];
         gFindCount = state[@"findCount"];
         gClosedWindows = [NSMutableOrderedSet orderedSet];

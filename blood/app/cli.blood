@@ -870,6 +870,8 @@ priv fn run_workspace_ui(support: str, url_override: str, shell_control: bool) -
     state_json.push(std.json.encode(scene))
     state_json.push(",\"pageHook\":")
     state_json.push(std.json.encode(kit.embedded_page_hook()))
+    state_json.push(",\"frameHook\":")
+    state_json.push(std.json.encode(kit.embedded_page_hook("preview_frames")))
     state_json.push(",\"sharePoint\":")
     state_json.push(std.json.encode(crab.browser.share_point_script()))
     state_json.push(",\"findCount\":")

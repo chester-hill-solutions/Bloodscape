@@ -31,6 +31,12 @@ Fork improvements carried here:
   socket, tab ID, session, generation and share time. The UI checks the live
   origin and scope before dispatch and again before returning results.
 
+- `preview_frames` registers documents in the isolated client world and
+  addresses each with a WebKit frame token and a separate random ID. The
+  bounded tree uses the live hierarchy of browsing contexts. Snapshots,
+  waits, rendered text and input accept `frameId`. Native input validates
+  each embedding and rechecks the leaf document before delivering a click.
+  The AppKit host supplies `sharedOrigin` from the live grant.
 - `preview_text`: bounded, UTF-8-byte-limited rendered body text with
   `truncated` and `totalBytes`.
 - `preview_zoom`: set/query WebKit page zoom (0.25 to 4.0); status reports

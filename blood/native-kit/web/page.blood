@@ -35,6 +35,99 @@ pub fn script(name: str) -> str {
               addEventListener('unhandledrejection', e => send('error', [e.reason]));
             })();
         "#,
+        // Runs in WebKit's isolated client world at document start, in every
+        // frame. WindowProxy index identity is readable across origins. Never
+        // ask a page to identify its children by their name or src.
+        "preview_frames" => r#"
+            (() => {
+              const channel = globalThis.webkit.messageHandlers.bnkFrame;
+              const initialDocument = document;
+              const path = () => {
+                const positions = [];
+                try {
+                  for (let child = self; child !== top; child = child.parent) {
+                    if (positions.length >= 24) return null;
+                    const parent = child.parent;
+                    let i = 0;
+                    while (i < Math.min(parent.length, 512) && parent[i] !== child) i++;
+                    if (i >= Math.min(parent.length, 512)) return null;
+                    positions.unshift(i);
+                  }
+                  return positions;
+                } catch { return null; }
+              };
+              let id = '';
+              const randomId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), b=>b.toString(16).padStart(2,'0')).join('');
+              // Weak references do not retain removed subtrees. A later read
+              // may reuse the same node, never the node now at its old index.
+              const refs = new Map(), keys = new WeakMap();
+              const remember = (el, row=false, role='') => {
+                if (!id || document !== initialDocument || el.ownerDocument !== document) throw Error('BNK_FRAME_GONE');
+                let key = keys.get(el);
+                if (!key || !refs.has(key)) {
+                  if (refs.size >= 2048) refs.delete(refs.keys().next().value);
+                  key = id + ':' + (row ? 'ehrow_' : 'eh_') + randomId();
+                  keys.set(el, key);
+                  refs.set(key, {node:new WeakRef(el), role:role || (row?'row':'generic')});
+                }
+                return 'aria-ref=' + key;
+              };
+              const lookup = locator => {
+                const node = refs.get(locator.slice(9))?.node.deref();
+                return node?.isConnected && node.ownerDocument === document ? node : null;
+              };
+              const start = () => {
+                id = 'fr_' + randomId();
+                channel.postMessage({id});
+              };
+              addEventListener('pagehide', e => {
+                if (!e.isTrusted || !id) return;
+                channel.postMessage({id, gone:true});
+                id = ''; refs.clear();
+              }, true);
+              addEventListener('pageshow', e => { if (e.isTrusted && !id) start(); }, true);
+              const current = wanted => !!id && id === wanted && document === initialDocument;
+              const roleOf = locator => refs.get(locator?.slice(9))?.role || '';
+              const matches = (wanted, expected, locator) => {
+                if (!current(wanted) || (locator?.startsWith('aria-ref=') && !lookup(locator))) return false;
+                const now = path();
+                return !!now && now.length===expected.length && now.every((v,i)=>v===expected[i]);
+              };
+              const describe = wanted => {
+                if (!current(wanted)) return null;
+                const indices = path();
+                if (!indices) return null;
+                const url = new URL(location.href);
+                url.username = ''; url.password = '';
+                return {path:indices, name:String(window.name).slice(0,256),
+                  url:url.href.slice(0,8192), origin:globalThis.origin, children:window.length};
+              };
+              // Resolve the actual embedding element of the child at this
+              // index. Reject covered or transformed embeddings; guessing at
+              // the target could deliver native input to another document.
+              const translate = (wanted, index, point) => {
+                if (!current(wanted)) return null;
+                const child = window[index];
+                if (!child) return null;
+                const owner = Array.from(document.querySelectorAll('iframe,frame')).find(el => el.contentWindow === child);
+                if (!owner || !owner.isConnected) return null;
+                owner.scrollIntoView({block:'nearest', inline:'nearest', behavior:'instant'});
+                const box = owner.getBoundingClientRect();
+                if (!box.width || !box.height || !owner.offsetWidth || !owner.offsetHeight) return null;
+                for (let el = owner; el; el = el.parentElement) {
+                  const style = getComputedStyle(el);
+                  if (style.transform !== 'none' || style.rotate !== 'none' || style.scale !== 'none' || Number(style.zoom)!==1 ||
+                      style.visibility !== 'visible' || Number(style.opacity) === 0) return null;
+                }
+                const style = getComputedStyle(owner);
+                const x = box.x + owner.clientLeft + parseFloat(style.paddingLeft) + point.x;
+                const y = box.y + owner.clientTop + parseFloat(style.paddingTop) + point.y;
+                return document.elementFromPoint(x,y) === owner ? {x,y} : null;
+              };
+              Object.defineProperty(globalThis,'__bnkFrame',{value:Object.freeze({current, describe, translate, remember, lookup, matches, roleOf})});
+              start();
+            })();
+        "#,
         "preview_wait_for" => r#"
             const {condition,value} = options;
             if (condition!=='network_idle' && !value) throw Error('Expected value');
@@ -50,52 +143,64 @@ pub fn script(name: str) -> str {
               img:'img',nav:'navigation',main:'main',li:'listitem',ul:'list',ol:'list',
               h1:'heading',h2:'heading',h3:'heading',h4:'heading',h5:'heading',h6:'heading'};
             const input = {checkbox:'checkbox',radio:'radio',button:'button',submit:'button',range:'slider'};
-            const refs = globalThis.refs = new Map();
-            const epoch = crypto.getRandomValues(new Uint32Array(1))[0];
             const interactiveElements = [], accessibilityTree = [];
-            let budget = 5000;
-            function visit(root,dx,dy,depth) {
+            const max = Math.min(1000,options.maxHandles ?? 300);
+            const selector = options.selector?.trim();
+            const frame = globalThis.__bnkFrame;
+            const fallback = frame ? null : (globalThis.refs = new Map());
+            const epoch = crypto.getRandomValues(new Uint32Array(1))[0];
+            if (selector) {
+              try { document.documentElement.matches(selector); } catch { throw Error('BNK_INVALID_SELECTOR'); }
+            }
+            let budget = 20000, bytes = 0;
+            const encoder = new TextEncoder();
+            function visit(root,depth) {
               if (depth>16) return;
-              const walker = root.ownerDocument?.createTreeWalker(root,1) || root.createTreeWalker(root,1);
-              for (let el; budget>0 && refs.size<300 && (el=walker.nextNode());) {
-              budget--;
-              const r = el.getBoundingClientRect();
-              const box = {x:r.x+dx,y:r.y+dy,width:r.width,height:r.height};
-              if (el.shadowRoot) visit(el.shadowRoot,dx,dy,depth+1);
-              if (el.localName==='iframe' && el.contentDocument)
-                visit(el.contentDocument,box.x+el.clientLeft,box.y+el.clientTop,depth+1);
-              if (!el.getClientRects().length || el.closest('[aria-hidden=true], [inert]') ||
-                  getComputedStyle(el).visibility !== 'visible') continue;
-              const tag = el.localName;
-              const role = el.getAttribute('role') || (tag==='input' ? input[el.type]||'textbox' : roles[tag]);
-              const active = el.tabIndex>=0 || el.isContentEditable || el.hasAttribute('onclick') ||
-                ['button','link','textbox','radio','checkbox','combobox','slider'].includes(role);
-              if (!role && !active) continue;
-              const label = (el.getAttribute('aria-labelledby') || '').split(/\s+/)
-                .map(id => root.getElementById(id)?.textContent).join(' ').trim();
-              const name = (label || el.getAttribute('aria-label') || el.labels?.[0]?.innerText ||
-                el.alt || el.innerText || el.placeholder || el.title || '').trim().slice(0,256);
-              const ref = 'e'+epoch+'-'+refs.size;
-              refs.set(ref,{el,dx,dy});
-              const editable = !el.disabled && !el.readOnly &&
-                (el.isContentEditable || tag==='textarea' || (tag==='input' && !['button','submit','reset','checkbox','radio','file','range','color','hidden'].includes(el.type)));
-              const node = {ref,box,role:role||'generic',name,disabled:!!el.disabled,tag,
-                id:el.id||'',htmlName:el.getAttribute('name')||'',href:tag==='a'?(el.href||''):'',
-                className:typeof el.className==='string'?el.className:(el.getAttribute('class')||''),
-                value:typeof el.value==='string'?el.value:'',editable,
-                inViewport:box.x+box.width>0 && box.y+box.height>0 && box.x<innerWidth && box.y<innerHeight};
-              accessibilityTree.push(node);
-              if (active) interactiveElements.push({...node,mark:interactiveElements.length+1,locator:'aria-ref='+ref});
+              const walker = document.createTreeWalker(root,NodeFilter.SHOW_ELEMENT);
+              for (let el; budget>0 && interactiveElements.length<max && (el=walker.nextNode());) {
+                budget--;
+                if (el.shadowRoot) visit(el.shadowRoot,depth+1);
+                if (selector && !el.matches(selector)) continue;
+                if (!el.getClientRects().length || el.closest('[aria-hidden=true], [inert]') ||
+                    getComputedStyle(el).visibility !== 'visible') continue;
+                const tag = el.localName;
+                const role = el.getAttribute('role') || (tag==='input' ? input[el.type]||'textbox' : roles[tag]);
+                const active = selector || el.tabIndex>=0 || el.isContentEditable || el.hasAttribute('onclick') ||
+                  ['button','link','textbox','radio','checkbox','combobox','slider'].includes(role);
+                if (!active && (!role || options.compact)) continue;
+                const r = el.getBoundingClientRect();
+                const box = {x:r.x,y:r.y,width:r.width,height:r.height};
+                const label = (el.getAttribute('aria-labelledby') || '').split(/\s+/).slice(0,12)
+                  .map(id => root.getElementById(id)?.textContent?.slice(0,256)).join(' ').trim();
+                const name = (label || el.getAttribute('aria-label') || el.labels?.[0]?.innerText ||
+                  el.alt || el.innerText || el.placeholder || el.title || '').trim().slice(0,256);
+                const locator = frame ? frame.remember(el,tag==='tr',role) : 'aria-ref=e'+epoch+'-'+fallback.size;
+                const ref = locator.slice(9);
+                fallback?.set(ref,{el});
+                const editable = !el.disabled && !el.readOnly &&
+                  (el.isContentEditable || tag==='textarea' || (tag==='input' && !['button','submit','reset','checkbox','radio','file','range','color','hidden'].includes(el.type)));
+                const sensitive = tag==='input' && ['password','file','hidden'].includes(el.type);
+                const node = {ref,box,role:String(role||'generic').slice(0,128),name,disabled:!!el.disabled,tag,
+                  id:el.id.slice(0,256),htmlName:(el.getAttribute('name')||'').slice(0,256),
+                  href:tag==='a'&&typeof el.href==='string'?el.href.slice(0,2048):'',
+                  className:(el.getAttribute('class')||'').slice(0,256),
+                  value:!sensitive&&typeof el.value==='string'?el.value.slice(0,256):'',editable,
+                  inViewport:box.x+box.width>0 && box.y+box.height>0 && box.x<innerWidth && box.y<innerHeight};
+                bytes += encoder.encode(JSON.stringify(node)).length + locator.length + 50;
+                if (bytes>(options.compact?940000:310000)) { budget=0; return; }
+                if (!options.compact) accessibilityTree.push(node);
+                if (active) interactiveElements.push({...node,mark:interactiveElements.length+1,locator});
               }
             }
-            visit(document,0,0,0);
+            visit(document,0);
+            if (options.compact) return {interactiveElements};
             return {visibleText:(document.body?.innerText||'').slice(0,20000),
               dom:document.documentElement.outerHTML.slice(0,64000),interactiveElements,accessibilityTree};
         "#,
         "preview_act" => r#"
             const {locator,x,y,action,text,clear,deltaX=0,deltaY=0,byLabel=false,accumulate=false} = options;
-            const ref = locator?.startsWith('aria-ref=') ? globalThis.refs?.get(locator.slice(9)) : null;
-            const resolve = () => locator?.startsWith('aria-ref=') ? ref?.el :
+            const bound = locator?.startsWith('aria-ref=');
+            const resolve = () => bound ? (globalThis.__bnkFrame?.lookup(locator) || globalThis.refs?.get(locator.slice(9))?.el) :
               locator ? document.querySelector(locator) : x!=null ? document.elementFromPoint(x,y) :
               action==='scroll' ? window : document.activeElement;
             const end = performance.now()+Math.max(0,(options.timeoutMs??15000)-150);
@@ -103,7 +208,18 @@ pub fn script(name: str) -> str {
             while (!el && !locator?.startsWith('aria-ref=') && performance.now()<end) {
               await new Promise(done=>setTimeout(done,30)); el = resolve();
             }
+            if (options.frameId && !globalThis.__bnkFrame?.current(options.frameId)) throw Error('BNK_FRAME_GONE');
+            if (bound && (!el || !el.isConnected || el.ownerDocument!==document)) throw Error('BNK_MISSING_HANDLE');
             if (!el || el.isConnected===false || el.disabled) throw Error('Missing, stale or disabled target');
+            const role = globalThis.__bnkFrame?.roleOf(locator) || '';
+            if (['click','double_click','press_key'].includes(action) && ['iframe','frame'].includes(el.localName))
+              throw Error('BNK_FRAME_TARGET');
+            if (action==='scroll_into_view') {
+              el.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});
+              const r = el.getBoundingClientRect();
+              return {x:r.x+r.width/2,y:r.y+r.height/2,scrollX,scrollY,
+                box:{x:r.x,y:r.y,width:r.width,height:r.height}};
+            }
             if (action==='select_option') {
               if (el.tagName!=='SELECT') throw Error('Not a select');
               const opts = [...el.options];
@@ -131,8 +247,15 @@ pub fn script(name: str) -> str {
                 setTimeout(resolve,85);
               });
               if (locator) el.scrollIntoView({block:'nearest',behavior:'instant'});
-              if (action==='press_key' && locator) el.focus();
+              if (action==='press_key' && locator) {
+                el.focus();
+                if (el.getRootNode().activeElement!==el) throw Error('Target did not accept focus');
+              }
               const r = el===window ? {left:0,top:0,width:innerWidth,height:innerHeight} : el.getBoundingClientRect();
+              if (bound && action!=='press_key') {
+                const hit = el.getRootNode().elementFromPoint(r.left+r.width/2,r.top+r.height/2);
+                if (!hit || !(hit===el || el.contains(hit))) throw Error('Target is covered or outside the frame');
+              }
               const waitForMouseUp = action==='click' || action==='double_click';
               if (waitForMouseUp) {
                 const doc = el.ownerDocument;
@@ -149,7 +272,7 @@ pub fn script(name: str) -> str {
                   doc.addEventListener('mouseup',released,true);
                 });
               }
-              return {waitForMouseUp,x:x??(r.left+r.width/2+(ref?.dx||0)),y:y??(r.top+r.height/2+(ref?.dy||0))};
+              return {waitForMouseUp,role,x:x??(r.left+r.width/2),y:y??(r.top+r.height/2)};
             }
             if (action==='hover') for (const name of ['mouseover','mouseenter','mousemove'])
               el.dispatchEvent(new MouseEvent(name,{bubbles:true}));
@@ -158,7 +281,12 @@ pub fn script(name: str) -> str {
             }
             if (action==='right_click') el.dispatchEvent(new MouseEvent('contextmenu',{button:2,bubbles:true,cancelable:true}));
             if (action==='scroll') el.scrollBy({left:deltaX,top:deltaY,behavior:'instant'});
-            if (action==='click') { el.scrollIntoView({block:'nearest'}); el.focus(); el.click(); }
+            if (action==='click') {
+              el.scrollIntoView({block:'nearest',behavior:'instant'});
+              const r=el.getBoundingClientRect();
+              el.focus(); el.click();
+              return {x:r.x+r.width/2,y:r.y+r.height/2,role,coordinates:self===top?'tab_viewport':'frame_viewport'};
+            }
             if (action==='type') {
               el.focus();
               if (el.isContentEditable) el.textContent = (clear?'':el.textContent)+text;
@@ -187,7 +315,9 @@ pub fn script(name: str) -> str {
             const limit = Math.max(1, Math.min(1048576, options.maxBytes ?? 65536));
             let text = full, truncated = false;
             if (bytes.length > limit) { text = new TextDecoder().decode(bytes.slice(0, limit)); truncated = true; }
-            return {text, truncated, totalBytes: bytes.length};
+            const url = new URL(location.href);
+            url.username = ''; url.password = '';
+            return {text, truncated, totalBytes: bytes.length, documentURL:url.href.slice(0,8192), documentTitle:document.title.slice(0,4096)};
         "#,
         _ => "",
     }
@@ -214,6 +344,7 @@ pub fn validate(a: std.json.Cursor) -> str fails { std.json.Bad } {
     match action {
         "none" => if a.get_field("action")?.is_some() { "Invalid action" } else { "" },
         "press_key" => if a.get_field("key")?.is_none() { "Missing key" } else { "" },
+        "scroll_into_view" => if !locator { "Expected handle" } else { "" },
         "select_option" => if !locator || a.get_field("value")?.is_none() { "Pass locator and value" } else { "" },
         "upload_file" => if !locator || a.get_field("path")?.is_none() { "Pass locator and path" } else { "" },
         "click" | "double_click" | "right_click" | "hover" => if !point && !locator { "Click requires a target" } else { "" },

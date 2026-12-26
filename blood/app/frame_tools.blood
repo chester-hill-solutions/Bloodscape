@@ -1,0 +1,81 @@
+namespace crab.app
+
+/// The id is a routing hint. WebKit must still attest that this tab hosts the
+/// live document, and the isolated world checks it again with the operation.
+priv fn requested_frame(tool: str, args: Map<str, std.json.Value>) -> str fails { ProviderError } {
+    let by_selector = match tool {
+        "get_page_text" | "get_distilled_dom" | "get_dom_outline" | "get_element_handles" |
+        "read_table" | "grep_page" | "get_field" | "wait_for_selector" | "set_field" |
+        "select_option" | "check" | "upload_file" => true
+        _ => false
+    }
+    let by_handle = match tool {
+        "click" | "type_text" | "fill" | "fill_secret" | "press_key" | "scroll_into_view" | "select_option" => true
+        _ => false
+    }
+    let frame = ""
+    if args.contains("frame_id") {
+        if !by_selector && !by_handle { fail provider_error("unknown_value", "This tool addresses the whole tab.") }
+        frame = arg_str(args, "frame_id") ?? ""
+        if !crab.browser.valid_frame_id(frame) { fail provider_error("no_such_frame", "Use a current frame_id from list_frames.") }
+    }
+    if by_handle && args.contains("handle") {
+        let handle = arg_str(args, "handle") ?? ""
+        let bound = crab.browser.handle_frame(handle)
+        if bound.is_empty() { fail provider_error("no_such_handle", "Use an element handle from a fresh page read.") }
+        if !frame.is_empty() && frame != bound { fail provider_error("no_such_handle", "The handle belongs to another frame.") }
+        return bound
+    }
+    frame
+}
+
+@derive(std.Json)
+priv struct CheckedFrame {
+    frame_id: str
+    is_main: bool
+    accessible: bool
+    origin: str
+    url: str
+}
+
+@derive(std.Json)
+priv struct CheckedFrameReply {
+    frame: CheckedFrame
+}
+
+priv fn verify_frame(p: LocalProvider, share: Option<crab.state.CooperationShare>, tab: str, id: str) -> CheckedFrame needs { kit.Native } fails { ProviderError } {
+    if share is .Some(s) { scope_proxy(p.support_dir, s) }
+    let out = kit.call("preview_frames", "{\"tabId\":${std.json.encode(tab)},\"frameId\":${std.json.encode(id)}}")
+    if share.is_some() { let _ = kit.call("preview_set_proxy", "{\"socket\":\"\"}") }
+    if extra_native_error(out) is .Some(e) {
+        if e.code == "unknown_tab" { fail provider_error("no_such_frame", "The tab no longer owns this frame.") }
+        fail e
+    }
+    let reply = std.json.decode<CheckedFrameReply>(out) ?? fail provider_error("unavailable", "Could not verify the frame.")
+    let frame = reply.frame
+    if !frame.accessible || frame.frame_id != id { fail provider_error("no_such_frame", "Read the frame list again.") }
+    if share is .Some(s) {
+        if frame.origin.is_empty() || frame.origin != s.origin {
+            fail provider_error("origin_changed", "The frame is outside the approved origin.")
+        }
+    }
+    frame
+}
+
+priv fn frame_approval(origin: str, capability: crab.protocol.Capability) -> Option<str> {
+    if capability != .ActPage && capability != .UploadFile { return .None }
+    let category = crab.agent.sensitive_category(origin) ?? return .None
+    .Some("The frame’s origin is a sensitive site ($category). This action needs individual approval.")
+}
+
+@derive(std.Json)
+priv struct ScrollResult {
+    tab_id: str = ""
+    handle: str = ""
+    frame_id: str = ""
+    delivered: bool = false
+    box: crab.state.ViewportBox
+    scroll_x: f64
+    scroll_y: f64
+    in_viewport: bool
+}

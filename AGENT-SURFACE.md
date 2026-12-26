@@ -829,27 +829,35 @@ is `CRAB_BUNDLE=dist/CrabScape.app ./scripts/native-surfaces-smoke.sh`, which pr
 file chooser and an HTTP auth challenge are visible, blocking and cancellable without supplying a file
 or credential.
 
-**Frames: `list_frames` and `frame_id`.** A tab's document may be a tree. `list_frames` (`read:page`)
-reports every frame CEF exposes, with an opaque `frame_id`, `parent_frame_id`, name, url, `is_main`
-and `is_same_origin_as_top` (computed by the browser from the top document's origin, not asserted by
-the page). The page reads (`get_page_text`, `get_distilled_dom`, `get_dom_outline`,
-`get_element_handles`), `wait_for_selector`, `get_field` and `set_field` accept an optional
-`frame_id`; omitting it is the top document, exactly as before. A stale id is `noSuchFrame`, never a
-silent fallback to the top frame.
+**Frames: `list_frames` and `frame_id` in Blood/WebKit.** `list_frames` (`read:page`) returns
+a parent-first list with `frame_id`, `parent_frame_id`, `is_main`, `name`, `url`, `origin`,
+`relation`, `is_same_origin_as_top` and `accessible`. The default limit is 32, maximum 128.
+`truncated` also covers a missing path, an unavailable document or the response-size cap.
+Only an accessible row is an action target. A personal share withholds the name, origin and
+URL of third-party and opaque documents. An origin is checked against WebKit's security
+origin and the isolated world's serialized origin, including the effective port.
 
-Handles read with a `frame_id` carry that frame. `click`, `type_text`, `fill` and `press_key` need no
-new argument: they resolve the handle's recorded frame, re-derive the box there, and add the frame's
-measured offset through its parent chain before delivering the native input to the top browser view.
-That is why a button inside a cross-origin iframe can be clicked without coordinates.
+Use `frame_id` with `get_page_text`, `get_distilled_dom`, `get_dom_outline`,
+`get_element_handles`, `read_table`, `grep_page`, `wait_for_selector`, `get_field`,
+`set_field`, `check`, `select_option` or `upload_file`. Omission selects the top document.
+Frame navigation expires the old ID (`no_such_frame`); an inaccessible origin is
+`origin_changed`. Neither failure retries the operation in the top document.
+Sensitive frame origins require per-action approval. Saved credentials remain top-level only.
 
-**Measured OOPIF result (pinned CEF, 2026-10-29).** A fixture with a same-origin iframe and a
-cross-origin iframe (`127.0.0.1` top, `localhost` child) produced all three frames from
-`get_frame_identifiers`; the cross-origin frame was script-reachable for `get_page_text`, `get_field`,
-`set_field`, `get_element_handles` and `click`. The click landed in the child document and its
-listener ran. The measured ids were opaque (`9-…`, `8-…`) and the parent chain resolved. This is a
-pass, not an assumption; the limit that remains is a frame whose parent document cannot be addressed
-or whose iframe element cannot be matched by name/url — reported as an unavailable offset rather than
-a guessed point.
+`click`, `type_text`, `fill`, `press_key`, `select_option` and `scroll_into_view` use the
+document carried by the handle. Each isolated world tracks at most 2,048 node references.
+Removed or evicted nodes are stale (`no_such_handle`), even if a new element now matches the
+same CSS selector. The offscreen engine measures a target in the leaf and checks the embedding
+element in each ancestor before native pointer delivery. Covered or transformed embeddings
+can be refused. `coordinates` labels which viewport a returned point or box belongs to.
+Frame-specific screenshots and coordinate clicks remain outside this contract.
+
+**Measured cross-origin result (2026-12-26).** The live fixture used a `127.0.0.1` parent,
+a `localhost` child, a nested same-origin child, a sandbox and an inline `srcdoc`. WebKit
+delivered trusted clicks in both nested and cross-origin documents. Replacing the child
+invalidated the previous ID and handles while leaving the sibling accessible. A second run
+through the shared-tab UI proxy refused the third-party and sandboxed documents. Public
+WebKit APIs choose process placement; the test makes no assertion about renderer PIDs.
 
 **Non-negotiables**
 - **Off by default, and loopback by default.** stdio, or HTTP bound to `127.0.0.1`. A

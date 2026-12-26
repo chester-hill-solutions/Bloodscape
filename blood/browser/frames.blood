@@ -1,0 +1,22 @@
+namespace crab.browser
+
+/// Frame ids are issued at document start. A handle carries both the document
+/// and a key for the exact DOM node in its isolated world.
+pub fn valid_frame_id(id: str) -> bool {
+    if !id.starts_with("fr_") || id.len() != 35 { return false }
+    for i in 3..35 {
+        let c = id.byte(i)
+        if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+pub fn handle_frame(handle: str) -> str {
+    if !handle.starts_with("aria-ref=fr_") || handle.len() < 45 || handle.byte(44) != ':' || !handle.is_char_boundary(44) { return "" }
+    let id = handle[9..44].clone()
+    if valid_frame_id(id) { id } else { "" }
+}
+
+pub fn frame_args(id: str) -> str {
+    if id.is_empty() { "" } else { ",\"frameId\":${std.json.encode(id)}" }
+}

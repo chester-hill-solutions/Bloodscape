@@ -49,7 +49,7 @@ test "native WebKit page engine" {
         assert outline.contains("Journey page")
         assert outline.contains("Heading")
         let clicked = Engine.click(mut e, "si_1", link_handle.clone())?
-        assert clicked.url == "about:blank"
+        assert clicked.page.url == "about:blank" && clicked.point.role == "link"
         let console = Engine.console_entries(e.clone(), "si_1")?
         assert console.is_array()
         let zoomed = Engine.set_zoom(mut e, "si_1", 1.5)?

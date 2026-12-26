@@ -463,6 +463,29 @@ WebKit view. `playing` describes media playback, including silent movies.
 `set_muted` requires `act:tabs(own)`, an Agent tab ID and a boolean `muted`.
 It cannot change a shared personal tab.
 
+### Work inside an embedded page
+
+Call `list_frames` for an open tab, then pass a returned `frame_id` to
+`get_page_text`, `get_distilled_dom`, `get_dom_outline`, `grep_page`,
+`read_table`, `get_element_handles`, `get_field` or `wait_for_selector`.
+`set_field`, `check`, `upload_file` and `select_option` accept the same
+target. Omit the ID to address the top document. The tree is parent-first,
+defaults to 32 documents and accepts `max_frames` up to 128. Check
+`truncated` and `accessible` before relying on the result.
+
+A button, field or table row handle already carries its document. Pass it
+directly to `click`, `scroll_into_view`, `fill`, `type_text`, `press_key` or
+`select_option` as appropriate. If a frame navigates, read the tree again.
+If a node disappears, read the elements again. An old handle cannot select a
+different node at the same position. A child’s box is in its own viewport;
+do not use it as a tab-level `click_at` coordinate.
+
+An agent-owned tab can address HTTP(S) frames across origins. A personal
+share allows only the approved origin. Other origins and sandboxed opaque
+frames have no readable address, name or content on that channel. Saved
+credentials stay in the top document. Browser-owned dialogs and native
+file selection retain their separate approval rules.
+
 ## Saving and recovery
 
 On quit, AppKit writes the public window state and pending edits to a private
@@ -500,7 +523,7 @@ written to the shared stores, and private profiles/spaces are stripped from
 
 - **Documented parity gaps**: [RECONCILIATION.md](RECONCILIATION.md) is the
   authoritative matrix. Major open areas:
-  frame targeting, popup policy and persistence hardening.
+  popup routing, native control parity and longer browsing sessions.
   Agent event delivery stays local to this Mac.
 - **Download resume**: transfers can be canceled and revealed, but pause/resume
   and a persistent live-transfer ledger across relaunch are not implemented yet.
@@ -520,8 +543,9 @@ written to the shared stores, and private profiles/spaces are stripped from
 - **Catalogue limits**: `screenshot(full_page=true)` captures up to the native
   4096 CSS-pixel viewport height and reports `page_height`, `captured_height`
   and `is_truncated` for taller documents; `upload_file` stages inbox or own
-  session-out files up to 1 MiB into file inputs; `read_table` row handles live
-  for the current provider process; `list_frames` only reports the main frame.
+  session-out files up to 1 MiB into file inputs; `read_table` handles belong to the
+  original document and node. Frame-specific screenshots and coordinate
+  clicks are unavailable.
 - **Shared-tab proxy** requires the `crab ui` process to be running; shared
   tabs support page reads/actions, not tab-model verbs. Cooperation is runtime
   state and clears on UI exit. Hosted MCP Events relay is intentionally omitted
@@ -538,7 +562,7 @@ written to the shared stores, and private profiles/spaces are stripped from
 shared-context, saved-conversation archive and cooperation round-trip),
 agent (policy/audit/wire/reads, sensitive-site gate, injection detector,
 journal redaction/retention, page-context person audit tools, per-tab authority), browser (real native WebKit
-tabs, label and multi-select accumulate), and app (provider, catalogue tools,
+tabs, cross-origin frames, label and multi-select accumulate), and app (provider, catalogue tools,
 `run` policy/stop semantics, profile-scoped history/bookmarks/downloads, file
 approvals, media policy, sensitive-site parking and approval expiry,
 `request_permission`/effective grant extension, native dialogs/surfaces,

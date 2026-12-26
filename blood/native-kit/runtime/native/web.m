@@ -1,4 +1,5 @@
 #import "tab.h"
+#import "frames.h"
 #import <sys/socket.h>
 #import <sys/un.h>
 #import <unistd.h>
@@ -82,6 +83,7 @@ static Object ProxyForward(NSString *name, Object args, NSString *script, Object
     }
 }
 - (void)userContentController:(WKUserContentController *)controller didReceiveScriptMessage:(WKScriptMessage *)message {
+    if ([message.name isEqual:@"bnkFrame"]) { RegisterFrame(self,message); return; }
     if (!message.frameInfo.isMainFrame) return;
     id body = message.body ?: NSNull.null;
     if (![NSJSONSerialization isValidJSONObject:@[body]] ||
@@ -103,6 +105,9 @@ static Object ProxyForward(NSString *name, Object args, NSString *script, Object
     if (_web && _web.navigationDelegate == self) [_web removeObserver:self forKeyPath:@"title" context:&titleContext];
     BNKCancelTransfers(self);
     [_web stopLoading];
+    [_documents removeAllObjects];
+    _mainDocument = nil;
+    _frameRoutes = nil;
     [_web.configuration.userContentController removeAllScriptMessageHandlers];
     _web.navigationDelegate = nil;
     _web.UIDelegate = nil;
@@ -128,6 +133,7 @@ Reply Deadline(double seconds, Reply done) {
 static BNKTab *NewTab(NSString *key) {
     BNKTab *tab = [BNKTab new];
     tab.key = key;
+    tab.documents = [NSMutableDictionary dictionary];
     tab.console = [NSMutableArray array];
     tab.messages = [NSMutableArray array];
     tab.network = [NSMutableArray array];
@@ -143,6 +149,11 @@ static void Configure(BNKTab *tab, WKWebViewConfiguration *config, NSRect rect, 
     if (tab.local) [controller addScriptMessageHandler:tab name:@"native"];
     [controller addScriptMessageHandler:tab name:@"diagnostics"];
     [controller addUserScript:[[WKUserScript alloc] initWithSource:hook injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES]];
+    if (tab.frameHook.length) {
+        WKContentWorld *client = WKContentWorld.defaultClientWorld;
+        [controller addScriptMessageHandler:tab contentWorld:client name:@"bnkFrame"];
+        [controller addUserScript:[[WKUserScript alloc] initWithSource:tab.frameHook injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:NO inContentWorld:client]];
+    }
     tab.web = [[(viewClass ?: WKWebView.class) alloc] initWithFrame:rect configuration:config];
     tab.web.navigationDelegate = tab;
     [tab.web addObserver:tab forKeyPath:@"title" options:NSKeyValueObservingOptionOld | NSKeyValueObservingOptionNew context:&titleContext];
@@ -154,6 +165,7 @@ void Popup(BNKTab *parent, NSURL *url) {
     if (!parent.popups || parent.local || tabs.count >= 32 || !Permitted(url,parent.origin,NO)) return;
     BNKTab *child = NewTab(NSUUID.UUID.UUIDString);
     child.origin = parent.origin;
+    child.frameHook = parent.frameHook;
     child.persistent = parent.persistent;
     child.permissionScope = parent.permissionScope;
     child.permissionStore = parent.permissionStore;
@@ -193,6 +205,7 @@ static void Open(NSString *key, Object args, NSString *hook, double timeout, Cla
     config.websiteDataStore = store;
     BNKTab *tab = NewTab(key);
     tab.persistent = args[@"profile"] != nil;
+    tab.frameHook = args[@"frameHook"];
     tab.popups = [args[@"popups"] boolValue];
     tab.uploadRoot = args[@"uploadRoot"];
     tab.downloadDirectory = args[@"downloadDirectory"];
@@ -277,6 +290,7 @@ void WebCall(NSString *name, Object args, NSString *script, Reply done) {
         return done(forwarded);
     }
     if (!tab) return done(Problem(@"unknown_tab",@"Unknown tab"));
+    if ([name isEqual:@"preview_frames"]) return ReadFrameTree(tab,args,Deadline(MIN(4,timeout),done));
     if ([name isEqual:@"preview_status"] && ![args[@"media"] boolValue]) return done(tab.status);
     if ([name isEqual:@"preview_mute"] || [name isEqual:@"preview_status"]) {
         // The public playback API covers subframes and prevents new playback.
@@ -386,7 +400,7 @@ void WebCall(NSString *name, Object args, NSString *script, Reply done) {
     done = Deadline(timeout,done);
     if ([name isEqual:@"preview_evaluate"]) {
         NSString *body = [NSString stringWithFormat:@"return await (\n%@\n);",args[@"expression"]];
-        return PageScript(tab,body,@{},NO,done);
+        return PageScript(tab,body,args,args[@"frameId"] != nil || [args[@"isolated"] boolValue],done);
     }
     if ([name isEqual:@"preview_cookies"] || [name isEqual:@"preview_set_cookies"]) return [tab cookies:args[@"cookies"] done:done];
     if ([name isEqual:@"preview_send"] || [name isEqual:@"preview_receive"]) {

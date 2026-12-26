@@ -32,9 +32,9 @@ pub fn catalog() -> str {
 }
 
 // The AppKit embedding path uses the same page diagnostics as preview_open.
-pub fn embedded_page_hook() -> str {
+pub fn embedded_page_hook(name: str = "preview_open") -> str {
     for item in registry.entries() {
-        if item.tool.name == "preview_open" { return registry.script(item) }
+        if item.tool.name == name { return registry.script(item) }
     }
     ""
 }
