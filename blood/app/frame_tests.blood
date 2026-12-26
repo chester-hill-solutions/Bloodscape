@@ -259,10 +259,27 @@ test "WebKit frame tree reads and trusted actions bind the exact tab document an
         assert frame_call(mut p, "get_field", "$field}")?.contains("changed")
         assert frame_call(mut p, "get_field", "{\"tab_id\":\"$tab\",\"selector\":\"#value\"}")?.contains("main")
         assert frame_call(mut p, "read_table", "$args,\"include_row_handles\":true}")?.contains("ehrow_")
-        let waited = frame_call(mut p, "wait_for_rows", "$args,\"selector\":\"table\",\"timeout_ms\":500}")?
-        assert waited.contains("\"rows\":1") && waited.contains("\"met\":true") && waited.contains(id)
-        let quiet = frame_call(mut p, "wait_for_content_quiet", "$args,\"quiet_ms\":60,\"timeout_ms\":600}")?
-        assert quiet.contains("\"settled\":true") && quiet.contains(id)
+        // A child can render its rows well after it loads. Verify the
+        // eventual observation and its exact frame; short deadline behaviour
+        // is exercised separately by the timeout tests in wait_tests.blood.
+        let start = p.engine.evaluate_value(tab, r#"(() => {
+            const body = document.querySelector('tbody'), row = body.rows[0];
+            row.remove();
+            setTimeout(() => body.append(row), 650);
+            return body.rows.length;
+        })()"#, id)?
+        assert start.as_u64() == .Some(0)
+        let rows = frame_call(mut p, "wait_for_rows", "$args,\"selector\":\"table\",\"timeout_ms\":4000}")?
+        let waited = std.json.Value.parse(rows)?
+        if waited.get("met")?.as_bool() != .Some(true) { std.sys.Stdio.eprintln("frame row observation: $rows") }
+        assert waited.get("frame_id")?.as_str() == .Some(id.clone())
+        assert waited.get("rows")?.as_u64() == .Some(1)
+        assert waited.get("met")?.as_bool() == .Some(true) && waited.get("timed_out")?.as_bool() == .Some(false)
+        let sample = frame_call(mut p, "wait_for_content_quiet", "$args,\"quiet_ms\":60,\"timeout_ms\":4000}")?
+        let quiet = std.json.Value.parse(sample)?
+        if quiet.get("settled")?.as_bool() != .Some(true) { std.sys.Stdio.eprintln("frame quiet observation: $sample") }
+        assert quiet.get("frame_id")?.as_str() == .Some(id.clone())
+        assert quiet.get("settled")?.as_bool() == .Some(true) && (quiet.get("quiet_for_ms")?.as_u64() ?? 0) >= 60
         let click = "{\"tab_id\":\"$tab\",\"handle\":\"$button\"}"
         let _ = frame_call(mut p, "click", click)?
         assert frame_call(mut p, "get_page_text", "$args}")?.contains("true")
