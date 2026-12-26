@@ -16,7 +16,7 @@ static void RememberLinkInput(CrabBrowserWindow *window, NSEvent *event) {
 }
 
 static BOOL LinkSourceActive(CrabWindowController *ui, CrabWebView *web) {
-    return ui && !gLocked && !ui->_retired && !ui->_handoffActive && !ui->_window.attachedSheet &&
+    return ui && !gLocked && !ui->_retired && !ui->_handoff && !ui->_window.attachedSheet &&
         web && web.window == ui->_window && web == gViews[web.tabID] && [web.tabID isEqual:ui->_activeTab];
 }
 

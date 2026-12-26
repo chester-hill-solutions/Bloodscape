@@ -312,7 +312,25 @@ static void TestAuthentication(void) {
     Choose(gSecurity, change);
     OwnerResult(NO);
     CHECK(ValidLockFile(gAccessFD));
+    Choose(WindowWithID(@"two")->_window, ^{ [gSecurity lock:nil]; });
+    CHECK(gSecurity && !gLocked && ValidLockFile(gAccessFD));
 
+    // A separate person-owned page must return to its pane on lock. Use
+    // the disposable test store even when the account panel has a fixed ID.
+    NSString *uuid = profile[@"uuid"];
+    profile[@"uuid"] = NativeProfileUUID(UniqueUIId(@"web"));
+    CrabWindowController *third = NewBrowserWindow(ui,nil,nil);
+    CHECK(third && third->_activeTab);
+    NSString *tab = third->_activeTab;
+    WKWebView *handoffPage = gViews[tab];
+    [handoffPage loadHTMLString:@"<title>Form</title>" baseURL:[NSURL URLWithString:@"https://form.example.test/"]];
+    Until(^BOOL{ return !handoffPage.loading && [handoffPage.title isEqual:@"Form"]; });
+    CHECK([third->_window makeFirstResponder:handoffPage]);
+    Choose(third->_window, ^{ [third handoff:nil]; });
+    CHECK(third->_handoff && handoffPage.window == third->_handoff);
+    CrabHandoff *ended = third->_handoff;
+    profile[@"uuid"] = uuid;
+    BindWindowCommands(ui);
     StartShellControlServer(gSupportPath);
     CHECK(gAgentProxyListenFd >= 0 && gShellListenFd >= 0);
     WKWebView *web = gViews[@"two"];
@@ -334,6 +352,8 @@ static void TestAuthentication(void) {
     }));
     [gApplicationDelegate lockForSleep:nil];
     CHECK(gLocked && !gSecurity && !gAccount && !ui->_siteData && gAccessFD < 0 && !savedLink);
+    CHECK(!third->_handoff && !finishingSheet && handoffPage.window == third->_window);
+    CHECK([gLockSheets containsObject:ended]);
     CHECK(!capture.superview && !other->_markup && !((CrabWebView *)web).pageError);
     CHECK(gShellListenFd < 0 && gAgentProxyListenFd < 0 && !ShellMayEdit());
     CHECK(denied && !BNKPageRequests(@"two").count && !LiveAgentSessions(YES).count);
@@ -355,6 +375,12 @@ static void TestAuthentication(void) {
     }), method_getTypeEncoding(back)));
     PresentBrowserLock();
     CHECK(!gLocked && !NSApp.active && ValidLockFile(gAccessFD) && gShellListenFd >= 0 && gAgentProxyListenFd >= 0);
+    profile[@"uuid"] = third->_profileUUID;
+    Choose(third->_window, ^{ [third handoff:nil]; });
+    CHECK(third->_handoff && handoffPage.window == third->_handoff);
+    RetireWindow(third);
+    profile[@"uuid"] = uuid;
+    CHECK(third->_retired && !third->_handoff && !finishingSheet && !handoffPage.window && !BNKView(tab));
     gSecurity = [[TestSecurityPanel alloc] initForWindow:ui];
     Choose(gSecurity, change);
     OwnerResult(YES);

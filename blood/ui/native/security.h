@@ -5,6 +5,7 @@
 static int gAccessFD = -1;
 static NSString *gAccessPath;
 static NSArray<NSWindow *> *gHiddenWindows;
+static NSSet<NSWindow *> *gLockSheets;
 static NSMenu *gUnlockedMenu;
 static BOOL gRestoreShell;
 static BOOL gNeedsRevocation;
@@ -266,7 +267,7 @@ static NSBox *SecurityDivider(void) {
         });
 }
 - (void)lock:(id)sender {
-    [self done:nil];
+    if (self != gSecurity || !ChosenWindow(self) || !_lockNow.enabled) return;
     LockWorkspace();
 }
 - (void)cancelOperation:(id)sender { [self done:nil]; }
@@ -297,6 +298,10 @@ static void LockWorkspace(void) {
     if (gLocked || gClosed || gAccessFD < 0) return;
     gLocked = YES;
     DropBrowserAccess();
+    // An ended sheet can remain visible during its dismissal animation.
+    // Hide it with the rest, but never reopen it as a standalone window.
+    NSMutableSet *sheets = [NSMutableSet set];
+    for (NSWindow *window in NSApp.windows) if (window.sheetParent) [sheets addObject:window];
     CloseSiteDataFor(nil);
     [gSecurity done:nil];
     NSWindow *modal = NSApp.modalWindow;
@@ -305,6 +310,7 @@ static void LockWorkspace(void) {
     ShutdownShellControl();
     ShutdownAgentProxy();
     for (CrabWindowController *ui in gWindows) {
+        EndHandoff(ui);
         DismissChooser(ui,NO);
         StopMarkup(ui);
         [ui->_pageConsent close];
@@ -323,8 +329,10 @@ static void LockWorkspace(void) {
     // orderedWindows omits panels, sheets and minimized windows.
     NSMutableOrderedSet *hidden = [NSMutableOrderedSet orderedSetWithArray:NSApp.orderedWindows];
     for (NSWindow *window in NSApp.windows) {
+        if (window.sheetParent) [sheets addObject:window];
         if (window.visible || window.miniaturized || window.sheetParent) [hidden addObject:window];
     }
+    gLockSheets = sheets;
     gHiddenWindows = hidden.array;
     gUnlockedMenu = NSApp.mainMenu;
     NSApp.mainMenu = [NSMenu new];
@@ -340,15 +348,18 @@ static void PresentBrowserLock(void) {
     gLocked = NO;
     for (NSString *tid in gViews.allKeys) BNKSetPageLocked(tid, NO);
     NSApp.mainMenu = gUnlockedMenu;
+    NSWindow *front = nil;
     for (NSWindow *window in gHiddenWindows.reverseObjectEnumerator) {
         window.accessibilityHidden = NO;
-        if (!window.sheetParent && !window.miniaturized) {
+        if (!window.sheetParent && !window.miniaturized && ![gLockSheets containsObject:window]) {
             if (NSApp.active) [window orderFront:nil];
             else [window orderBack:nil];
+            front = window;
         }
     }
-    if (NSApp.active && !gHiddenWindows.firstObject.miniaturized) ShowWithoutActivation(gHiddenWindows.firstObject);
+    if (NSApp.active && front) ShowWithoutActivation(front);
     gHiddenWindows = nil;
+    gLockSheets = nil;
     gUnlockedMenu = nil;
     if (gRestoreShell) StartShellControlServer(gSupportPath);
     StartAgentProxyServer(gSupportPath);

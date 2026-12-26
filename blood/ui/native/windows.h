@@ -1,3 +1,95 @@
+// Native Kit owns the page and its delegates. Only the browser owns its
+// container. Reparenting the live view preserves form edits and history.
+@implementation CrabHandoff
+- (BOOL)canBecomeKeyWindow { return YES; }
+- (void)refresh {
+    NSString *origin = WebOrigin(_page.URL);
+    if (!origin.length) origin = @"No website";
+    if (![_origin.stringValue isEqual:origin]) {
+        _origin.stringValue = origin;
+        _origin.toolTip = origin;
+    }
+    NSString *title = BNKPageRequests(_page.tabID).count ? @"Return to Review Page Request" : @"Return to Tab";
+    if (![_back.title isEqual:title]) _back.title = title;
+}
+- (void)cancelOperation:(id)sender { [self finish:sender]; }
+- (void)performClose:(id)sender { [self finish:sender]; }
+- (void)finish:(id)sender {
+    CrabWindowController *ui = _owner;
+    if (!ui || self != ui->_handoff || self != ui->_window.attachedSheet || !ChosenWindow(self) || ui->_window.miniaturized) return;
+    EndHandoff(ui);
+}
+@end
+
+static void EndHandoff(CrabWindowController *ui) {
+    CrabHandoff *sheet = ui->_handoff;
+    if (!sheet) return;
+    ui->_handoff = nil;
+    CrabWebView *page = sheet.page;
+    if (page.window == sheet) [page removeFromSuperview];
+    if (ui->_window.attachedSheet == sheet) [ui->_window endSheet:sheet returnCode:NSModalResponseStop];
+    if (!ui->_retired && !gClosed && page && page == gViews[ui->_activeTab]) AttachPaneItems(ui);
+}
+
+static void BeginHandoff(CrabWindowController *ui) {
+    if (!BrowserWindowReady(ui) || !ui->_activeTab.length) return;
+    if (EditingText(ui->_window)) {
+        PanelNotice(ui->_window, @"Finish editing before using Handoff.");
+        return;
+    }
+    NSString *tab = ui->_activeTab;
+    CrabWebView *web = (id)gViews[tab];
+    NSDictionary *profile = RegularProfile(ui);
+    NSUUID *uuid = profile ? [[NSUUID alloc] initWithUUIDString:profile[@"uuid"]] : nil;
+    if (!uuid || ![web.configuration.websiteDataStore.identifier isEqual:uuid] ||
+        web != BNKView(tab) || web.window != ui->_window || ControllerForTab(tab) != ui || !WebOrigin(web.URL).length) {
+        PanelNotice(ui->_window, @"Open a website in a regular profile to use Handoff.");
+        return;
+    }
+    NSDictionary *root = LoadCooperationRoot(), *share = ShareInRoot(root, tab);
+    if (!root || (share && ![share[@"takenOver"] boolValue])) {
+        PanelNotice(ui->_window, root ? @"Take over the shared tab before using Handoff." : @"Couldn’t check who controls this tab.");
+        return;
+    }
+    NSSize size = ui->_window.contentView.bounds.size;
+    NSRect rect = NSMakeRect(0, 0, MAX(420, MIN(1040, size.width-40)), MAX(280, MIN(760, size.height-60)));
+    CrabHandoff *sheet = [[CrabHandoff alloc] initWithContentRect:rect
+        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskResizable backing:NSBackingStoreBuffered defer:NO];
+    sheet.releasedWhenClosed = NO;
+    sheet.hidesOnDeactivate = NO;
+    sheet.minSize = NSMakeSize(420,280);
+    sheet.title = @"Handoff";
+    sheet.owner = ui;
+    sheet.page = web;
+    sheet.origin = [NSTextField labelWithString:@""];
+    sheet.origin.accessibilityLabel = @"Website origin";
+    sheet.origin.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    [sheet.origin setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+    sheet.back = [NSButton buttonWithTitle:@"" target:sheet action:@selector(finish:)];
+    sheet.back.keyEquivalent = @"w";
+    sheet.back.keyEquivalentModifierMask = NSEventModifierFlagCommand;
+    [sheet refresh];
+    NSStackView *bar = SetupRow(@[sheet.origin, [NSView new], sheet.back]);
+    bar.translatesAutoresizingMaskIntoConstraints = NO;
+    NSView *body = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, rect.size.width, rect.size.height-48)];
+    body.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    [sheet.contentView addSubview:bar];
+    [sheet.contentView addSubview:body];
+    [NSLayoutConstraint activateConstraints:@[
+        [bar.leadingAnchor constraintEqualToAnchor:sheet.contentView.leadingAnchor constant:16],
+        [bar.trailingAnchor constraintEqualToAnchor:sheet.contentView.trailingAnchor constant:-12],
+        [bar.centerYAnchor constraintEqualToAnchor:sheet.contentView.topAnchor constant:24]
+    ]];
+    [web clearLinkInput];
+    ++ui->_captureIntent;
+    ui->_handoff = sheet;
+    AttachWebView(web, body);
+    sheet.initialFirstResponder = web;
+    [ui->_window beginSheet:sheet completionHandler:^(__unused NSModalResponse response) {
+        if (ui->_handoff == sheet) EndHandoff(ui);
+    }];
+}
+
 // Browser-window lifecycle. The menu follows the main browser window even
 // when a page or a text field owns the first responder. Other windows keep
 // their controls, pending sheets, editor and layout.
@@ -21,6 +113,7 @@ static void RefreshProfileMenus(void) {
 
 static void RetireWindow(CrabWindowController *ui) {
     if (ui->_retired || gWindows.count < 2) return;
+    EndHandoff(ui);
     CloseSecurityFor(ui);
     CloseSiteDataFor(ui);
     ui->_retired = YES;
@@ -134,11 +227,11 @@ static CrabApplicationDelegate *gApplicationDelegate;
 @end
 
 static BOOL CanMoveBrowserTab(CrabWindowController *from, NSString *tid, CrabWindowController *to) {
-    if (!from || from->_retired || from->_handoffActive || from->_window.attachedSheet || ActiveProfileIncognito(from)) return NO;
+    if (!from || from->_retired || from->_handoff || from->_window.attachedSheet || ActiveProfileIncognito(from)) return NO;
     NSDictionary *tab = TabForId(from, tid);
     if (!tab || (tab[@"movable"] && ![tab[@"movable"] boolValue])) return NO;
     if (!to) return YES;
-    return from != to && !to->_retired && !to->_handoffActive && !to->_window.attachedSheet &&
+    return from != to && !to->_retired && !to->_handoff && !to->_window.attachedSheet &&
         [from->_space[@"profileId"] isEqual:to->_space[@"profileId"]];
 }
 

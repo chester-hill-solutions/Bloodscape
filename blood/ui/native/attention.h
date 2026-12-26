@@ -18,7 +18,7 @@ static void ShowWithoutActivation(NSWindow *window) {
 }
 
 static BOOL BrowserWindowReady(CrabWindowController *ui) {
-    return ui && !ui->_retired && ChosenWindow(ui->_window) && !ui->_chooser && !ui->_markup && !ui->_pageConsent;
+    return ui && !ui->_retired && ChosenWindow(ui->_window) && !ui->_handoff && !ui->_chooser && !ui->_markup && !ui->_pageConsent;
 }
 
 static BOOL PanelReady(CrabWindowController *ui, NSWindow *panel) {
@@ -235,6 +235,7 @@ static void RefreshSiteRequests(CrabWindowController *ui) {
     if ([rows isEqual:ui->_pageRequests]) return;
     NSArray *before = ui->_pageRequests;
     ui->_pageRequests = rows;
+    [ui->_handoff refresh];
     NSMutableSet *changed = [NSMutableSet setWithArray:[before valueForKey:@"tab"] ?: @[]];
     [changed addObjectsFromArray:[rows valueForKey:@"tab"]];
     NSMutableIndexSet *indexes = [NSMutableIndexSet indexSet];

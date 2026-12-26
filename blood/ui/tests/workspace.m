@@ -402,6 +402,129 @@ static void TestCookieList(CrabSiteData *panel) {
     CHECK([panel.search.stringValue isEqual:@"ORG"] && panel.matches.count == 1 && !panel.removeAll.enabled);
 }
 
+// Consume the sheet calls without ordering a window on the real desktop.
+// The pane, script world, form edit, page requests and profile store are real.
+static void TestHandoff(CrabWindowController *ui, NSUUID *uuid) {
+    __block void (^done)(NSModalResponse);
+    OverrideWindow(@selector(beginSheet:completionHandler:), ^(NSWindow *window, NSWindow *sheet, void (^finish)(NSModalResponse)) {
+        CHECK([sheet isKindOfClass:CrabHandoff.class] && !done && !finishingParent && ChosenWindow(window));
+        finishingParent = window;
+        finishingSheet = sheet;
+        done = [finish copy];
+    });
+    OverrideWindow(@selector(endSheet:returnCode:), ^(NSWindow *window, NSWindow *sheet, NSModalResponse code) {
+        CHECK(window == finishingParent && sheet == finishingSheet && done);
+        finishingParent = finishingSheet = nil;
+        void (^finish)(NSModalResponse) = done;
+        done = nil;
+        finish(code);
+    });
+    Method visible = class_getInstanceMethod(NSWindow.class, @selector(isVisible));
+    CHECK(class_addMethod(CrabHandoff.class, @selector(isVisible), imp_implementationWithBlock(^BOOL(id sheet) {
+        return sheet == finishingSheet;
+    }), method_getTypeEncoding(visible)));
+    Method parent = class_getInstanceMethod(NSWindow.class, @selector(sheetParent));
+    CHECK(class_addMethod(CrabHandoff.class, @selector(sheetParent), imp_implementationWithBlock(^NSWindow *(id sheet) {
+        return sheet == finishingSheet ? finishingParent : nil;
+    }), method_getTypeEncoding(parent)));
+    NSWindow *window = ui->_window, *other = WindowWithID(@"two")->_window;
+    NSString *original = ui->_activeTab, *savedUUID = ui->_profileUUID;
+    ui->_profileUUID = uuid.UUIDString;
+    NewBrowserTab(ui, nil, NO);
+    NSString *tab = ui->_activeTab;
+    CrabWebView *page = (id)gViews[tab];
+    CHECK(page && page == BNKView(tab) && [page.configuration.websiteDataStore.identifier isEqual:uuid]);
+    CHECK([window makeFirstResponder:page]);
+    NSURL *url = [NSURL URLWithString:@"https://handoff.example.test:8443/edit?draft=local"];
+    [page loadHTMLString:@"<title>Editor</title><label for='draft'>Message</label><input id='draft'>" baseURL:url];
+    Until(^BOOL{ return !page.loading && [page.title isEqual:@"Editor"] && [page.URL isEqual:url]; });
+    NSString *(^evaluate)(NSString *) = ^NSString *(NSString *script) {
+        __block NSString *value;
+        [page evaluateJavaScript:script completionHandler:^(id result, NSError *error) {
+            CHECK(!error && [result isKindOfClass:NSString.class]);
+            value = result;
+        }];
+        Until(^BOOL{ return value != nil; });
+        return value;
+    };
+    CHECK([evaluate(@"document.getElementById('draft').value='Unsent'") isEqual:@"Unsent"]);
+    NSView *pane = page.superview;
+    NSNumber *version = gTabDocumentVersions[tab];
+    void (^open)(void) = ^{ [ui handoff:nil]; };
+    Choose(other, open);
+    minimized = window;
+    Choose(window, open);
+    minimized = nil;
+    NSMutableDictionary *profile = ProfileForId(ui->_space[@"profileId"]);
+    profile[@"isIncognito"] = @YES;
+    Choose(window, open);
+    profile[@"isIncognito"] = @NO;
+    profile[@"isAgent"] = @YES;
+    Choose(window, open);
+    profile[@"isAgent"] = @NO;
+    NSString *ownerUUID = profile[@"uuid"];
+    profile[@"uuid"] = NSUUID.UUID.UUIDString;
+    Choose(window, open);
+    profile[@"uuid"] = ownerUUID;
+    NSDictionary *root = LoadCooperationRoot();
+    CHECK(UpdateCooperation(^BOOL(NSMutableDictionary *state, NSMutableArray *shares) {
+        (void)state;
+        [shares addObject:@{@"tabID":tab, @"sessionID":@"writer", @"takenOver":@NO}];
+        return YES;
+    }));
+    Choose(window, open);
+    CHECK([window.subtitle containsString:@"Take over"] && WritePrivateJSON(CooperationFilePath(),root));
+    RefreshCooperation();
+    CHECK(!done && page.superview == pane && !ui->_handoff);
+    Choose(window, open);
+    CrabHandoff *sheet = ui->_handoff;
+    CHECK(done && sheet && sheet == window.attachedSheet && page.window == sheet && sheet.page == page);
+    CHECK([sheet.origin.stringValue isEqual:@"https://handoff.example.test:8443"] && !ShellMayEdit());
+    CHECK(!CanMoveBrowserTab(ui, tab, nil) && !confirmation);
+    [sheet.contentView layoutSubtreeIfNeeded];
+    CHECK(NSWidth(page.frame) > 300 && NSHeight(page.frame) > 210);
+    CHECK([evaluate(@"document.getElementById('draft').value += ' edit'") isEqual:@"Unsent edit"]);
+    Choose(other, ^{ [sheet finish:nil]; });
+    AttachPaneItems(ui);
+    CHECK(done && page.window == sheet);
+    __block BOOL cancelled = NO;
+    [page.UIDelegate webView:page runJavaScriptConfirmPanelWithMessage:@"Local test" initiatedByFrame:(id)[TestFrame new]
+        completionHandler:^(BOOL accept) { CHECK(!accept); cancelled = YES; }];
+    RefreshSiteRequests(ui);
+    CHECK([sheet.back.title containsString:@"Review"] && !cancelled && !confirmation);
+    Choose(sheet, ^{ CHECK([sheet.back sendAction:sheet.back.action to:sheet.back.target]); });
+    CHECK(!done && !ui->_handoff && page.window == window && page.superview == pane && !cancelled);
+    BNKCancelPageRequests(tab);
+    CHECK(cancelled && [version isEqual:gTabDocumentVersions[tab]]);
+    CHECK([evaluate(@"document.getElementById('draft').value") isEqual:@"Unsent edit"]);
+    Choose(window, open);
+    CHECK(done && ui->_handoff != sheet);
+    Choose(ui->_handoff, ^{ [sheet performClose:nil]; });
+    CHECK(done && page.window == ui->_handoff);
+    Choose(ui->_handoff, ^{ [ui->_handoff performClose:nil]; });
+    CHECK(!done && page.superview == pane);
+    Choose(window, open);
+    CHECK(done);
+    NSMutableDictionary *initial = ui->_space;
+    NSMutableDictionary *temporary = [ui makeEmptySpaceForProfile:profile title:@"Temporary"];
+    RefreshProfileMenus();
+    SwitchToSpace(ui, temporary);
+    CHECK(!done && !ui->_handoff && !page.window);
+    SwitchToSpace(ui, initial);
+    [profile[@"spaces"] removeObjectIdenticalTo:temporary];
+    RefreshProfileMenus();
+    CHECK(page.window == window && [version isEqual:gTabDocumentVersions[tab]]);
+    Choose(window, open);
+    CHECK(done);
+    SelectTab(ui, original);
+    CHECK(!done && !ui->_handoff && [ui->_activeTab isEqual:original] && [version isEqual:gTabDocumentVersions[tab]]);
+    ui->_profileUUID = savedUUID;
+    ReleaseBrowserTab(ui, tab);
+    RemoveTabRow(ui, tab);
+    CHECK(!gViews[tab] && !BNKView(tab));
+    puts("Handoff: same persistent document, unsent edit, origin, queued request, exclusive control, close, space and tab changes passed.");
+}
+
 static void TestWebsiteData(void) {
     CrabWindowController *ui = WindowWithID(@"one");
     NSMutableDictionary *profile = ProfileForId(@"sample");
@@ -417,6 +540,7 @@ static void TestWebsiteData(void) {
         WKWebsiteDataStore *regular = SiteStores(profile).firstObject;
         WKWebsiteDataStore *other = [WKWebsiteDataStore dataStoreForIdentifier:otherID];
         CHECK(regular.persistent && [regular.identifier isEqual:uuid]);
+        TestHandoff(ui, uuid);
         [ui showSiteData:nil];
         [ui showCookies:nil];
         CHECK(!ui->_siteData);

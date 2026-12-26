@@ -34,6 +34,14 @@ static NSString * const CrabTabType = @"com.crabscape.tab";
 @interface CrabWebView (Navigation) <BNKNavigationHost, WKScriptMessageHandler>
 - (void)clearLinkInput;
 @end
+
+@interface CrabHandoff : NSPanel
+@property(nonatomic,weak) CrabWindowController *owner;
+@property(nonatomic,weak) CrabWebView *page;
+@property(nonatomic,strong) NSTextField *origin;
+@property(nonatomic,strong) NSButton *back;
+- (void)refresh;
+@end
 static void RequestLink(CrabWebView *web, NSURL *url, NSString *via, NSString *method, NSEvent *event);
 @class CrabClipDraft;
 static NSMutableDictionary<NSString *, CrabClipDraft *> *gClipDrafts;
@@ -87,6 +95,9 @@ typedef BOOL (^InteractionCheck)(void);
 static InteractionCheck TrackTab(CrabWindowController *ui);
 static InteractionCheck TrackInteraction(CrabWindowController *ui, NSWindow *host, NSTextField *submitted);
 static BOOL BrowserWindowReady(CrabWindowController *ui);
+static BOOL EditingText(NSWindow *window);
+static NSDictionary *RegularProfile(CrabWindowController *ui);
+static void EndHandoff(CrabWindowController *ui);
 static void PanelNotice(NSWindow *host, NSString *message);
 static void AfterSheet(CrabWindowController *ui, NSWindow *host, NSWindow *sheet, void (^confirmed)(void));
 static NSURL *SiteHome(CrabWindowController *ui);
@@ -2929,6 +2940,14 @@ static WKWebView *EmbeddedView(CrabWindowController *ui, NSDictionary *tab, NSSt
     return web;
 }
 
+static void AttachWebView(WKWebView *web, NSView *container) {
+    if (web.superview == container) return;
+    [web removeFromSuperview];
+    web.frame = container.bounds;
+    web.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    [container addSubview:web];
+}
+
 static void AttachPaneItems(CrabWindowController *ui) {
     if (!ui->_paneViews) return;
     DismissChooser(ui,NO);
@@ -2936,6 +2955,7 @@ static void AttachPaneItems(CrabWindowController *ui) {
     for (NSString *pid in ui->_paneViews) {
         NSView *container = ui->_paneViews[pid];
         NSString *item = ui->_paneItems[pid] ?: @"";
+        if (ui->_handoff && [item isEqual:ui->_activeTab]) continue;
         NSDictionary *tab = item.length ? TabForId(ui, item) : nil;
         NSString *problem = nil;
         BOOL fresh = tab && !gViews[item];
@@ -2944,12 +2964,7 @@ static void AttachPaneItems(CrabWindowController *ui) {
             if (child != web && child != (NSView *)ui->_markup && ![child isKindOfClass:CrabDropOverlay.class]) [child removeFromSuperview];
         }
         if (web) {
-            if (web.superview != container) {
-                [web removeFromSuperview];
-                web.frame = container.bounds;
-                web.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-                [container addSubview:web];
-            }
+            AttachWebView(web, container);
             if (fresh) {
                 NSURL *url = [NSURL URLWithString:tab[@"url"] ?: @"about:blank"];
                 WKNavigation *load = [web loadRequest:[NSURLRequest requestWithURL:url]];
@@ -3111,6 +3126,7 @@ static void SyncWebViewState(CrabWindowController *ui, NSString *tabId) {
         if (TabForId(ui, tabId)) [ui->_table reloadData];
     }
     if ([ui->_activeTab isEqual:tabId]) {
+        [ui->_handoff refresh];
         if (!ui->_address.currentEditor) UpdateAddress(ui);
         UpdateWindowTitle(ui);
         UpdateNavigationBanner(ui);
@@ -3201,7 +3217,7 @@ static void UpdateControlAvailability(CrabWindowController *ui) {
     if (ui->_stopButton) ui->_stopButton.enabled = hasTab && (web.loading || BNKPageRequests(ui->_activeTab).count);
     if (ui->_zoomOutButton) ui->_zoomOutButton.enabled = hasTab && web.pageZoom > 0.26;
     if (ui->_zoomInButton) ui->_zoomInButton.enabled = hasTab && web.pageZoom < 3.99;
-    if (ui->_handoffButton) ui->_handoffButton.enabled = hasTab && ui->_profileUUID.length > 0;
+    if (ui->_handoffButton) ui->_handoffButton.enabled = hasTab && RegularProfile(ui) && WebOrigin(web.URL).length;
     if (ui->_libraryButton) ui->_libraryButton.enabled = YES;
     UpdateBookmarkState(ui);
 }
@@ -4132,6 +4148,7 @@ static void OpenAgentPanel(CrabWindowController *ui) {
 }
 
 static void ReleaseBrowserTab(CrabWindowController *ui, NSString *tid) {
+    if (ui->_handoff && [ui->_activeTab isEqual:tid]) EndHandoff(ui);
     if ([ui->_activeTab isEqual:tid]) StopMarkup(ui);
     DiscardClips(tid);
     MarkObservationsForTabChanged(tid, @"Tab was closed after the check.");
@@ -6485,44 +6502,14 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
 - (void)workChanges:(id)sender { [self submitWorkReview:@"changesRequested" label:@"Request Changes"]; }
 - (void)workDiscard:(id)sender { [self submitWorkReview:@"discarded" label:@"Discard"]; }
 - (void)workDone:(id)sender { [self submitWorkReview:@"done" label:@"Done"]; }
-- (void)handoff:(id)sender {
-    if (!BrowserWindowReady(self) || !self->_activeTab.length) return;
-    NSString *tid = self->_activeTab;
-    NSDictionary *tab = TabForId(self, tid);
-    if (self->_profileUUID.length == 0 || !tab) { PanelNotice(_window, @"Handoff requires a persistent profile tab"); return; }
-    BOOL show = !self->_handoffActive;
-    WebCall(@"preview_handoff", @{@"tabId": tid, @"show": @(show)}, @"", ^(Object result) {
-        if (result[@"error"]) { PanelNotice(_window, result[@"error"]); return; }
-        self->_handoffActive = show;
-        self->_handoffButton.title = show ? @"Return from Handoff" : @"Handoff";
-        if (!show) {
-            NSView *view = BNKView(tid);
-            if (view) {
-                [view removeFromSuperview];
-                gViews[tid] = (WKWebView *)view;
-                TrackWebView(self, tid, (WKWebView *)view);
-            }
-        }
-        AttachPaneItems(self);
-        UpdateWindowTitle(self);
-    });
-}
+- (void)handoff:(id)sender { BeginHandoff(self); }
 @end
 
 static void SelectTab(CrabWindowController *ui, NSString *tabId) {
     if (!tabId.length || ui->_retired || !TabForId(ui, tabId)) return;
     DismissChooser(ui,NO);
     if (!ui->_findBar.hidden && ![ui->_activeTab isEqual:tabId]) [ui closeFind:nil];
-    if (ui->_handoffActive && ui->_activeTab.length && ![ui->_activeTab isEqual:tabId]) {
-        NSString *old = ui->_activeTab;
-        WebCall(@"preview_handoff", @{@"tabId": old, @"show": @NO}, @"", ^(Object result) {
-            (void)result;
-            NSView *view = BNKView(old);
-            if (view) { [view removeFromSuperview]; gViews[old] = (WKWebView *)view; TrackWebView(ui, old, (WKWebView *)view); }
-            ui->_handoffActive = NO;
-            ui->_handoffButton.title = @"Handoff";
-        });
-    }
+    if (![ui->_activeTab isEqual:tabId]) EndHandoff(ui);
     if (ui->_chatInput && ![ui->_activeTab isEqual:tabId]) {
         if (ui->_activeTab.length) {
             if (!gChatDrafts) gChatDrafts = [NSMutableDictionary dictionary];
@@ -6618,6 +6605,7 @@ static void BuildAndSelectForSpace(CrabWindowController *ui) {
 
 static void SwitchToSpace(CrabWindowController *ui, NSMutableDictionary *space) {
     if (!space || space == ui->_space || ![space[@"windowId"] isEqual:ui->_windowId]) return;
+    EndHandoff(ui);
     CloseSecurityFor(ui);
     CloseSiteDataFor(ui);
     SaveActiveSpaceState(ui);
@@ -6645,8 +6633,6 @@ static void SwitchToSpace(CrabWindowController *ui, NSMutableDictionary *space) 
         ui->_layout = @{@"kind": @"pane", @"paneID": pid};
         ui->_activePane = pid;
     }
-    ui->_handoffActive = NO;
-    ui->_handoffButton.title = @"Handoff";
     BuildAndSelectForSpace(ui);
 }
 
@@ -6934,6 +6920,8 @@ static void StartAgentProxyServer(NSString *support) {
 
 static BOOL ProxyMayAccess(NSDictionary *scope, NSString *tid, NSURL *destination) {
     if (gLocked || gClosed || !tid.length || gRevokedShares[tid] || ![scope isKindOfClass:NSDictionary.class] || ![tid isEqual:scope[@"tabId"]]) return NO;
+    CrabWindowController *ui = ControllerForTab(tid);
+    if (!ui || (ui->_handoff && [tid isEqual:ui->_activeTab])) return NO;
     NSURL *url = gViews[tid].URL;
     if (url.user || url.password || destination.user || destination.password ||
         TransientAddress(url.absoluteString) || TransientAddress(destination.absoluteString)) return NO;
@@ -7197,7 +7185,7 @@ static BOOL ShellMayEdit(void) {
     // DOM whether it is safe to take the foreground tab away from a person.
     if (NSApp.active || gLocked || gClosed || gUiRequest) return NO;
     for (CrabWindowController *ui in gWindows) {
-        if (ui->_window.attachedSheet || ui->_settingsPanel.attachedSheet ||
+        if (ui->_handoff || ui->_window.attachedSheet || ui->_settingsPanel.attachedSheet ||
             ui->_chooser || ui->_markup || ui->_pageConsent || ui->_reviewSheet || ui->_approvalSheet || EditingText(ui->_window)) return NO;
     }
     for (NSWindow *window in NSApp.windows) {
@@ -8034,6 +8022,7 @@ static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace) {
         [ui->_address setContentHuggingPriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
         [ui->_address setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
         ui->_handoffButton = [NSButton buttonWithTitle:@"Handoff" target:ui action:@selector(handoff:)];
+        ui->_handoffButton.toolTip = @"Use this page in a separate sheet without reloading it";
         ui->_snipButton = [NSButton buttonWithTitle:@"Snip" target:ui action:@selector(snip:)];
         ui->_snipButton.image = SnipClaw();
         ui->_snipButton.imagePosition = NSImageLeading;
@@ -8430,6 +8419,7 @@ void crab_ui_stop(void) {
         ShutdownAgentProxy();
         gClosed = YES;
         for (CrabWindowController *ui in gWindows.copy) {
+            EndHandoff(ui);
             ui->_retired = YES;
             [ui->_window close];
             for (NSDictionary *space in ui->_spaceChoices) {

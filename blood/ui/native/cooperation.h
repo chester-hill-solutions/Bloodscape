@@ -37,7 +37,7 @@ static void ApplyTabControl(CrabWindowController *ui, NSMenuItem *item, NSString
 // The same owner, regular profile and loaded document must be present
 // through the sheet and until Blood takes the command on this main thread.
 static CrabWebView *LoadedWebPage(CrabWindowController *ui) {
-    if (!BrowserWindowReady(ui) || !ui->_activeTab.length || ui->_handoffActive) return nil;
+    if (!BrowserWindowReady(ui) || !ui->_activeTab.length) return nil;
     CrabWebView *web = (id)gViews[ui->_activeTab];
     if (web.window != ui->_window || web.loading || !WebOrigin(web.URL).length ||
         web.URL.user || web.URL.password || TransientAddress(web.URL.absoluteString)) return nil;

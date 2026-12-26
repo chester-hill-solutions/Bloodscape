@@ -686,8 +686,12 @@ written to the shared stores, and private profiles/spaces are stripped from
 - **Person channel details**: credentials are Keychain-backed and write-only;
   `ask_user` and `request_permission` both return structured
   answered/approved/declined/cancelled decisions.
-- **Handoff and cookies**: Handoff toggles the native-kit persistent-profile view
-  for the active tab. Cookies opens the profile's read-only list in Website
+- **Handoff and cookies**: **View → Handoff** moves the current regular-profile
+  page into a sheet on its own window. **Return to Tab** (⌘W) brings back the
+  same page, including unsent form edits and history. The sheet shows the
+  current website origin. Return to the tab to review any page requests.
+  Take over a shared tab first; agents cannot use the page during Handoff.
+  Locking the browser ends the sheet. Cookies opens the profile's read-only list in Website
   Data. Cookie writes through native-kit remain restricted to `bnk_test_`
   preferences in temporary loopback fixtures.
 - **Unknown-field preservation**: `save_workspace` merges against the existing
