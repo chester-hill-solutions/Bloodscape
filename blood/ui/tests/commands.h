@@ -52,6 +52,155 @@ static void FinishPicker(NSWindow *parent, NSWindow *next) {
     });
 }
 
+// Cross the real process boundary: Blood parks a call, AppKit reads and
+// decides it, and the same stdio client receives the original RPC id.
+static void TestApprovalBridge(NSString *executable) {
+    CrabWindowController *ui = gWindows.firstObject;
+    NSTask *agent = [NSTask new];
+    agent.executableURL = [NSURL fileURLWithPath:executable];
+    agent.arguments = @[@"--support", gSupportPath, @"mcp"];
+    NSPipe *input = [NSPipe pipe], *output = [NSPipe pipe];
+    agent.standardInput = input;
+    agent.standardOutput = output;
+    CHECK([agent launchAndReturnError:nil]);
+    void (^send)(NSNumber *, NSString *, NSDictionary *) = ^(NSNumber *rid, NSString *method, NSDictionary *params) {
+        NSMutableData *line = [Encoded(@{@"jsonrpc":@"2.0", @"id":rid, @"method":method, @"params":params}) mutableCopy];
+        [line appendBytes:"\n" length:1];
+        CHECK([input.fileHandleForWriting writeData:line error:nil]);
+    };
+    NSMutableData *buffer = [NSMutableData data];
+    NSDictionary *(^receive)(NSNumber *) = ^NSDictionary *(NSNumber *rid) {
+        __block NSDictionary *result = nil;
+        Until(^BOOL{
+            if (result) return YES;
+            struct pollfd fd = {.fd = output.fileHandleForReading.fileDescriptor, .events = POLLIN};
+            if (poll(&fd, 1, 0) > 0) {
+                NSData *data = output.fileHandleForReading.availableData;
+                CHECK(data.length && buffer.length + data.length < 65536);
+                [buffer appendData:data];
+            }
+            while (buffer.length) {
+                const char *start = buffer.bytes, *end = memchr(start, '\n', buffer.length);
+                if (!end) break;
+                NSRange line = NSMakeRange(0, end-start);
+                NSDictionary *reply = [NSJSONSerialization JSONObjectWithData:[buffer subdataWithRange:line] options:0 error:nil];
+                [buffer replaceBytesInRange:NSMakeRange(0, line.length+1) withBytes:NULL length:0];
+                CHECK(reply && !reply[@"error"]);
+                if (!reply[@"id"]) continue; // browser event
+                CHECK([rid isEqual:reply[@"id"]] && reply[@"result"]);
+                result = reply[@"result"];
+                return YES;
+            }
+            return NO;
+        });
+        return result;
+    };
+    send(@1, @"initialize", @{@"protocolVersion":@"2025-11-25"});
+    CHECK(receive(@1)[@"serverInfo"]);
+    NSURL *url = [NSURL fileURLWithPath:@"only-in-arguments.html"];
+    CHECK([@"<title>Local approval</title>Sample" writeToURL:url atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    NSDictionary *open = @{@"name":@"open_tab", @"arguments":@{@"url":url.absoluteString}};
+    for (NSNumber *rid in @[@2, @3, @4, @5]) {
+        send(rid, @"tools/call", open);
+        if (rid.intValue < 5) {
+            Until(^BOOL{
+                RefreshAgentMode(ui);
+                return ui->_approvalRows.count == 1;
+            });
+            CHECK(!confirmation && ![ui->_approvalRows.description containsString:url.lastPathComponent]);
+            Choose(ui->_window, ^{ [ui reviewAgent:nil]; });
+            CHECK(confirmation.buttons.count == 3 && [confirmation.informativeText containsString:@"file://"]);
+            AnswerPicker(ui->_window, rid.intValue == 2 ? NSAlertThirdButtonReturn :
+                         rid.intValue == 3 ? NSAlertFirstButtonReturn : NSAlertSecondButtonReturn);
+        }
+        NSDictionary *reply = receive(rid);
+        if (rid.intValue == 2) CHECK([reply[@"isError"] boolValue] && [reply[@"structuredContent"][@"code"] isEqual:@"denied"]);
+        else CHECK([reply[@"structuredContent"][@"tool"] isEqual:@"open_tab"] && [reply.description containsString:url.lastPathComponent]);
+        CHECK(![ReadJSONFile(AgentApprovalPath())[@"requests"] count]);
+    }
+    [input.fileHandleForWriting closeFile];
+    Until(^BOOL{ return !agent.running; });
+    CHECK(agent.terminationStatus == 0 && !LiveAgentSessions(YES).count && !NSApp.active);
+    puts("Blood ↔ AppKit: a real stdio client received Deny, Allow Once and scoped session decisions.");
+}
+
+static void TestAgentApproval(void) {
+    CrabWindowController *one = WindowWithID(@"one"), *two = WindowWithID(@"two");
+    NSString *tab = two->_activeTab;
+    NSString *sessions = [gSupportPath stringByAppendingPathComponent:@"agent-sessions.json"];
+    NSDictionary *original = ReadJSONFile(sessions);
+    NSDictionary *connected = @{@"sessions":@[@{@"id":@"agent", @"pid":@(getpid())},
+        @{@"id":@"second", @"pid":@(getpid())}]};
+    CHECK(WritePrivateJSON(sessions, connected));
+    NSNumber *expiry = @(NSDate.date.timeIntervalSince1970+120);
+    NSDictionary *(^card)(NSString *, NSString *) = ^NSDictionary *(NSString *sid, NSString *call) {
+        return @{@"sessionID":sid, @"decision":@"", @"request":@{@"id":@3, @"tool":@"fill_secret",
+            @"capability":@"use:secret", @"origin":@"https://example.test", @"callId":call,
+            @"reason":@"Review the destination.", @"tabId":@"two", @"expiresAt":expiry, @"canAllowSession":@NO}};
+    };
+    NSDictionary *first = card(@"agent", @"reviewed"), *second = card(@"second", @"next");
+    NSDictionary *queue = @{@"requests":@[first,second]};
+    CHECK(WritePrivateJSON(AgentApprovalPath(), queue));
+    CHECK([ReadJSONFile(AgentApprovalPath()) isEqual:queue]);
+    void (^review)(void) = ^{
+        Choose(two->_window, ^{ ShowNextApproval(two); });
+        CHECK(confirmation && two->_approvalSheet == confirmation && !one->_approvalSheet);
+        CHECK(!ShellMayEdit());
+        CHECK([confirmation.informativeText containsString:@"https://example.test"]);
+        CHECK(confirmation.buttons.count == 2 && [confirmation.buttons[0].title isEqual:@"Allow Once"]);
+        [confirmation layout];
+        CHECK(confirmation.window.defaultButtonCell != confirmation.buttons[0].cell);
+        CHECK(!confirmation.buttons[0].keyEquivalent.length && [confirmation.buttons[1].title isEqual:@"Deny"]);
+    };
+    Choose(one->_window, ^{ ShowNextApproval(two); });
+    CHECK(!confirmation);
+    minimized = two->_window;
+    Choose(two->_window, ^{ ShowNextApproval(two); });
+    CHECK(!confirmation);
+    minimized = nil;
+    review();
+    AnswerPicker(one->_window, NSAlertFirstButtonReturn);
+    CHECK(!two->_approvalSheet && [ReadJSONFile(AgentApprovalPath()) isEqual:queue]);
+    review();
+    NSDictionary *changed = @{@"requests":@[card(@"agent", @"replacement"),second]};
+    CHECK(WritePrivateJSON(AgentApprovalPath(), changed));
+    AnswerPicker(two->_window, NSAlertFirstButtonReturn);
+    CHECK([ReadJSONFile(AgentApprovalPath()) isEqual:changed] && !two->_approvalSheet);
+    CHECK(WritePrivateJSON(AgentApprovalPath(), queue));
+    review();
+    CHECK(WritePrivateJSON(sessions, @{@"sessions":@[]}));
+    AnswerPicker(two->_window, NSAlertFirstButtonReturn);
+    CHECK([ReadJSONFile(AgentApprovalPath()) isEqual:queue] && !two->_approvalRows.count);
+    CHECK(WritePrivateJSON(sessions, connected));
+    review();
+    AnswerPicker(two->_window, NSAlertFirstButtonReturn);
+    NSArray *rows = ReadJSONFile(AgentApprovalPath())[@"requests"];
+    CHECK([rows.firstObject[@"decision"] isEqual:@"allow_once"] && [rows.lastObject isEqual:second]);
+    CHECK(!confirmation && !two->_approvalSheet && two->_approvalRows.count == 1);
+    review();
+    AnswerPicker(two->_window, NSAlertSecondButtonReturn);
+    CHECK([ReadJSONFile(AgentApprovalPath())[@"requests"][1][@"decision"] isEqual:@"deny"]);
+    // The Agent Sessions panel owns its own sheet. An eligible file
+    // request offers a session decision without raising a browser window.
+    TestWorkPanel *panel = [TestWorkPanel new];
+    two->_agentPanel = panel;
+    NSDictionary *file = @{@"sessionID":@"agent", @"request":@{@"id":@4, @"tool":@"navigate",
+        @"capability":@"navigate:file", @"origin":@"file://", @"tabId":@"two", @"expiresAt":expiry,
+        @"callId":@"file", @"canAllowSession":@YES}};
+    CHECK(WritePrivateJSON(AgentApprovalPath(), @{@"requests":@[file]}));
+    Choose(panel, ^{ [two reviewAgent:nil]; });
+    CHECK(confirmation.buttons.count == 3 && [confirmation.buttons[1].title isEqual:@"Allow for This Session"]);
+    FinishPicker(panel, panel);
+    CHECK([ReadJSONFile(AgentApprovalPath())[@"requests"][0][@"decision"] isEqual:@"allow_session"]);
+    CHECK(!panel.dismissed && !two->_approvalSheet);
+    two->_agentPanel = nil;
+    CHECK([two->_activeTab isEqual:tab] && [one->_chatInput.stringValue isEqual:@"Unsent reply"]);
+    CHECK(WritePrivateJSON(sessions, original));
+    RefreshAgentMode(two);
+    CHECK(!two->_approvalRows.count && !confirmation);
+    puts("Agent approvals: window ownership, replaced request, disconnect, credential consent and session scope passed.");
+}
+
 static void TestDelayedCommands(void) {
     CrabWindowController *one = WindowWithID(@"one"), *two = WindowWithID(@"two");
     NSWindow *window = one->_window;

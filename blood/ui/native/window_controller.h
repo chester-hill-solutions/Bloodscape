@@ -141,7 +141,8 @@
     NSTextView *_agentFeed;
     NSAlert *_approvalSheet;
     NSTextField *_approvalTimer;
-    NSString *_visibleRequest, *_activitySignature;
+    NSDictionary *_visibleRequest;
+    NSString *_activitySignature;
     NSPopover *_pageConsent;
     NSButton *_snipButton;
     CrabMarkup *_markup;

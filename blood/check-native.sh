@@ -1,6 +1,8 @@
 #!/bin/bash
 # Native regressions exercise production adapters in standalone executables.
 set -euo pipefail
+crab="${1:-}"
+if [[ -n "$crab" && "$crab" != /* ]]; then crab="$PWD/$crab"; fi
 cd "$(dirname "$0")"
 ulimit -c 0
 base="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
@@ -9,6 +11,10 @@ scratch="$(mktemp -d "$base/bloodscape.XXXXXXXX")"
 trap 'rm -rf "$scratch"' EXIT
 mkdir "$scratch/home" "$scratch/profile"
 export MACOSX_DEPLOYMENT_TARGET=15.0
+if [[ -z "$crab" ]]; then
+    crab="$scratch/crab"
+    (cd ..; blood build crab.app.main -o "$crab")
+fi
 cc=(xcrun clang -fobjc-arc -Wall -Wextra -Werror -framework AppKit -framework WebKit -framework Security)
 kit=native-kit/runtime
 
@@ -30,5 +36,5 @@ export HOME="$scratch/home" CFFIXED_USER_HOME="$scratch/home"
 cd "$scratch"
 "$scratch/secrets"
 "$scratch/permissions" "$scratch/profile"
-"$scratch/workspace" profile
+"$scratch/workspace" profile "$crab"
 "$scratch/workspace" profile --relaunch

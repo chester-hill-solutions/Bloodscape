@@ -82,6 +82,7 @@ static BOOL gLocked;
 static NSWindow *gLockWindow;
 static void PresentBrowserLock(void);
 static void ShowWithoutActivation(NSWindow *window);
+static void AfterSheet(CrabWindowController *ui, NSWindow *host, NSAlert *sheet, void (^confirmed)(void));
 static NSURL *SiteHome(CrabWindowController *ui);
 static void CloseSecurityFor(CrabWindowController *ui);
 static void CloseSiteDataFor(CrabWindowController *ui);
@@ -3647,12 +3648,7 @@ static NSString *AgentApprovalPath(void) {
     return [gSupportPath stringByAppendingPathComponent:@"agent-approvals.json"];
 }
 
-static NSString *RequestKey(NSDictionary *row) {
-    return [NSString stringWithFormat:@"%@/%@", ConversationString(row, @"sessionID"), ConversationNumber(row[@"request"], @"id")];
-}
-
-static NSArray *LiveApprovalRows(CrabWindowController *ui, NSArray *sessions) {
-    NSDictionary *queue = ReadJSONFile(AgentApprovalPath());
+static NSArray *LiveApprovalRows(CrabWindowController *ui, NSArray *sessions, NSDictionary *queue) {
     if (![queue[@"requests"] isKindOfClass:NSArray.class]) return @[];
     NSSet *live = [NSSet setWithArray:[sessions valueForKey:@"id"]];
     NSTimeInterval now = NSDate.date.timeIntervalSince1970;
@@ -3672,21 +3668,20 @@ static NSArray *LiveApprovalRows(CrabWindowController *ui, NSArray *sessions) {
     return rows;
 }
 
-static BOOL DecideApproval(NSString *key, NSString *decision) {
+static BOOL DecideApproval(CrabWindowController *ui, NSDictionary *reviewed, NSString *decision) {
+    RefreshCooperation();
+    if (!gCooperation.count || [gCooperation[@"agentsPaused"] boolValue]) return NO;
     NSString *path = AgentApprovalPath();
     return BNKWithStoreLock(path, ^BOOL{
         NSDictionary *queue = ReadJSONFile(path);
-        if (![queue[@"requests"] isKindOfClass:NSArray.class]) return NO;
+        // Match the entire immutable card under the writer's lock, just
+        // as Blood matches the parked call. IDs alone can be reused.
+        if (![LiveApprovalRows(ui, LiveAgentSessions(YES), queue) containsObject:reviewed]) return NO;
         NSMutableArray *rows = [queue[@"requests"] mutableCopy];
-        for (NSUInteger i = 0; i < rows.count; i++) {
-            if (![rows[i] isKindOfClass:NSDictionary.class] || ![RequestKey(rows[i]) isEqual:key]) continue;
-            NSMutableDictionary *row = [rows[i] mutableCopy];
-            if (ConversationString(row, @"decision").length || ConversationNumber(row[@"request"], @"expiresAt").doubleValue <= NSDate.date.timeIntervalSince1970) return NO;
-            row[@"decision"] = decision;
-            rows[i] = row;
-            return WritePrivateJSON(path, @{@"requests":rows});
-        }
-        return NO;
+        NSMutableDictionary *row = [reviewed mutableCopy];
+        row[@"decision"] = decision;
+        rows[[rows indexOfObject:reviewed]] = row;
+        return WritePrivateJSON(path, @{@"requests":rows});
     });
 }
 
@@ -4068,7 +4063,7 @@ static void RefreshAgentMode(CrabWindowController *ui) {
     RefreshPageRequests(ui, changed);
     if (ui->_setupPanel.visible) [ui->_setupPanel refresh];
     if (ui->_pageConsent) [(CrabShareEditor *)ui->_pageConsent.contentViewController refreshRecipient:changed];
-    ui->_approvalRows = paused ? @[] : LiveApprovalRows(ui, sessions);
+    ui->_approvalRows = paused ? @[] : LiveApprovalRows(ui, sessions, ReadJSONFile(AgentApprovalPath()));
     NSUInteger n = sessions.count, pending = ui->_approvalRows.count;
     NSUInteger httpPort = LoopbackHTTPPort();
     NSString *count = [NSString stringWithFormat:@"%lu connected", (unsigned long)n];
@@ -4122,10 +4117,8 @@ static void RefreshAgentMode(CrabWindowController *ui) {
         RefreshAgentFeed(ui, paused);
     }
     if (ui->_approvalSheet) {
-        NSDictionary *match = nil;
-        for (NSDictionary *row in ui->_approvalRows) if ([RequestKey(row) isEqual:ui->_visibleRequest]) { match = row; break; }
-        NSTimeInterval left = ConversationNumber(match[@"request"], @"expiresAt").doubleValue - NSDate.date.timeIntervalSince1970;
-        if (!match || left <= 0) {
+        NSTimeInterval left = ConversationNumber(ui->_visibleRequest[@"request"], @"expiresAt").doubleValue - NSDate.date.timeIntervalSince1970;
+        if (![ui->_approvalRows containsObject:ui->_visibleRequest] || left <= 0) {
             [ui->_approvalSheet.window.sheetParent endSheet:ui->_approvalSheet.window returnCode:NSModalResponseAbort];
         } else {
             ui->_approvalTimer.stringValue = [NSString stringWithFormat:@"Expires in %ld seconds", (long)ceil(left)];
@@ -4134,7 +4127,9 @@ static void RefreshAgentMode(CrabWindowController *ui) {
 }
 
 static void ShowNextApproval(CrabWindowController *ui) {
-    if (gLocked || !NSApp.active || (!ui->_window.keyWindow && !ui->_agentPanel.keyWindow)) return;
+    if (!ui || ui->_retired || ui->_window.miniaturized) return;
+    NSWindow *host = ChosenWindow(ui->_agentPanel) ? ui->_agentPanel : ui->_window;
+    if (!ChosenWindow(host)) return;
     RefreshAgentMode(ui);
     if (!ui->_approvalRows.count || ui->_approvalSheet || ui->_window.attachedSheet) return;
     NSDictionary *row = ui->_approvalRows.firstObject;
@@ -4147,9 +4142,8 @@ static void ShowNextApproval(CrabWindowController *ui) {
     NSString *name = @"Agent";
     for (NSDictionary *s in gAgentRows) if ([s[@"id"] isEqual:sid]) name = AgentName(s);
     BOOL sensitive = [ConversationString(req, @"capability") isEqual:@"act:page"];
-    BOOL credential = [ConversationString(req, @"capability") isEqual:@"use:secret"];
-    BOOL remember = origin.length && !sensitive && !credential;
-    NSString *key = RequestKey(row);
+    BOOL credential = [tool isEqual:@"fill_secret"] || [ConversationString(req, @"capability") isEqual:@"use:secret"];
+    BOOL remember = origin.length && !sensitive && !credential && ConversationNumber(req, @"canAllowSession").boolValue;
     NSDictionary *verbs = @{@"click":@"Click on the page", @"click_at":@"Click on the page", @"fill":@"Fill a field", @"set_field":@"Change a field", @"type_text":@"Type into the page", @"navigate":@"Open a page", @"open_tab":@"Open a new tab", @"open_split":@"Open a split view"};
     NSAlert *alert = [NSAlert new];
     alert.alertStyle = NSAlertStyleWarning;
@@ -4173,20 +4167,20 @@ static void ShowNextApproval(CrabWindowController *ui) {
     pause.frame = NSMakeRect(193, 0, 123, 30);
     [accessory addSubview:pause];
     alert.accessoryView = accessory;
-    ui->_visibleRequest = key;
+    ui->_visibleRequest = row;
     ui->_approvalSheet = alert;
-    [ui->_agentPanel orderOut:nil];
-    ShowWithoutActivation(ui->_window);
-    [alert beginSheetModalForWindow:ui->_window completionHandler:^(NSModalResponse response) {
+    [alert beginSheetModalForWindow:host completionHandler:^(NSModalResponse response) {
         ui->_approvalSheet = nil;
         ui->_visibleRequest = nil;
         ui->_approvalTimer = nil;
-        if (gLocked || response == NSModalResponseAbort) return;
+        if (response == NSModalResponseAbort) return;
         NSString *answer = response == NSAlertFirstButtonReturn ? @"allow_once" : (remember && response == NSAlertSecondButtonReturn) ? @"allow_session" : @"deny";
-        if (!DecideApproval(key, answer)) {
-            ShowError(@"This request expired, changed, or could not be saved. No approval was sent.");
-            return;
-        }
+        AfterSheet(ui, host, alert, ^{
+            BOOL saved = DecideApproval(ui, row, answer);
+            RefreshAgentMode(ui);
+            if (!saved && [ui->_approvalRows containsObject:row])
+                ShowError(@"Couldn’t save your decision. Review the request again to retry.");
+        });
     }];
     RefreshAgentMode(ui);
 }
@@ -7135,7 +7129,7 @@ static BOOL ShellMayEdit(void) {
     if (NSApp.active || gLocked || gClosed || gUiRequest) return NO;
     for (CrabWindowController *ui in gWindows) {
         if (ui->_window.attachedSheet || ui->_settingsPanel.attachedSheet ||
-            ui->_chooser || ui->_markup || ui->_pageConsent || ui->_reviewSheet || EditingText(ui->_window)) return NO;
+            ui->_chooser || ui->_markup || ui->_pageConsent || ui->_reviewSheet || ui->_approvalSheet || EditingText(ui->_window)) return NO;
     }
     for (NSWindow *window in NSApp.windows) {
         if (window.visible && (window.attachedSheet || EditingText(window))) return NO;

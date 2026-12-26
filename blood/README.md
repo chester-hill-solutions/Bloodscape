@@ -29,7 +29,7 @@ blood check
 blood test
 blood lint
 blood build crab.app.main -o ./crab
-blood/check-native.sh
+blood/check-native.sh ./crab
 ```
 
 [Blood CI](../.github/workflows/blood.yml) runs these checks on Apple Silicon
@@ -224,10 +224,13 @@ outcome and tool name. The feed omits arguments, selectors and page contents.
 The Dock badge counts requests. Reviewing a request shows the agent and
 session, tool, origin, title when available, reason and time remaining.
 
-- **Allow Once** (Return) and **Deny** (Escape) decide just this call. A
-  request expires after 120 seconds. **Allow for This Session** is offered
-  only for a known, eligible origin, and ends at disconnect. For `file://`
-  this covers local files. Sensitive websites always require a fresh decision.
+- **Allow Once** and **Deny** (Escape) decide just this call. For a saved
+  login, choose **Allow Once** explicitly. Pressing Return won’t approve a
+  fill. Closing the connection or replacing the request cancels that review.
+  Requests expire after 120 seconds.
+- **Allow for This Session** is available only for an eligible origin and
+  ends at disconnect. For `file://` this covers local files. Sensitive
+  page actions and saved logins always require a fresh decision.
 - **Pause Agents** cancels pending requests, hides server discovery, closes
   socket clients, suspends stdio access, and clears the visible activity.
   **Resume Agents** restores the listener and existing stdio grants. Read the

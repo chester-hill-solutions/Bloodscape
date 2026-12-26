@@ -44,4 +44,4 @@ jobs:
       - run: blood lint
       - run: blood build crab.app.main -o "$RUNNER_TEMP/crab"
       - name: Attention, authentication, website data, permissions and Keychain regressions
-        run: blood/check-native.sh
+        run: blood/check-native.sh "$RUNNER_TEMP/crab"

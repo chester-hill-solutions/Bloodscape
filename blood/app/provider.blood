@@ -24,6 +24,7 @@ pub struct ApprovalRequest {
     pub title: Option<str> = .None
     pub reason: str
     pub call_id: str
+    pub can_allow_session: bool = false
     pub expires_at: f64 = 0.0
 }
 
@@ -1350,17 +1351,14 @@ priv fn execute_checked(mut p: LocalProvider, call: CallContext, confirmed: Opti
                 .Some(u) => crab.agent.origin_of(u)
                 .None => Option.None
             }
-            let allowed = false
-            match origin.clone() {
-                .Some(o) => {
-                    let key = ecall.session_id.clone()
-                    key.push("|")
-                    key.push(o.clone())
-                    if p.session_allowed.contains(key) { allowed = true }
-                }
-                .None => {}
+            // Only these origin-level decisions may be remembered. The same
+            // rule drives the sheet, prior grants and the eventual response.
+            let can_allow_session = origin.is_some() && frame_id.is_empty() &&
+                (capability == .NavigateFile || capability == .ExecuteScript)
+            let allowed = match origin {
+                .Some(o) => can_allow_session && p.session_allowed.contains("${ecall.session_id}|$o")
+                .None => false
             }
-            if capability is .ActPage || capability is .UseSecret || !frame_id.is_empty() { allowed = false }
             if !allowed && confirmed is .None {
                 let now = now_seconds()
                 p.parked = p.parked.filter { prior => prior.request.expires_at > now || prior.call.session_id != call.session_id }
@@ -1377,6 +1375,7 @@ priv fn execute_checked(mut p: LocalProvider, call: CallContext, confirmed: Opti
                     title: if crab.state.is_sign_in_address(tab_url.clone() ?? "") || crab.state.is_sign_in_title(tab_title.clone() ?? "") { .None } else { tab_title },
                     reason: reason.clone(),
                     call_id: ecall.call_id.clone(),
+                    can_allow_session,
                     expires_at: now_seconds() + 120.0,
                 }
                 let target = "approval:"
@@ -1526,35 +1525,21 @@ pub fn LocalProvider.resolve_approval(mut p: LocalProvider, id: u64, decision: A
         std.text.push_u64(mut target, id)
         return .Err(ProviderError { code: "confirmation_required", message: "The approval window closed; no input was delivered.", retryable: false, target: .Some(target) })
     }
-    match decision {
-        .Deny => {
-            record_audit(mut p, parked.call.clone(), .Denied)
-            journal_call(p.clone(), parked.call.clone(), "denied", now_ms(), "The person denied this action in the browser.")
-            .Err(ProviderError { code: "denied", message: "The person denied this action in the browser.", retryable: false, target: .None })
-        }
-        .AllowOnce => resolve_dispatch(mut p, parked),
-        .AllowSession => {
-            let result = resolve_dispatch(mut p, parked)
-            if result is .Err(_) || parked.request.capability == "act:page" || parked.request.capability == "use:secret" { return result }
-            match parked.request.origin.clone() {
-                .Some(o) => {
-                    let key = parked.call.session_id.clone()
-                    key.push("|")
-                    key.push(o)
-                    let _ = p.session_allowed.insert(key)
-                }
-                .None => {}
-            }
-            result
-        }
+    if decision == .Deny || (decision == .AllowSession && !parked.request.can_allow_session) {
+        let reason = if decision == .Deny { "The person denied this action in the browser." }
+            else { "This action requires an individual approval." }
+        record_audit(mut p, parked.call, .Denied)
+        journal_call(p, parked.call, "denied", now_ms(), reason)
+        return .Err(provider_error("denied", reason))
     }
-}
-
-priv fn resolve_dispatch(mut p: LocalProvider, parked: ParkedCall) -> Result<Option<crab.protocol.ToolResult>, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
-    match execute_checked(mut p, parked.call, .Some(parked.clone())) {
-        .Ok(tr) => .Ok(.Some(tr))
-        .Err(e) => .Err(e)
+    let result = match execute_checked(mut p, parked.call, .Some(parked.clone())) {
+        .Ok(tr) => tr
+        .Err(e) => return .Err(e)
     }
+    if decision == .AllowSession && parked.request.origin is .Some(origin) {
+        let _ = p.session_allowed.insert("${parked.call.session_id}|$origin")
+    }
+    .Ok(.Some(result))
 }
 
 priv fn record_audit(mut p: LocalProvider, call: CallContext, outcome: crab.agent.AuditOutcome) needs { std.sys.Fs, std.sys.Clock } {

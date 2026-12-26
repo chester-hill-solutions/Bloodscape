@@ -163,12 +163,16 @@ static void RefuseEdits(NSString *window) {
     }
 }
 
-static void TestAttention(void) {
+static void TestQuietLaunch(void) {
     CrabWindowController *one = WindowWithID(@"one"), *two = WindowWithID(@"two");
     CHECK(one && two && FrontWindow() == one && orders == 2);
     CHECK(NSApp.activationPolicy == NSApplicationActivationPolicyAccessory && !NSApp.active);
     ShowWithoutActivation(one->_window);
     CHECK(orders == 3 && !one->_window.visible && !two->_window.visible);
+}
+
+static void TestAttention(void) {
+    CrabWindowController *one = WindowWithID(@"one"), *two = WindowWithID(@"two");
     WKWebView *web = gViews[@"two"];
     CHECK(web.UIDelegate && !web.configuration.websiteDataStore.persistent);
 
@@ -636,16 +640,19 @@ int main(int argc, char **argv) {
             TestRelaunch([NSString stringWithUTF8String:argv[1]]);
             return 0;
         }
-        CHECK(argc == 2);
+        CHECK(argc == 3);
         NSDictionary *profile = @{@"id":@"sample", @"name":@"Sample", @"storageID":@"sample", @"uuid":@"",
             @"spaces":@[Space(@"one"), Space(@"two")]};
-        NSData *scene = Encoded(@{@"support":[NSString stringWithUTF8String:argv[1]], @"toolNames":@[@"fill_secret"],
+        NSData *scene = Encoded(@{@"support":[NSString stringWithUTF8String:argv[1]], @"toolNames":@[@"fill_secret",@"navigate",@"open_tab"],
             @"scene":@{@"focusedWindow":@"one", @"profiles":@[profile],
                 @"windows":@[@{@"id":@"one", @"activeSpace":@"one"}, @{@"id":@"two", @"activeSpace":@"two"}]}});
         NSString *marker = [[NSString stringWithUTF8String:argv[1]] stringByAppendingPathComponent:@"browser-lock"];
         CHECK(crab_ui_begin_access(marker.UTF8String, [marker lengthOfBytesUsingEncoding:NSUTF8StringEncoding], 0));
         CHECK(crab_ui_open_workspace(scene.bytes, scene.length, Remember));
+        TestQuietLaunch();
+        TestApprovalBridge([NSString stringWithUTF8String:argv[2]]);
         TestAttention();
+        TestAgentApproval();
         TestDelayedCommands();
         TestWorkReplies();
         id activity = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep

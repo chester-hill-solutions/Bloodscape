@@ -602,7 +602,7 @@ test "file approval completes and session grant persists" {
             .Err(e) => assert e.code == "confirmation_required"
         }
         let pending = p.pending_approvals()
-        assert pending.len() == 1 && pending[0].origin == .Some("file://")
+        assert pending.len() == 1 && pending[0].origin == .Some("file://") && pending[0].can_allow_session
         match p.resolve_approval(1, .AllowOnce) {
             .Ok(.Some(tr)) => assert tr.data.contains("file://")
             _ => assert false
@@ -904,15 +904,19 @@ test "a saved login needs individual consent even with use:secret and an existin
             let invalid = CallContext { arguments: bad.clone(), ..call.clone() }
             assert p.execute(invalid).is_err() && p.pending_approvals().is_empty()
         }
-        for id in 1..=2 {
+        for id in 1..=3 {
             let .Err(queued) = p.execute(call) else { assert false; return }
             assert queued.code == "confirmation_required"
             let pending = p.pending_approvals()
             assert pending.len() == 1 && pending[0].id == id && pending[0].origin == .Some("https://example.test")
             assert pending[0].capability == "use:secret" && pending[0].reason.contains("Keychain")
+            assert !pending[0].can_allow_session
             if id == 1 {
                 let .Err(declined) = p.resolve_approval(id, .Deny) else { assert false; return }
                 assert declined.code == "denied"
+            } else if id == 2 {
+                let .Err(invalid) = p.resolve_approval(id, .AllowSession) else { assert false; return }
+                assert invalid.code == "denied" && invalid.message.contains("individual approval")
             } else {
                 let _ = crab.state.update_tab_url(mut p.workspace, pid("si_agent"), .Some("https://other.test/signin"))?
                 let .Err(changed) = p.resolve_approval(id, .AllowOnce) else { assert false; return }
@@ -943,6 +947,7 @@ test "provider parks sensitive-site actions, expires approvals and journals call
         let pending = p.pending_approvals()
         assert pending.len() == 1
         assert pending[0].origin == .Some("https://mail.google.com")
+        assert !pending[0].can_allow_session
         assert pending[0].expires_at > 0.0
         p.parked[0].request.expires_at = 1.0
         assert p.pending_approvals().is_empty()
@@ -1490,7 +1495,7 @@ test "cooperation invalidates parked approvals, resume reads and stale reshares"
         c.set_paused(true)
         c.set_paused(false)
         assert crab.state.save_cooperation(path, c)
-        match p.resolve_approval(1, .AllowSession) { .Err(e) => assert e.code == "fresh_read_required", _ => assert false }
+        match p.resolve_approval(1, .AllowOnce) { .Err(e) => assert e.code == "fresh_read_required", _ => assert false }
         assert p.session_allowed.is_empty()
         assert c.remove_share("si_personal")
         let replacement = c.share("si_personal", "pf_personal", "writer", 20.0, "https://mail.google.com")
@@ -1539,6 +1544,7 @@ test "agent mode parks only the original RPC and refuses self-approval" {
         assert !raw.contains("hidden-name") && !raw.contains("original") && !raw.contains("arguments")
         let approvals = std.json.decode<ApprovalQueue>(raw)?
         assert approvals.requests.len() == 1 && approvals.requests[0].session_id == "s1"
+        assert approvals.requests[0].request.can_allow_session && raw.contains("\"canAllowSession\":true")
         let remaining = approvals.requests[0].request.expires_at - now_seconds()
         assert remaining > 110.0 && remaining <= 120.0
         let approve = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"crab/approvals/resolve\",\"params\":{\"id\":1,\"decision\":\"allow_once\"}}"
