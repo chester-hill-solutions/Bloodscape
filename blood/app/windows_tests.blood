@@ -70,6 +70,30 @@ test "windows reject cross-profile grafts, duplicate ids and stale panes without
     }
 }
 
+test "a background tab in an empty space stays unselected across recovery and accepts an explicit launch" {
+    provide { std.sys.Host } {
+        let w = default_workspace()
+        let scene = project_scene(w, "")
+        let row = scene.profiles[0].spaces[0].clone()
+        row.active = ""
+        row.panes.insert(row.active_pane.clone(), "")
+        row.tabs[0].url = "https://later.test/"
+        scene.profiles[0].spaces[0] = row
+        assert apply_ui_patch(mut w, std.json.encode(scene), "")
+        let next = project_scene(crab.state.parse_workspace(w.to_envelope_json())?, "")
+        configure_launch(mut next, w, crab.state.Settings.default(), "")
+        let recovered = next.profiles[0].spaces[0].clone()
+        assert recovered.active.is_empty() && recovered.panes.get(recovered.active_pane)? == ""
+        assert recovered.tabs.len() == 1 && recovered.tabs[0].url == "https://later.test/"
+        scene.profiles[0].spaces[0].active = "missing"
+        assert !apply_ui_patch(mut w, std.json.encode(scene), "")
+        configure_launch(mut next, w, crab.state.Settings.default(), "https://explicit.test/")
+        let selected = next.profiles[0].spaces[0].clone()
+        assert selected.tabs.len() == 2 && selected.active == selected.tabs[1].id
+        assert selected.tabs[0].url == "https://later.test/" && selected.tabs[1].url == "https://explicit.test/"
+    }
+}
+
 test "windows reopen a closed tab in its own space with pinned state and metadata intact" {
     provide { std.sys.Host } {
         let w = default_workspace()
@@ -186,6 +210,143 @@ test "pending UI batch retries after a later write fails without losing CLI visi
         assert !std.sys.Fs.exists(path)?
         assert load_or_init_workspace(dir)? == w
         assert crab.state.load_history(history, 10)?.entries == h.entries
+    }
+}
+
+// The checkpoint can precede the live save, its acknowledgement, and
+// several more saves to that list. Only the unsaved suffix may run again.
+test "Library checkpoint replays unsaved edits once and respects later live and CLI writes" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("crab-library-checkpoint")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let w = load_or_init_workspace(dir)?
+        let scene = project_scene(w, "")
+        scene.batch_id = "recovery"
+        let text = std.json.encode(scene)
+        let history = std.path.join(dir, "history.json")
+        let bookmarks = std.path.join(dir, "bookmarks.json")
+        let downloads = std.path.join(dir, "downloads.json")
+        let path = std.path.join(dir, "ui-patch.json")
+        let first = r#"{"kind":"history_add","profile_id":"pf_personal","url":"https://one.test/","at":1.25,"sequence":1}"#
+        let second = first.replace("sequence\":1", "sequence\":2")
+        let third = first.replace("sequence\":1", "sequence\":3")
+        let add = first.replace("history_add", "bookmark_add")
+        let transfer = r#"{"kind":"download_record","id":"file","profile_id":"pf_personal","state":"completed","started_at":1.25,"sequence":1}"#
+        let patch = text[..text.len()-1].clone()
+        patch.push(",\"libraryLaunch\":\"window\",\"pendingLibrary\":[$first,$second,$third,$add,$transfer]}")
+        assert crab.state.write_text_atomic(path, patch)?
+        let live = "{\"store\":\"history\",\"launch\":\"window\",\"batch_id\":\"batch1\",\"ops\":[$first]}"
+        assert sync_library(dir, live)
+        assert sync_library(dir, live.replace(first, second).replace("batch1", "batch2"))
+        assert sync_library(dir, live.replace(first, add).replace("\"history\"", "\"bookmarks\""))
+        assert sync_library(dir, live.replace(first, transfer).replace("\"history\"", "\"downloads\""))
+        let profile = Option.Some(pid("pf_personal"))
+        assert crab.state.update_history(history, "", [.Visit { url: "https://one.test/", profile: profile.clone(), at: 9.0, title: "Newer" }])
+        assert crab.state.update_bookmarks(bookmarks, "", [
+            .Remove { id: "", url: "https://one.test/", profile: profile.clone(), seen_at: .None, seen_title: .None }
+        ])
+        assert crab.state.update_downloads(downloads, [.Remove { id: "file", profile, started_at: .Some(1.25) }]).is_some()
+        assert finish_ui_patch(dir, true)
+        let h = crab.state.load_history(history, 10)?
+        assert h.entries.len() == 1 && h.entries[0].visit_count == 4 && h.entries[0].title == "Newer"
+        assert crab.state.load_bookmarks(bookmarks, 10)?.rows.is_empty()
+        assert crab.state.load_downloads(downloads, 10)?.rows.is_empty()
+        assert crab.state.write_text_atomic(path, patch)? && finish_ui_patch(dir, true)
+        assert crab.state.load_history(history, 10)?.entries == h.entries
+    }
+}
+
+test "Library checkpoint validates every list before writing and keeps receipts per profile and launch" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("crab-library-order")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let w = load_or_init_workspace(dir)?
+        w.profiles.push(crab.state.Profile { id: pid("reading"), storage_id: "web_reading", name: "Reading",
+            is_incognito: false, is_agent_profile: false })
+        assert crab.state.save_workspace(workspace_path(dir), w)?
+        let history = std.path.join(dir, "history.json")
+        let bookmarks = std.path.join(dir, "bookmarks.json")
+        let scene = project_scene(w, "")
+        scene.batch_id = "recover"
+        scene.library_launch = "initial"
+        let bookmark = LibraryEdit { kind: "bookmark_add", profile_id: "reading", url: "https://book.test/", at: 1.0, sequence: 1 }
+        let early = LibraryEdit { kind: "history_add", profile_id: "reading", url: "https://book.test/", at: 2.0, sequence: 2 }
+        let later = LibraryEdit { kind: "history_add", profile_id: "pf_personal", url: "https://other.test/", at: 3.0, sequence: 3 }
+        scene.pending_library = [bookmark, early, later.clone()]
+        for bad in ["missing", "pf_agent", "duplicate", "no launch", "clear"] {
+            let invalid = scene.clone()
+            if bad == "duplicate" { invalid.pending_library[2].sequence = 2 }
+            else if bad == "no launch" { invalid.library_launch = "" }
+            else if bad == "clear" { invalid.pending_library[2].kind = "history_clear" }
+            else { invalid.pending_library[2].profile_id = bad.clone() }
+            assert !apply_ui_patch(mut w, std.json.encode(invalid), dir)
+            assert !std.sys.Fs.exists(bookmarks)? && !std.sys.Fs.exists(history)?
+        }
+        let live = LibraryBatch { store: "history", batch_id: "saved", launch: "initial", ops: [later.clone()] }
+        assert sync_library(dir, std.json.encode(live))
+        assert apply_ui_patch(mut w, std.json.encode(scene), dir)
+        let h = crab.state.load_history(history, 10)?
+        assert h.entries.len() == 2 && h.entries[0].visit_count == 1 && h.entries[1].profile_id == .Some(pid("reading"))
+        assert crab.state.load_bookmarks(bookmarks, 10)?.rows.len() == 1
+        live.launch = "next"
+        live.batch_id = "new-save"
+        live.ops[0].sequence = 1
+        assert sync_library(dir, std.json.encode(live))
+        assert crab.state.load_history(history, 10)?.entries[0].visit_count == 2
+        assert !std.sys.Fs.read_text(history)?.contains("initial")
+    }
+}
+
+test "an unreadable Library receipt cannot replay cleared visits from a checkpoint" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("crab-receipt")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let scene = project_scene(load_or_init_workspace(dir)?, "")
+        scene.batch_id = "checkpoint"
+        scene.library_launch = "initial"
+        scene.pending_library = [LibraryEdit { kind: "history_add", profile_id: "pf_personal", url: "https://old.test/", at: 1.0, sequence: 1 }]
+        let path = std.path.join(dir, "ui-patch.json")
+        let history = std.path.join(dir, "history.json")
+        let patch = std.json.encode(scene)
+        assert crab.state.write_text_atomic(path, patch)?
+        let damaged = r#"{"entries":[],"uiReceipt":{"launch":"initial","through":false}}"#
+        assert crab.state.write_text_atomic(history, damaged)?
+        assert !finish_ui_patch(dir, false)
+        assert std.sys.Fs.read_text(history)? == damaged && std.sys.Fs.read_text(path)? == patch
+        let repaired = r#"{"entries":[],"uiReceipt":{"launch":"initial","through":{"pf_personal":1}}}"#
+        assert crab.state.write_text_atomic(history, repaired)?
+        assert finish_ui_patch(dir, false)
+        assert std.sys.Fs.read_text(history)? == repaired
+    }
+}
+
+test "Clear History retires checkpointed visits even before their first live save" {
+    provide { std.sys.Host, kit.Native, crab.ui.Ui } {
+        let t = std.test.TempDir.with_prefix("crab-clear-checkpoint")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let scene = project_scene(load_or_init_workspace(dir)?, "")
+        scene.batch_id = "clear"
+        let text = std.json.encode(scene)
+        let path = std.path.join(dir, "ui-patch.json")
+        let history = std.path.join(dir, "history.json")
+        let op = r#"{"kind":"history_add","profile_id":"pf_personal","url":"https://removed.test/","at":1,"sequence":1}"#
+        let next = op.replace("removed", "keep").replace("sequence\":1", "sequence\":2")
+        let patch = text[..text.len()-1].clone()
+        patch.push(",\"libraryLaunch\":\"window\",\"pendingLibrary\":[$op,$next]}")
+        assert crab.state.write_text_atomic(path, patch)?
+        let revision = (crab.state.review_history(history, pid("pf_personal"), .None) ?? fail std.NotFound {}).revision
+        let inbox = WorkInbox {}
+        let google = GoogleLink {}
+        let clear = "{\"kind\":\"history_clear\",\"profile\":\"pf_personal\",\"revision\":\"$revision\",\"launch\":\"window\",\"through\":1}"
+        assert ui_response(mut inbox, mut google, dir, clear).contains("\"cleared\":true")
+        assert finish_ui_patch(dir, true)
+        let entries = crab.state.load_history(history, 10)?.entries
+        assert entries.len() == 1 && entries[0].url == "https://keep.test/"
+        assert !std.sys.Fs.read_text(history)?.contains("removed.test")
     }
 }
 

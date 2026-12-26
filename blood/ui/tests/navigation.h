@@ -138,7 +138,7 @@ static void TestNavigation(CrabWindowController *ui) {
     CHECK([TabForId(ui,tid)[@"url"] isEqual:dest]);
     SaveActiveSpaceState(ui);
     CHECK([TabForId(ui,tid)[@"url"] isEqual:dest]);
-    NSDictionary *saved = [NSJSONSerialization JSONObjectWithData:WorkspacePatch(NO) options:0 error:nil];
+    NSDictionary *saved = [NSJSONSerialization JSONObjectWithData:WorkspacePatch() options:0 error:nil];
     CHECK(![saved.description containsString:waiting] && [saved.description containsString:dest]);
     CHECK(!ui->_bookmarkButton.enabled && !ui->_reloadButton.enabled);
     WKNavigation *stopped = page.activeLoad;
@@ -253,7 +253,7 @@ static void TestFind(CrabWindowController *ui) {
     CHECK(!ActiveProfileIncognito(ui) && [ui->_activeTab isEqual:tid] && ui->_findBar.hidden);
     Choose(window, ^{ [ui showFind:nil]; });
     CHECK([ui->_findField.stringValue isEqual:@"regular query"]);
-    NSString *wire = [[NSString alloc] initWithData:WorkspacePatch(YES) encoding:NSUTF8StringEncoding];
+    NSString *wire = [[NSString alloc] initWithData:WorkspacePatch() encoding:NSUTF8StringEncoding];
     CHECK(wire.length && ![wire containsString:@"regular query"] && ![wire containsString:@"private query"]);
     Choose(window, ^{ [ui closeTab:nil]; });
     CHECK([ui->_activeTab isEqual:initial] && !gViews[tid] && ui->_findBar.hidden && !NSApp.active);

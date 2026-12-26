@@ -19,12 +19,15 @@ pub struct HistorySnapshot {
     pub entries: Vec<HistoryEntry>
     @std.Json(rename: "lastBatch", omit_empty)
     pub last_batch: str = ""
+    @std.Json(rename: "uiReceipt", omit_empty)
+    pub receipt: Option<LibraryReceipt> = .None
 }
 
 pub struct History {
     pub limit: u64
     pub entries: Vec<HistoryEntry>
     pub last_batch: str = ""
+    pub receipt: Option<LibraryReceipt> = .None
 }
 
 pub fn History.new(limit: u64) -> History {

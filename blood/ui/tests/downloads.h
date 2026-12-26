@@ -234,13 +234,14 @@ static void TestDownloads(void) {
     CHECK(gLibraryPending && !gUiRequest);
     NSDictionary *bookmark = @{@"kind":@"bookmark_add", @"profile_id":@"sample", @"url":@"https://example.test/", @"at":@1};
     AppendOp(bookmark);
+    bookmark = gOps.lastObject;
     gLocked = YES;
     SyncLibrary(10);
     gLocked = NO;
     CHECK(!gUiRequest && gLibraryPending);
     SyncLibrary(11);
     NSDictionary *request = PendingCommand(@"library_sync");
-    CHECK([request[@"store"] isEqual:@"downloads"] && [request[@"batch_id"] length]);
+    CHECK([request[@"store"] isEqual:@"downloads"] && [request[@"batch_id"] length] && [request[@"launch"] isEqual:gLibraryLaunch]);
     NSArray *batch = request[@"ops"];
     CHECK(batch.count == gOps.count - 1 && ![batch.description containsString:@"private.txt"]);
     CHECK(![batch.description containsString:@"code=example"] && ![batch containsObject:bookmark]);
@@ -254,6 +255,8 @@ static void TestDownloads(void) {
     CHECK(!gUiRequest && gOps.count == batch.count && [panel.subtitle containsString:@"retry"]);
     NSDictionary *newer = @{@"kind":@"downloads_remove", @"id":@"later", @"profile_id":@"sample", @"started_at":@2};
     AppendOp(newer);
+    newer = gOps.lastObject;
+    CHECK([newer[@"sequence"] unsignedLongLongValue] > [bookmark[@"sequence"] unsignedLongLongValue]);
     SyncLibrary(17);
     CHECK([PendingCommand(@"library_sync") isEqual:request]);
     CompleteCommand(@{@"saved":@YES});

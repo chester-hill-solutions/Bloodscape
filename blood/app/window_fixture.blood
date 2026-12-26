@@ -5,6 +5,9 @@ namespace crab.app
 pub fn window_fixture(arg: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let w = default_workspace()
     let settings = crab.state.Settings.default()
+    let history: Vec<crab.state.HistoryEntry> = []
+    let bookmarks: Vec<crab.state.Bookmark> = []
+    let downloads: Vec<crab.state.Download> = []
     if arg == "recover" {
         let t = std.test.TempDir.with_prefix("crab-window-recovery") ?? return 1
         defer std.test.TempDir.close_quiet(move t)
@@ -16,6 +19,9 @@ pub fn window_fixture(arg: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sy
            !finish_ui_patch(dir, true) || (std.sys.Fs.exists(patch) ?? true) { return 1 }
         w = (crab.state.load_workspace(workspace_path(dir)) ?? return 1) ?? return 1
         settings = crab.state.load_settings(std.path.join(dir, "settings.json")) ?? return 1
+        history = (crab.state.load_history(std.path.join(dir, "history.json"), 10) ?? return 1).entries
+        bookmarks = (crab.state.load_bookmarks(std.path.join(dir, "bookmarks.json"), 10) ?? return 1).rows
+        downloads = (crab.state.load_downloads(std.path.join(dir, "downloads.json"), 10) ?? return 1).rows
     } else if arg != "scene" { return 2 }
     let scene = project_scene(w, "")
     configure_launch(mut scene, w, settings, "")
@@ -24,6 +30,8 @@ pub fn window_fixture(arg: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sy
         profile.uuid = ""
         for space in mut profile.spaces { space.profile_uuid = "" }
     }
-    std.sys.Stdio.write_out("{\"scene\":${std.json.encode(scene)},\"settings\":${std.json.encode(settings)},\"findCount\":${std.json.encode(crab.browser.find_count_script())}}") ?? return 1
+    let out = "{\"scene\":${std.json.encode(scene)},\"settings\":${std.json.encode(settings)},\"findCount\":${std.json.encode(crab.browser.find_count_script())}"
+    out.push(",\"history\":${std.json.encode(history)},\"bookmarks\":${std.json.encode(bookmarks)},\"downloads\":${std.json.encode(downloads)}}")
+    std.sys.Stdio.write_out(out) ?? return 1
     0
 }

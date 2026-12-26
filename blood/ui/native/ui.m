@@ -125,6 +125,8 @@ static NSMutableArray *gWorkItems = nil;
 static NSDictionary *gSettings = nil;
 static NSString *gSupportPath = nil;
 static NSMutableArray<NSDictionary *> *gOps = nil;
+static NSString *gLibraryLaunch;
+static uint64_t gLibrarySequence;
 static BOOL gLibraryPending;
 static NSMutableDictionary<NSString *, NSDictionary *> *gLibraryRetries;
 static NSString *NativeProfileUUID(NSString *storageId) {
@@ -944,8 +946,13 @@ static void AppendOp(NSDictionary *op) {
         if (op[@"space_id"] && [[profile[@"spaces"] valueForKey:@"id"] containsObject:op[@"space_id"]]) return;
     }
     if (!gOps) gOps = [NSMutableArray array];
-    if (LibraryStore(op)) gLibraryPending = YES;
-    else WorkspaceChanged();
+    if (LibraryStore(op)) {
+        NSMutableDictionary *edit = op.mutableCopy;
+        edit[@"sequence"] = @(++gLibrarySequence);
+        op = edit.copy;
+        gLibraryPending = YES;
+    }
+    WorkspaceChanged();
     [gOps addObject:op];
 }
 
@@ -2285,6 +2292,7 @@ static void RecordHistoryVisit(NSString *tid, NSString *url, NSString *title) {
     if (!gHistory || !CanSaveWebURL(url)) return;
     NSDictionary *owner = FindTabOwner(tid);
     if (!owner || [owner[@"isIncognito"] boolValue]) return;
+    title = PageTitle(title);
     NSString *pid = owner[@"profileId"];
     unsigned long long count = 1;
     for (NSInteger i = (NSInteger)gHistory.count - 1; i >= 0; i--) {
@@ -2687,8 +2695,8 @@ static void EndPrivateLibrary(NSString *pid) {
             if ([RowProfileId(row) isEqual:pid]) [rows removeObjectIdenticalTo:row];
 }
 
-// Leave each operation in the normal quit handoff until Blood acknowledges
-// it. A new profile must first be committed with the workspace that owns it.
+// Keep edits in the checkpoint until Blood acknowledges them. A new
+// profile must first be committed with the workspace that owns it.
 static void SyncLibrary(NSTimeInterval now) {
     if (!gLibraryPending || gClosed || gLocked || gUiRequest) return;
     BOOL reviewing = NO;
@@ -2714,13 +2722,14 @@ static void SyncLibrary(NSTimeInterval now) {
     if (!batch.count) { gLibraryPending = deferred; return; }
     // Retry the identical packet. Newer changes get their own receipt.
     NSDictionary *request = gLibraryRetries[store][@"request"] ?:
-        @{@"kind":@"library_sync", @"store":store, @"batch_id":NSUUID.UUID.UUIDString, @"ops":batch};
+        @{@"kind":@"library_sync", @"store":store, @"launch":gLibraryLaunch, @"batch_id":NSUUID.UUID.UUIDString, @"ops":batch};
     NSArray *sent = request[@"ops"];
     QueueUIRequest(Encoded(request), ^(NSDictionary *reply) {
         BOOL saved = [reply[@"saved"] isEqual:@YES];
         if (saved) {
             for (NSDictionary *op in sent) [gOps removeObjectIdenticalTo:op];
             [gLibraryRetries removeObjectForKey:store];
+            WorkspaceChanged();
         } else gLibraryRetries[store] = @{@"request":request, @"after":@(now + 5)};
         NSString *message = [NSString stringWithFormat:@"Couldn’t save %@. CrabScape will retry.",store];
         for (CrabWindowController *ui in gWindows) {
@@ -2974,10 +2983,9 @@ static NSDictionary *SavedProfile(NSDictionary *profile) {
     return copy;
 }
 
-// Both checkpoint and quit describe all changes since launch. Library
-// batches save independently: replaying an earlier visit on startup would
-// duplicate it or resurrect history the person has since cleared.
-static NSData *WorkspacePatch(BOOL quitting) {
+// An in-flight save can overtake this snapshot. The store commits the
+// launch and sequence with its edits, so recovery skips those already saved.
+static NSData *WorkspacePatch(void) {
     if (!gPatchPath.length || !gWindows.count) return nil;
     NSMutableArray *windows = [NSMutableArray array];
     NSMutableDictionary *placements = gWindowPlacements.mutableCopy;
@@ -2992,12 +3000,17 @@ static NSData *WorkspacePatch(BOOL quitting) {
         if ([profile[@"isIncognito"] boolValue] || [profile[@"isAgent"] boolValue]) continue;
         [profiles addObject:SavedProfile(profile)];
     }
-    NSMutableArray *ops = [NSMutableArray array];
-    for (NSDictionary *op in gOps) if (quitting || !LibraryStore(op)) [ops addObject:op];
+    NSMutableArray *ops = [NSMutableArray array], *pending = [NSMutableArray array];
+    NSSet *owners = [NSSet setWithArray:[profiles valueForKey:@"id"]];
+    for (NSDictionary *op in gOps) {
+        if (!LibraryStore(op)) [ops addObject:op];
+        else if ([owners containsObject:op[@"profile_id"]]) [pending addObject:op];
+    }
     NSMutableArray *discarded = [NSMutableArray array];
     for (NSArray *ids in gDiscardedTabs.allValues) [discarded addObjectsFromArray:ids];
     [placements removeObjectsForKeys:gClosedWindows.array];
     NSDictionary *patch = @{@"batchID":NSUUID.UUID.UUIDString, @"baseBatchID":gBaseBatchID,
+        @"libraryLaunch":gLibraryLaunch, @"pendingLibrary":pending,
         @"focusedWindow":FrontWindow()->_windowId, @"windowPlacements":placements.allValues,
         @"windows":windows, @"closedWindows":gClosedWindows.array, @"discardedTabs":discarded,
         @"profiles":profiles, @"ops":ops};
@@ -3009,7 +3022,7 @@ static void CheckpointWindows(NSTimeInterval now) {
     if (!gCheckpointDue || now < gCheckpointDue || gCheckpointWriting || gSaving || gClosed ||
         gLocked || gRestoringWindows || gDraggingTab) return;
     for (CrabWindowController *ui in gWindows) if (ui->_window.inLiveResize) return;
-    NSData *data = WorkspacePatch(NO);
+    NSData *data = WorkspacePatch();
     NSString *path = gPatchPath;
     dispatch_queue_t writer = gPatchWriter;
     gCheckpointWriting = YES;
@@ -3029,6 +3042,7 @@ static void CheckpointWindows(NSTimeInterval now) {
                 if (saved && [window.subtitle isEqual:notice]) window.subtitle = @"";
                 if (!saved && !gLocked && !window.subtitle.length) window.subtitle = notice;
             }
+            if (saved && gCheckpointDue) CheckpointWindows(NSProcessInfo.processInfo.systemUptime);
         });
     });
 }
@@ -3038,7 +3052,7 @@ static BOOL SavePatch(void) {
         if (ui->_activeTab.length) SyncSavedConversationForTabIfSaved(ui, ui->_activeTab);
         for (NSString *tab in ui->_savedSyncs.allKeys) SyncSavedConversationForTabIfSaved(ui, tab);
     }
-    NSData *data = WorkspacePatch(YES);
+    NSData *data = WorkspacePatch();
     if (!data) return NO;
     // The final handoff always follows any checkpoint already in flight.
     __block BOOL saved;
@@ -4718,7 +4732,11 @@ static void ReviewHistory(CrabWindowController *ui) {
                     if (sameTab() && [ui->_libraryKind isEqual:@"history"]) PanelNotice(host, @"History wasn’t cleared. Review it again.");
                     return;
                 }
-                NSDictionary *request = @{@"kind":@"history_clear", @"profile":pid, @"revision":revision};
+                NSMutableDictionary *request = [@{@"kind":@"history_clear", @"profile":pid, @"revision":revision} mutableCopy];
+                if (pending.count) {
+                    request[@"launch"] = gLibraryLaunch;
+                    request[@"through"] = pending.lastObject[@"sequence"];
+                }
                 NSData *data = [NSJSONSerialization dataWithJSONObject:request options:0 error:nil];
                 if (QueueUIRequest(data, ^(NSDictionary *reply) {
                     BOOL show = current();
@@ -4731,6 +4749,12 @@ static void ReviewHistory(CrabWindowController *ui) {
                     [gHistory removeObjectsInArray:rows];
                     for (NSDictionary *op in pending) [gOps removeObjectIdenticalTo:op];
                     [gLibraryRetries removeObjectForKey:@"history"];
+                    // The receipt prevents replay. Replace any older copy
+                    // containing the cleared URLs as soon as the writer is free.
+                    if (gPatchPath.length) {
+                        gCheckpointDue = NSProcessInfo.processInfo.systemUptime;
+                        CheckpointWindows(gCheckpointDue);
+                    }
                     for (CrabWindowController *owner in gWindows) {
                         if (![pid isEqual:owner->_space[@"profileId"]]) continue;
                         if (owner->_chooser && owner->_chooser.mode == ChoiceAddress) DismissChooser(owner, NO);
@@ -7012,8 +7036,17 @@ static void BuildAndSelectForSpace(CrabWindowController *ui) {
     [ui->_table reloadData];
     NSString *preferred = ui->_space[@"active"] ?: @"";
     if (preferred.length && TabForId(ui, preferred)) SelectTab(ui, preferred);
-    else if (ui->_tabs.count) SelectTab(ui, ui->_tabs[0][@"id"]);
-    else { ui->_activeTab = nil; AttachPaneItems(ui); UpdateAddress(ui); UpdateWindowTitle(ui); UpdateControlAvailability(ui); UpdateChatSaveButton(ui); }
+    else if (ui->_tabs.count && !ui->_space[@"active"]) SelectTab(ui, ui->_tabs[0][@"id"]);
+    else {
+        ui->_activeTab = nil;
+        [ui->_table deselectAll:nil];
+        AttachPaneItems(ui);
+        UpdateAddress(ui);
+        UpdateWindowTitle(ui);
+        UpdateNavigationBanner(ui);
+        UpdateControlAvailability(ui);
+        UpdateChatSaveButton(ui);
+    }
     RefreshChatContextStrip(ui);
     UpdateProfilePopup(ui);
 }
@@ -8783,6 +8816,8 @@ uint64_t crab_ui_open_workspace(const void *stateBytes, size_t stateLen, Metadat
         gConversationsArchiveError = nil;
         LoadSavedConversationsFromDisk();
         gOps = [NSMutableArray array];
+        gLibraryLaunch = NSUUID.UUID.UUIDString;
+        gLibrarySequence = 0;
         gLibraryPending = NO;
         gLibraryRetries = [NSMutableDictionary dictionary];
         gHistory = [state[@"history"] isKindOfClass:NSArray.class] ? [state[@"history"] mutableCopy] : nil;

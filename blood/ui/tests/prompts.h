@@ -102,9 +102,10 @@ static void TestHistoryReview(void) {
     ui->_libraryKind = @"history";
     ui->_libraryQuery = @"hidden by filter";
     NSDictionary *unrelated = @{@"profileID":@{@"rawValue":@"work"}, @"url":@"https://other.test"};
-    NSDictionary *bookmark = @{@"kind":@"bookmark_add", @"profile_id":@"sample", @"url":@"https://kept.test"};
     gHistory = [@[unrelated] mutableCopy];
-    gOps = [@[bookmark] mutableCopy];
+    gOps = [NSMutableArray array];
+    AppendOp(@{@"kind":@"bookmark_add", @"profile_id":@"sample", @"url":@"https://kept.test", @"at":@1});
+    NSDictionary *bookmark = gOps.firstObject;
     RecordHistoryVisit(ui->_activeTab, @"https://first.test", @"First");
     RefreshLibraryTable(ui);
     CHECK(gHistory.count == 2 && gOps.count == 2 && !ui->_libraryRows.count);
@@ -125,7 +126,8 @@ static void TestHistoryReview(void) {
         AnswerPicker(panel, NSAlertSecondButtonReturn);
         Choose(panel, ^{
             NSDictionary *packet = PendingCommand(@"history_clear");
-            CHECK([packet[@"profile"] isEqual:@"sample"] && [packet[@"revision"] isEqual:@"one"] && packet.count == 3);
+            CHECK([packet[@"profile"] isEqual:@"sample"] && [packet[@"revision"] isEqual:@"one"]);
+            CHECK([packet[@"launch"] isEqual:gLibraryLaunch] && [packet[@"through"] isEqual:gOps.lastObject[@"sequence"]]);
         });
     };
     [ui libraryClearHistory:nil];
@@ -166,8 +168,22 @@ static void TestHistoryReview(void) {
     confirm();
     Choose(panel, ^{ CompleteCommand(@{}); });
     CHECK(gHistory.count == 3 && gOps.count == 3 && [panel.subtitle containsString:@"wasn’t cleared"]);
+    NSString *patch = gPatchPath;
+    gPatchPath = [gSupportPath stringByAppendingPathComponent:@"history-checkpoint.json"];
+    WorkspaceChanged();
+    CheckpointWindows(gCheckpointDue);
+    Until(^BOOL{ return !gCheckpointWriting; });
+    CHECK([ReadJSONFile(gPatchPath).description containsString:@"first.test"]);
     confirm();
+    WorkspaceChanged();
+    CheckpointWindows(gCheckpointDue);
+    CHECK(gCheckpointWriting);
     Choose(panel, ^{ CompleteCommand(cleared); });
+    Until(^BOOL{ return !gCheckpointWriting; });
+    NSDictionary *latest = ReadJSONFile(gPatchPath);
+    CHECK(![latest.description containsString:@"first.test"] && [latest[@"pendingLibrary"] isEqual:@[bookmark]]);
+    CHECK(!unlink(gPatchPath.fileSystemRepresentation));
+    gPatchPath = patch;
     CHECK(gHistory.count == 1 && gHistory.firstObject == unrelated && [gOps isEqual:@[bookmark]]);
     CHECK([panel.subtitle containsString:@"history cleared"] && [ui->_libraryQuery isEqual:@"hidden by filter"]);
     RecordHistoryVisit(ui->_activeTab, @"https://first.test", @"First");
@@ -180,6 +196,7 @@ static void TestHistoryReview(void) {
     SyncLibrary(10);
     NSDictionary *visit = PendingCommand(@"library_sync");
     CHECK([visit[@"store"] isEqual:@"history"] && [visit[@"ops"] isEqual:gOps]);
+    CHECK([visit[@"launch"] isEqual:gLibraryLaunch] && [visit[@"ops"][0][@"sequence"] unsignedLongLongValue]);
     CompleteCommand(@{});
     CHECK([panel.subtitle containsString:@"retry"]);
     confirm();

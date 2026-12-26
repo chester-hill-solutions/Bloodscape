@@ -249,12 +249,62 @@ priv fn read_snapshot<T: std.Json>(path: str, move empty: T, valid: (T) -> bool,
     StoreRead { value: empty, recovery: backup_bytes(path, raw)? }
 }
 
+// One UI launch owns the workspace until its last checkpoint is consumed.
+// Each list commits in order within a profile. A new profile can wait for
+// recovery while another profile saves several batches to the same list.
+@derive(std.Json, std.Eq, std.Show)
+pub struct LibraryReceipt {
+    launch: str
+    through: Map<str, u64>
+}
+
+pub struct LibraryOrder {
+    launch: str = ""
+    positions: Vec<(str, u64)> = []
+}
+
+// Validate the whole packet before committing its first store.
+pub fn LibraryOrder.append(mut order: LibraryOrder, launch: str, profile: str, sequence: u64) -> bool {
+    if launch.is_empty() || launch.len() > 100 || profile.is_empty() || sequence == 0 { return false }
+    if order.positions.is_empty() { order.launch = launch.clone() }
+    else if order.launch != launch || order.positions[order.positions.len() - 1].1 >= sequence { return false }
+    order.positions.push((profile.clone(), sequence))
+    true
+}
+
+priv fn LibraryReceipt.for_launch(saved: Option<LibraryReceipt>, launch: str) -> LibraryReceipt {
+    if saved is .Some(r) && r.launch == launch { return r.clone() }
+    LibraryReceipt { launch: launch.clone(), through: Map.new() }
+}
+
+priv fn LibraryReceipt.advance(mut receipt: LibraryReceipt, profile: str, sequence: u64) -> bool {
+    if sequence <= (receipt.through.get(profile) ?? 0) { return false }
+    receipt.through.insert(profile.clone(), sequence)
+    true
+}
+
+// Advance the receipt in the same atomic replacement as the edits. Legacy
+// handoffs and independent CLI writes carry no positions and preserve it.
+priv fn pending_edits<T: std.Clone>(mut saved: Option<LibraryReceipt>, edits: Vec<T>, order: LibraryOrder) -> Option<Vec<T>> {
+    if order.launch.is_empty() { return .Some(edits.clone()) }
+    if order.positions.len() != edits.len() { return .None }
+    let receipt = LibraryReceipt.for_launch(saved, order.launch)
+    let pending: Vec<T> = []
+    for i in 0..edits.len() {
+        let (profile, sequence) = order.positions[i].clone()
+        if receipt.advance(profile, sequence) { pending.push(edits[i].clone()) }
+    }
+    saved = .Some(receipt)
+    .Some(pending)
+}
+
 pub fn inspect_history(path: str, limit: u64, recover: bool = true) -> StoreRead<History> needs { std.sys.Fs } fails { std.sys.IoError } {
     let snap = read_snapshot(path, HistorySnapshot { entries: [] }, { _ => true }, recover)?
     let h = History.new(limit)
     h.entries = snap.value.entries.filter { row => !is_sign_in_address(row.url) }
     for row in mut h.entries { if is_sign_in_title(row.title) { row.title = "Sign in" } }
     h.last_batch = snap.value.last_batch
+    h.receipt = snap.value.receipt
     if h.entries.len() > limit { h.entries = h.entries.slice(0, limit) }
     StoreRead { value: h, recovery: snap.recovery }
 }
@@ -273,8 +323,8 @@ pub struct HistoryReview {
 // Library displays recent rows only. Review the complete profile under the
 // same lock as CLI visits, then recheck it before the confirmed atomic write.
 // A corrupt store must never look like an empty list in a deletion review.
-pub fn review_history(path: str, profile: crab.protocol.StableId, expected: Option<str>) -> Option<HistoryReview> needs { std.sys.Fs } {
-    if profile.raw_value.trim().is_empty() { return .None }
+pub fn review_history(path: str, profile: crab.protocol.StableId, expected: Option<str>, launch: str = "", through: u64 = 0) -> Option<HistoryReview> needs { std.sys.Fs } {
+    if profile.raw_value.trim().is_empty() || launch.len() > 100 || launch.is_empty() != (through == 0) { return .None }
     std.sys.Fs.with_lock("$path.lock", .ExclusiveNonBlocking, || -> Option<HistoryReview> {
         let text = read_optional_text(path) ?? return .None
         let snap = match text {
@@ -288,7 +338,14 @@ pub fn review_history(path: str, profile: crab.protocol.StableId, expected: Opti
         let revision = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(displayed)))
         if expected is .Some(reviewed) {
             if revision != reviewed { return .None }
-            if !rows.is_empty() {
+            // A checkpoint can contain visits that have never reached this
+            // file. Retire just those reviewed, even for an empty store.
+            if through > 0 {
+                let receipt = LibraryReceipt.for_launch(snap.receipt, launch)
+                let _ = receipt.advance(profile.raw_value, through)
+                snap.receipt = .Some(receipt)
+            }
+            if !rows.is_empty() || through > 0 {
                 snap.entries = snap.entries.filter { row => row.profile_id != target }
                 if !(write_text_atomic(path, std.json.encode(snap)) ?? false) { return .None }
             }
@@ -299,13 +356,17 @@ pub fn review_history(path: str, profile: crab.protocol.StableId, expected: Opti
 
 // The UI can replay a pending quit after another store failed. The receipt
 // belongs in the same atomic write as the visits. CLI updates preserve it.
-pub fn update_history(path: str, batch: str, edits: Vec<HistoryEdit>, live: bool = false) -> bool needs { std.sys.Fs } {
+pub fn update_history(path: str, batch: str, edits: Vec<HistoryEdit>, live: bool = false, order: LibraryOrder = LibraryOrder {}) -> bool needs { std.sys.Fs } {
     std.sys.Fs.with_lock("$path.lock", if live { .ExclusiveNonBlocking } else { .Exclusive }, || -> bool {
-        let h = (inspect_history(path, DEFAULT_HISTORY_LIMIT, !live) ?? return false).value
-        if !batch.is_empty() && h.last_batch == batch { return true }
-        for edit in edits { if !apply_history_edit(mut h, edit) { return false } }
+        // Without a readable receipt we cannot tell a queued visit from
+        // one already cleared. Keep the file and the checkpoint intact.
+        let h = (inspect_history(path, DEFAULT_HISTORY_LIMIT, !live && order.launch.is_empty()) ?? return false).value
+        if order.launch.is_empty() && !batch.is_empty() && h.last_batch == batch { return true }
+        let pending = pending_edits(mut h.receipt, edits, order) ?? return false
+        if pending.is_empty() { return true }
+        for edit in pending { if !apply_history_edit(mut h, edit) { return false } }
         if !batch.is_empty() { h.last_batch = batch.clone() }
-        let snap = HistorySnapshot { entries: h.entries, last_batch: h.last_batch }
+        let snap = HistorySnapshot { entries: h.entries, last_batch: h.last_batch, receipt: h.receipt }
         write_text_atomic(path, std.json.encode(snap)) ?? false
     }) ?? false
 }
@@ -320,6 +381,7 @@ pub fn inspect_bookmarks(path: str, limit: u64, recover: bool = true) -> StoreRe
     let snap = read_snapshot(path, BookmarksSnapshot { bookmarks: [] }, { _ => true }, recover)?
     let b = Bookmarks.new(limit)
     b.last_batch = snap.value.last_batch
+    b.receipt = snap.value.receipt
     b.rows = saved_bookmarks(snap.value.bookmarks)
     if b.rows.len() > limit { b.rows = b.rows.slice(0, limit) }
     StoreRead { value: b, recovery: snap.recovery }
@@ -330,15 +392,17 @@ pub fn load_bookmarks(path: str, limit: u64) -> Bookmarks needs { std.sys.Fs } f
 }
 
 pub fn save_bookmarks(path: str, b: Bookmarks) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    let snap = BookmarksSnapshot { bookmarks: saved_bookmarks(b.rows), last_batch: b.last_batch.clone() }
+    let snap = BookmarksSnapshot { bookmarks: saved_bookmarks(b.rows), last_batch: b.last_batch.clone(), receipt: b.receipt.clone() }
     write_text_atomic(path, std.json.encode(snap))?
 }
 
-pub fn update_bookmarks(path: str, batch: str, edits: Vec<BookmarkEdit>, live: bool = false) -> bool needs { std.sys.Fs } {
+pub fn update_bookmarks(path: str, batch: str, edits: Vec<BookmarkEdit>, live: bool = false, order: LibraryOrder = LibraryOrder {}) -> bool needs { std.sys.Fs } {
     std.sys.Fs.with_lock("$path.lock", if live { .ExclusiveNonBlocking } else { .Exclusive }, || -> bool {
-        let b = (inspect_bookmarks(path, DEFAULT_BOOKMARK_LIMIT, !live) ?? return false).value
-        if !batch.is_empty() && b.last_batch == batch { return true }
-        for edit in edits { if !apply_bookmark_edit(mut b, edit) { return false } }
+        let b = (inspect_bookmarks(path, DEFAULT_BOOKMARK_LIMIT, !live && order.launch.is_empty()) ?? return false).value
+        if order.launch.is_empty() && !batch.is_empty() && b.last_batch == batch { return true }
+        let pending = pending_edits(mut b.receipt, edits, order) ?? return false
+        if pending.is_empty() { return true }
+        for edit in pending { if !apply_bookmark_edit(mut b, edit) { return false } }
         if !batch.is_empty() { b.last_batch = batch.clone() }
         save_bookmarks(path, b) ?? false
     }) ?? false
@@ -348,6 +412,7 @@ pub fn inspect_downloads(path: str, limit: u64, recover: bool = true) -> StoreRe
     let snap = read_snapshot(path, DownloadsSnapshot { downloads: [] }, { _ => true }, recover)?
     let d = Downloads.new(limit)
     d.rows = snap.value.downloads
+    d.receipt = snap.value.receipt
     for row in mut d.rows { omit_sign_in_source(mut row) }
     if d.rows.len() > limit { d.rows = d.rows.slice(0, limit) }
     StoreRead { value: d, recovery: snap.recovery }
@@ -358,18 +423,19 @@ pub fn load_downloads(path: str, limit: u64) -> Downloads needs { std.sys.Fs } f
 }
 
 pub fn save_downloads(path: str, d: Downloads) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    let snap = DownloadsSnapshot { downloads: d.rows.clone() }
+    let snap = DownloadsSnapshot { downloads: d.rows.clone(), receipt: d.receipt.clone() }
     for row in mut snap.downloads { omit_sign_in_source(mut row) }
     let _ = write_text_atomic(path, std.json.encode(snap))?
     true
 }
 
 // A browser and several local agents can finish downloads at the same time.
-pub fn update_downloads(path: str, edits: Vec<DownloadEdit>, live: bool = false) -> Option<Downloads> needs { std.sys.Fs } {
+pub fn update_downloads(path: str, edits: Vec<DownloadEdit>, live: bool = false, order: LibraryOrder = LibraryOrder {}) -> Option<Downloads> needs { std.sys.Fs } {
     std.sys.Fs.with_lock("$path.lock", if live { .ExclusiveNonBlocking } else { .Exclusive }, || -> Option<Downloads> {
-        let d = (inspect_downloads(path, DEFAULT_DOWNLOAD_LIMIT, !live) ?? return .None).value
-        let changed = false
-        for edit in edits {
+        let d = (inspect_downloads(path, DEFAULT_DOWNLOAD_LIMIT, !live && order.launch.is_empty()) ?? return .None).value
+        let pending = pending_edits(mut d.receipt, edits, order) ?? return .None
+        let changed = !pending.is_empty() && !order.launch.is_empty()
+        for edit in pending {
             match edit {
                 .Record { row } => {
                     if row.id.is_empty() { return .None }

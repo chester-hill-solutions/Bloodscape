@@ -34,11 +34,14 @@ pub struct Download {
 @derive(std.Json, std.Eq, std.Show)
 pub struct DownloadsSnapshot {
     pub downloads: Vec<Download>
+    @std.Json(rename: "uiReceipt", omit_empty)
+    pub receipt: Option<LibraryReceipt> = .None
 }
 
 pub struct Downloads {
     pub limit: u64
     pub rows: Vec<Download>
+    pub receipt: Option<LibraryReceipt> = .None
 }
 
 pub enum DownloadEdit {

@@ -57,6 +57,10 @@ priv struct UiScene {
     batch_id: str = ""
     @std.Json(rename: "baseBatchID")
     base_batch_id: Option<str> = .None
+    @std.Json(omit_empty)
+    library_launch: str = ""
+    @std.Json(omit_empty)
+    pending_library: Vec<LibraryEdit> = []
     windows: Vec<UiWindow> = []
     agent_profile_name: str = ""
     profiles: Vec<UiProfile> = []
@@ -84,7 +88,6 @@ priv fn project_space(space: crab.state.Space, wid: str, uuid: str) -> UiSpace {
         row.active_pane = space.content[pi].id.raw_value.clone()
     } else {
         row.active_pane = "pn_empty_${row.id}"
-        if !row.tabs.is_empty() { row.active = row.tabs[0].id.clone() }
     }
     for pane in space.content { row.panes.insert(pane.id.raw_value.clone(), pane.item_id.raw_value.clone()) }
     if row.panes.is_empty() { row.panes.insert(row.active_pane.clone(), row.active.clone()) }
@@ -149,7 +152,8 @@ priv fn configure_launch(mut scene: UiScene, w: crab.state.Workspace, settings: 
     let active = scene.windows[chosen].active_space.clone()
     for profile in mut scene.profiles {
         for row in mut profile.spaces {
-            if row.id != active || (settings.restore_session_on_launch && !row.tabs.is_empty()) { continue }
+            if row.id != active || (settings.restore_session_on_launch && !row.tabs.is_empty() &&
+                (!explicit || !row.active.is_empty())) { continue }
             let target = if explicit { url.clone() } else { "about:blank" }
             let id = ""
             for ti in 0..row.tabs.len() {
@@ -240,7 +244,9 @@ priv fn reconcile_space(mut space: crab.state.Space, row: UiSpace) -> bool {
         if tid == row.active { active = .Some(pane.id.clone()) }
         panes.push(pane)
     }
-    if !order.is_empty() && active.is_none() { return false }
+    // A person can open the first tab in the background from the Library
+    // without assigning it to a pane. A stale active tab is still invalid.
+    if active.is_none() && (!panes.is_empty() || !row.active.is_empty()) { return false }
     space.content = panes
     space.active_pane_id = active
     space.pane_layout = .Some(row.layout.clone())

@@ -691,32 +691,35 @@ file selection retain their separate approval rules.
 
 ## Saving and recovery
 
-Blood saves history and bookmark changes as you browse. A busy file waits
-five seconds for another attempt while other lists keep saving. Removing
-a visit or renaming a bookmark applies only to the entry you saw. A later
-visit or a replacement bookmark survives.
+Blood saves visits, bookmarks and finished download records as you browse.
+If one list is busy, CrabScape retries it after five seconds while other
+lists keep saving. Removing a visit or renaming a bookmark applies only
+to the entry you saw. A later visit or a replacement bookmark survives.
 
-About a second after a window or tab changes, CrabScape saves a recovery
-copy in `ui-patch.json` (mode `0600`). It includes regular tabs, splits,
-the active space, window positions and recently closed tabs. Private pages,
+About a second after a window, tab or Library change, CrabScape saves a
+recovery copy in `ui-patch.json` (mode `0600`). It includes regular tabs,
+splits, the active space, window positions, recently closed tabs and
+pending Library edits, including edits to a new profile. Private pages,
 address drafts and unsent chat text stay out of this file. Sign-in links
-reopen as blank tabs. After an interruption the browser recovers the last
-completed copy, subject to **Restore session on launch**. Recent changes
-can be lost if the app stops before the write finishes.
+reopen as blank tabs. After an interruption, CrabScape recovers the last
+completed copy, subject to **Restore session on launch**. Changes since
+that copy may be lost. Background tabs stay unloaded until selected, even
+when they are the only tabs in a space.
 
-Quitting replaces that copy with the final window state and pending Library
-edits, including those for newly created profiles. Blood checks the workspace
-revision and profile storage identities before applying the changes. It
-removes the file only after a successful save. If a save fails, leave the
-file in place, check permissions and free space, and open CrabScape again.
-It retries the save before opening a window.
+Quitting writes a final copy. Blood checks the workspace revision and
+profile storage identities before applying it. Each Library file records
+which edits it has saved for each profile. Recovery skips those edits,
+so a retry can’t double a visit or bring back cleared history. An older
+build’s unnumbered handoff is copied aside for manual recovery because it
+may already have been applied.
 
-History, bookmarks and the workspace record a batch ID with each change.
-Retrying a partial save keeps visit counts intact and preserves later
-workspace edits. An older build’s unnumbered handoff is copied aside for
-manual recovery because it may already have been applied.
+CrabScape removes `ui-patch.json` only after a successful save. If a save
+fails, leave the file in place, check permissions and free space, and open
+CrabScape again. It retries before opening a window. If it can’t read a
+Library file with pending edits, it leaves both files in place until the
+Library file is repaired.
 
-Damaged library files or settings are copied byte for byte to a numbered
+Other damaged Library files or settings are copied byte for byte to a numbered
 `*.recovery-<n>.json` file with mode `0600` before starting fresh. The
 notice names the copies and can open the support folder in Finder. If
 history cannot be read or backed up, browsing can continue with recording

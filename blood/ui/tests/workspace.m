@@ -294,6 +294,8 @@ static void WaitFor(int line, BOOL (^ready)(void)) {
     CHECK(NSApp.active == active);
 }
 
+static NSDictionary *PendingCommand(NSString *kind);
+static void CompleteCommand(NSDictionary *reply);
 static void TestWindowCheckpoints(void) {
     CrabWindowController *one = WindowWithID(@"one"), *two = WindowWithID(@"two");
     NSString *originalPath = gPatchPath;
@@ -308,8 +310,10 @@ static void TestWindowCheckpoints(void) {
         @"spaces":@[Space(@"private-window")]} mutableCopy];
     [gProfiles addObject:secret];
     AppendOp(@{@"kind":@"tab_title", @"tab_id":@"private-window", @"title":@"private edit"});
-    AppendOp(@{@"kind":@"history_add", @"profile_id":@"sample", @"url":@"https://visit.test/"});
-    CHECK(!gCheckpointDue && gOps.count == 1);
+    AppendOp(@{@"kind":@"history_add", @"profile_id":@"private-profile", @"url":@"https://private-visit.test/"});
+    CHECK(!gCheckpointDue && !gOps.count);
+    AppendOp(@{@"kind":@"history_add", @"profile_id":@"sample", @"url":@"https://visit.test/", @"at":@1});
+    CHECK(gCheckpointDue && gOps.count == 1);
     NewBrowserTab(two,callback,YES);
     NSMutableDictionary *created = two->_tabs.lastObject;
     CHECK(gCheckpointDue && !gViews[created[@"id"]]);
@@ -336,9 +340,11 @@ static void TestWindowCheckpoints(void) {
     CHECK(!lstat(gPatchPath.fileSystemRepresentation,&st) && (st.st_mode & 0777) == 0600);
     CHECK([first[@"windows"] count] == 2 && [first[@"windowPlacements"] count] == 2 && [first[@"profiles"] count] == 1);
     CHECK([first[@"ops"] count] == 1 && [first[@"ops"][0][@"kind"] isEqual:@"tab_pin"]);
+    CHECK([first[@"libraryLaunch"] isEqual:gLibraryLaunch] && [first[@"pendingLibrary"] isEqual:@[gOps.firstObject]]);
+    CHECK([first[@"pendingLibrary"][0][@"sequence"] unsignedLongLongValue] && [first[@"pendingLibrary"][0][@"url"] isEqual:@"https://visit.test/"]);
     CHECK([first[@"batchID"] length] && [first[@"baseBatchID"] isEqual:@"previous"] && [first[@"focusedWindow"] isEqual:@"one"]);
     NSString *wire = [[NSString alloc] initWithData:Encoded(first) encoding:NSUTF8StringEncoding];
-    for (NSString *excluded in @[@"private-", @"private edit", @"code=example", @"visit.test", @"address being", @"Unsent reply", @"later.test"])
+    for (NSString *excluded in @[@"private-", @"private edit", @"code=example", @"address being", @"Unsent reply", @"later.test"])
         CHECK(![wire containsString:excluded]);
     NSDictionary *space = first[@"profiles"][0][@"spaces"][1];
     CHECK([space[@"tabs"][2][@"url"] isEqual:@"about:blank"] && [space[@"recentlyClosed"][0][@"url"] isEqual:@"about:blank"]);
@@ -356,7 +362,11 @@ static void TestWindowCheckpoints(void) {
     NSDictionary *tab = second[@"profiles"][0][@"spaces"][1][@"tabs"][2];
     CHECK([tab[@"title"] isEqual:created[@"title"]] && [tab[@"url"] isEqual:created[@"url"]]);
     CHECK(![second[@"batchID"] isEqual:first[@"batchID"]] && !two->_window.subtitle.length);
-    WorkspaceChanged();
+    SyncLibrary(1);
+    NSDictionary *request = PendingCommand(@"library_sync");
+    CHECK([request[@"launch"] isEqual:first[@"libraryLaunch"]] && [request[@"ops"] isEqual:first[@"pendingLibrary"]]);
+    CompleteCommand(@{@"saved":@YES});
+    CHECK(gCheckpointDue && gOps.count == 1);
     CheckpointWindows(gCheckpointDue);
     CHECK(gCheckpointWriting);
     [two->_tabs removeLastObject];
@@ -364,6 +374,7 @@ static void TestWindowCheckpoints(void) {
     CHECK(SavePatch());
     Until(^BOOL{ return !gCheckpointWriting; });
     NSDictionary *final = ReadJSONFile(path);
+    CHECK(![final[@"pendingLibrary"] count] && ![final.description containsString:@"visit.test"]);
     CHECK([final[@"ops"] isEqual:gOps] && [final[@"profiles"][0][@"spaces"][1][@"tabs"] count] == 2);
     CHECK(![final.description containsString:@"later.test"] && ![final.description containsString:@"private-window"]);
     CHECK(!unlink(path.fileSystemRepresentation));
@@ -947,11 +958,32 @@ static void TestInterruptedLaunch(NSString *support, BOOL recovered) {
         [first newTab:nil];
         [first closeTab:nil];
         CHECK([first->_space[@"recentlyClosed"] count] == 1);
+        // This profile does not exist on disk. No WebKit view is created
+        // for its background tab; only the checkpoint can carry its edits.
+        NSMutableDictionary *original = first->_space;
+        Choose(first->_window, ^{ [first handleProfileMenuTag:1002]; });
+        CrabNameField *profileName = (id)confirmation.window.initialFirstResponder;
+        profileName.stringValue = @"Reading";
+        AnswerPicker(first->_window,NSAlertFirstButtonReturn);
+        NSString *pid = first->_space[@"profileId"];
+        CHECK(![pid isEqual:original[@"profileId"]] && !first->_tabs.count);
+        NSString *read = @"https://reading.example.test/a";
+        NewBrowserTab(first,read,YES);
+        NSString *lazy = first->_tabs[0][@"id"];
+        CHECK(!gViews[lazy]);
+        RecordHistoryVisit(lazy,read,@"https://review.example.test/oauth?code=example");
+        AppendOp(@{@"kind":@"bookmark_add", @"profile_id":pid, @"url":read, @"title":@"Book", @"at":@3});
+        AppendOp(@{@"kind":@"download_record", @"profile_id":pid, @"id":@"report", @"file_name":@"report.txt",
+            @"state":@"completed", @"started_at":@4});
+        SyncLibrary(1);
+        CHECK(!gUiRequest && !gLibraryPending);
+        SwitchToSpace(first,original);
         CrabWindowController *second = NewBrowserWindow(first,nil,nil);
         CHECK(second && gWindows.count == 2 && FrontWindow() == second);
         Choose(second->_window, ^{ [second handleProfileMenuTag:1003]; });
         CHECK(ActiveProfileIncognito(second));
         NewBrowserTab(second,@"https://private.example.test/secret",YES);
+        AppendOp(@{@"kind":@"bookmark_add", @"profile_id":second->_space[@"profileId"], @"url":@"https://private.example.test/bookmark", @"at":@5});
         CheckpointWindows(gCheckpointDue);
         CHECK(gCheckpointWriting);
         Until(^BOOL{ return !gCheckpointWriting; });
@@ -962,7 +994,18 @@ static void TestInterruptedLaunch(NSString *support, BOOL recovered) {
         _exit(0);
     }
     CHECK(gBaseBatchID.length && gWindows.count == 2 && FrontWindow() != first);
-    CHECK(gProfiles.count == 1 && !ActiveProfileIncognito(FrontWindow()) && FrontWindow()->_tabs.count == 1);
+    CHECK(gProfiles.count == 2 && !ActiveProfileIncognito(FrontWindow()) && FrontWindow()->_tabs.count == 1);
+    NSString *reading = gProfiles.lastObject[@"id"];
+    CHECK([gProfiles.lastObject[@"name"] isEqual:@"Reading"] && !gViews[gProfiles.lastObject[@"spaces"][0][@"tabs"][0][@"id"]]);
+    CHECK(gHistory.count == 1 && [RowProfileId(gHistory[0]) isEqual:reading] && [gHistory[0][@"title"] isEqual:@"Sign in"]);
+    CHECK(gBookmarks.count == 1 && [RowProfileId(gBookmarks[0]) isEqual:reading] && [gBookmarks[0][@"title"] isEqual:@"Book"]);
+    CHECK(gDownloads.count == 1 && [RowProfileId(gDownloads[0]) isEqual:reading] && [gDownloads[0][@"fileName"] isEqual:@"report.txt"]);
+    NSMutableDictionary *original = first->_space, *shelf = gProfiles.lastObject[@"spaces"][0];
+    CHECK([shelf[@"tabs"][0][@"url"] isEqual:gHistory[0][@"url"]]);
+    shelf[@"tabs"][0][@"url"] = @"about:blank";
+    SwitchToSpace(first,shelf);
+    CHECK(!first->_activeTab && !gViews[first->_tabs[0][@"id"]] && first->_table.selectedRow == -1);
+    SwitchToSpace(first,original);
     CHECK(first->_sidebarCollapsed && first->_tabs.count == 4 && first->_paneItems.count == 2);
     CHECK([first->_layout[@"kind"] isEqual:@"split"] && [first->_space[@"recentlyClosed"] count] == 1);
     CHECK([first->_tabs[0][@"title"] isEqual:@"Reference 📚"] && [first->_tabs[0][@"pinned"] boolValue]);
@@ -975,7 +1018,7 @@ static void TestInterruptedLaunch(NSString *support, BOOL recovered) {
     TestBrowserTabCapacity(first);
     RegisterAgentWindow(NO);
     crab_ui_stop();
-    puts("Interrupted launch: Blood restored both windows, panes, focus, names, pins, lazy tabs and undo without private or sign-in data.");
+    puts("Interrupted launch: Blood restored both windows, a new profile, its Library, panes, focus, pins, lazy tabs and undo without private or sign-in data.");
 }
 
 int main(int argc, char **argv) {
