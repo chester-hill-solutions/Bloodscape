@@ -106,7 +106,7 @@ pub struct PageSessionRecord {
 @derive(std.Json, std.Eq, std.Show)
 @std.Json(rename_all: "camelCase")
 pub struct PageSessionsFile {
-    pub sessions: Vec<PageSessionRecord> = []
+    pub sessions: Vec<PageSessionRecord>
 }
 
 pub fn PageTurn.addressed_to(t: PageTurn, session_id: str) -> bool {
@@ -168,17 +168,10 @@ pub fn PageSessionsFile.ensure_session(mut s: PageSessionsFile, id: str, tab_id:
 }
 
 pub fn load_page_sessions(path: str, limit: u64) -> PageSessionsFile needs { std.sys.Fs } fails { std.sys.IoError } {
-    if !(std.sys.Fs.exists(path.clone()) ?? false) { return PageSessionsFile { sessions: [] } }
-    let text_res: Option<str> = try { .Some(std.sys.Fs.read_text(path.clone())?) } catch { _ => .None }
-    let text = match text_res {
-        .Some(t) => t
-        .None => { preserve_corrupt_store(path.clone()); return PageSessionsFile { sessions: [] } }
-    }
-    let decoded: Result<PageSessionsFile, ()> = try { .Ok(std.json.decode<PageSessionsFile>(text)?) } catch { _ => .Err(()) }
-    let snap = match decoded {
-        .Ok(s) => s
-        .Err(_) => { preserve_corrupt_store(path); return PageSessionsFile { sessions: [] } }
-    }
+    let loaded = read_snapshot(path, PageSessionsFile { sessions: [] }, { _ => true })?
+    // Never let a pull or disconnect write over a damaged conversation.
+    if !loaded.recovery.is_empty() { fail std.sys.IoError { kind: .Invalid, path: path.clone() } }
+    let snap = loaded.value
     let keep = if limit > 0 && snap.sessions.len() > limit { snap.sessions.slice(snap.sessions.len() - limit, snap.sessions.len()) } else { snap.sessions }
     PageSessionsFile { sessions: keep.filter { s => !s.is_private } }
 }

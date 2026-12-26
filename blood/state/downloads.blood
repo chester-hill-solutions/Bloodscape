@@ -31,7 +31,7 @@ pub struct Download {
 
 @derive(std.Json, std.Eq, std.Show)
 pub struct DownloadsSnapshot {
-    pub downloads: Vec<Download> = []
+    pub downloads: Vec<Download>
 }
 
 pub struct Downloads {

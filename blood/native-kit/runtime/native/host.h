@@ -29,6 +29,8 @@ Object Snapshot(CGImageRef image, NSString *path, NSString *caption);
 Object PNG(CGImageRef image, NSString *path, NSString *caption);
 
 BOOL BNKWithStoreLock(NSString *path, BOOL (^body)(void));
+BOOL BNKReadStore(NSString *path, NSUInteger limit, NSData **out);
+BOOL BNKPreserveStore(NSString *path, NSData *data);
 BOOL BNKWritePrivateData(NSString *path, NSData *data);
 
 // Host-only access. Never register these as agent or page tools.

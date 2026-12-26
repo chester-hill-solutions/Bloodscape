@@ -15,13 +15,16 @@ static NSString *CommandUsagePath(void) {
 - (BOOL)sendAction:(SEL)action to:(id)target from:(id)sender {
     CrabWindowController *ui = [target isKindOfClass:CrabWindowController.class] ? target : nil;
     NSString *key = ui && action && !ui->_retired && !ActiveProfileIncognito(ui) ? NSStringFromSelector(action) : nil;
-    BOOL record = key && [gCommandSelectors containsObject:key];
+    BOOL record = gCommandUsage && key && [gCommandSelectors containsObject:key];
     BOOL handled = [super sendAction:action to:target from:sender];
     if (handled && record) {
         NSDictionary *previous = gCommandUsage[key];
         NSUInteger n = MIN([previous[@"uses"] unsignedIntegerValue],999999);
         gCommandUsage[key] = @{@"uses":@(n+1),@"last":@(NSDate.date.timeIntervalSince1970)};
-        WritePrivateJSON(CommandUsagePath(),gCommandUsage);
+        if (!WritePrivateJSON(CommandUsagePath(), gCommandUsage)) {
+            gCommandUsage = nil;
+            ShowError(@"Couldn’t save command rankings. Check support folder permissions and free space.");
+        }
     }
     return handled;
 }
@@ -35,9 +38,23 @@ static void LoadCommandUsage(void) {
                 [keys addObject:NSStringFromSelector(item.action)];
         }
     }
+    if (gCommandSelectors) { gCommandSelectors = keys; return; }
     gCommandSelectors = keys;
+    NSData *data;
+    if (!BNKReadStore(CommandUsagePath(), 1024 * 1024, &data)) {
+        ShowError(@"Couldn’t read command-usage.json. Command rankings won’t be saved this session.");
+        return;
+    }
+    id saved = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : @{};
+    if (![saved isKindOfClass:NSDictionary.class]) {
+        if (!BNKPreserveStore(CommandUsagePath(), data)) {
+            ShowError(@"Couldn’t back up command-usage.json. Command rankings won’t be saved this session.");
+            return;
+        }
+        ShowError(@"CrabScape saved a recovery copy of command-usage.json. Command rankings will start fresh.");
+        saved = @{};
+    }
     gCommandUsage = [NSMutableDictionary dictionary];
-    NSDictionary *saved = ReadJSONFile(CommandUsagePath());
     for (NSString *key in keys) {
         id entry = saved[key];
         if (![entry isKindOfClass:NSDictionary.class]) continue;

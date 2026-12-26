@@ -54,8 +54,7 @@ pub struct TabWriter {
 pub fn load_cooperation(path: str) -> CooperationFile needs { std.sys.Fs } {
     // A damaged or newer file may hold a pause or takeover. Never replace it with a grant.
     let unavailable = CooperationFile { schema_version: 0, paused: true }
-    if !(std.sys.Fs.exists(path) ?? true) { return CooperationFile {} }
-    let raw = std.sys.Fs.read_text(path) ?? return unavailable
+    let raw = (read_optional_text(path) ?? return unavailable) ?? return CooperationFile {}
     let c = std.json.decode<CooperationFile>(raw) ?? return unavailable
     if c.schema_version != 1 { return unavailable }
     c

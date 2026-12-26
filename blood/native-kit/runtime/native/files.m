@@ -22,7 +22,39 @@ BOOL BNKWithStoreLock(NSString *path, BOOL (^body)(void)) {
     return ok;
 }
 
-BOOL BNKWritePrivateData(NSString *path, NSData *data) {
+// Treat ENOENT separately from a symlink, a special file or a failed read.
+// The bytes and length come from the same open file across atomic renames.
+static BOOL ReadStore(NSString *path, NSUInteger limit, BOOL privateCopy, NSData **out) {
+    *out = nil;
+    if (!path.length) return NO;
+    int fd = open(path.fileSystemRepresentation, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return errno == ENOENT;
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > limit ||
+        (privateCopy && ((st.st_mode & 0077) || st.st_nlink != 1))) {
+        close(fd);
+        return NO;
+    }
+    NSMutableData *data = [NSMutableData dataWithLength:(NSUInteger)st.st_size];
+    NSUInteger offset = 0;
+    while (offset < data.length) {
+        ssize_t n = read(fd, (uint8_t *)data.mutableBytes + offset, data.length - offset);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        offset += (NSUInteger)n;
+    }
+    uint8_t extra;
+    BOOL ok = offset == data.length && read(fd, &extra, 1) == 0;
+    close(fd);
+    if (ok) *out = data;
+    return ok;
+}
+
+BOOL BNKReadStore(NSString *path, NSUInteger limit, NSData **out) {
+    return ReadStore(path, limit, NO, out);
+}
+
+static BOOL InstallPrivateData(NSString *path, NSData *data, BOOL exclusive) {
     if (!path.length || !data) return NO;
     NSString *tmp = [path stringByAppendingFormat:@".%@", NSUUID.UUID.UUIDString];
     int fd = open(tmp.fileSystemRepresentation, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
@@ -36,9 +68,34 @@ BOOL BNKWritePrivateData(NSString *path, NSData *data) {
         bytes += n;
         left -= n;
     }
-    BOOL ok = close(fd) == 0 && !left && rename(tmp.fileSystemRepresentation, path.fileSystemRepresentation) == 0;
-    if (!ok) unlink(tmp.fileSystemRepresentation);
+    BOOL ok = !left && fsync(fd) == 0;
+    if (close(fd)) ok = NO;
+    if (ok) ok = renamex_np(tmp.fileSystemRepresentation, path.fileSystemRepresentation, exclusive ? RENAME_EXCL : 0) == 0;
+    if (!ok) {
+        int error = errno;
+        unlink(tmp.fileSystemRepresentation);
+        errno = error;
+    }
     return ok;
+}
+
+BOOL BNKWritePrivateData(NSString *path, NSData *data) {
+    return InstallPrivateData(path, data, NO);
+}
+
+BOOL BNKPreserveStore(NSString *path, NSData *data) {
+    if (!path.length || !data) return NO;
+    NSString *stem = path.stringByDeletingPathExtension;
+    for (NSUInteger n = 1; n < 1000; n++) {
+        NSString *candidate = [NSString stringWithFormat:@"%@.recovery-%lu.json",stem,(unsigned long)n];
+        NSData *prior;
+        if (!ReadStore(candidate, data.length, YES, &prior)) continue;
+        if ([prior isEqual:data]) return YES;
+        if (prior) continue;
+        if (InstallPrivateData(candidate, data, YES)) return YES;
+        if (errno != EEXIST) return NO;
+    }
+    return NO;
 }
 
 // Settings and WebKit use one permission store. Hold the same per-file lock
@@ -77,26 +134,11 @@ static NSString *PermissionOriginString(WKSecurityOrigin *origin) {
     return out;
 }
 
-static BOOL PreservePermissionStore(NSString *path, NSData *data) {
-    NSString *stem = path.stringByDeletingPathExtension;
-    for (NSUInteger n = 1; n <= 1000; n++) {
-        NSString *candidate = [NSString stringWithFormat:@"%@.recovery-%lu.json",stem,(unsigned long)n];
-        if ([NSFileManager.defaultManager fileExistsAtPath:candidate]) {
-            if ([[NSData dataWithContentsOfFile:candidate] isEqual:data]) return YES;
-            continue;
-        }
-        return BNKWritePrivateData(candidate, data);
-    }
-    return NO;
-}
-
 static NSMutableDictionary *PermissionStore(NSString *path, BOOL recovering) {
     NSMutableDictionary *fresh = [@{@"schemaVersion": @1, @"scopes": @{}} mutableCopy];
-    struct stat attrs;
-    if (lstat(path.fileSystemRepresentation, &attrs) != 0) return errno == ENOENT ? fresh : nil;
-    if (!S_ISREG(attrs.st_mode) || attrs.st_size > 16 * 1024 * 1024) return nil;
-    NSData *data = [NSData dataWithContentsOfFile:path];
-    if (!data) return nil;
+    NSData *data;
+    if (!BNKReadStore(path, 16 * 1024 * 1024, &data)) return nil;
+    if (!data) return fresh;
     id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
     // A newer application may own this version, including its shape.
     if ([obj isKindOfClass:NSDictionary.class] && [obj[@"schemaVersion"] isKindOfClass:NSNumber.class] &&
@@ -117,7 +159,7 @@ static NSMutableDictionary *PermissionStore(NSString *path, BOOL recovering) {
         }
         if (valid) return [obj mutableCopy];
     }
-    if (recovering && PreservePermissionStore(path, data)) return fresh;
+    if (recovering && BNKPreserveStore(path, data)) return fresh;
     return nil;
 }
 

@@ -6,6 +6,7 @@ pub extern service Ui {
     fn read_request(mut bytes: [u8]) -> u64 = "crab_ui_read_request";
     fn complete(response: [u8]) -> () = "crab_ui_complete";
     fn stop() -> () = "crab_ui_stop";
+    fn storage_notice(folder: [u8], title: [u8], message: [u8]) -> () = "crab_ui_storage_notice";
     fn confirm(title: [u8], message: [u8]) -> u64 = "crab_ui_confirm";
 }
 

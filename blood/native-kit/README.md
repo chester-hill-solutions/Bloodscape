@@ -59,3 +59,7 @@ Fork improvements carried here:
 - `preview_person_turns` uses the authenticated local UI channel to deliver
   explicitly addressed private conversation snapshots in memory. It grants no
   live tab access and exposes no WebKit operations.
+- Host-only store helpers in `runtime/native/files.m` bound reads to regular
+  files, distinguish missing from unreadable data and install recovery copies
+  without replacing existing files. The UI and permission store use the same
+  mode-0600 atomic writer.

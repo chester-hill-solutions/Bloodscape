@@ -53,6 +53,8 @@ priv struct UiProfile {
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 priv struct UiScene {
+    @std.Json(rename: "batchID")
+    batch_id: str = ""
     windows: Vec<UiWindow> = []
     agent_profile_name: str = ""
     profiles: Vec<UiProfile> = []
@@ -315,20 +317,13 @@ priv fn reconcile_windows(mut w: crab.state.Workspace, scene: UiScene) -> bool {
     true
 }
 
-priv fn apply_ui_patch(mut w: crab.state.Workspace, text: str, support: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+priv fn apply_ui_patch(mut w: crab.state.Workspace, text: str, support: str) -> bool needs { std.sys.Fs } {
     let scene = std.json.decode<UiScene>(text) ?? return false
+    if !scene.batch_id.is_empty() && scene.batch_id == w.last_ui_batch { return true }
     let root = std.json.decode<std.json.Value>(text) ?? return false
     let next = w.clone()
-    apply_ui_ops(mut next, root, support)
-    if !reconcile_windows(mut next, scene) { return false }
-    strip_incognito_profiles(mut next)
-    if !scene.window_placements.is_empty() && !support.is_empty() {
-        let settings_path = std.path.join(support, "settings.json")
-        let settings = crab.state.load_settings(settings_path) ?? return false
-        settings.window_placements = scene.window_placements.clone()
-        settings.focused_window = scene.focused_window.clone()
-        if !(crab.state.save_settings(settings_path, settings) ?? false) { return false }
-    }
+    next.last_ui_batch = scene.batch_id.clone()
+    if !apply_ui_ops(mut next, root, support, .Some(scene)) { return false }
     w = next
     true
 }

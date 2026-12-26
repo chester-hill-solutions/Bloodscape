@@ -16,12 +16,15 @@ pub struct HistoryEntry {
 
 @derive(std.Json, std.Eq, std.Show)
 pub struct HistorySnapshot {
-    pub entries: Vec<HistoryEntry> = []
+    pub entries: Vec<HistoryEntry>
+    @std.Json(rename: "lastBatch", omit_empty)
+    pub last_batch: str = ""
 }
 
 pub struct History {
     pub limit: u64
     pub entries: Vec<HistoryEntry>
+    pub last_batch: str = ""
 }
 
 pub fn History.new(limit: u64) -> History {
@@ -45,9 +48,13 @@ pub fn History.record(mut h: History, url: str, title: str, profile: Option<crab
     match idx {
         .Some(i) => {
             let row = h.entries[i].clone()
-            h.entries[i].visited_at = at
-            h.entries[i].visit_count = row.visit_count + 1
-            if !title.is_empty() { h.entries[i].title = title.clone() }
+            if row.visit_count < std.u64.MAX { row.visit_count += 1 }
+            if at >= row.visited_at {
+                row.visited_at = at
+                if !title.is_empty() { row.title = title.clone() }
+                for k in 0..i { h.entries[i - k] = h.entries[i - k - 1].clone() }
+                h.entries[0] = row
+            } else { h.entries[i] = row }
         }
         .None => {
             let base = fresh_id("h", at)
@@ -166,4 +173,29 @@ priv fn history_search(entries: Vec<HistoryEntry>, query: str, limit: u64) -> Ve
     let out: Vec<HistoryEntry> = []
     for i in search.order(0.0) { out.push(entries[i].clone()) }
     out
+}
+
+pub enum HistoryEdit {
+    Visit { url: str, title: str, profile: Option<crab.protocol.StableId>, at: f64 }
+    Remove { url: str, id: str, profile: Option<crab.protocol.StableId> }
+    Clear { profile: Option<crab.protocol.StableId> }
+}
+
+priv fn apply_history_edit(mut h: History, edit: HistoryEdit) -> bool {
+    match edit {
+        .Visit { url, title, profile, at } => h.record(url, title, profile, at)
+        .Clear { profile } => {
+            if profile is .Some(pid) { let _ = h.remove_profile(pid) }
+            else { let _ = h.remove_all() }
+            true
+        }
+        .Remove { url, id, profile } => {
+            // AppKit gives new rows temporary IDs. The real history key is
+            // the URL and profile, even before the first durable write.
+            h.entries = h.entries.filter { row =>
+                row.profile_id != profile || if !url.is_empty() { row.url != url } else { row.id != id }
+            }
+            true
+        }
+    }
 }

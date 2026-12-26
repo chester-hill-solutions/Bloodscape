@@ -440,6 +440,28 @@ WebKit view. `playing` describes media playback, including silent movies.
 `set_muted` requires `act:tabs(own)`, an Agent tab ID and a boolean `muted`.
 It cannot change a shared personal tab.
 
+## Saving and recovery
+
+On quit, AppKit writes the public window state and pending edits to a private
+`ui-patch.json`. Blood checks the window and profile relationships, applies
+the edits and removes the file after the workspace save succeeds. If a save
+fails, leave the patch in place, check permissions and free space, and open
+CrabScape again. It retries the pending save before opening a window.
+The history and workspace files record the batch ID with the change, so a
+retry after a partial save does not count visits twice or undo a later
+workspace edit. An older build's unnumbered handoff is copied aside for
+manual recovery because it may already have been applied.
+
+Damaged library files or settings are copied byte for byte to a numbered
+`*.recovery-<n>.json` file with mode `0600` before starting fresh. The
+notice names the copies and can open the support folder in Finder. If
+history cannot be read or backed up, browsing can continue with recording
+disabled for that session. An unreadable workspace, bookmark, download or
+settings file blocks opening or saving until the problem is fixed. Newer
+workspace schemas and damaged conversation archives stay untouched.
+History writes lock the full read, edit and atomic replacement across UI
+and CLI processes. The CLI reports failed writes with a nonzero status.
+
 ## Downloads and private spaces
 
 Downloads are routed by native-kit into `~/Downloads` with sanitized unique

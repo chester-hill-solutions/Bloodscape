@@ -876,13 +876,14 @@ static NSMutableDictionary *LoadPageSessionsRoot(void) {
     NSString *path = PageSessionsPath();
     NSDictionary *file = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil];
     NSDictionary *stamp = file ? @{@"i":file[NSFileSystemFileNumber], @"size":file[NSFileSize], @"time":file[NSFileModificationDate]} : @{};
-    if ([stamp isEqual:gPageStamp] && gPageSnapshot) return [gPageSnapshot mutableCopy];
-    NSData *data = file ? [NSData dataWithContentsOfFile:path] : nil;
+    if (file && [stamp isEqual:gPageStamp] && gPageSnapshot) return [gPageSnapshot mutableCopy];
+    NSData *data;
+    if (!BNKReadStore(path, 16 * 1024 * 1024, &data)) return nil;
     id obj = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
-    if (file && (![obj isKindOfClass:NSDictionary.class] || ![obj[@"sessions"] isKindOfClass:NSArray.class])) return nil;
+    if (data && (![obj isKindOfClass:NSDictionary.class] || ![obj[@"sessions"] isKindOfClass:NSArray.class])) return nil;
     NSArray *sessions = obj[@"sessions"] ?: @[];
     for (id session in sessions) {
-        if (![session isKindOfClass:NSDictionary.class] || [session[@"isPrivate"] boolValue] ||
+        if (![session isKindOfClass:NSDictionary.class] || (session[@"isPrivate"] && ![session[@"isPrivate"] isEqual:@NO]) ||
             ![session[@"turns"] isKindOfClass:NSArray.class]) return nil;
         for (id turn in session[@"turns"]) if (![turn isKindOfClass:NSDictionary.class]) return nil;
     }
@@ -895,7 +896,8 @@ static BOOL SavePageSessionsRoot(NSDictionary *root) {
     NSString *path = PageSessionsPath();
     if (!path.length || !root[@"base"]) return NO;
     BOOL saved = BNKWithStoreLock(path, ^BOOL{
-        NSData *now = [NSData dataWithContentsOfFile:path];
+        NSData *now;
+        if (!BNKReadStore(path, 16 * 1024 * 1024, &now)) return NO;
         if (![(now ?: NSNull.null) isEqual:root[@"base"]]) return NO;
         if ([root[@"sessions"] count] > 100) return NO;
         NSData *encoded = [NSJSONSerialization dataWithJSONObject:@{@"sessions":root[@"sessions"]} options:0 error:nil];
@@ -1264,29 +1266,6 @@ static NSString *ConversationsPath(void) {
     return [gSupportPath stringByAppendingPathComponent:@"conversations.json"];
 }
 
-static void PreserveBrokenConversationsFile(NSString *path, NSData *data) {
-    static NSData *lastPreserved = nil;
-    if (!path.length || !data.length) return;
-    if (lastPreserved && [lastPreserved isEqualToData:data]) return;
-    lastPreserved = data;
-    NSString *dir = path.stringByDeletingLastPathComponent;
-    NSString *name = path.lastPathComponent;
-    NSString *stem = name.stringByDeletingPathExtension;
-    NSString *ext = name.pathExtension.length ? name.pathExtension : @"json";
-    NSUInteger n = 1;
-    while (n < 1000) {
-        NSString *leaf = [NSString stringWithFormat:@"%@.recovery-%lu.%@", stem, (unsigned long)n, ext];
-        NSString *candidate = [dir stringByAppendingPathComponent:leaf];
-        if (![[NSFileManager defaultManager] fileExistsAtPath:candidate]) {
-            if ([data writeToFile:candidate atomically:YES]) {
-                [[NSFileManager defaultManager] setAttributes:@{NSFilePosixPermissions: @0600} ofItemAtPath:candidate error:nil];
-            }
-            return;
-        }
-        n++;
-    }
-}
-
 static NSMutableArray<NSMutableDictionary *> *NormalizeSavedThreads(NSArray *rawThreads) {
     NSMutableArray *out = [NSMutableArray array];
     for (id item in rawThreads ?: @[]) {
@@ -1316,43 +1295,31 @@ static NSMutableArray<NSMutableDictionary *> *NormalizeSavedThreads(NSArray *raw
     return out;
 }
 
+static NSString *ValidateConversationsRoot(NSDictionary *root);
+
 static NSString *ReadConversationsRoot(NSMutableDictionary **outRoot) {
-    if (outRoot) *outRoot = nil;
+    *outRoot = nil;
     NSString *path = ConversationsPath();
-    if (!path.length) return @"No support directory is available for saved conversations.";
-    if (![[NSFileManager defaultManager] fileExistsAtPath:path]) {
-        if (outRoot) *outRoot = [NSMutableDictionary dictionaryWithDictionary:@{@"schemaVersion": @1, @"threads": [NSMutableArray array]}];
+    NSData *data;
+    if (!BNKReadStore(path, 64 * 1024 * 1024, &data))
+        return @"Couldn’t read conversations.json. Check permissions and the size of the archive.";
+    if (!data) {
+        *outRoot = [@{@"schemaVersion":@1, @"threads":@[]} mutableCopy];
         return nil;
     }
-    NSData *data = [NSData dataWithContentsOfFile:path];
-    if (!data) return @"The saved conversation archive could not be read and was left untouched.";
-    if (data.length > kSavedMaxBytes) {
-        PreserveBrokenConversationsFile(path, data);
-        return @"The saved conversation archive exceeds 16 MiB and was left untouched.";
+    id obj = data.length <= kSavedMaxBytes ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    NSNumber *version = [obj isKindOfClass:NSDictionary.class] ? ConversationNumber(obj, @"schemaVersion") : nil;
+    NSString *reason = nil;
+    if (data.length > kSavedMaxBytes) reason = @"The saved conversation archive exceeds 16 MiB.";
+    else if (version.integerValue > 1) reason = @"The saved conversation archive uses a newer format.";
+    else if (![version isEqual:@1] || CFGetTypeID((__bridge CFTypeRef)version) == CFBooleanGetTypeID())
+        reason = @"The saved conversation archive is damaged.";
+    else reason = ValidateConversationsRoot(obj);
+    if (reason.length) {
+        if (!BNKPreserveStore(path, data)) return @"Couldn’t back up conversations.json. The original is untouched. Check permissions and free space.";
+        return [reason stringByAppendingString:@" A recovery copy is in the support folder. Saving is paused."];
     }
-    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-    if (![obj isKindOfClass:NSDictionary.class]) {
-        PreserveBrokenConversationsFile(path, data);
-        return @"The saved conversation archive is corrupt and was left untouched.";
-    }
-    NSDictionary *dict = obj;
-    id ver = dict[@"schemaVersion"];
-    if (![ver isKindOfClass:NSNumber.class]) {
-        PreserveBrokenConversationsFile(path, data);
-        return @"The saved conversation archive is corrupt and was left untouched.";
-    }
-    NSInteger version = [ver integerValue];
-    if (version > 1) {
-        PreserveBrokenConversationsFile(path, data);
-        return @"The saved conversation archive uses a newer format and was left untouched.";
-    }
-    if (version != 1 || ![dict[@"threads"] isKindOfClass:NSArray.class]) {
-        PreserveBrokenConversationsFile(path, data);
-        return @"The saved conversation archive is corrupt and was left untouched.";
-    }
-    NSMutableDictionary *root = [dict mutableCopy];
-    root[@"threads"] = [NSMutableArray arrayWithArray:dict[@"threads"]];
-    if (outRoot) *outRoot = root;
+    *outRoot = [obj mutableCopy];
     return nil;
 }
 
@@ -1492,7 +1459,7 @@ static NSString *ValidateConversationsRoot(NSDictionary *root) {
     for (id item in threads) {
         if (![item isKindOfClass:NSDictionary.class]) return @"The saved conversation archive is malformed.";
         NSDictionary *thread = item;
-        if ([thread[@"isPrivate"] boolValue]) return @"Private conversations are not saved.";
+        if (thread[@"isPrivate"] && ![thread[@"isPrivate"] isEqual:@NO]) return @"Private conversations are not saved.";
         id reqs = thread[@"requests"];
         if (reqs && ![reqs isKindOfClass:NSArray.class]) return @"The saved conversation archive is malformed.";
         for (id ri in reqs ?: @[]) {
@@ -1516,55 +1483,40 @@ static NSString *WriteConversationsRoot(NSMutableDictionary *root) {
     if (!encoded) return @"The saved conversation archive could not be encoded.";
     NSString *path = ConversationsPath();
     if (!path.length) return @"No support directory is available for saved conversations.";
-    NSError *writeError = nil;
-    if (![encoded writeToFile:path options:NSDataWritingAtomic error:&writeError]) {
-        return @"Could not write conversations.json.";
-    }
-    [[NSFileManager defaultManager] setAttributes:@{NSFilePosixPermissions: @0600} ofItemAtPath:path error:nil];
+    if (!BNKWritePrivateData(path, encoded)) return @"Couldn’t write conversations.json. Check permissions and free space.";
     gConversationsArchiveError = nil;
     NSArray *raw = [root[@"threads"] isKindOfClass:NSArray.class] ? root[@"threads"] : @[];
     gSavedConversations = NormalizeSavedThreads(raw);
     return nil;
 }
 
-static NSString *UpsertSavedConversation(NSDictionary *thread) {
-    if (!thread) return @"The conversation could not be prepared for saving.";
-    NSMutableDictionary *root = nil;
-    NSString *error = ReadConversationsRoot(&root);
-    if (error.length) {
-        gConversationsArchiveError = error;
-        return error;
-    }
-    NSMutableArray *threads = [NSMutableArray arrayWithArray:root[@"threads"]];
-    NSString *tid = ConversationString(thread, @"id");
-    NSUInteger found = NSNotFound;
-    for (NSUInteger i = 0; i < threads.count; i++) {
-        if ([threads[i] isKindOfClass:NSDictionary.class] && [ConversationString(threads[i], @"id") isEqualToString:tid]) {
-            found = i;
-            break;
+// Re-read inside the same per-file lock used by the CLI. A background
+// update must not recreate a thread the person stopped saving elsewhere.
+static NSString *EditConversation(NSString *tid, NSDictionary *thread, BOOL explicitSave) {
+    if (!tid.length) return @"The conversation has no identifier.";
+    __block NSString *error;
+    BOOL acquired = BNKWithStoreLock(ConversationsPath(), ^BOOL{
+        NSMutableDictionary *root;
+        error = ReadConversationsRoot(&root);
+        if (error) return YES;
+        NSMutableArray *threads = [root[@"threads"] mutableCopy];
+        NSUInteger i = [threads indexOfObjectPassingTest:^BOOL(NSDictionary *row, __unused NSUInteger idx, __unused BOOL *stop) {
+            return [ConversationString(row, @"id") isEqual:tid];
+        }];
+        if (i == NSNotFound && (!thread || !explicitSave)) {
+            gSavedConversations = NormalizeSavedThreads(threads);
+            return YES;
         }
-    }
-    if (found != NSNotFound) threads[found] = thread; else [threads addObject:thread];
-    root[@"threads"] = threads;
-    return WriteConversationsRoot(root);
-}
-
-static NSString *RemoveSavedConversationById(NSString *psid) {
-    if (!psid.length) return nil;
-    NSMutableDictionary *root = nil;
-    NSString *error = ReadConversationsRoot(&root);
-    if (error.length) {
-        gConversationsArchiveError = error;
-        return error;
-    }
-    NSMutableArray *kept = [NSMutableArray array];
-    for (id item in root[@"threads"] ?: @[]) {
-        if (![item isKindOfClass:NSDictionary.class]) continue;
-        if ([ConversationString(item, @"id") isEqualToString:psid]) continue;
-        [kept addObject:item];
-    }
-    root[@"threads"] = kept;
-    return WriteConversationsRoot(root);
+        if (!thread) [threads removeObjectAtIndex:i];
+        else if (i == NSNotFound) [threads addObject:thread];
+        else threads[i] = thread;
+        root[@"threads"] = threads;
+        error = WriteConversationsRoot(root);
+        return YES;
+    });
+    if (!acquired) error = @"Couldn’t lock the saved conversation archive. Try again.";
+    gConversationsArchiveError = error;
+    return error;
 }
 
 static void SyncSavedConversationForTabIfSaved(CrabWindowController *ui, NSString *tabId);
@@ -1589,7 +1541,9 @@ static void SyncSavedConversationForTabIfSaved(CrabWindowController *ui, NSStrin
     NSDictionary *existing = FindSavedThreadInArchive(gSavedConversations, psid, profileId);
     NSMutableDictionary *thread = BuildSavedConversationForTab(ui, tabId, existing);
     if (!thread) return;
-    (void)UpsertSavedConversation(thread);
+    NSString *previous = gConversationsArchiveError;
+    NSString *error = EditConversation(psid, thread, NO);
+    if (error && ![previous isEqual:error]) ShowError(error);
 }
 
 static void UpdateChatSaveButton(CrabWindowController *ui) {
@@ -1817,15 +1771,19 @@ static NSString *WebOrigin(NSURL *url) {
 }
 
 static NSDictionary *ReadJSONFile(NSString *path) {
-    NSData *data = path.length ? [NSData dataWithContentsOfFile:path] : nil;
+    NSData *data;
+    if (!BNKReadStore(path, 16 * 1024 * 1024, &data)) return nil;
     id obj = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
     return [obj isKindOfClass:NSDictionary.class] ? obj : nil;
 }
 
 static NSDictionary *LoadCooperationRoot(void) {
     NSString *path = CooperationFilePath();
-    if (![NSFileManager.defaultManager fileExistsAtPath:path]) return @{@"schemaVersion":@1, @"paused":@NO, @"shares":@[]};
-    NSDictionary *root = ReadJSONFile(path);
+    NSData *data;
+    if (!BNKReadStore(path, 16 * 1024 * 1024, &data)) return nil;
+    if (!data) return @{@"schemaVersion":@1, @"paused":@NO, @"shares":@[]};
+    NSDictionary *root = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![root isKindOfClass:NSDictionary.class]) return nil;
     if (![ConversationNumber(root, @"schemaVersion") isEqual:@1] || ![root[@"shares"] isKindOfClass:NSArray.class] ||
         ![root[@"paused"] isKindOfClass:NSNumber.class]) return nil;
     for (id s in root[@"shares"]) {
@@ -2485,7 +2443,11 @@ static void UpdateLibraryButtons(CrabWindowController *ui) {
         ui->_workCheckButton.hidden = !workKind;
         ui->_workCheckButton.enabled = workKind && has && ![DisplayedWork(ui)[@"isPrivate"] boolValue];
     }
-    if (ui->_libraryClearButton) ui->_libraryClearButton.hidden = ![ui->_libraryKind isEqual:@"history"];
+    if (ui->_libraryClearButton) ui->_libraryClearButton.hidden = !gHistory || ![ui->_libraryKind isEqual:@"history"];
+    NSString *problem = savedKind ? gConversationsArchiveError : nil;
+    if (!gHistory && [ui->_libraryKind isEqual:@"history"]) problem = @"History is unavailable. Check access to history.json and reopen CrabScape.";
+    ui->_libraryNotice.hidden = !problem.length;
+    ui->_libraryNotice.stringValue = problem ?: @"";
     NSString *state = @"";
     if (workKind && has) state = ui->_libraryRows[(NSUInteger)selected][@"state"] ?: @"";
     if (ui->_workApproveButton) { ui->_workApproveButton.hidden = !workKind; ui->_workApproveButton.enabled = workKind && has && [state isEqual:@"readyForReview"]; }
@@ -2797,14 +2759,16 @@ static void LibraryRemoveRow(CrabWindowController *ui, NSDictionary *row, NSStri
     if ([kind isEqual:@"history"]) {
         NSString *rid = row[@"id"] ?: @"";
         for (NSInteger i = (NSInteger)gHistory.count - 1; i >= 0; i--) {
-            if ([gHistory[(NSUInteger)i][@"id"] isEqual:rid]) [gHistory removeObjectAtIndex:(NSUInteger)i];
+            NSDictionary *entry = gHistory[(NSUInteger)i];
+            if ([RowProfileId(entry) isEqual:pid] && [entry[@"id"] isEqual:rid]) [gHistory removeObjectAtIndex:(NSUInteger)i];
         }
-        AppendOp(@{@"kind": @"history_remove", @"id": rid, @"profile_id": pid});
+        AppendOp(@{@"kind": @"history_remove", @"id": rid, @"url": row[@"url"] ?: @"", @"profile_id": pid});
     } else if ([kind isEqual:@"bookmarks"]) {
         NSString *rid = row[@"id"] ?: @"";
         NSString *url = row[@"url"] ?: @"";
         for (NSInteger i = (NSInteger)gBookmarks.count - 1; i >= 0; i--) {
-            if ([gBookmarks[(NSUInteger)i][@"id"] isEqual:rid] || [gBookmarks[(NSUInteger)i][@"url"] isEqual:url]) {
+            NSDictionary *entry = gBookmarks[(NSUInteger)i];
+            if ([RowProfileId(entry) isEqual:pid] && [entry[@"url"] isEqual:url]) {
                 [gBookmarks removeObjectAtIndex:(NSUInteger)i];
             }
         }
@@ -2827,6 +2791,7 @@ static void LibraryRemoveRow(CrabWindowController *ui, NSDictionary *row, NSStri
 }
 
 static void LibraryClearHistory(CrabWindowController *ui) {
+    if (!gHistory) return;
     NSString *pid = ui->_space[@"profileId"] ?: @"";
     for (NSInteger i = (NSInteger)gHistory.count - 1; i >= 0; i--) {
         if ([RowProfileId(gHistory[(NSUInteger)i]) isEqual:pid]) [gHistory removeObjectAtIndex:(NSUInteger)i];
@@ -2882,11 +2847,11 @@ static BOOL SavePatch(void) {
     NSMutableArray *discarded = [NSMutableArray array];
     for (NSArray *ids in gDiscardedTabs.allValues) [discarded addObjectsFromArray:ids];
     [gWindowPlacements removeObjectsForKeys:gClosedWindows.array];
-    NSDictionary *patch = @{@"focusedWindow":FrontWindow()->_windowId, @"windowPlacements":gWindowPlacements.allValues,
+    NSDictionary *patch = @{@"batchID":NSUUID.UUID.UUIDString, @"focusedWindow":FrontWindow()->_windowId, @"windowPlacements":gWindowPlacements.allValues,
         @"windows":windows, @"closedWindows":gClosedWindows.array, @"discardedTabs":discarded,
         @"profiles":profiles, @"ops":gOps};
     NSData *data = [NSJSONSerialization dataWithJSONObject:patch options:0 error:nil];
-    return data && BNKWritePrivateData(gPatchPath, data);
+    return data && data.length <= 64 * 1024 * 1024 && BNKWritePrivateData(gPatchPath, data);
 }
 
 static BOOL RequestQuit(void) {
@@ -4914,6 +4879,16 @@ static NSMutableDictionary *BlankTab(NSString *url) {
         self->_libraryTable.doubleAction = @selector(libraryOpenSelected:);
         scroll.documentView = self->_libraryTable;
         [root addSubview:scroll];
+        self->_libraryNotice = [NSTextField wrappingLabelWithString:@""];
+        self->_libraryNotice.textColor = NSColor.secondaryLabelColor;
+        self->_libraryNotice.alignment = NSTextAlignmentCenter;
+        self->_libraryNotice.translatesAutoresizingMaskIntoConstraints = NO;
+        [root addSubview:self->_libraryNotice];
+        [NSLayoutConstraint activateConstraints:@[
+            [self->_libraryNotice.centerYAnchor constraintEqualToAnchor:scroll.centerYAnchor],
+            [self->_libraryNotice.leadingAnchor constraintEqualToAnchor:scroll.leadingAnchor constant:36],
+            [self->_libraryNotice.trailingAnchor constraintEqualToAnchor:scroll.trailingAnchor constant:-36]
+        ]];
         self->_workDetails = [NSTextView scrollableTextView];
         self->_workDetails.translatesAutoresizingMaskIntoConstraints = NO;
         self->_workDetails.borderType = NSBezelBorder;
@@ -5034,7 +5009,7 @@ static NSMutableDictionary *BlankTab(NSString *url) {
     if (row < 0 || (NSUInteger)row >= self->_libraryRows.count) return;
     NSDictionary *item = self->_libraryRows[(NSUInteger)row];
     if ([self->_libraryKind isEqual:@"saved"]) {
-        NSString *error = RemoveSavedConversationById(ConversationString(item, @"id"));
+        NSString *error = EditConversation(ConversationString(item, @"id"), nil, NO);
         if (error.length) ShowError(error);
         UpdateChatSaveButton(self);
         RefreshLibraryTable(self);
@@ -5143,12 +5118,12 @@ static NSMutableDictionary *BlankTab(NSString *url) {
     NSString *psid = [@"ps_" stringByAppendingString:tabId];
     NSDictionary *existing = FindSavedThreadInArchive(gSavedConversations, psid, profileId);
     if (existing) {
-        NSString *error = RemoveSavedConversationById(psid);
+        NSString *error = EditConversation(psid, nil, NO);
         if (error.length) { ShowError(error); return; }
     } else {
         NSMutableDictionary *thread = BuildSavedConversationForTab(self, tabId, nil);
         if (!thread) { ShowError(@"This conversation cannot be saved."); return; }
-        NSString *error = UpsertSavedConversation(thread);
+        NSString *error = EditConversation(psid, thread, YES);
         if (error.length) { ShowError(error); return; }
     }
     UpdateChatSaveButton(self);
@@ -7930,7 +7905,7 @@ uint64_t crab_ui_open_workspace(const void *stateBytes, size_t stateLen) {
         gConversationsArchiveError = nil;
         LoadSavedConversationsFromDisk();
         gOps = [NSMutableArray array];
-        gHistory = [NSMutableArray arrayWithArray:state[@"history"] ?: @[]];
+        gHistory = [state[@"history"] isKindOfClass:NSArray.class] ? [state[@"history"] mutableCopy] : nil;
         gBookmarks = [NSMutableArray arrayWithArray:state[@"bookmarks"] ?: @[]];
         gDownloads = [NSMutableArray array];
         for (NSDictionary *row in state[@"downloads"] ?: @[]) [gDownloads addObject:[row mutableCopy]];
@@ -8059,6 +8034,23 @@ void crab_ui_stop(void) {
             }
         }
         [gWindows removeAllObjects];
+    }
+}
+
+void crab_ui_storage_notice(const void *folder, size_t folderLen, const void *title, size_t titleLen, const void *message, size_t messageLen) {
+    @autoreleasepool {
+        [CrabBrowserApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+        if (!gLaunched) { [NSApp finishLaunching]; gLaunched = YES; }
+        [NSApp activateIgnoringOtherApps:YES];
+        NSAlert *alert = [NSAlert new];
+        alert.messageText = Text(title, titleLen);
+        alert.informativeText = Text(message, messageLen);
+        [alert addButtonWithTitle:@"OK"];
+        NSString *path = Text(folder, folderLen).stringByStandardizingPath;
+        if (path.length) [alert addButtonWithTitle:@"Show in Finder"];
+        if (alert.runModal == NSAlertSecondButtonReturn)
+            [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:path isDirectory:YES]]];
     }
 }
 

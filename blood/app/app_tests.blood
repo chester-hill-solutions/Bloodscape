@@ -796,7 +796,7 @@ test "ui ops rename pin profiles library" {
         patch.push("}")
         let root: std.json.Value = std.json.decode<std.json.Value>(patch)?
         let w = test_workspace()
-        apply_ui_ops(mut w, root, support.clone())
+        assert apply_ui_ops(mut w, root, support)
         let space = w.windows[0].spaces[0].clone()
         assert space.pinned.len() == 1 && space.pinned[0].custom_title == .Some("Renamed tab")
         let have_research = false
@@ -828,7 +828,7 @@ test "ui ops persist terminal downloads and keep private profiles session only" 
         patch.push("}")
         let root: std.json.Value = std.json.decode<std.json.Value>(patch)?
         let w = test_workspace()
-        apply_ui_ops(mut w, root, support.clone())
+        assert apply_ui_ops(mut w, root, support)
         let have_private = false
         for pf in w.profiles.clone() { if pf.id.raw_value == "pf_priv" { have_private = pf.is_incognito } }
         assert have_private
@@ -1088,7 +1088,7 @@ test "ui ops persist settings updates" {
         let patch = "{\"ops\":[{\"kind\":\"settings_update\",\"searchTemplate\":\"https://s.test/?q=%s\",\"defaultZoom\":1.25,\"downloadDir\":\"/tmp/crab-dl\",\"restoreSessionOnLaunch\":false}]}"
         let root: std.json.Value = std.json.decode<std.json.Value>(patch)?
         let w = test_workspace()
-        apply_ui_ops(mut w, root, support.clone())
+        assert apply_ui_ops(mut w, root, support)
         let s = crab.state.load_settings(std.path.join(support.clone(), "settings.json"))?
         assert s.search_template == "https://s.test/?q=%s"
         assert s.default_zoom > 1.24 && s.default_zoom < 1.26

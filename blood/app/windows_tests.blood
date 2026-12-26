@@ -146,3 +146,90 @@ test "windows start without loading prior pages when restore is off, preserving 
     configure_launch(mut s, w, settings, "https://start.test")
     assert s.focused_window == "ws_1"
 }
+
+test "pending UI batch retries after a later write fails without losing CLI visits or doubling the original" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("crab-retry")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let before = load_or_init_workspace(dir)?
+        let s = project_scene(before, "https://visit.test")
+        s.batch_id = "retry-this-save"
+        let text = std.json.encode(s)
+        let patch = text[..text.len()-1].clone()
+        patch.push(r#","ops":[{"kind":"history_add","url":"https://visit.test","profile_id":"pf_personal","at":1},{"kind":"settings_update","defaultZoom":1.5}]}"#)
+        let path = std.path.join(dir, "ui-patch.json")
+        let history = std.path.join(dir, "history.json")
+        let settings = std.path.join(dir, "settings.json")
+        assert crab.state.write_text_atomic(path, patch)?
+        std.sys.Fs.make_dir_all(settings)?
+        assert !finish_ui_patch(dir, true)
+        assert std.sys.Fs.read_text(path)? == patch
+        assert load_or_init_workspace(dir)? == before
+        assert crab.state.load_history(history, 10)?.entries.len() == 1
+        assert record_history(dir, "https://cli.test", "", .Some(pf_id("pf_personal")))
+        std.sys.Fs.remove_tree(settings)?
+        assert finish_ui_patch(dir, false)
+        assert !std.sys.Fs.exists(path)?
+        assert crab.state.load_settings(settings)?.default_zoom == 1.5
+        let w = load_or_init_workspace(dir)?
+        assert w.last_ui_batch == s.batch_id
+        assert crab.state.current_url(w, pf_id("ws_1")) == .Some("https://visit.test")
+        let h = crab.state.load_history(history, 10)?
+        assert h.entries.len() == 2 && h.entries[1].visit_count == 1
+        // Crash after the workspace rename but before unlink: a subsequent
+        // command must remain in force across the next launch.
+        assert crab.state.write_text_atomic(path, patch)?
+        let _ = crab.state.update_tab_url(mut w, pf_id("si_personal"), .Some("https://latest.test"))?
+        assert crab.state.save_workspace(workspace_path(dir), w)?
+        assert finish_ui_patch(dir, false)
+        assert !std.sys.Fs.exists(path)?
+        assert load_or_init_workspace(dir)? == w
+        assert crab.state.load_history(history, 10)?.entries == h.entries
+    }
+}
+
+test "bad pending UI files stay in place and older finished saves are preserved without replay" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("crab-previous")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let w = load_or_init_workspace(dir)?
+        let path = std.path.join(dir, "ui-patch.json")
+        assert finish_ui_patch(dir, false)
+        assert !finish_ui_patch(dir, true)
+        for text in ["{broken", "{}", r#"{"windows":[],"batchID":"unrecognized"}"#] {
+            assert crab.state.write_text_atomic(path, text)?
+            assert !finish_ui_patch(dir, false)
+            assert std.sys.Fs.read_text(path)? == text
+        }
+        let old = std.json.encode(project_scene(w, "https://old.test"))
+        assert crab.state.write_text_atomic(path, old)?
+        assert finish_ui_patch(dir, false)
+        assert !std.sys.Fs.exists(path)?
+        assert std.sys.Fs.read_text(std.path.join(dir, "ui-patch.recovery-1.json"))? == old
+        assert load_or_init_workspace(dir)? == w
+    }
+}
+
+test "library additions and removals use the profile and URL even for transient view IDs" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("crab-libscope")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let w = default_workspace()
+        let ops = r#"{"ops":[
+            {"kind":"history_add","url":"https://one.test","profile_id":"pf_personal","at":4},
+            {"kind":"history_add","url":"https://one.test","profile_id":"work","at":4},
+            {"kind":"bookmark_add","url":"https://one.test","profile_id":"pf_personal","at":4},
+            {"kind":"bookmark_add","url":"https://one.test","profile_id":"work","at":4},
+            {"kind":"bookmark_remove","url":"https://one.test","id":"ui1","profile_id":"pf_personal"},
+            {"kind":"history_remove","url":"https://one.test","id":"ui2","profile_id":"work"}
+        ]}"#
+        assert apply_ui_ops(mut w, std.json.decode<std.json.Value>(ops)?, dir)
+        let h = crab.state.load_history(std.path.join(dir, "history.json"), 10)?
+        let b = crab.state.load_bookmarks(std.path.join(dir, "bookmarks.json"), 10)?
+        assert h.entries.len() == 1 && h.entries[0].profile_id == .Some(pf_id("pf_personal"))
+        assert b.rows.len() == 1 && b.rows[0].profile_id == .Some(pf_id("work"))
+    }
+}

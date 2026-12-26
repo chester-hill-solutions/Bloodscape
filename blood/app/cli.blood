@@ -35,14 +35,19 @@ pub fn ensure_support(support: str) needs { std.sys.Fs } fails { std.sys.IoError
 pub fn load_or_init_workspace(support: str) -> crab.state.Workspace needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, crab.state.StateError } {
     ensure_support(support.clone())?
     let path = workspace_path(support)
-    match crab.state.load_workspace(path.clone())? {
-        .Some(w) => w
-        .None => {
-            let w = default_workspace()
-            let _ = crab.state.save_workspace(path, w.clone())?
-            w
-        }
-    }
+    if crab.state.load_workspace(path)? is .Some(w) { return w }
+    // Two fresh clients must not both replace the workspace with defaults.
+    let result = std.sys.Fs.with_lock("$path.lock", .Exclusive, || -> Option<crab.state.Workspace> {
+        .Some(read_or_create_workspace(path) ?? return .None)
+    })?
+    result ?? fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+}
+
+priv fn read_or_create_workspace(path: str) -> crab.state.Workspace needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, crab.state.StateError } {
+    if crab.state.load_workspace(path)? is .Some(w) { return w }
+    let w = default_workspace()
+    let _ = crab.state.save_workspace(path, w)?
+    w
 }
 
 pub fn load_workspace_or_report(support: str) -> Option<crab.state.Workspace> needs { std.sys.Fs, std.sys.Stdio } {
@@ -209,14 +214,10 @@ pub fn make_provider(support: str) -> LocalProvider needs { std.sys.Fs, std.sys.
     let bookmarks_path = std.path.join(support.clone(), "bookmarks.json")
     let downloads_path = std.path.join(support.clone(), "downloads.json")
     let settings_path = std.path.join(support.clone(), "settings.json")
-    let hr: Result<crab.state.History, ()> = try { .Ok(crab.state.load_history(history_path, 5000)?) } catch { _ => .Err(()) }
-    match hr { .Ok(h) => { p.history = h }, .Err(_) => {} }
-    let br: Result<crab.state.Bookmarks, ()> = try { .Ok(crab.state.load_bookmarks(bookmarks_path, 5000)?) } catch { _ => .Err(()) }
-    match br { .Ok(b) => { p.bookmarks = b }, .Err(_) => {} }
-    let dr: Result<crab.state.Downloads, ()> = try { .Ok(crab.state.load_downloads(downloads_path, 1000)?) } catch { _ => .Err(()) }
-    match dr { .Ok(d) => { p.downloads = d }, .Err(_) => {} }
-    let sr: Result<crab.state.Settings, ()> = try { .Ok(crab.state.load_settings(settings_path)?) } catch { _ => .Err(()) }
-    match sr { .Ok(s) => { p.settings = s }, .Err(_) => {} }
+    p.history = crab.state.load_history(history_path, crab.state.DEFAULT_HISTORY_LIMIT)?
+    p.bookmarks = crab.state.load_bookmarks(bookmarks_path, crab.state.DEFAULT_BOOKMARK_LIMIT)?
+    p.downloads = crab.state.load_downloads(downloads_path, crab.state.DEFAULT_DOWNLOAD_LIMIT)?
+    p.settings = crab.state.load_settings(settings_path)?
     let audit_path = std.path.join(support, "audit.jsonl")
     let opened: Result<crab.agent.AuditLog, ()> = try { .Ok(crab.agent.AuditLog.open(audit_path, 200)?) } catch { _ => .Err(()) }
     match opened {
@@ -226,18 +227,11 @@ pub fn make_provider(support: str) -> LocalProvider needs { std.sys.Fs, std.sys.
     p
 }
 
-pub fn record_history(support: str, url: str, title: str, profile: Option<crab.protocol.StableId>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+pub fn record_history(support: str, url: str, title: str, profile: Option<crab.protocol.StableId>) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if !crab.state.is_recordable(url) { return true }
     let path = std.path.join(support, "history.json")
-    let h: Option<crab.state.History> = try { .Some(crab.state.load_history(path.clone(), 5000)?) } catch { _ => .None }
-    match h {
-        .Some(hist) => {
-            let secs = std.time.wall_ns().to_f64() / 1000000000.0
-            let _ = hist.record(url, title, profile, secs)
-            let saved: Option<bool> = try { .Some(crab.state.save_history(path.clone(), hist)?) } catch { _ => .None }
-            let _ = saved
-        }
-        .None => {}
-    }
+    let at = now_seconds()
+    crab.state.update_history(path, "", [.Visit { url: url.clone(), title: title.clone(), profile: profile.clone(), at }])
 }
 
 pub fn cmd_tool(support: str, rest: Vec<str>) -> u8 needs { std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Env, kit.Native, std.sys.Clock, crab.ui.Ui } {
@@ -258,7 +252,7 @@ pub fn cmd_tool(support: str, rest: Vec<str>) -> u8 needs { std.sys.Random, std.
         .Ok(p) => p,
         .Err(_) => {
             if load_workspace_or_report(support.clone()) is .None { return 1 }
-            std.sys.Stdio.eprintln("crab: could not load workspace")
+            std.sys.Stdio.eprintln("crab: could not load browser stores; check permissions, recovery files and free space")
             return 1
         }
     }
@@ -366,127 +360,66 @@ pub fn next_ws_id(w: crab.state.Workspace, prefix: str) -> str {
     }
 }
 
-pub fn cmd_new_tab(support: str, url: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, kit.Native, std.sys.Clock } {
-    let w = match load_workspace_or_report(support.clone()) { .Some(x) => x, .None => return 1 }
-    let loc = match active_personal_space(w.clone()) { .Some(l) => l, .None => return 1 }
-    let wi = loc.0
-    let si = loc.1
-    let wid = w.windows[wi].id.clone()
-    let sid = w.windows[wi].spaces[si].id.clone()
-    let iid = next_ws_id(w.clone(), "si")
-    let pid = next_ws_id(w.clone(), "pn")
-    let r: Result<bool, ()> = try { .Ok(crab.state.open_tab(mut w, wid, sid, pf_id(pid.clone()), pf_id(iid.clone()), .None, .Some(url.clone()), true)?) } catch { _ => .Err(()) }
-    match r {
-        .Ok(_) => {}
-        .Err(_) => return 1
+// Run a whole CLI edit under the same lock that protects UI reconciliation
+// and MCP publication. A successful no-op (e.g. selecting the current tab)
+// is distinct from an operation that failed.
+priv fn edit_tab(mut w: crab.state.Workspace, loc: (u64, u64), cmd: str, arg: str, now: f64) -> bool fails { crab.state.StateError } {
+    let wid = w.windows[loc.0].id.clone()
+    let space = w.windows[loc.0].spaces[loc.1].clone()
+    let sid = space.id.clone()
+    if cmd == "new-tab" {
+        let pid = pf_id(next_ws_id(w, "pn"))
+        let iid = pf_id(next_ws_id(w, "si"))
+        return crab.state.open_tab(mut w, wid, sid, pid, iid, .None, .Some(arg.clone()), true)?
     }
-    let _saved_1: Option<bool> = try { .Some(crab.state.save_workspace(workspace_path(support.clone()), w.clone())?) } catch { _ => .None }
-    record_history(support, url.clone(), "", .Some(pf_id("pf_personal")))
-    let _ = try { std.sys.Stdio.write_out("ok\n")? } catch { _ => () }
-    0
-}
-
-pub fn cmd_navigate(support: str, url: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, kit.Native, std.sys.Clock } {
-    let w = match load_workspace_or_report(support.clone()) { .Some(x) => x, .None => return 1 }
-    let loc = match active_personal_space(w.clone()) { .Some(l) => l, .None => return 1 }
-    let sp = w.windows[loc.0].spaces[loc.1].clone()
-    let pi = match crab.state.active_pane_index(sp.clone()) { .Some(i) => i, .None => return 1 }
-    let iid = sp.content[pi].item_id.clone()
-    let _r: Result<bool, ()> = try { .Ok(crab.state.update_tab_url(mut w, iid, .Some(url.clone()))?) } catch { _ => .Err(()) }
-    let _saved_2: Option<bool> = try { .Some(crab.state.save_workspace(workspace_path(support.clone()), w.clone())?) } catch { _ => .None }
-    record_history(support, url.clone(), "", .Some(pf_id("pf_personal")))
-    let _ = try { std.sys.Stdio.write_out("ok\n")? } catch { _ => () }
-    0
-}
-
-pub fn cmd_close_tab(support: str, tab: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, kit.Native } {
-    let w = match load_workspace_or_report(support.clone()) { .Some(x) => x, .None => return 1 }
-    let loc = match active_personal_space(w.clone()) { .Some(l) => l, .None => return 1 }
-    let wid = w.windows[loc.0].id.clone()
-    let sid = w.windows[loc.0].spaces[loc.1].id.clone()
-    let iid = tab.clone()
-    if iid.is_empty() {
-        let sp = w.windows[loc.0].spaces[loc.1].clone()
-        let pi = match crab.state.active_pane_index(sp.clone()) { .Some(i) => i, .None => return 1 }
-        iid = sp.content[pi].item_id.raw_value.clone()
+    if cmd == "select-tab" || cmd == "focus-page" { return crab.state.select_item(mut w, wid, sid, pf_id(arg))? }
+    if cmd == "equalize-panes" { return crab.state.equalize_panes(mut w, wid, sid)? }
+    if cmd == "close-tab" && !arg.is_empty() { return crab.state.close_tab(mut w, wid, sid, pf_id(arg), true, now)? }
+    let pi = crab.state.active_pane_index(space) ?? fail .NoPaneAvailable
+    let pane = space.content[pi].clone()
+    if cmd == "navigate" || cmd == "open" { return crab.state.update_tab_url(mut w, pane.item_id, .Some(arg.clone()))? }
+    if cmd == "close-tab" { return crab.state.close_tab(mut w, wid, sid, pane.item_id, true, now)? }
+    if cmd == "rotate-panes" { return crab.state.toggle_pane_orientation(mut w, wid, sid, pane.id)? }
+    if cmd == "move-tab" {
+        let dir: crab.state.TabMove = if arg == "later" { .Later } else { .Earlier }
+        return crab.state.move_tab(mut w, wid, sid, pane.item_id, dir)?
     }
-    let r: Result<bool, ()> = try { .Ok(crab.state.close_tab(mut w, wid, sid, pf_id(iid), true, 0.0)?) } catch { _ => .Err(()) }
-    match r { .Ok(_) => {}, .Err(_) => return 1 }
-    let _saved: Option<bool> = try { .Some(crab.state.save_workspace(workspace_path(support.clone()), w.clone())?) } catch { _ => .None }
-    let _ = try { std.sys.Stdio.write_out("ok\n")? } catch { _ => () }
-    0
+    if cmd == "split" {
+        let pid = pf_id(next_ws_id(w, "pn"))
+        let iid = pf_id(next_ws_id(w, "si"))
+        let arrangement: crab.state.PaneArrangement = if arg == "column" { .Column } else { .Row }
+        return crab.state.split_pane(mut w, wid, sid, pane.id, pid, iid, .None, .Some("about:blank"), arrangement, false)?
+    }
+    fail .UnknownItem
 }
 
-pub fn cmd_select_tab(support: str, tab: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, kit.Native } {
-    let w = match load_workspace_or_report(support.clone()) { .Some(x) => x, .None => return 1 }
-    let loc = match active_personal_space(w.clone()) { .Some(l) => l, .None => return 1 }
-    let wid = w.windows[loc.0].id.clone()
-    let sid = w.windows[loc.0].spaces[loc.1].id.clone()
-    let r: Result<bool, ()> = try { .Ok(crab.state.select_item(mut w, wid, sid, pf_id(tab.clone()))?) } catch { _ => .Err(()) }
-    match r { .Ok(_) => {}, .Err(_) => return 1 }
-    let _saved_3: Option<bool> = try { .Some(crab.state.save_workspace(workspace_path(support.clone()), w.clone())?) } catch { _ => .None }
-    let _ = try { std.sys.Stdio.write_out("ok\n")? } catch { _ => () }
-    0
-}
-
-pub fn cmd_split(support: str, arrangement: crab.state.PaneArrangement) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, kit.Native } {
-    let w = match load_workspace_or_report(support.clone()) { .Some(x) => x, .None => return 1 }
-    let loc = match active_personal_space(w.clone()) { .Some(l) => l, .None => return 1 }
-    let wid = w.windows[loc.0].id.clone()
-    let sid = w.windows[loc.0].spaces[loc.1].id.clone()
-    let sp = w.windows[loc.0].spaces[loc.1].clone()
-    let pi = match crab.state.active_pane_index(sp.clone()) { .Some(i) => i, .None => return 1 }
-    let source_pane = sp.content[pi].id.clone()
-    let iid = next_ws_id(w.clone(), "si")
-    let pid = next_ws_id(w.clone(), "pn")
-    let r: Result<bool, ()> = try { .Ok(crab.state.split_pane(mut w, wid, sid, source_pane, pf_id(pid), pf_id(iid), .None, .Some("about:blank"), arrangement, false)?) } catch { _ => .Err(()) }
-    match r { .Ok(_) => {}, .Err(_) => return 1 }
-    let _saved_4: Option<bool> = try { .Some(crab.state.save_workspace(workspace_path(support.clone()), w.clone())?) } catch { _ => .None }
-    let _ = try { std.sys.Stdio.write_out("ok\n")? } catch { _ => () }
-    0
-}
-
-pub fn cmd_rotate(support: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, kit.Native } {
-    let w = match load_workspace_or_report(support.clone()) { .Some(x) => x, .None => return 1 }
-    let loc = match active_personal_space(w.clone()) { .Some(l) => l, .None => return 1 }
-    let wid = w.windows[loc.0].id.clone()
-    let sid = w.windows[loc.0].spaces[loc.1].id.clone()
-    let sp = w.windows[loc.0].spaces[loc.1].clone()
-    let pi = match crab.state.active_pane_index(sp.clone()) { .Some(i) => i, .None => return 1 }
-    let pane_id = sp.content[pi].id.clone()
-    let r: Result<bool, ()> = try { .Ok(crab.state.toggle_pane_orientation(mut w, wid, sid, pane_id)?) } catch { _ => .Err(()) }
-    match r { .Ok(_) => {}, .Err(_) => return 1 }
-    let _saved_5: Option<bool> = try { .Some(crab.state.save_workspace(workspace_path(support.clone()), w.clone())?) } catch { _ => .None }
-    let _ = try { std.sys.Stdio.write_out("ok\n")? } catch { _ => () }
-    0
-}
-
-pub fn cmd_equalize(support: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, kit.Native } {
-    let w = match load_workspace_or_report(support.clone()) { .Some(x) => x, .None => return 1 }
-    let loc = match active_personal_space(w.clone()) { .Some(l) => l, .None => return 1 }
-    let wid = w.windows[loc.0].id.clone()
-    let sid = w.windows[loc.0].spaces[loc.1].id.clone()
-    let r: Result<bool, ()> = try { .Ok(crab.state.equalize_panes(mut w, wid, sid)?) } catch { _ => .Err(()) }
-    match r { .Ok(_) => {}, .Err(_) => return 1 }
-    let _saved_6: Option<bool> = try { .Some(crab.state.save_workspace(workspace_path(support.clone()), w.clone())?) } catch { _ => .None }
-    let _ = try { std.sys.Stdio.write_out("ok\n")? } catch { _ => () }
-    0
-}
-
-pub fn cmd_move_tab(support: str, dir_text: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, kit.Native } {
-    let w = match load_workspace_or_report(support.clone()) { .Some(x) => x, .None => return 1 }
-    let loc = match active_personal_space(w.clone()) { .Some(l) => l, .None => return 1 }
-    let wid = w.windows[loc.0].id.clone()
-    let sid = w.windows[loc.0].spaces[loc.1].id.clone()
-    let sp = w.windows[loc.0].spaces[loc.1].clone()
-    let pi = match crab.state.active_pane_index(sp.clone()) { .Some(i) => i, .None => return 1 }
-    let iid = sp.content[pi].item_id.clone()
-    let dir: crab.state.TabMove = if dir_text == "later" { .Later } else { .Earlier }
-    let r: Result<bool, ()> = try { .Ok(crab.state.move_tab(mut w, wid, sid, iid, dir)?) } catch { _ => .Err(()) }
-    match r { .Ok(_) => {}, .Err(_) => return 1 }
-    let _saved_7: Option<bool> = try { .Some(crab.state.save_workspace(workspace_path(support.clone()), w.clone())?) } catch { _ => .None }
-    let _ = try { std.sys.Stdio.write_out("ok\n")? } catch { _ => () }
-    0
+priv fn cmd_tab(support: str, cmd: str, rest: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let navigates = cmd == "navigate" || cmd == "open" || cmd == "new-tab"
+    if rest.len() < 2 && (cmd == "select-tab" || cmd == "focus-page" || (navigates && cmd != "new-tab")) {
+        std.sys.Stdio.eprintln(if navigates { "crab: navigate needs a URL" } else { "crab: select-tab needs an id" })
+        return 2
+    }
+    let arg = if rest.len() > 1 { rest[1].clone() } else if cmd == "new-tab" { "about:blank" } else { "" }
+    ensure_support(support) ?? { std.sys.Stdio.eprintln("crab: cannot open the support directory"); return 1 }
+    let path = workspace_path(support)
+    std.sys.Fs.with_lock("$path.lock", .Exclusive, || -> u8 {
+        let w = read_or_create_workspace(path) ?? { std.sys.Stdio.eprintln("crab: cannot open workspace.json"); return 1 }
+        let loc = active_personal_space(w) ?? { std.sys.Stdio.eprintln("crab: no personal space is active"); return 1 }
+        let profile = w.windows[loc.0].spaces[loc.1].profile_id.clone()
+        let changed = try { edit_tab(mut w, loc, cmd, arg, now_seconds())? } catch {
+            e => { std.sys.Stdio.eprintln("crab: ${crab.state.err_message(e)}"); return 1 }
+        }
+        if changed && !(crab.state.save_workspace(path, w) ?? false) {
+            std.sys.Stdio.eprintln("crab: could not save workspace.json; check permissions and free space")
+            return 1
+        }
+        if navigates && !record_history(support, arg, "", .Some(profile)) {
+            std.sys.Stdio.eprintln("crab: tab saved, but history.json could not be updated")
+            return 1
+        }
+        std.sys.Stdio.write_out("ok\n") ?? return 1
+        0
+    }) ?? { std.sys.Stdio.eprintln("crab: could not lock workspace.json"); return 1 }
 }
 
 pub fn cmd_fetch(support: str, url: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, kit.Native } {
@@ -575,20 +508,6 @@ priv fn ui_profile_incognito(w: crab.state.Workspace, pid: str) -> bool {
     false
 }
 
-priv fn ui_obj_u64(v: std.json.Value, key: str) -> u64 {
-    match obj_get(v, key) {
-        .Some(x) => x.as_u64() ?? 0
-        .None => 0
-    }
-}
-
-priv fn ui_obj_f64(v: std.json.Value, key: str, fallback: f64) -> f64 {
-    match obj_get(v, key) {
-        .Some(x) => x.as_f64() ?? fallback
-        .None => fallback
-    }
-}
-
 priv fn strip_incognito_profiles(mut w: crab.state.Workspace) {
     let removed: Vec<str> = []
     let keep_profiles: Vec<crab.state.Profile> = []
@@ -612,10 +531,96 @@ priv fn strip_incognito_profiles(mut w: crab.state.Workspace) {
     }
 }
 
-priv fn apply_ui_ops(mut w: crab.state.Workspace, root: std.json.Value, support: str) needs { std.sys.Fs, std.sys.Clock } {
+@derive(std.Json)
+priv struct LibraryEdit {
+    kind: str
+    id: str = ""
+    profile_id: str = ""
+    title: str = ""
+    url: str = ""
+    at: f64 = 0.0
+    file_name: str = "Download"
+    source_url: str = ""
+    destination: str = ""
+    state: str = "completed"
+    received_bytes: u64 = 0
+    total_bytes: u64 = 0
+    started_at: f64 = 0.0
+}
+
+priv struct UiChanges {
+    history: Vec<crab.state.HistoryEdit> = []
+    bookmarks: Vec<LibraryEdit> = []
+    downloads: Vec<LibraryEdit> = []
+    settings: Option<crab.state.Settings> = .None
+}
+
+priv fn edit_profile(edit: LibraryEdit) -> Option<crab.protocol.StableId> {
+    if edit.profile_id.is_empty() { .None } else { .Some(pf_id(edit.profile_id)) }
+}
+
+priv fn commit_ui_stores(changes: UiChanges, scene: UiScene, support: str) -> bool needs { std.sys.Fs } {
+    if !changes.bookmarks.is_empty() {
+        let path = std.path.join(support, "bookmarks.json")
+        let b = crab.state.load_bookmarks(path, crab.state.DEFAULT_BOOKMARK_LIMIT) ?? return false
+        for e in changes.bookmarks {
+            let profile = edit_profile(e)
+            if e.kind == "bookmark_add" {
+                if !b.add(e.url, e.title, profile, e.at) { return false }
+            } else {
+                b.rows = b.rows.filter { row =>
+                    row.profile_id != profile || if !e.url.is_empty() { row.url != e.url } else { row.id != e.id }
+                }
+            }
+        }
+        if !(crab.state.save_bookmarks(path, b) ?? false) { return false }
+    }
+    if !changes.history.is_empty() {
+        let path = std.path.join(support, "history.json")
+        if !crab.state.update_history(path, scene.batch_id, changes.history) { return false }
+    }
+    for e in changes.downloads {
+        if e.id.is_empty() { return false }
+        let path = std.path.join(support, "downloads.json")
+        let row: Option<crab.state.Download> = if e.kind == "downloads_remove" { .None } else {
+            .Some(crab.state.Download {
+                id: e.id.clone(), file_name: e.file_name.clone(),
+                source_url: if e.source_url.is_empty() { .None } else { .Some(e.source_url.clone()) },
+                destination: if e.destination.is_empty() { .None } else { .Some(e.destination.clone()) },
+                received_bytes: e.received_bytes, total_bytes: e.total_bytes,
+                state: if e.state == "failed" { .Failed } else if e.state == "canceled" { .Canceled } else { .Completed },
+                started_at: if e.started_at > 0.0 { e.started_at } else { e.at },
+                profile_id: edit_profile(e)
+            })
+        }
+        if crab.state.update_download(path, e.id, row).is_none() { return false }
+    }
+    if changes.settings.is_some() || (!scene.window_placements.is_empty() && !support.is_empty()) {
+        let path = std.path.join(support, "settings.json")
+        return std.sys.Fs.with_lock("$path.lock", .Exclusive, || -> bool {
+            let settings = crab.state.load_settings(path) ?? return false
+            if changes.settings is .Some(s) {
+                settings.search_template = s.search_template.clone()
+                settings.default_zoom = s.default_zoom
+                settings.download_dir = s.download_dir.clone()
+                settings.restore_session_on_launch = s.restore_session_on_launch
+            }
+            if !scene.window_placements.is_empty() {
+                settings.window_placements = scene.window_placements.clone()
+                settings.focused_window = scene.focused_window.clone()
+            }
+            crab.state.save_settings(path, settings) ?? false
+        }) ?? false
+    }
+    true
+}
+
+priv fn apply_ui_ops(mut w: crab.state.Workspace, root: std.json.Value, support: str, scene: Option<UiScene> = .None) -> bool needs { std.sys.Fs } {
+    let changes = UiChanges {}
     let raw = match obj_get(root, "ops") {
-        .Some(.List { items }) => items,
-        _ => return ()
+        .Some(.List { items }) => items
+        .None => std.buf.new<std.json.Value>()
+        _ => return false
     }
     let entries = std.buf.view_of(raw)
     for i in 0..entries.len() {
@@ -722,148 +727,35 @@ priv fn apply_ui_ops(mut w: crab.state.Workspace, root: std.json.Value, support:
             let res: Result<Vec<crab.protocol.StableId>, ()> = try { .Ok(crab.state.delete_profile(mut w, crab.protocol.id(pid))?) } catch { _ => .Err(()) }
             let _ = res
         }
-        if kind == "bookmark_add" {
-            let url = ui_obj_str(entry.clone(), "url") ?? ""
-            let title = ui_obj_str(entry.clone(), "title") ?? ""
-            let pid = ui_obj_str(entry.clone(), "profile_id") ?? ""
-            if ui_profile_incognito(w.clone(), pid.clone()) { continue }
-            let at = match obj_get(entry.clone(), "at") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
-            let prof: Option<crab.protocol.StableId> = if pid.is_empty() { .None } else { .Some(crab.protocol.id(pid)) }
-            let bpath = std.path.join(support.clone(), "bookmarks.json")
-            let loaded: Result<crab.state.Bookmarks, ()> = try { .Ok(crab.state.load_bookmarks(bpath.clone(), 5000)?) } catch { _ => .Err(()) }
-            let b = match loaded { .Ok(x) => x, .Err(_) => crab.state.Bookmarks.new(5000) }
-            if crab.state.Bookmarks.add(mut b, url, title, prof, at) {
-                let saved: Option<bool> = try { .Some(crab.state.save_bookmarks(bpath.clone(), b)?) } catch { _ => .None }
-                let _ = saved
-            }
-        }
-        if kind == "bookmark_remove" {
-            let id_raw = ui_obj_str(entry.clone(), "id") ?? ""
-            let url = ui_obj_str(entry.clone(), "url") ?? ""
-            let bpid = ui_obj_str(entry.clone(), "profile_id") ?? ""
-            if ui_profile_incognito(w.clone(), bpid.clone()) { continue }
-            let bpath = std.path.join(support.clone(), "bookmarks.json")
-            let loaded: Result<crab.state.Bookmarks, ()> = try { .Ok(crab.state.load_bookmarks(bpath.clone(), 5000)?) } catch { _ => .Err(()) }
-            let b = match loaded { .Ok(x) => x, .Err(_) => crab.state.Bookmarks.new(5000) }
-            let changed = if !id_raw.is_empty() {
-                if crab.state.Bookmarks.remove_id(mut b, id_raw.clone()) { true } else { crab.state.Bookmarks.remove_url(mut b, url.clone()) }
-            } else {
-                crab.state.Bookmarks.remove_url(mut b, url.clone())
-            }
-            if changed {
-                let saved: Option<bool> = try { .Some(crab.state.save_bookmarks(bpath.clone(), b)?) } catch { _ => .None }
-                let _ = saved
-            }
-        }
-        if kind == "history_add" {
-            let url = ui_obj_str(entry.clone(), "url") ?? ""
-            let title = ui_obj_str(entry.clone(), "title") ?? ""
-            let pid = ui_obj_str(entry.clone(), "profile_id") ?? ""
-            if ui_profile_incognito(w.clone(), pid.clone()) { continue }
-            let at = match obj_get(entry.clone(), "at") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
-            let prof: Option<crab.protocol.StableId> = if pid.is_empty() { .None } else { .Some(crab.protocol.id(pid)) }
-            let hpath = std.path.join(support.clone(), "history.json")
-            let loaded: Result<crab.state.History, ()> = try { .Ok(crab.state.load_history(hpath.clone(), 5000)?) } catch { _ => .Err(()) }
-            let h = match loaded { .Ok(x) => x, .Err(_) => crab.state.History.new(5000) }
-            if crab.state.History.record(mut h, url, title, prof, at) {
-                let saved: Option<bool> = try { .Some(crab.state.save_history(hpath.clone(), h)?) } catch { _ => .None }
-                let _ = saved
-            }
-        }
-        if kind == "history_remove" {
-            let id_raw = ui_obj_str(entry.clone(), "id") ?? ""
-            let hpid = ui_obj_str(entry.clone(), "profile_id") ?? ""
-            if ui_profile_incognito(w.clone(), hpid.clone()) { continue }
-            let hpath = std.path.join(support.clone(), "history.json")
-            let loaded: Result<crab.state.History, ()> = try { .Ok(crab.state.load_history(hpath.clone(), 5000)?) } catch { _ => .Err(()) }
-            let h = match loaded { .Ok(x) => x, .Err(_) => crab.state.History.new(5000) }
-            if crab.state.History.remove_id(mut h, id_raw) {
-                let saved: Option<bool> = try { .Some(crab.state.save_history(hpath.clone(), h)?) } catch { _ => .None }
-                let _ = saved
-            }
-        }
-        if kind == "history_clear" {
-            let pid = ui_obj_str(entry.clone(), "profile_id") ?? ""
-            if ui_profile_incognito(w.clone(), pid.clone()) { continue }
-            let hpath = std.path.join(support.clone(), "history.json")
-            let loaded: Result<crab.state.History, ()> = try { .Ok(crab.state.load_history(hpath.clone(), 5000)?) } catch { _ => .Err(()) }
-            let h = match loaded { .Ok(x) => x, .Err(_) => crab.state.History.new(5000) }
-            let _ = if pid.is_empty() { crab.state.History.remove_all(mut h) } else { crab.state.History.remove_profile(mut h, crab.protocol.id(pid)); true }
-            let saved: Option<bool> = try { .Some(crab.state.save_history(hpath.clone(), h)?) } catch { _ => .None }
-            let _ = saved
-        }
-        if kind == "download_record" {
-            let pid = ui_obj_str(entry.clone(), "profile_id") ?? ""
-            if ui_profile_incognito(w.clone(), pid.clone()) { continue }
-            let id_raw = ui_obj_str(entry.clone(), "id") ?? ""
-            if id_raw.is_empty() { continue }
-            let file_name = ui_obj_str(entry.clone(), "file_name") ?? "Download"
-            let source_url = ui_obj_str(entry.clone(), "source_url") ?? ""
-            let destination = ui_obj_str(entry.clone(), "destination") ?? ""
-            let state_raw = ui_obj_str(entry.clone(), "state") ?? "completed"
-            let state: crab.state.DownloadState = if state_raw == "failed" { .Failed } else if state_raw == "canceled" { .Canceled } else { .Completed }
-            let received = ui_obj_u64(entry.clone(), "received_bytes")
-            let total = ui_obj_u64(entry.clone(), "total_bytes")
-            let started_at = ui_obj_f64(entry.clone(), "started_at", ui_obj_f64(entry.clone(), "at", 0.0))
-            let prof: Option<crab.protocol.StableId> = if pid.is_empty() { .None } else { .Some(crab.protocol.id(pid)) }
-            let row = crab.state.Download {
-                id: id_raw,
-                file_name: file_name,
-                source_url: if source_url.is_empty() { .None } else { .Some(source_url) },
-                destination: if destination.is_empty() { .None } else { .Some(destination) },
-                received_bytes: received,
-                total_bytes: total,
-                state: state,
-                started_at: started_at,
-                profile_id: prof
-            }
-            let dpath = std.path.join(support.clone(), "downloads.json")
-            let _ = crab.state.update_download(dpath, row.id, .Some(row.clone()))
-        }
-        if kind == "downloads_remove" {
-            let id_raw = ui_obj_str(entry.clone(), "id") ?? ""
-            let dpid = ui_obj_str(entry.clone(), "profile_id") ?? ""
-            if ui_profile_incognito(w.clone(), dpid.clone()) { continue }
-            let dpath = std.path.join(support.clone(), "downloads.json")
-            let _ = crab.state.update_download(dpath, id_raw, .None)
-        }
         if kind == "settings_update" {
-            let spath = std.path.join(support.clone(), "settings.json")
-            let loaded: Result<crab.state.Settings, ()> = try { .Ok(crab.state.load_settings(spath.clone())?) } catch { _ => .Err(()) }
-            let s = match loaded { .Ok(x) => x, .Err(_) => crab.state.Settings.default() }
-            let ok = true
-            match ui_obj_str(entry.clone(), "searchTemplate") {
-                .Some(t) => {
-                    let res: Result<bool, ()> = try { .Ok(crab.state.Settings.set_search_template(mut s, t)?) } catch { _ => .Err(()) }
-                    if res is .Err(_) { ok = false }
-                }
-                .None => {}
+            let s = std.json.decode<crab.state.Settings>(std.json.encode(entry)) ?? return false
+            if !(crab.state.Settings.validate(s) ?? false) { return false }
+            changes.settings = .Some(s)
+        }
+        if kind == "bookmark_add" || kind == "bookmark_remove" || kind == "history_add" ||
+           kind == "history_remove" || kind == "history_clear" || kind == "download_record" || kind == "downloads_remove" {
+            let e = std.json.decode<LibraryEdit>(std.json.encode(entry)) ?? return false
+            if ui_profile_incognito(w, e.profile_id) { continue }
+            if kind.starts_with("bookmark_") { changes.bookmarks.push(e) }
+            else if kind.starts_with("history_") {
+                let profile = edit_profile(e)
+                if kind == "history_add" {
+                    changes.history.push(.Visit { url: e.url, title: e.title, profile, at: e.at })
+                } else if kind == "history_clear" { changes.history.push(.Clear { profile }) }
+                else { changes.history.push(.Remove { id: e.id, url: e.url, profile }) }
             }
-            match obj_get(entry.clone(), "defaultZoom") {
-                .Some(v) => {
-                    let z = v.as_f64() ?? 1.0
-                    let res: Result<bool, ()> = try { .Ok(crab.state.Settings.set_default_zoom(mut s, z)?) } catch { _ => .Err(()) }
-                    if res is .Err(_) { ok = false }
-                }
-                .None => {}
-            }
-            let dir_val = ui_obj_str(entry.clone(), "downloadDir") ?? ""
-            let dres: Result<bool, ()> = try { .Ok(crab.state.Settings.set_download_dir(mut s, if dir_val.is_empty() { Option.None } else { Option.Some(dir_val.clone()) })?) } catch { _ => .Err(()) }
-            if dres is .Err(_) { ok = false }
-            match obj_get(entry.clone(), "restoreSessionOnLaunch") {
-                .Some(v) => { let _ = crab.state.Settings.set_restore_session_on_launch(mut s, v.as_bool() ?? true) }
-                .None => {}
-            }
-            if ok {
-                let saved: Option<bool> = try { .Some(crab.state.save_settings(spath.clone(), s)?) } catch { _ => .None }
-                let _ = saved
-            }
+            else { changes.downloads.push(e) }
         }
     }
+    if scene is .Some(snapshot) {
+        if !reconcile_windows(mut w, snapshot) { return false }
+        strip_incognito_profiles(mut w)
+    }
+    commit_ui_stores(changes, scene ?? UiScene {}, support)
 }
 
 pub fn cmd_ui(support: str, url_override: str, shell_control: bool) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, kit.Native, crab.ui.Ui } fails { std.sys.IoError } {
-    ensure_support(support)?
+    ensure_support(support) ?? return ui_store_blocked(support, "the support folder")
     let lock = std.path.join(support, "ui.lock")
     std.sys.Fs.with_lock(lock, .ExclusiveNonBlocking, || -> u8 {
         run_workspace_ui(support, url_override, shell_control) ?? {
@@ -871,7 +763,7 @@ pub fn cmd_ui(support: str, url_override: str, shell_control: bool) -> u8 needs 
             return 1
         }
     }) ?? {
-        std.sys.Stdio.eprintln("crab: this workspace is already open or could not be locked. Use File → New Window in the running browser.")
+        ui_storage_notice(support, "Couldn’t open this workspace", "If CrabScape is already running, choose File → New Window. Otherwise, check that the support folder is writable.")
         return 1
     }
 }
@@ -896,45 +788,74 @@ priv fn ui_response(mut inbox: WorkInbox, support: str, input: str) -> str needs
     inbox_response(mut inbox, support, input)
 }
 
+priv fn ui_storage_notice(support: str, title: str, detail: str) needs { std.sys.Stdio, crab.ui.Ui } {
+    std.sys.Stdio.eprintln("crab: $title: $detail")
+    crab.ui.Ui.storage_notice(std.bytes.of_str(support), std.bytes.of_str(title), std.bytes.of_str(detail))
+}
+
+priv fn ui_store_blocked(support: str, name: str) -> u8 needs { std.sys.Stdio, crab.ui.Ui } {
+    ui_storage_notice(support, "Couldn’t open $name", "Check the file, permissions and available disk space, then reopen CrabScape. The original file has been left in place.")
+    1
+}
+
+// The UI lock spans this handoff. The workspace lock covers just the
+// read-modify-write, so a running agent can keep working between launches.
+// A committed batch may survive a crash just before removing the handoff.
+priv fn finish_ui_patch(support: str, required: bool) -> bool needs { std.sys.Fs } {
+    let patch = std.path.join(support, "ui-patch.json")
+    let data = (crab.state.read_store_bytes(patch) ?? return false) ?? return !required
+    let text = std.text.from_utf8_slice(data) ?? return false
+    let scene = std.json.decode<UiScene>(text) ?? return false
+    if scene.windows.is_empty() || scene.profiles.is_empty() { return false }
+    if scene.batch_id.is_empty() {
+        // Older builds left a copy even after a successful quit. Replaying
+        // it could undo newer CLI edits or double every recorded visit.
+        if required { return false }
+        let _ = crab.state.backup_bytes(patch, data) ?? return false
+    } else {
+        let path = workspace_path(support)
+        let saved = std.sys.Fs.with_lock("$path.lock", .Exclusive, || -> bool {
+            let latest = (crab.state.load_workspace(path) ?? return false) ?? return false
+            if latest.last_ui_batch == scene.batch_id { return true }
+            if !apply_ui_patch(mut latest, text, support) { return false }
+            crab.state.save_workspace(path, latest) ?? false
+        }) ?? false
+        if !saved { return false }
+    }
+    // An unexpected replacement must never be removed as an old receipt.
+    if (crab.state.read_store_bytes(patch) ?? return false) != .Some(data) { return false }
+    std.sys.Fs.remove(patch) ?? return false
+    true
+}
+
+priv fn pending_notice(support: str) -> u8 needs { std.sys.Stdio, crab.ui.Ui } {
+    ui_storage_notice(support, "Couldn’t finish saving your changes", "CrabScape will retry ui-patch.json the next time you open it. Keep that file in place. Check permissions, available disk space and the files in the support folder.")
+    1
+}
+
 priv fn run_workspace_ui(support: str, url_override: str, shell_control: bool) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, kit.Native, crab.ui.Ui } fails { std.sys.IoError } {
-    if !stall_abandoned_work(support, "") { std.sys.Stdio.eprintln("crab: could not reconcile unfinished work"); return 1 }
-    let w = match load_workspace_or_report(support.clone()) { .Some(x) => x, .None => return 1 }
+    if !finish_ui_patch(support, false) { return pending_notice(support) }
+    if !stall_abandoned_work(support, "") { return ui_store_blocked(support, "workspace.json") }
+    let w = load_workspace_or_report(support) ?? return ui_store_blocked(support, "workspace.json")
     let scene = project_scene(w, url_override)
-    if scene.windows.is_empty() {
-        std.sys.Stdio.eprintln("crab: no personal window is available")
-        return 1
-    }
+    if scene.windows.is_empty() { return ui_store_blocked(support, "workspace.json") }
     let patch_path = std.path.join(support, "ui-patch.json")
-    if std.sys.Fs.exists(patch_path)? { std.sys.Fs.remove(patch_path)? }
-    let history_json = "[]"
-    let h_res: Result<crab.state.History, ()> = try { .Ok(crab.state.load_history(std.path.join(support.clone(), "history.json"), 5000)?) } catch { _ => .Err(()) }
-    match h_res {
-        .Ok(h) => {
-            let n = std.num.min(500, h.entries.len())
-            if n > 0 { history_json = std.json.encode(h.entries.slice(0, n)) }
-        }
-        .Err(_) => {}
+    let history = crab.state.inspect_history(std.path.join(support, "history.json"), 500) ?? {
+        ui_storage_notice(support, "History is unavailable", "CrabScape couldn’t read or back up history.json. Visits won’t be recorded this session. Check permissions and free space, then reopen CrabScape.")
+        crab.state.StoreRead { value: crab.state.History.new(0) }
     }
-    let bookmarks_json = "[]"
-    let b_res: Result<crab.state.Bookmarks, ()> = try { .Ok(crab.state.load_bookmarks(std.path.join(support.clone(), "bookmarks.json"), 5000)?) } catch { _ => .Err(()) }
-    match b_res {
-        .Ok(b) => {
-            let n = std.num.min(500, b.rows.len())
-            if n > 0 { bookmarks_json = std.json.encode(b.rows.slice(0, n)) }
-        }
-        .Err(_) => {}
+    let bookmarks = crab.state.inspect_bookmarks(std.path.join(support, "bookmarks.json"), 500) ?? return ui_store_blocked(support, "bookmarks.json")
+    let downloads = crab.state.inspect_downloads(std.path.join(support, "downloads.json"), 500) ?? return ui_store_blocked(support, "downloads.json")
+    let loaded = crab.state.inspect_settings(std.path.join(support, "settings.json")) ?? return ui_store_blocked(support, "settings.json")
+    let backups: Vec<str> = []
+    for name in [history.recovery, bookmarks.recovery, downloads.recovery, loaded.recovery] {
+        if !name.is_empty() { backups.push(name.clone()) }
     }
-    let downloads_json = "[]"
-    let d_res: Result<crab.state.Downloads, ()> = try { .Ok(crab.state.load_downloads(std.path.join(support.clone(), "downloads.json"), 1000)?) } catch { _ => .Err(()) }
-    match d_res {
-        .Ok(d) => {
-            let n = std.num.min(500, d.rows.len())
-            if n > 0 { downloads_json = std.json.encode(d.rows.slice(0, n)) }
-        }
-        .Err(_) => {}
+    if !backups.is_empty() {
+        let files = std.text.join(backups, "\n")
+        ui_storage_notice(support, "CrabScape saved recovery copies", "Some browser data was damaged. The affected lists or settings will start fresh. The original data is available in the support folder:\n\n$files")
     }
-    let loaded_settings: Result<crab.state.Settings, ()> = try { .Ok(crab.state.load_settings(std.path.join(support.clone(), "settings.json"))?) } catch { _ => .Err(()) }
-    let settings = match loaded_settings { .Ok(s) => s, .Err(_) => crab.state.Settings.default() }
+    let settings = loaded.value
     configure_launch(mut scene, w, settings, url_override)
     let settings_json = std.json.encode(settings)
     let state_json = "{\"scene\":"
@@ -952,11 +873,11 @@ priv fn run_workspace_ui(support: str, url_override: str, shell_control: bool) -
     state_json.push(",\"agentPermissionScope\":")
     state_json.push(std.json.encode(agent_permission_scope(w)))
     state_json.push(",\"history\":")
-    state_json.push(history_json)
+    state_json.push(if history.value.limit == 0 { "null" } else { std.json.encode(history.value.entries) })
     state_json.push(",\"bookmarks\":")
-    state_json.push(bookmarks_json)
+    state_json.push(std.json.encode(bookmarks.value.rows))
     state_json.push(",\"downloads\":")
-    state_json.push(downloads_json)
+    state_json.push(std.json.encode(downloads.value.rows))
     state_json.push(",\"settings\":")
     state_json.push(settings_json)
     state_json.push(",\"workItems\":")
@@ -981,17 +902,7 @@ priv fn run_workspace_ui(support: str, url_override: str, shell_control: bool) -
         let reply = ui_response(mut inbox, support, request)
         crab.ui.Ui.complete(std.bytes.of_str(reply))
     }
-    if std.sys.Fs.exists(patch_path.clone())? {
-        let patch_text = std.sys.Fs.read_text(patch_path.clone()) ?? ""
-        let path = workspace_path(support)
-        let saved = std.sys.Fs.with_lock("$path.lock", .Exclusive, || -> bool {
-            let loaded = crab.state.load_workspace(path) ?? return false
-            let latest = loaded ?? return false
-            if !apply_ui_patch(mut latest, patch_text, support) { return false }
-            crab.state.save_workspace(path, latest) ?? false
-        }) ?? false
-        if !saved { std.sys.Stdio.eprintln("crab: workspace save failed; changes remain in ui-patch.json"); return 1 }
-    }
+    if !finish_ui_patch(support, true) { return pending_notice(support) }
     0
 }
 
@@ -1048,8 +959,17 @@ pub fn cmd_work(support: str, rest: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.
 }
 pub fn cmd_settings(support: str, rest: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let path = std.path.join(support.clone(), "settings.json")
-    let loaded: Result<crab.state.Settings, ()> = try { .Ok(crab.state.load_settings(path.clone())?) } catch { _ => .Err(()) }
-    let s = match loaded { .Ok(x) => x, .Err(_) => crab.state.Settings.default() }
+    ensure_support(support) ?? { std.sys.Stdio.eprintln("crab: cannot open the support directory"); return 1 }
+    std.sys.Fs.with_lock("$path.lock", .Exclusive, || -> u8 { locked_settings(path, rest) }) ?? { std.sys.Stdio.eprintln("crab: could not lock settings.json"); return 1 }
+}
+
+priv fn locked_settings(path: str, rest: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let loaded = crab.state.inspect_settings(path) ?? {
+        std.sys.Stdio.eprintln("crab: cannot read or back up settings.json; check access and available space")
+        return 1
+    }
+    if !loaded.recovery.is_empty() { std.sys.Stdio.eprintln("crab: copied damaged settings to ${loaded.recovery}; using defaults") }
+    let s = loaded.value
     if rest.is_empty() || rest[0] == "get" {
         let line = std.json.encode(s)
         line.push("\n")
@@ -1372,9 +1292,15 @@ pub fn cmd_credentials(support: str, rest: Vec<str>) -> u8 needs { std.sys.Fs, s
 
 pub fn cmd_conversations(support: str, rest: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let path = std.path.join(support.clone(), "conversations.json")
+    ensure_support(support) ?? { std.sys.Stdio.eprintln("crab: cannot open the support directory"); return 1 }
+    std.sys.Fs.with_lock("$path.lock", .Exclusive, || -> u8 { locked_conversations(path, rest) }) ?? { std.sys.Stdio.eprintln("crab: could not lock conversations.json"); return 1 }
+}
+
+priv fn locked_conversations(path: str, rest: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let max_bytes = crab.state.conversation_max_bytes()
     let loaded = crab.state.load_conversations(path.clone(), max_bytes)
     match loaded.status {
+        .Unavailable => { std.sys.Stdio.eprintln("crab: cannot read or back up conversations.json; check access and available space"); return 1 }
         .Corrupt => { std.sys.Stdio.eprintln("crab: conversations.json is corrupt and was preserved; archive left untouched"); return 1 }
         .Unsupported => { std.sys.Stdio.eprintln("crab: conversations.json uses an unsupported format and was preserved; archive left untouched"); return 1 }
         _ => {}
@@ -1444,31 +1370,9 @@ pub fn run_cli() -> u8 needs { std.sys.Random, std.sys.Process, std.sys.Fs, std.
     if cmd == "state" {
         return cmd_state(support)
     }
-    if cmd == "new-tab" {
-        let url = if rest.len() > 1 { rest[1].clone() } else { "about:blank" }
-        return cmd_new_tab(support, url)
-    }
-    if cmd == "navigate" || cmd == "open" {
-        if rest.len() < 2 { std.sys.Stdio.eprintln("crab: navigate needs a URL"); return 2 }
-        return cmd_navigate(support, rest[1].clone())
-    }
-    if cmd == "select-tab" || cmd == "focus-page" {
-        if rest.len() < 2 { std.sys.Stdio.eprintln("crab: select-tab needs an id"); return 2 }
-        return cmd_select_tab(support, rest[1].clone())
-    }
-    if cmd == "close-tab" {
-        let id = if rest.len() > 1 { rest[1].clone() } else { "" }
-        return cmd_close_tab(support, id)
-    }
-    if cmd == "split" {
-        let arr: crab.state.PaneArrangement = if rest.len() > 1 && rest[1] == "column" { .Column } else { .Row }
-        return cmd_split(support, arr)
-    }
-    if cmd == "rotate-panes" { return cmd_rotate(support) }
-    if cmd == "equalize-panes" { return cmd_equalize(support) }
-    if cmd == "move-tab" {
-        let dir = if rest.len() > 1 { rest[1].clone() } else { "earlier" }
-        return cmd_move_tab(support, dir)
+    if cmd == "new-tab" || cmd == "navigate" || cmd == "open" || cmd == "select-tab" || cmd == "focus-page" ||
+       cmd == "close-tab" || cmd == "split" || cmd == "rotate-panes" || cmd == "equalize-panes" || cmd == "move-tab" {
+        return cmd_tab(support, cmd, rest)
     }
     if cmd == "tabs" {
         let w = match load_workspace_or_report(support.clone()) { .Some(x) => x, .None => return 1 }

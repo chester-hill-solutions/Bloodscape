@@ -258,6 +258,8 @@ pub struct Window {
 @derive(std.Json, std.Eq, std.Show)
 @std.Json(rename_all: "camelCase")
 pub struct Workspace {
+    @std.Json(omit_empty)
+    pub last_ui_batch: str = ""
     pub profiles: Vec<Profile> = []
     pub windows: Vec<Window> = []
     pub archive: Vec<ArchiveEntry> = []

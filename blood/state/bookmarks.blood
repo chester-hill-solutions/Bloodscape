@@ -15,7 +15,7 @@ pub struct Bookmark {
 
 @derive(std.Json, std.Eq, std.Show)
 pub struct BookmarksSnapshot {
-    pub bookmarks: Vec<Bookmark> = []
+    pub bookmarks: Vec<Bookmark>
 }
 
 pub struct Bookmarks {
@@ -43,12 +43,8 @@ pub fn Bookmark.display_title(b: Bookmark) -> str {
 pub fn Bookmarks.add(mut b: Bookmarks, url: str, title: str, profile: Option<crab.protocol.StableId>, at: f64) -> bool {
     if !is_http_url(url) { return false }
     for i in 0..b.rows.len() {
-        if b.rows[i].url == url {
+        if b.rows[i].url == url && b.rows[i].profile_id == profile {
             if !title.is_empty() { b.rows[i].title = title.clone() }
-            match profile.clone() {
-                .Some(p) => b.rows[i].profile_id = .Some(p)
-                .None => {}
-            }
             return true
         }
     }

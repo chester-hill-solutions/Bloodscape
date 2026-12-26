@@ -330,7 +330,7 @@ pub fn cmd_serve(support: str, rest: Vec<str>) -> u8 needs { std.sys.Random, std
     }
     let provider = make_provider(support) ?? {
         if load_workspace_or_report(support) is .None { return 1 }
-        std.sys.Stdio.eprintln("crab: could not load workspace")
+        std.sys.Stdio.eprintln("crab: could not load browser stores; check permissions, recovery files and free space")
         return 1
     }
     let pid = std.os.current_pid().to_u64()

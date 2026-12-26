@@ -55,8 +55,8 @@ pub struct SavedConversation {
 @derive(std.Json, std.Eq, std.Show)
 @std.Json(rename_all: "camelCase")
 pub struct ConversationsFile {
-    pub schema_version: u32 = 1
-    pub threads: Vec<SavedConversation> = []
+    pub schema_version: u32
+    pub threads: Vec<SavedConversation>
 }
 
 @derive(std.Eq, std.Show)
@@ -65,6 +65,7 @@ pub enum ConversationsLoadStatus {
     Loaded
     Corrupt
     Unsupported
+    Unavailable
 }
 
 @derive(std.Eq, std.Show)
@@ -115,54 +116,29 @@ pub fn conversations_within_bounds(snap: ConversationsFile, max_bytes: u64) -> b
 
 pub fn load_conversations(path: str, max_bytes: u64) -> ConversationsLoad needs { std.sys.Fs } {
     let empty = ConversationsFile { schema_version: 1, threads: [] }
-    if !(std.sys.Fs.exists(path.clone()) ?? false) {
-        return ConversationsLoad { status: .Missing, snap: empty }
-    }
-    let raw_res: Option<str> = try { .Some(std.sys.Fs.read_text(path.clone())?) } catch { _ => .None }
-    let raw = match raw_res {
-        .Some(t) => t
-        .None => {
-            preserve_corrupt_store(path.clone())
-            return ConversationsLoad { status: .Corrupt, snap: empty }
+    let blocked = ConversationsLoad { status: .Unavailable, snap: empty.clone() }
+    let raw = (read_store_bytes(path) ?? return blocked) ?? return ConversationsLoad { status: .Missing, snap: empty }
+    let status = ConversationsLoadStatus.Corrupt
+    if max_bytes == 0 || raw.len() <= max_bytes {
+        let parsed: Option<ConversationsFile> = try {
+            .Some(std.json.decode<ConversationsFile>(std.text.from_utf8_slice(raw)?)?)
+        } catch { _ => .None }
+        if parsed is .Some(snap) {
+            if snap.schema_version == 1 && conversations_within_bounds(snap, max_bytes) {
+                return ConversationsLoad { status: .Loaded, snap: normalize_conversations(snap) }
+            }
+            if snap.schema_version > 1 { status = .Unsupported }
         }
     }
-    if max_bytes > 0 && raw.len() > max_bytes {
-        preserve_corrupt_store(path.clone())
-        return ConversationsLoad { status: .Corrupt, snap: empty }
-    }
-    let decoded: Result<ConversationsFile, ()> = try { .Ok(std.json.decode<ConversationsFile>(raw.clone())?) } catch { _ => .Err(()) }
-    let snap = match decoded {
-        .Ok(s) => s
-        .Err(_) => {
-            preserve_corrupt_store(path.clone())
-            return ConversationsLoad { status: .Corrupt, snap: empty }
-        }
-    }
-    if snap.schema_version > 1 {
-        preserve_corrupt_store(path.clone())
-        return ConversationsLoad { status: .Unsupported, snap: empty }
-    }
-    if snap.schema_version != 1 {
-        preserve_corrupt_store(path.clone())
-        return ConversationsLoad { status: .Corrupt, snap: empty }
-    }
-    ConversationsLoad { status: .Loaded, snap: normalize_conversations(snap) }
+    let _ = backup_bytes(path, raw) ?? return blocked
+    ConversationsLoad { status, snap: empty }
 }
 
 pub fn save_conversations(path: str, snap: ConversationsFile, max_bytes: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    if !conversations_within_bounds(snap.clone(), max_bytes) { return false }
-    if std.sys.Fs.exists(path.clone()) ?? false {
-        let existing = load_conversations(path.clone(), max_bytes)
-        match existing.status {
-            .Loaded => {}
-            .Missing => {}
-            .Corrupt => { return false }
-            .Unsupported => { return false }
-        }
-    }
-    let encoded = std.json.encode(snap.clone())
-    write_text_atomic(path, encoded)?;
-    true
+    if !conversations_within_bounds(snap, max_bytes) { return false }
+    let status = load_conversations(path, max_bytes).status
+    if status != .Loaded && status != .Missing { return false }
+    write_text_atomic(path, std.json.encode(snap))?
 }
 
 pub fn find_conversation(c: ConversationsFile, id: str) -> Option<SavedConversation> {

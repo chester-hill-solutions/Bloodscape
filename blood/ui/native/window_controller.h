@@ -41,6 +41,7 @@
     NSPanel *_libraryPanel;
     NSTableView *_libraryTable;
     NSSearchField *_librarySearch;
+    NSTextField *_libraryNotice;
     NSSegmentedControl *_libraryTabs;
     NSButton *_libraryOpenButton;
     NSButton *_libraryRemoveButton;
