@@ -162,6 +162,7 @@ pub struct LocalProvider {
     pub session_allowed: Set<str>
     pub session_approved: Vec<(str, Vec<crab.protocol.Capability>)>
     pub sessions: crab.agent.SessionRegistry
+    event_outboxes: Map<str, Vec<BrowserNotice>> = Map.new()
     pub support_dir: str
     pub history: crab.state.History
     pub bookmarks: crab.state.Bookmarks
@@ -1302,6 +1303,9 @@ priv fn execute_checked(mut p: LocalProvider, call: CallContext, confirmed: Opti
     match decision {
         .Allow => {}
         .Deny { missing, reason } => {
+            if own && share is .None && tool == "navigate" {
+                queue_notice(mut p, "load_failed", EventData { profile_id: grant.profile_id.raw_value.clone(), tab_id: .Some(tab_id.clone()), blocked: .Some(true) })
+            }
             let missing_name = crab.protocol.capability_wire(missing)
             let msg = "Denied: $reason This session does not hold '$missing_name'. It has to be on the grant before the call is made (AGENT-SURFACE.md §6) — an approval granted after the fact is not an authorization."
             let err = ProviderError { code: "denied", message: msg.clone(), retryable: false, target: .None }
@@ -1364,6 +1368,14 @@ priv fn execute_checked(mut p: LocalProvider, call: CallContext, confirmed: Opti
         scope_proxy(p.support_dir, s)
         let _ = p.engine.register_shared_tab(tab_id, s.origin)
     }
+    if share is .None && (own || tool == "open_tab" || tool == "restore_last_closed") && !p.support_dir.is_empty() &&
+        crab.protocol.grant_permits(grant, .ActTabsOwn) && p.engine.download_directory.is_empty() {
+        let dir = std.path.join(p.support_dir, "Agent Downloads")
+        if !(std.sys.Fs.exists(dir) ?? true) { std.sys.Fs.create_dir_mode(dir, 0o700) ?? () }
+        if (try std.sys.Fs.stat(dir)).ok() is .Some(st) && st.kind == .Dir && (st.mode & 0o077) == 0 && dir.starts_with("/") {
+            p.engine.download_directory = dir
+        }
+    }
     let result = dispatch(mut p, ecall.clone())
     if share is .Some(_) {
         let _ = kit.call("preview_set_proxy", "{\"socket\":\"\"}")
@@ -1393,6 +1405,12 @@ priv fn execute_checked(mut p: LocalProvider, call: CallContext, confirmed: Opti
                         }
                     }
                 }
+            }
+            if own && write && share is .None && tool != "close_tab" && tool != "close_split" {
+                if !p.event_outboxes.is_empty() { collect_native_notices(mut p) }
+                queue_notice(mut p, "agent_action_completed", EventData {
+                    profile_id: grant.profile_id.raw_value.clone(), tab_id: .Some(tab_id.clone()), tool: .Some(tool.clone())
+                }, false)
             }
             let out = tr.clone()
             out.call_id = .Some(ecall.call_id.clone())

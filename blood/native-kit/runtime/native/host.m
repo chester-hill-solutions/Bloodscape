@@ -1,5 +1,31 @@
 #import "host.h"
+#include <libproc.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 
+// LOCAL_PEERPID is available on connected Unix sockets only. Never infer a
+// remote process from a client-supplied name or the port of a TCP connection.
+uint64_t bnk_host_unix_peer(int32_t fd) {
+    pid_t pid = 0;
+    socklen_t length = sizeof(pid);
+    if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &length) || length != sizeof(pid) || pid <= 0) return 0;
+    return (uint64_t)pid;
+}
+uint64_t bnk_host_process_start(uint64_t pid) {
+    if (!pid || pid > INT32_MAX) return 0;
+    struct proc_bsdinfo info = {0};
+    if (proc_pidinfo((int)pid, PROC_PIDTBSDINFO, 0, &info, sizeof(info)) != sizeof(info)) return 0;
+    return info.pbi_start_tvsec * 1000000ULL + info.pbi_start_tvusec;
+}
+uint64_t bnk_host_process_name(uint64_t pid) {
+    @autoreleasepool {
+        char path[PROC_PIDPATHINFO_MAXSIZE] = {0};
+        if (!pid || pid > INT32_MAX || proc_pidpath((int)pid, path, sizeof(path)) <= 0) return 0;
+        NSString *name = [NSString stringWithUTF8String:path].lastPathComponent;
+        if (!name.length || [name rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound) return 0;
+        return Store([name dataUsingEncoding:NSUTF8StringEncoding]);
+    }
+}
 
 // Pump events even when the stdio peer has no work. A GUI embedder supplies its own
 // outer loop. Native callbacks never call back into the Blood runtime.

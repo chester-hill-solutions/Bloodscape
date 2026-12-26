@@ -77,8 +77,10 @@ through our [Blood Native Kit fork](https://github.com/wra-sol/native-kit) — *
   authenticated UI IPC proxy, and the `--agent-ui` `shell-control.sock` are present.
   The sidebar shows who has control of a shared tab and when it was handed
   back. Each tab has a single writer. Read-only clients cannot claim tabs.
-- **Endpoints** — `crab mcp` over stdio; `crab serve` over Unix socket and TCP
-  with token auth, 0600 discovery files and MCP `approvals` methods.
+- **Local MCP** — stdio, private Unix sockets, loopback TCP and opt-in
+  [streamable HTTP](blood/README.md#local-mcp-transports). Browser events
+  arrive on the connection or an authenticated SSE stream. `crab doctor`
+  reports live clients, capacity and stale connections without using a slot.
 
 ## Build, test, run
 
@@ -99,6 +101,7 @@ blood build crab.app.main -o ./crab
 ./crab --support /tmp/crab-support tool media_probe '{"path":"/abs/file.png"}'
 ./crab --support /tmp/crab-support tool navigate '{"tab_id":"si_agent","url":"file:///tmp/a"}' --ask
 ./crab --support /tmp/crab-support serve --socket /tmp/crab.sock
+./crab --support /tmp/crab-support doctor
 ./crab --support /tmp/crab-support mcp
 ```
 
@@ -108,10 +111,10 @@ The Blood rewrite covers the product layers, native WebKit pages, a multi-tab/
 split-pane AppKit window with handoff/cookie controls, chat pane and person
 prompt channel, profile/space management with session-only private space, live
 download progress/cancel/reveal, interactive Library/bookmarks/Find, all 74
-catalogue tool descriptors, approval parking/UI, and Unix/TCP MCP endpoints
+catalogue tool descriptors, approval parking/UI, and local MCP endpoints
 including the `--person` opt-in, sensitive-site approvals, session grants,
 redacted journal and prompt-injection signals. Remaining gaps reconciled against
 the original ADRs/docs/plans are tracked in
 [blood/RECONCILIATION.md](blood/RECONCILIATION.md):
-MCP notifications/SSE, multi-window and settings/chrome parity, download pause/resume,
+Guided agent setup, multi-window and settings/chrome parity, download pause/resume,
 full-page screenshot stitching, and distribution signing/notarization/real-profile acceptance.

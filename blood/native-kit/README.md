@@ -12,6 +12,11 @@ native link step can see their C/Objective-C sources.
 
 Fork improvements carried here:
 
+- Host-only helpers report Unix peer identity and process start times, and
+  pump offscreen WebKit between requests. Main-frame navigation events
+  distinguish a policy block from a load error; title changes are observed
+  even after navigation finishes.
+
 - `preview_set_proxy` scopes a single shared tab call to the person’s local UI
   socket, tab ID, session, generation and share time. The UI checks the live
   origin and scope before dispatch and again before returning results.

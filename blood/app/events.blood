@@ -1,0 +1,192 @@
+namespace crab.app
+
+// Only these fields leave WebKit. In particular, never forward a native event
+// wholesale: download metadata includes a local path and dialogs can contain input.
+@derive(std.Json)
+priv struct EventData {
+    profile_id: str
+    @std.Json(omit_empty)
+    tab_id: Option<str> = .None
+    @std.Json(omit_empty)
+    space_id: Option<str> = .None
+    @std.Json(omit_empty)
+    url: Option<str> = .None
+    @std.Json(omit_empty)
+    title: Option<str> = .None
+    @std.Json(omit_empty)
+    blocked: Option<bool> = .None
+    @std.Json(omit_empty)
+    tool: Option<str> = .None
+    @std.Json(omit_empty)
+    file_name: Option<str> = .None
+    @std.Json(omit_empty)
+    download_id: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct EventParams {
+    provenance: str
+    data: EventData
+}
+
+priv struct BrowserNotice {
+    tab_id: str
+    profile_id: str
+    closed: bool
+    line: str
+}
+
+priv fn queue_notice(mut p: LocalProvider, kind: str, data: EventData, page: bool = true) {
+    if p.event_outboxes.is_empty() || data.profile_id != "pf_agent" { return }
+    let tx = std.bytes.Bytes.new()
+    let params = EventParams { provenance: if page { "pageContent" } else { "appState" }, data: data.clone() }
+    jsonrpc.encode_notification_typed_into("notifications/crab/$kind", params, mut tx) ?? return
+    let line = tx.to_str() ?? return
+    for id in p.event_outboxes.keys() {
+        let session = p.sessions.live.get_view(id) ?? continue
+        if session.grant.profile_id.raw_value != data.profile_id || !crab.protocol.grant_permits(session.grant, .ReadPage) { continue }
+        let pending = p.event_outboxes.remove(id) ?? continue
+        if pending.len() >= 64 { let _ = pending.try_remove(0) }
+        pending.push(BrowserNotice { profile_id: data.profile_id.clone(), tab_id: data.tab_id.clone() ?? "", closed: kind == "tab_closed", line: line.clone() })
+        p.event_outboxes.insert(id.clone(), pending)
+    }
+}
+
+// Membership is checked both at emission and delivery. A shared personal tab
+// is always excluded, including for the writer that currently has access.
+priv fn drain_notices(mut p: LocalProvider, id: str, control: crab.state.CooperationFile, mut out: Vec<str>) {
+    let pending = p.event_outboxes.remove(id) ?? return
+    p.event_outboxes.insert(id.clone(), [])
+    if pending.is_empty() || control.agents_paused || control.schema_version != 1 || control.agent_epoch != p.agent_epoch { return }
+    let session = p.sessions.live.get_view(id) ?? return
+    for note in pending {
+        if note.profile_id != session.grant.profile_id.raw_value { continue }
+        if !note.tab_id.is_empty() {
+            if control.find_share(note.tab_id) is .Some(_) || control.person_tabs.contains(note.tab_id) { continue }
+            if !note.closed && !item_owned_by_profile(p.workspace, note.profile_id, note.tab_id) { continue }
+        }
+        out.push(note.line.clone())
+    }
+}
+
+priv fn collect_tab_ids(mut tabs: Map<str, str>, space_id: str, items: Vec<crab.state.SidebarItem>) {
+    for item in items {
+        if item.content.kind == .Tab && !item.is_archived { tabs.insert(item.id.raw_value.clone(), space_id.clone()) }
+    }
+}
+
+priv fn agent_tabs(ws: crab.state.Workspace) -> Map<str, str> {
+    let tabs: Map<str, str> = Map.new()
+    for win in ws.windows {
+        for space in win.spaces {
+            if space.profile_id.raw_value != "pf_agent" { continue }
+            collect_tab_ids(mut tabs, space.id.raw_value, space.top_apps)
+            collect_tab_ids(mut tabs, space.id.raw_value, space.pinned)
+            collect_tab_ids(mut tabs, space.id.raw_value, space.unpinned)
+        }
+    }
+    tabs
+}
+
+priv fn workspace_notices(mut p: LocalProvider, before: crab.state.Workspace) {
+    if p.event_outboxes.is_empty() || p.workspace == before { return }
+    let prior = agent_tabs(before)
+    let current = agent_tabs(p.workspace)
+    for id in prior.keys_view() {
+        if !current.contains(id) { queue_notice(mut p, "tab_closed", EventData { profile_id: "pf_agent", tab_id: .Some(id.clone()), space_id: prior.lookup(id) }, false) }
+    }
+    for id in current.keys_view() {
+        if !prior.contains(id) { queue_notice(mut p, "tab_created", EventData { profile_id: "pf_agent", tab_id: .Some(id.clone()), space_id: current.lookup(id) }, false) }
+    }
+    let changes: Vec<str> = []
+    for win in p.workspace.windows {
+        let idx = crab.state.active_space_index(win) ?? continue
+        let active = win.spaces[idx]
+        if active.profile_id.raw_value != "pf_agent" { continue }
+        let changed = true
+        for old in before.windows {
+            if old.id == win.id && old.active_space_id == win.active_space_id { changed = false; break }
+        }
+        if changed { changes.push(active.id.raw_value.clone()) }
+    }
+    for id in changes { queue_notice(mut p, "space_changed", EventData { profile_id: "pf_agent", space_id: .Some(id.clone()) }, false) }
+}
+
+@derive(std.Json)
+priv struct NativeEvent {
+    @std.Json(rename: "type")
+    kind: str
+    data: Map<str, std.json.Value>
+}
+
+@derive(std.Json)
+priv struct NativeEvents {
+    events: Vec<NativeEvent>
+}
+
+priv fn event_value(fields: Map<str, std.json.Value>, key: str, max: u64) -> Option<str> {
+    let text = arg_str(fields, key) ?? return .None
+    if text.len() <= max { return .Some(text) }
+    .Some(text[..text.floor_char_boundary(max)].clone())
+}
+
+priv fn native_notice(mut p: LocalProvider, tab: str, ev: NativeEvent) {
+    if !item_owned_by_profile(p.workspace, "pf_agent", tab) { return }
+    let data = EventData { profile_id: "pf_agent", tab_id: .Some(tab.clone()) }
+    data.url = event_value(ev.data, "url", 4096)
+    match ev.kind {
+        "navigation.started" => queue_notice(mut p, "navigation_started", data)
+        "navigation.finished" | "title.changed" => {
+            data.title = event_value(ev.data, "title", 1024)
+            queue_notice(mut p, if ev.kind == "title.changed" { "title_changed" } else { "navigation_finished" }, data)
+        }
+        "navigation.failed" | "process.terminated" => {
+            data.blocked = .Some(arg_bool(ev.data, "blocked", false))
+            queue_notice(mut p, "load_failed", data)
+        }
+        "download.started" => {
+            data.url = event_value(ev.data, "sourceURL", 4096)
+            data.file_name = event_value(ev.data, "fileName", 512)
+            data.download_id = event_value(ev.data, "id", 128)
+            queue_notice(mut p, "download_started", data)
+        }
+        _ => {}
+    }
+}
+
+priv fn download_finished(mut p: LocalProvider, tab: str, ev: NativeEvent) needs { std.sys.Fs } {
+    if p.support_dir.is_empty() || !item_owned_by_profile(p.workspace, "pf_agent", tab) { return }
+    let id = arg_str(ev.data, "id") ?? return
+    let destination = arg_str(ev.data, "path") ?? return
+    if (std.path.parent(destination) ?? "") != p.engine.download_directory { return }
+    let state: crab.state.DownloadState = match ev.kind {
+        "download.finished" => .Completed
+        "download.canceled" => .Canceled
+        _ => .Failed
+    }
+    let row = crab.state.Download {
+        id: id.clone(), file_name: arg_str(ev.data, "fileName") ?? "Download", profile_id: .Some(crab.protocol.id("pf_agent")),
+        source_url: arg_str(ev.data, "sourceURL"), destination: .Some(destination), state,
+        received_bytes: (ev.data.lookup("receivedBytes") ?? .Null).as_u64() ?? 0,
+        total_bytes: (ev.data.lookup("totalBytes") ?? .Null).as_u64() ?? 0,
+        started_at: (ev.data.lookup("startedAt") ?? .Null).as_f64() ?? 0.0
+    }
+    if crab.state.update_download(std.path.join(p.support_dir, "downloads.json"), id, .Some(row)) is .Some(d) { p.downloads = d }
+}
+
+priv fn collect_native_notices(mut p: LocalProvider) needs { kit.Native, std.sys.Fs } {
+    if p.engine.tabs.is_empty() { return }
+    kit.Native.pump()
+    // Drain unobserved events too. Opening a stream cannot replay older activity.
+    for i in 0..p.engine.tabs.len() {
+        let id = p.engine.tabs[i].item_id.clone()
+        if kit.Native.has_events(id) == 0 { continue }
+        let raw = kit.call("preview_events", "{\"tabId\":${std.json.encode(id)}}")
+        let batch = std.json.decode<NativeEvents>(raw) ?? continue
+        for event in batch.events {
+            if event.kind == "download.finished" || event.kind == "download.failed" || event.kind == "download.canceled" {
+                download_finished(mut p, id, event)
+            } else if !p.event_outboxes.is_empty() { native_notice(mut p, id, event) }
+        }
+    }
+}

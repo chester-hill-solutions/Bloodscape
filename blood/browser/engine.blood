@@ -173,6 +173,7 @@ pub struct PageText {
 
 pub struct Engine {
     pub tabs: Vec<TabState>
+    pub download_directory: str = ""
     pub permission_store: str
     pub permission_scope: str
 }
@@ -353,6 +354,9 @@ pub fn Engine.open_tab(mut e: Engine, item_id: str, url: str, html_override: Opt
     args.push(",\"tabId\":")
     args.push(quoted(item_id.clone()))
     args.push(",\"offscreen\":true")
+    if local_root.is_empty() && !e.download_directory.is_empty() {
+        args.push(",\"downloadDirectory\":${quoted(e.download_directory)}")
+    }
     if !local_root.is_empty() {
         args.push(",\"root\":")
         args.push(quoted(local_root.clone()))
@@ -416,6 +420,12 @@ pub fn Engine.navigate(mut e: Engine, tab_id: str, url: str) -> TabState needs {
         open_args.push(",\"tabId\":")
         open_args.push(quoted(meta.item_id.clone()))
         open_args.push(",\"offscreen\":true")
+        if new_root.is_empty() && !e.download_directory.is_empty() {
+            open_args.push(",\"downloadDirectory\":${quoted(e.download_directory)}")
+        }
+        if !e.permission_store.is_empty() {
+            open_args.push(",\"permissionStore\":${quoted(e.permission_store)},\"permissionScope\":${quoted(e.permission_scope)}")
+        }
         if !new_root.is_empty() {
             open_args.push(",\"root\":")
             open_args.push(quoted(new_root.clone()))

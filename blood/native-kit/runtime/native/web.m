@@ -10,6 +10,10 @@ void Append(NSMutableArray *events, id entry) {
 }
 
 static NSMutableDictionary<NSString *,BNKTab *> *tabs;
+static char titleContext;
+uint64_t bnk_host_has_events(const void *bytes, size_t len) {
+    @autoreleasepool { return tabs[Text(bytes, len)].events.count; }
+}
 static NSString *ProxySocketPath;
 static NSDictionary *ProxyScope;
 NSView *BNKView(NSString *tab) { return tabs[tab ?: @"default"].web; }
@@ -71,6 +75,12 @@ static Object ProxyForward(NSString *name, Object args, NSString *script, Object
 }
 
 @implementation BNKTab
+- (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
+    if (context != &titleContext) return [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
+    if (object == _web && ![change[NSKeyValueChangeOldKey] isEqual:change[NSKeyValueChangeNewKey]]) {
+        [self event:@"title.changed" data:self.status];
+    }
+}
 - (void)userContentController:(WKUserContentController *)controller didReceiveScriptMessage:(WKScriptMessage *)message {
     if (!message.frameInfo.isMainFrame) return;
     id body = message.body ?: NSNull.null;
@@ -88,6 +98,7 @@ static Object ProxyForward(NSString *name, Object args, NSString *script, Object
         @"visible":@((BOOL)(_window.visible && !_offscreen)),@"offscreen":@(_offscreen),@"handoff":@(_handoff)};
 }
 - (void)dispose {
+    if (_web && _web.navigationDelegate == self) [_web removeObserver:self forKeyPath:@"title" context:&titleContext];
     BNKCancelTransfers(self);
     [_web stopLoading];
     [_web.configuration.userContentController removeAllScriptMessageHandlers];
@@ -132,6 +143,7 @@ static void Configure(BNKTab *tab, WKWebViewConfiguration *config, NSRect rect, 
     [controller addUserScript:[[WKUserScript alloc] initWithSource:hook injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES]];
     tab.web = [[WKWebView alloc] initWithFrame:rect configuration:config];
     tab.web.navigationDelegate = tab;
+    [tab.web addObserver:tab forKeyPath:@"title" options:NSKeyValueObservingOptionOld | NSKeyValueObservingOptionNew context:&titleContext];
     tab.web.UIDelegate = tab;
     tabs[tab.key] = tab;
 }

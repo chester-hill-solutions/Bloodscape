@@ -630,7 +630,9 @@ test "mcp request handling" {
         assert call_resp.contains("\"structuredContent\"")
         assert call_resp.contains("si_agent")
         let ping_resp = mcp_handle_line(mut p, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"ping\"}", mut state, support.clone())
-        assert ping_resp == "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{}}"
+        let ping = parse_args(ping_resp)?
+        assert ping.get("id")?.as_u64() == .Some(5)
+        assert std.json.encode(ping.get("result")?) == "{}"
         let unknown = mcp_handle_line(mut p, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"nope\"}", mut state, support.clone())
         assert unknown.contains("-32601")
         let bad = mcp_handle_line(mut p, "not json", mut state, support.clone())
@@ -1467,11 +1469,11 @@ test "agent mode parks only the original RPC and refuses self-approval" {
         assert approvals.requests.len() == 1 && approvals.requests[0].session_id == "s1"
         let remaining = approvals.requests[0].request.expires_at - now_seconds()
         assert remaining > 110.0 && remaining <= 120.0
-        let approve = "{\"id\":3,\"method\":\"crab/approvals/resolve\",\"params\":{\"id\":1,\"decision\":\"allow_once\"}}"
+        let approve = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"crab/approvals/resolve\",\"params\":{\"id\":1,\"decision\":\"allow_once\"}}"
         assert mcp_handle_line(mut p, approve, mut first, support).contains("Only the person")
         assert mcp_handle_line(mut p, approve, mut second, support).contains("No pending approval")
-        assert mcp_handle_line(mut p, "{\"id\":4,\"method\":\"crab/approvals/list\"}", mut second, support).contains("\"approvals\":[]")
-        assert mcp_handle_line(mut p, "{\"id\":5,\"method\":\"tools/list\"}", mut second, support).contains("get_page_text")
+        assert mcp_handle_line(mut p, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"crab/approvals/list\"}", mut second, support).contains("\"approvals\":[]")
+        assert mcp_handle_line(mut p, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/list\"}", mut second, support).contains("get_page_text")
         approvals.requests[0].decision = "deny"
         std.sys.write_text(queue, std.json.encode(approvals))?
         let replies = mcp_background(mut p, mut first, control)
@@ -1499,7 +1501,7 @@ test "agent mode revokes parked input on pause, end, disconnect or changed card"
         let control = crab.state.CooperationFile { ui_pid: std.os.current_pid().to_u64() }
         assert crab.state.save_cooperation(path, control)
         let state = mode_session(mut p, "writer")
-        let file = "{\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"navigate\",\"arguments\":{\"tab_id\":\"si_agent\",\"url\":\"file:///private/demo\"}}}"
+        let file = "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"navigate\",\"arguments\":{\"tab_id\":\"si_agent\",\"url\":\"file:///private/demo\"}}}"
         for phase in 0..4 {
             assert mcp_handle_line(mut p, file, mut state, support).is_empty()
             let cards = std.json.decode<ApprovalQueue>(std.sys.Fs.read_text(queue)?)?
@@ -1536,7 +1538,7 @@ test "agent mode keeps concurrent person questions independent and rejects ambig
         let p = make_provider(support)?
         let a = mode_session(mut p, "a")
         let b = mode_session(mut p, "b")
-        let prompt = "{\"id\":42,\"method\":\"tools/call\",\"params\":{\"name\":\"ask_user\",\"arguments\":{\"question\":\"Proceed?\"}}}"
+        let prompt = "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"tools/call\",\"params\":{\"name\":\"ask_user\",\"arguments\":{\"question\":\"Proceed?\"}}}"
         assert mcp_handle_line(mut p, prompt, mut a, support).is_empty()
         assert mcp_handle_line(mut p, prompt, mut b, support).is_empty()
         let question = p.prompts.get("a")?
@@ -1578,13 +1580,13 @@ test "page delivery routes content-free notices to live recipients only" {
         let events = mcp_background(mut p, mut a, control)
         assert events == ["{\"jsonrpc\":\"2.0\",\"method\":\"notifications/crab/person_turn\",\"params\":{\"turn_id\":\"pt_1\"}}"]
         assert mcp_background(mut p, mut a, control).is_empty()
-        let select = "{\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"select_page_session\",\"arguments\":{\"turn_id\":\"pt_1\"}}}"
+        let select = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"select_page_session\",\"arguments\":{\"turn_id\":\"pt_1\"}}}"
         assert mcp_handle_line(mut p, select, mut b, support).contains("no_such_turn")
         assert mcp_handle_line(mut p, select.replace("pt_1", "pt_old"), mut b, support).contains("no_such_turn")
         assert mcp_handle_line(mut p, select.replace("pt_1", "pt_legacy"), mut b, support).contains("no_such_turn")
         let ps = select.replace("turn_id", "page_session_id").replace("pt_1", "ps_si_personal")
         assert mcp_handle_line(mut p, ps, mut b, support).contains("foreign_item")
-        let pull = "{\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"get_person_turns\"}}"
+        let pull = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"get_person_turns\"}}"
         let unbound = mcp_handle_line(mut p, pull, mut a, support)
         assert unbound.contains("no_page_session") && unbound.contains("pt_1") && !unbound.contains("Identify")
         assert mcp_handle_line(mut p, select, mut a, support).contains("Shared excerpt")

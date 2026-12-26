@@ -1,0 +1,173 @@
+namespace crab.app
+
+priv fn http_status(raw: str) -> u16 {
+    let scan: u64 = 0
+    match parse_http(raw, mut scan, 5200, "local-only-fixture") {
+        .More => 0
+        .Reply { status } => status
+        .Received { .. } => 202
+    }
+}
+
+test "transport HTTP rejects foreign origins, ambiguous framing, simple POSTs and incomplete messages" {
+    let head = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:5200\r\n"
+    let token = "Authorization: Bearer local-only-fixture\r\n"
+    let json = "Content-type: application/json; charset=utf-8\r\n"
+    let body = "Content-Length: 2\r\n\r\n{}"
+    let ok = "$head$token$json$body"
+    assert http_status(ok) == 202
+    assert http_status("${head}Origin: null\r\n$token$json$body") == 202
+    assert http_status("GET /healthz HTTP/1.1\r\nHost: localhost:5200\r\n\r\n") == 200
+    assert http_status("GET /healthz HTTP/1.1\r\nHost: localhost:5000\r\n\r\n") == 421
+    assert http_status("$head$json$body") == 401
+    assert http_status("$head$token$body") == 415
+    assert http_status(ok.replace("127.0.0.1", "example.invalid")) == 421
+    assert http_status("${head}Origin: https://example.invalid\r\n$token$json$body") == 403
+    assert http_status("$head$token$token$json$body") == 400
+    assert http_status("${head}HOST: localhost:5200\r\n$token$json$body") == 400
+    assert http_status("$head$token$json${body}GET /healthz HTTP/1.1\r\nHost: localhost:5200\r\n\r\n") == 400
+    assert http_status("$head$token${json}Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n") >= 400
+    assert http_status("$head$token${json}Content-Length: 1048577\r\n\r\n") == 413
+    assert http_status("$head$token${json}Content-Length: 12\r\n\r\n{") == 0
+    let tx = std.bytes.Bytes.new()
+    http_reply(mut tx, 200, "{}", "opaque")
+    let reply = tx.to_str()?
+    assert reply.contains("Content-Length: 2\r\n") && reply.contains("Mcp-Session-Id: opaque\r\n")
+    assert !reply.contains("Access-Control") && !reply.contains("Cookie")
+}
+
+test "transport notice projection limits fields, rechecks ownership, and retires per session" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let writer = mode_session(mut p, "writer")
+        let observer = McpState.new()
+        observer.session_id = "observer"
+        observer.read_only = true
+        let _ = mcp_handle_line(mut p, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}", mut observer, "")
+        let event = std.json.decode<NativeEvent>(r#"{"type":"download.started","data":{"id":"d","fileName":"leaf.txt","sourceURL":"https://example.test/leaf","path":"/secret/local/path","unknown":"omitted"}}"#)?
+        native_notice(mut p, "si_personal", event)
+        native_notice(mut p, "si_agent", event)
+        let control = crab.state.CooperationFile {}
+        let notes: Vec<str> = []
+        drain_notices(mut p, writer.session_id, control, mut notes)
+        assert notes.len() == 1
+        assert notes[0].contains("notifications/crab/download_started")
+        assert notes[0].contains("leaf.txt") && notes[0].contains("pageContent")
+        assert !notes[0].contains("/secret") && !notes[0].contains("omitted") && !notes[0].contains("si_personal")
+        let args = parse_args(notes[0])?
+        assert !args.contains("id")
+        control.person_tabs = ["si_agent"]
+        drain_notices(mut p, observer.session_id, control, mut notes)
+        assert notes.len() == 1
+        control.person_tabs = []
+        control.shares.push(crab.state.CooperationShare { tab_id: "si_agent", profile_id: "pf_agent", session_id: "writer", origin: "https://example.test" })
+        native_notice(mut p, "si_agent", event)
+        drain_notices(mut p, writer.session_id, control, mut notes)
+        assert notes.len() == 1
+        disconnect_client(mut p, observer.session_id)
+        assert !p.event_outboxes.contains(observer.session_id)
+        control.shares = []
+        let before = p.workspace.clone()
+        before.windows[0].active_space_id = .Some(pid("sp_personal"))
+        before.windows[0].spaces[1].unpinned = []
+        workspace_notices(mut p, before)
+        drain_notices(mut p, writer.session_id, control, mut notes)
+        assert notes.len() == 3 && notes[1].contains("tab_created") && notes[2].contains("space_changed")
+        assert !notes[2].contains("sp_personal")
+        let fail_event = std.json.decode<NativeEvent>(r#"{"type":"navigation.failed","data":{}}"#)?
+        for i in 0..80 { native_notice(mut p, "si_agent", fail_event) }
+        notes.clear()
+        drain_notices(mut p, writer.session_id, control, mut notes)
+        assert notes.len() == 64 && notes[0].contains("\"blocked\":false")
+        assert notes[0].contains("\"profile_id\":\"pf_agent\"")
+    }
+}
+
+test "transport slots reserve one Unix writer, isolate observers and exempt parked calls from idle reap" {
+    let reg = crab.agent.SessionRegistry.new()
+    let state = McpState.new()
+    state.connection.channel = "unix"
+    for i in 0..4 {
+        assert admit_session(reg, mut state, "Agent")
+        assert reg.connect("a$i", "Agent", local_agent_grant(), 0.0, state.connection) is .Some(_)
+    }
+    assert !admit_session(reg, mut state, "Agent")
+    state.read_only = true
+    assert admit_session(reg, mut state, "Observer")
+    state.read_only = false
+    assert admit_session(reg, mut state, "crab tools")
+    assert state.connection.reserved
+    assert reg.connect("overflow", "crab tools", local_agent_grant(), 0.0, state.connection) is .Some(_)
+    assert !admit_session(reg, mut state, "crab run")
+    assert reg.disconnect("a2") && admit_session(reg, mut state, "Agent")
+    state.last_request_ns = 10
+    assert !timed_out(state, 10, 1) && !timed_out(state, 50, 0) && timed_out(state, 15, 5)
+    state.prompt_rpc_id = .Some("17")
+    assert !timed_out(state, 40000, 1)
+    state.prompt_rpc_id = .None
+    state.waiting = .Some(WaitingReply { rpc_id: "5", approval_id: 4, tool: "click" })
+    assert !timed_out(state, 40000, 1)
+    for i in 0..120 { assert state.limiter.allow(5000000000) }
+    assert !state.limiter.allow(5000000000)
+    assert state.limiter.allow(6000000000)
+    let client = test_client(77)
+    assert handshake_expired(client, HANDSHAKE_NS)
+    client.http_key = "waiting-for-the-person"
+    assert !handshake_expired(client, 90000000000)
+    client.http_key = ""
+    client.close_after = true
+    assert !handshake_expired(client, 90000000000)
+}
+
+priv fn test_client(key: u64) -> ServeClient {
+    ServeClient { key, fd: -1, accepted: 0, state: McpState.new() }
+}
+
+test "transport HTTP binds SSE and DELETE to a random key distinct from every public identifier" {
+    provide { std.sys.Host, kit.Native } {
+        let temp = std.test.TempDir.with_prefix("crab-http")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let p = LocalProvider.new(test_workspace())
+        p.support_dir = temp.path()
+        let sessions: Map<str, HttpSession> = Map.new()
+        let req = HttpRequest { method: .Post, session: "", revision: "", body: r#"{"jsonrpc":"2.0","id":"first","method":"initialize","params":{"protocolVersion":"2025-11-25"}}"# }
+        let conn = test_client(1)
+        handle_http(mut p, mut sessions, mut conn, req, false)
+        let key = sessions.keys()[0].clone()
+        let session = sessions.get(key)?
+        assert key.len() == 64 && session.state.session_id != key
+        assert conn.outbox.to_str()?.contains("Mcp-Session-Id: $key\r\n")
+        let status = std.path.join(temp.path(), "agent-status.json")
+        assert (std.sys.Fs.stat(status)?.mode & 0o777) == 0o600
+        let raw = std.sys.Fs.read_text(status)?
+        assert raw.contains(session.state.session_id) && !raw.contains(key) && raw.contains("\"transport\":\"http\"")
+        let status_fields = parse_args(raw)?
+        assert status_fields.contains("stdio_clients") && status_fields.contains("read_only_clients") && status_fields.contains("http_sessions")
+        assert p.event_outboxes.is_empty()
+        let get = HttpRequest { method: .Get, session: session.state.session_id.clone(), revision: "", body: "" }
+        conn = test_client(2)
+        handle_http(mut p, mut sessions, mut conn, get, false)
+        assert conn.outbox.to_str()?.contains("404")
+        get.session = key.clone()
+        conn = test_client(3)
+        handle_http(mut p, mut sessions, mut conn, get, false)
+        assert conn.outbox.to_str()?.contains("text/event-stream") && !conn.close_after
+        assert p.event_outboxes.contains(session.state.session_id)
+        let clients: Map<u64, ServeClient> = Map.new()
+        clients.insert(3, conn)
+        queue_notice(mut p, "title_changed", EventData { profile_id: "pf_agent", tab_id: .Some("si_agent"), title: .Some("Line 1\nLine 2") })
+        http_background(mut p, mut sessions, mut clients, crab.state.CooperationFile {}, 0, false)
+        let stream = clients.get(3)?.outbox.to_str()?
+        assert stream.contains("event: message\ndata: {") && stream.contains("notifications/crab/title_changed")
+        assert !stream.contains("\nLine 2")
+        let again = test_client(4)
+        handle_http(mut p, mut sessions, mut again, get, false)
+        assert again.outbox.to_str()?.contains("409")
+        get.method = .Delete
+        let end = test_client(5)
+        handle_http(mut p, mut sessions, mut end, get, false)
+        assert end.outbox.to_str()?.contains("200") && p.sessions.is_empty() && sessions.is_empty()
+        assert p.event_outboxes.is_empty()
+        assert !std.sys.Fs.read_text(status)?.contains(session.state.session_id)
+    }
+}

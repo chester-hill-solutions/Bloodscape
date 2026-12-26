@@ -20,6 +20,8 @@ BOOL Permitted(NSURL *url, NSURL *origin, BOOL local) {
     if (safe && action.shouldPerformDownload && self.downloadDirectory) return decide(WKNavigationActionPolicyDownload);
     if (!action.targetFrame && safe && [action.request.HTTPMethod isEqual:@"GET"]) Popup(self,action.request.URL);
     BOOL allow = action.targetFrame && !action.shouldPerformDownload && safe;
+    if (!allow && action.targetFrame.isMainFrame)
+        [self event:@"navigation.failed" data:@{@"blocked":@YES}];
     decide(allow ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel);
 }
 - (void)webView:(WKWebView *)view decidePolicyForNavigationResponse:(WKNavigationResponse *)response
@@ -31,6 +33,8 @@ BOOL Permitted(NSURL *url, NSURL *origin, BOOL local) {
     BOOL safe = Permitted(r.URL,self.origin,self.local);
     if (safe && self.downloadDirectory && (attachment || !response.canShowMIMEType)) return decide(WKNavigationResponsePolicyDownload);
     BOOL allow = response.canShowMIMEType && !attachment && safe;
+    if (!allow && response.isForMainFrame)
+        [self event:@"navigation.failed" data:@{@"blocked":@YES}];
     decide(allow ? WKNavigationResponsePolicyAllow : WKNavigationResponsePolicyCancel);
 }
 - (void)navigate:(NSString *)name url:(NSURL *)url timeout:(double)timeout done:(Reply)done {
@@ -38,7 +42,10 @@ BOOL Permitted(NSURL *url, NSURL *origin, BOOL local) {
     else if ([name isEqual:@"preview_forward"]) self.pending = [self.web goForward];
     else if ([name isEqual:@"preview_reload"]) self.pending = [self.web reload];
     else {
-        if (!Permitted(url,self.origin,self.local)) return done(Problem(@"policy",@"Navigation denied"));
+        if (!Permitted(url,self.origin,self.local)) {
+            [self event:@"navigation.failed" data:@{@"blocked":@YES}];
+            return done(Problem(@"policy",@"Navigation denied"));
+        }
         self.pending = [self.web loadRequest:[NSURLRequest requestWithURL:url]];
     }
     if (!self.pending) return done(Failure(@"Cannot start navigation"));
@@ -52,6 +59,7 @@ BOOL Permitted(NSURL *url, NSURL *origin, BOOL local) {
 }
 - (void)webView:(WKWebView *)view didStartProvisionalNavigation:(WKNavigation *)nav {
     [self resetPermissionRequest];
+    [self event:@"navigation.started" data:@{@"url":view.URL.absoluteString ?: @""}];
 }
 - (void)webView:(WKWebView *)view didFinishNavigation:(WKNavigation *)nav {
     [self event:@"navigation.finished" data:self.status];
@@ -60,6 +68,13 @@ BOOL Permitted(NSURL *url, NSURL *origin, BOOL local) {
     self.navigation(self.status);
 }
 - (void)webView:(WKWebView *)view didFailNavigation:(WKNavigation *)nav withError:(NSError *)error {
+    // A policy cancellation or a download conversion is handled at its source.
+    if (!([error.domain isEqual:NSURLErrorDomain] && error.code == NSURLErrorCancelled) &&
+        !([error.domain isEqual:@"WebKitErrorDomain"] && error.code == 102)) {
+        NSURL *failed = error.userInfo[NSURLErrorFailingURLErrorKey];
+        BOOL safe = [failed isKindOfClass:NSURL.class] && Permitted(failed, self.origin, self.local);
+        [self event:@"navigation.failed" data:safe ? @{@"blocked":@NO, @"url":failed.absoluteString} : @{@"blocked":@NO}];
+    }
     if (!self.pending || nav != self.pending) return;
     self.pending = nil;
     self.navigation(Problem(@"navigation_failed",error.localizedDescription));

@@ -63,7 +63,7 @@ pub fn load_cooperation(path: str) -> CooperationFile needs { std.sys.Fs } {
 
 pub fn save_cooperation(path: str, snap: CooperationFile) -> bool needs { std.sys.Fs } {
     if snap.schema_version != 1 { return false }
-    try { std.sys.write_text(path, std.json.encode(snap))?; true } catch { _ => false }
+    write_text_atomic(path, std.json.encode(snap)) ?? false
 }
 
 pub fn CooperationFile.find_share(c: CooperationFile, tab_id: str) -> Option<CooperationShare> {

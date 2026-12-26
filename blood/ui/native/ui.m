@@ -1934,16 +1934,38 @@ static NSArray *LiveAgentSessions(BOOL includeObservers) {
         if (![item isKindOfClass:NSDictionary.class]) continue;
         pid_t pid = ConversationNumber(item, @"pid").intValue;
         if (pid < 1 || (kill(pid, 0) < 0 && errno == ESRCH)) continue;
+        uint64_t start = ConversationNumber(item, @"hostStart").unsignedLongLongValue;
+        if (start && start != bnk_host_process_start(pid)) continue;
+        uint64_t peerStart = ConversationNumber(item, @"peerStart").unsignedLongLongValue;
+        if (peerStart && peerStart != bnk_host_process_start(ConversationNumber(item, @"peerPid").unsignedLongLongValue)) continue;
         if (![ConversationNumber(item, @"epoch") isEqual:ConversationNumber(gCooperation, @"agentEpoch")]) continue;
         if (!includeObservers && [item[@"readOnly"] boolValue]) continue;
         NSString *sid = ConversationString(item, @"id");
         if (!sid.length || (!includeObservers && [sid hasPrefix:@"mcp_read_"])) continue;
-        [out addObject:item];
+        // Request timestamps change often; availability and grants drive this picker.
+        NSMutableDictionary *session = [item mutableCopy];
+        [session removeObjectForKey:@"lastRequest"];
+        [out addObject:session];
     }
     return out;
 }
 
 static NSArray *ConnectedAgentSessions(void) { return LiveAgentSessions(NO); }
+
+static NSUInteger LoopbackHTTPPort(void) {
+    if (!gSupportPath.length || [gCooperation[@"agentsPaused"] boolValue]) return 0;
+    NSDictionary *map = ReadJSONFile([gSupportPath stringByAppendingPathComponent:@"agent-surface.json"]);
+    if (![ConversationNumber(map, @"httpListening") boolValue] || ![map[@"endpoints"] isKindOfClass:NSArray.class]) return 0;
+    for (NSDictionary *ep in map[@"endpoints"]) {
+        if (![ep isKindOfClass:NSDictionary.class] || ![ConversationString(ep, @"transport") isEqual:@"http"]) continue;
+        if (![ConversationNumber(ep, @"epoch") isEqual:ConversationNumber(gCooperation, @"agentEpoch")]) continue;
+        uint64_t start = ConversationNumber(ep, @"processStart").unsignedLongLongValue;
+        if (!start || start != bnk_host_process_start(ConversationNumber(ep, @"pid").unsignedLongLongValue)) continue;
+        NSUInteger port = ConversationNumber(ep, @"port").unsignedIntegerValue;
+        if (port && port <= 65535) return port;
+    }
+    return 0;
+}
 
 static NSString *ShareActiveTabWithSession(NSString *sessionId) {
     NSString *tid = gActiveTab;
@@ -3997,15 +4019,18 @@ static void RefreshAgentMode(void) {
     if (gPageConsent && gRecipientMenu.selectedItem.representedObject) gConsentSend.enabled = PersonRecipient(gRecipientMenu.selectedItem.representedObject) != nil;
     gApprovalRows = paused ? @[] : LiveApprovalRows(sessions);
     NSUInteger n = sessions.count, pending = gApprovalRows.count;
+    NSUInteger httpPort = LoopbackHTTPPort();
     NSString *count = [NSString stringWithFormat:@"%lu connected", (unsigned long)n];
     NSString *identity = n ? AgentName(sessions.firstObject) : @"Agent";
     NSString *status = paused ? @"Agents paused" : n ? [NSString stringWithFormat:@"%@ · %@", TruncateText(identity, 17), count] : @"No agent connected";
+    if (httpPort) status = [NSString stringWithFormat:@"HTTP :%lu · %@", (unsigned long)httpPort, count];
     NSString *title = pending ? [NSString stringWithFormat:@"Review %lu request%@", (unsigned long)pending, pending == 1 ? @"" : @"s"] : status;
     if (![gAgentButton.title isEqual:title] || changed) {
         gAgentButton.title = title;
         gAgentButton.image = SymbolImage(pending ? @"hand.raised.fill" : paused ? @"pause.circle.fill" : n ? @"person.2.fill" : @"person.2", @"Agent sessions", 14, NSFontWeightMedium, pending ? NSColor.systemOrangeColor : paused ? NSColor.systemYellowColor : n ? NSColor.systemGreenColor : NSColor.secondaryLabelColor);
         gAgentButton.accessibilityLabel = [@"Agent sessions: " stringByAppendingString:title];
-        gAgentButton.toolTip = n ? [NSString stringWithFormat:@"%@\n%@", status, GrantLine(sessions.firstObject)] : @"Agent sessions and recent activity";
+        gAgentButton.toolTip = httpPort ? [NSString stringWithFormat:@"Local MCP on 127.0.0.1:%lu\n%@. Open Agent Sessions to pause or end access.", (unsigned long)httpPort, count] :
+            n ? [NSString stringWithFormat:@"%@\n%@", status, GrantLine(sessions.firstObject)] : @"Agent sessions and recent activity";
     }
     if (!gChatPendingPrompt.length) gChatStatus.stringValue = status;
     NSString *badge = pending ? @(pending).stringValue : nil;
@@ -4013,11 +4038,12 @@ static void RefreshAgentMode(void) {
     gPauseMenu.title = paused ? @"Resume Agents" : @"Pause Agents";
     BOOL launched = [NSFileManager.defaultManager fileExistsAtPath:[gSupportPath stringByAppendingPathComponent:@"blood-agent.json"]] ||
         [NSFileManager.defaultManager fileExistsAtPath:[gSupportPath stringByAppendingPathComponent:@"tcp.json"]];
-    gPauseMenu.enabled = paused || n > 0 || launched;
+    gPauseMenu.enabled = paused || n > 0 || launched || httpPort > 0;
     gEndMenu.enabled = gPauseMenu.enabled;
     gReviewMenu.enabled = pending > 0;
     if (gAgentPanel) {
         gAgentSummary.stringValue = paused ? @"Agent access is paused" : n ? [NSString stringWithFormat:@"%@ · this Mac", count] : @"No agent connected";
+        if (httpPort) gAgentSummary.stringValue = [NSString stringWithFormat:@"Local HTTP :%lu · %@", (unsigned long)httpPort, count];
         gAgentPause.title = gPauseMenu.title;
         gAgentPause.enabled = gPauseMenu.enabled;
         gAgentEnd.enabled = gEndMenu.enabled;
@@ -4028,7 +4054,7 @@ static void RefreshAgentMode(void) {
             for (NSDictionary *row in gAgentRows) {
                 NSString *sid = ConversationString(row, @"id");
                 NSString *mode = [row[@"readOnly"] boolValue] ? @"Read only" : @"Own tabs";
-                NSString *line = [NSString stringWithFormat:@"%@ · %@   %@", AgentName(row), mode, sid];
+                NSString *line = [NSString stringWithFormat:@"%@ · %@ · %@   %@", AgentName(row), mode, ConversationString(row, @"transport").uppercaseString, sid];
                 [gAgentPicker addItemWithTitle:line];
                 gAgentPicker.lastItem.representedObject = row;
                 gAgentPicker.lastItem.toolTip = line;

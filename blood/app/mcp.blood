@@ -7,6 +7,10 @@ pub struct McpState {
     pub person: bool
     pub read_only: bool
     pub session_id: str
+    connection: crab.agent.Connection = crab.agent.Connection {}
+    last_request_ns: u64 = 0
+    reject: bool = false
+    limiter: ratelimit.Limiter
     waiting: Option<WaitingReply> = .None
     prompt_rpc_id: Option<str> = .None
     page_stamp: i64 = 0
@@ -17,34 +21,19 @@ pub struct McpState {
 }
 
 pub fn McpState.new() -> McpState {
-    McpState { initialized: false, revision: crab.protocol.FLOOR_REVISION.clone(), counter: 0, person: false, read_only: false, session_id: "mcp" }
+    McpState { limiter: ratelimit.Limiter.new(ratelimit.Config.per_second(60, 120)), initialized: false, revision: crab.protocol.FLOOR_REVISION.clone(), counter: 0, person: false, read_only: false, session_id: "mcp" }
 }
 
-priv fn find_nl(bytes: [u8]) -> Option<u64> {
-    for i in 0..bytes.len() {
-        if bytes[i] == 10 { return .Some(i) }
-    }
-    .None
-}
-
-priv fn rpc_error(id_json: str, code: i64, message: str) -> str {
-    let out = "{\"jsonrpc\":\"2.0\",\"id\":"
-    out.push(id_json)
-    out.push(",\"error\":{\"code\":")
-    out.push(std.text.show(code))
-    out.push(",\"message\":")
-    out.push(std.json.encode(message.clone()))
-    out.push("}}")
-    out
+priv fn rpc_error(id_json: str, code: i32, message: str) -> str {
+    let tx = std.bytes.Bytes.new()
+    jsonrpc.encode_error_into(jsonrpc.parse_id(id_json) ?? .Null, jsonrpc.RpcError.new(code, message.clone()), mut tx)
+    tx.to_str() ?? ""
 }
 
 priv fn rpc_result(id_json: str, result_json: str) -> str {
-    let out = "{\"jsonrpc\":\"2.0\",\"id\":"
-    out.push(id_json)
-    out.push(",\"result\":")
-    out.push(result_json)
-    out.push("}")
-    out
+    let tx = std.bytes.Bytes.new()
+    jsonrpc.encode_result_raw_into(jsonrpc.parse_id(id_json) ?? .Null, result_json, mut tx) ?? return rpc_error(id_json, -32603, "Could not encode tool result")
+    tx.to_str() ?? ""
 }
 
 priv fn base_detail(code: str, message: str, retryable: bool, target: Option<str>) -> str {
@@ -103,10 +92,18 @@ priv struct AgentSessionRow {
     id: str
     name: str
     pid: u64 = 0
+    host_start: u64 = 0
     read_only: bool = false
     grants: Vec<str> = []
     connected_at: f64 = 0.0
     epoch: u64 = 0
+    peer_pid: u64 = 0
+    peer_start: u64 = 0
+    peer_name: str = ""
+    last_request: f64 = 0.0
+    reserved: bool = false
+    transport: str = "stdio"
+    protocol_version: str = ""
 }
 
 @derive(std.Json)
@@ -120,7 +117,7 @@ priv fn new_session_id(observer: bool, serial: u64) -> str needs { std.sys.Clock
 }
 
 priv fn session_process_alive(pid: u64) -> bool needs { std.sys.Process } {
-    if pid == 0 { return false }
+    if pid == 0 || pid > 2147483647 { return false }
     try { std.sys.Process.kill(pid, 0)?; true } catch { e => e.code != std.os.ESRCH }
 }
 
@@ -141,31 +138,52 @@ priv fn connected_writer(support: str, id: str) -> bool needs { std.sys.Process,
 
 // One launch may have both a socket server and several independent stdio writers.
 // Replace only this process's rows, retiring dead processes without reclaiming live idle tabs.
-pub fn sync_agent_sessions(p: LocalProvider, support: str) needs { std.sys.Process, std.sys.Fs } {
+pub fn sync_agent_sessions(p: LocalProvider, support: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, kit.Native } {
     if support.is_empty() { return }
     let path = std.path.join(support, "agent-sessions.json")
     let pid = std.os.current_pid().to_u64()
+    let host_start = kit.Native.process_start(pid)
     let _ = std.sys.Fs.with_lock("$path.lock", .Exclusive, || -> bool {
         let rows = AgentSessions {}
         for row in agent_sessions(path).sessions {
-            if row.pid != pid && session_process_alive(row.pid) {
+            if row.pid != pid && peer_alive(row) {
                 rows.sessions.push(row.clone())
             } else if !p.sessions.live.contains(row.id) {
                 let _ = change_writer(support, row.id, "", .Detach)
+                if row.pid != pid {
+                    let _ = update_approval_queue(support, row.id, .None)
+                    disconnect_requests(support, row.id)
+                    let _ = stall_abandoned_work(support, row.id)
+                }
             }
         }
         for id in p.sessions.live.keys_view() {
             let s = p.sessions.live.lookup(id) ?? continue
             let grants: Vec<str> = []
             for cap in effective_grant(p, id, s.grant).capabilities { grants.push(crab.protocol.capability_wire(cap)) }
-            rows.sessions.push(AgentSessionRow { id: id.clone(), name: s.name.clone(), pid, read_only: crab.protocol.is_read_only(s.grant), grants, connected_at: s.connected_at, epoch: p.agent_epoch })
+            let c = s.connection
+            rows.sessions.push(AgentSessionRow {
+                id: id.clone(), name: s.name.clone(), pid, host_start, peer_pid: c.peer_pid, peer_start: c.peer_start, peer_name: c.peer_name.clone(),
+                transport: c.channel.clone(), protocol_version: c.protocol_version.clone(), read_only: crab.protocol.is_read_only(s.grant),
+                grants, connected_at: s.connected_at, last_request: s.last_request, reserved: c.reserved, epoch: p.agent_epoch
+            })
         }
-        try { std.sys.write_text(path, std.json.encode(rows))?; true } catch { _ => false }
+        write_status(support, rows)
     }) ?? false
 }
 
-priv fn disconnect_client(mut p: LocalProvider, session_id: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+priv fn reap_departed(p: LocalProvider) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, kit.Native } {
+    for row in agent_sessions(std.path.join(p.support_dir, "agent-sessions.json")).sessions {
+        if row.pid != std.os.current_pid().to_u64() && !peer_alive(row) {
+            sync_agent_sessions(p, p.support_dir)
+            return
+        }
+    }
+}
+
+priv fn disconnect_client(mut p: LocalProvider, session_id: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, kit.Native } {
     if !p.sessions.disconnect(session_id) { return }
+    let _ = p.event_outboxes.remove(session_id)
     let _ = update_approval_queue(p.support_dir, session_id, .None)
     disconnect_requests(p.support_dir, session_id)
     let _ = stall_abandoned_work(p.support_dir, session_id)
@@ -181,7 +199,7 @@ priv fn client_label(params: Map<str, std.json.Value>) -> str {
     for ch in name.chars() {
         if ch < 32 || ch == 127 || (ch >= 8234 && ch <= 8238) || (ch >= 8294 && ch <= 8297) { return "MCP" }
     }
-    name
+    crab.agent.redact_shapes(name)
 }
 
 // A second stdio provider may have changed the Agent space since our previous call.
@@ -212,37 +230,38 @@ priv fn execute_mcp(mut p: LocalProvider, call: CallContext) -> Result<crab.prot
     if !publish_workspace(p, before) {
         return .Err(provider_error("state_unavailable", "The workspace changed or could not be saved. Check the current state before retrying."))
     }
+    workspace_notices(mut p, before)
     result
 }
 
 pub fn mcp_handle_line(mut p: LocalProvider, line: str, mut state: McpState, support: str) -> str needs { std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Clock, kit.Native } {
     if line.trim().is_empty() { return "" }
-    let parsed: Option<Map<str, std.json.Value>> = try { .Some(std.json.decode<Map<str, std.json.Value>>(line.clone())?) } catch { _ => .None }
-    let req = match parsed {
-        .Some(r) => r
-        .None => return rpc_error("null", -32700, "Parse error")
-    }
-    let id_val = match req.lookup("id") {
-        .Some(v) => v
-        .None => return ""
-    }
-    let id_json = std.json.encode(id_val.clone())
-    let method = match req.lookup("method") {
-        .Some(m) => match m.as_str() { .Some(s) => s, .None => return rpc_error(id_json, -32602, "Invalid params") }
-        .None => return ""
-    }
-    let params: Map<str, std.json.Value> = match req.lookup("params") {
-        .Some(v) => {
-            if v.is_null() { Map.new() }
-            else {
-                let parsed_params: Option<Map<str, std.json.Value>> = try { .Some(std.json.decode<Map<str, std.json.Value>>(std.json.encode(v.clone()))?) } catch { _ => .None }
-                match parsed_params {
-                    .Some(m) => m
-                    .None => Map.new()
-                }
-            }
+    let parsed: Result<jsonrpc.Message, jsonrpc.Error> = try { .Ok(jsonrpc.parse_message(line)?) } catch { e => .Err(e) }
+    let message = match parsed {
+        .Ok(value) => value
+        .Err(e) => {
+            if e.kind == .ParseError { return rpc_error("null", -32700, "Parse error") }
+            return rpc_error("null", -32600, "Invalid JSON-RPC request")
         }
-        .None => Map.new()
+    }
+    let req = match message {
+        .Request { request } => request
+        _ => return ""
+    }
+    let id_json = std.json.encode(req.id)
+    if id_json.len() > 512 { return rpc_error("null", -32600, "Request id is too long") }
+    let method = req.method
+    let params = parse_args(req.params ?? "{}") ?? return rpc_error(id_json, -32602, "Use an object for params")
+    if state.connection.channel != "http" && !state.limiter.allow(std.sys.Clock.now()) {
+        return rpc_error(id_json, -32029, "Rate limited. Retry after one second.")
+    }
+    // A long-running page call is not idle time.
+    defer { state.last_request_ns = std.sys.Clock.now() }
+    if state.initialized && p.sessions.live.remove(state.session_id) is .Some(session) {
+        let publish = now_seconds() - session.last_request >= 1.0
+        if publish { session.last_request = now_seconds() }
+        p.sessions.live.insert(state.session_id.clone(), session)
+        if publish { sync_agent_sessions(p, support) }
     }
     if method == "ping" {
         return rpc_result(id_json, "{}")
@@ -257,15 +276,25 @@ pub fn mcp_handle_line(mut p: LocalProvider, line: str, mut state: McpState, sup
     if method == "initialize" {
         if state.initialized { return rpc_error(id_json, -32602, "Session already initialized") }
         let grant = if state.read_only { crab.protocol.observer_grant(crab.protocol.id("pf_agent"), .Stdio) } else if state.person { person_agent_grant() } else { local_agent_grant() }
-        if p.sessions.connect(state.session_id.clone(), client_label(params), grant, now_seconds()) is .None { return rpc_error(id_json, -32003, "Session identity is unavailable or revoked") }
-        sync_agent_sessions(p.clone(), support.clone())
-        state.initialized = true
-        state.request_revision = control.request_revision
         let requested: Option<str> = match params.lookup("protocolVersion") {
             .Some(v) => v.as_str()
             .None => Option.None
         }
         state.revision = crab.protocol.negotiate_revision(requested)
+        state.connection.protocol_version = state.revision.clone()
+        if state.connection.channel == "http" { grant.transport = .Http }
+        let label = client_label(params)
+        if !admit_session(p.sessions, mut state, label) {
+            state.reject = true
+            return rpc_error(id_json, -32004, "Session capacity reached. Run crab doctor to see connected clients.")
+        }
+        if p.sessions.connect(state.session_id, label, grant, now_seconds(), state.connection) is .None {
+            return rpc_error(id_json, -32003, "Session identity is unavailable or revoked")
+        }
+        sync_agent_sessions(p, support)
+        state.initialized = true
+        if state.connection.channel != "http" { p.event_outboxes.insert(state.session_id.clone(), []) }
+        state.request_revision = control.request_revision
         return rpc_result(id_json, initialize_result(state.revision.clone()))
     }
     if method == "tools/list" {
@@ -290,7 +319,8 @@ pub fn mcp_handle_line(mut p: LocalProvider, line: str, mut state: McpState, sup
         state.counter += 1
         let cid = "call_mcp_"
         std.text.push_u64(mut cid, state.counter)
-        let grant = if state.read_only { crab.protocol.observer_grant(crab.protocol.id("pf_agent"), .Stdio) } else if state.person { person_agent_grant() } else { local_agent_grant() }
+        let session = p.sessions.get(state.session_id) ?? return rpc_error(id_json, -32003, "Session ended")
+        let grant = session.grant
         let call = CallContext { session_id: state.session_id.clone(), grant, call_id: cid.clone(), tool: tool.clone(), arguments: args_json.clone() }
         let result = execute_mcp(mut p, call)
         match result {
@@ -367,17 +397,26 @@ pub fn mcp_serve(support: str, rest: Vec<str>) -> u8 needs { std.sys.Random, std
     state.person = person && !read_only
     state.read_only = read_only
     state.session_id = new_session_id(read_only, 0)
+    state.connection = connection_info("stdio", std.os.current_pid().to_u64())
+    let idle = idle_seconds(false) ?? { std.sys.Stdio.eprintln("crab: CRAB_IDLE_TIMEOUT must be 1–604800 seconds"); return 2 }
+    let last_sweep = std.sys.Clock.now()
     let buf = std.bytes.Bytes.new()
     let poll = std.sys.Poll.open() ?? return 1
     defer std.sys.Poll.close(mut poll) ?? ()
     let watch = poll_watch_token(mut poll, 0, 1, std.sys.Interest.of(.Readable))
     let ready = Vec.with_capacity(std.sys.POLL_BATCH)
     loop {
-        if !provider.engine.tabs.is_empty() { kit.Native.pump() }
+        collect_native_notices(mut provider)
         let coop = load_provider_cooperation(provider)
+        if reclaimed(support, state) { break }
+        let now = std.sys.Clock.now()
+        if now - last_sweep >= 5000000000 { last_sweep = now; reap_departed(provider) }
+        if state.initialized && !coop.agents_paused && timed_out(state, now, idle * 1000000000) { break }
+        let busy = session_busy(state)
         for line in mcp_background(mut provider, mut state, coop) {
             std.sys.Stdio.write_out("$line\n") ?? break
         }
+        if (busy && !session_busy(state)) || coop.agents_paused { state.last_request_ns = std.sys.Clock.now() }
         if coop.agent_epoch != provider.agent_epoch { break }
         if watch {
             let count = std.sys.Poll.wait(mut poll, mut ready, .Some(200000000)) ?? break
@@ -386,7 +425,7 @@ pub fn mcp_serve(support: str, rest: Vec<str>) -> u8 needs { std.sys.Random, std
         let n = std.sys.Stdio.read_in(mut buf) ?? break
         if buf.len() > 2 * 1024 * 1024 { break }
         if n == 0 && !buf.is_empty() { buf.push_byte(10) }
-        while find_nl(buf.view_of()) is .Some(pos) {
+        while find_newline(buf.view_of()) is .Some(pos) {
             let line = buf.view_range(0, pos).to_str() ?? ""
             let _ = buf.consume(pos + 1)
             let resp = mcp_handle_line(mut provider, line, mut state, support)

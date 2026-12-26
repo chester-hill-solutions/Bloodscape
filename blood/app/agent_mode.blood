@@ -41,7 +41,7 @@ priv fn update_approval_queue(support: str, session_id: str, add: Option<Approva
             if queue.requests.len() >= 32 { return false }
             queue.requests.push(ApprovalCard { session_id: session_id.clone(), request: request.clone() })
         } else if count == queue.requests.len() { return true }
-        try { std.sys.write_text(path, std.json.encode(queue))?; true } catch { _ => false }
+        crab.state.write_text_atomic(path, std.json.encode(queue)) ?? false
     }) ?? false
 }
 
@@ -66,6 +66,7 @@ priv fn complete_approval(mut p: LocalProvider, id: u64, decision: ApprovalDecis
     let before = p.workspace.clone()
     let result = p.resolve_approval(id, decision)
     if !publish_workspace(p, before) { return .Err(provider_error("state_unavailable", "Workspace changes could not be saved. Check the result before retrying.")) }
+    workspace_notices(mut p, before)
     result
 }
 
@@ -162,6 +163,7 @@ priv fn mcp_background(mut p: LocalProvider, mut state: McpState, coop: crab.sta
     if !state.initialized { return messages }
     if poll_person_prompt(mut p, mut state, coop) is .Some(reply) { messages.push(reply) }
     if poll_approval(mut p, mut state, coop) is .Some(reply) { messages.push(reply) }
+    drain_notices(mut p, state.session_id, coop, mut messages)
     if coop.schema_version == 1 && !coop.agents_paused && coop.agent_epoch == p.agent_epoch && p.sessions.live.contains(state.session_id) {
         notify_turns(p, mut state, mut messages, coop)
     }

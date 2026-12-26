@@ -203,10 +203,7 @@ pub fn make_provider(support: str) -> LocalProvider needs { std.sys.Fs, std.sys.
     p.engine.permission_store = std.path.join(support.clone(), "web-permissions.json")
     p.engine.permission_scope = agent_permission_scope(p.workspace)
     let out_root = std.path.join(support.clone(), "agent-out")
-    if std.sys.Fs.exists(out_root.clone()) ?? false {
-        let swept: Option<()> = try { .Some(std.sys.Fs.remove_tree(out_root.clone())?) } catch { _ => .None }
-        let _ = swept
-    }
+    sweep_agent_output(out_root, support)
     crab.agent.prune(support.clone())
     let history_path = std.path.join(support.clone(), "history.json")
     let bookmarks_path = std.path.join(support.clone(), "bookmarks.json")
@@ -836,24 +833,14 @@ priv fn apply_ui_ops(mut w: crab.state.Workspace, root: std.json.Value, support:
                 profile_id: prof
             }
             let dpath = std.path.join(support.clone(), "downloads.json")
-            let loaded: Result<crab.state.Downloads, ()> = try { .Ok(crab.state.load_downloads(dpath.clone(), 1000)?) } catch { _ => .Err(()) }
-            let d = match loaded { .Ok(x) => x, .Err(_) => crab.state.Downloads.new(1000) }
-            if crab.state.Downloads.record(mut d, row) {
-                let saved: Option<bool> = try { .Some(crab.state.save_downloads(dpath.clone(), d)?) } catch { _ => .None }
-                let _ = saved
-            }
+            let _ = crab.state.update_download(dpath, row.id, .Some(row.clone()))
         }
         if kind == "downloads_remove" {
             let id_raw = ui_obj_str(entry.clone(), "id") ?? ""
             let dpid = ui_obj_str(entry.clone(), "profile_id") ?? ""
             if ui_profile_incognito(w.clone(), dpid.clone()) { continue }
             let dpath = std.path.join(support.clone(), "downloads.json")
-            let loaded: Result<crab.state.Downloads, ()> = try { .Ok(crab.state.load_downloads(dpath.clone(), 1000)?) } catch { _ => .Err(()) }
-            let d = match loaded { .Ok(x) => x, .Err(_) => crab.state.Downloads.new(1000) }
-            if crab.state.Downloads.remove_id(mut d, id_raw) {
-                let saved: Option<bool> = try { .Some(crab.state.save_downloads(dpath.clone(), d)?) } catch { _ => .None }
-                let _ = saved
-            }
+            let _ = crab.state.update_download(dpath, id_raw, .None)
         }
         if kind == "settings_update" {
             let spath = std.path.join(support.clone(), "settings.json")
@@ -1805,7 +1792,7 @@ pub fn run_cli() -> u8 needs { std.sys.Random, std.sys.Process, std.sys.Fs, std.
     let support = pair.0
     let rest = pair.1
     if rest.is_empty() || rest[0] == "help" || rest[0] == "--help" || rest[0] == "-h" {
-        let help = "crab - CrabScape in Blood\n\nUsage: crab [--support DIR] COMMAND\n\nCommands:\n  init                         Create the workspace\n  state                        Print workspace snapshot JSON\n  new-tab [url]                Open a new tab in the active space\n  navigate URL                 Navigate the active tab\n  select-tab ID                Select a tab\n  close-tab [ID]               Close and archive a tab\n  split [row|column]           Split the active pane\n  rotate-panes                 Toggle the active pane orientation\n  equalize-panes               Equalize pane splits\n  move-tab earlier|later       Move the active tab\n  tabs                         List active-space tabs JSON\n  tool NAME [JSON]             Call an agent tool through the policy provider\n  capabilities                 Print the implemented capability envelope\n  fetch URL                    Fetch a page and print title/text JSON\n  settings [get|reset|set KEY VALUE]  Read or update settings.json\n  setup [--client codex|claude|cursor|generic]  Print MCP client configuration\n  work [list|show ID|review ID DECISION [--revision N] [--note TEXT]]  Review agent work\n  conversations [list|show ID|stop ID]  Inspect or stop saving conversations\n  credentials [list|set|delete]  Manage Keychain-saved credentials (write-only)\n  cooperate [list|share|takeover|stop|handback|pause|resume]  Share one tab with one session\n  ui [--agent-ui] [url]        Open a native CrabScape WebKit window\n  serve [--socket PATH] [--tcp ADDR] [--token-file FILE] [--tcp-allow-remote] [--person]\n  mcp [--person|--read-only]   Serve MCP JSON-RPC on stdin/stdout\n  audit                        Print recent audit entries\n"
+        let help = "crab - CrabScape in Blood\n\nUsage: crab [--support DIR] COMMAND\n\nCommands:\n  init                         Create the workspace\n  state                        Print workspace snapshot JSON\n  new-tab [url]                Open a new tab in the active space\n  navigate URL                 Navigate the active tab\n  select-tab ID                Select a tab\n  close-tab [ID]               Close and archive a tab\n  split [row|column]           Split the active pane\n  rotate-panes                 Toggle the active pane orientation\n  equalize-panes               Equalize pane splits\n  move-tab earlier|later       Move the active tab\n  tabs                         List active-space tabs JSON\n  tool NAME [JSON]             Call an agent tool through the policy provider\n  capabilities                 Print the implemented capability envelope\n  fetch URL                    Fetch a page and print title/text JSON\n  settings [get|reset|set KEY VALUE]  Read or update settings.json\n  setup [--client codex|claude|cursor|generic]  Print MCP client configuration\n  work [list|show ID|review ID DECISION [--revision N] [--note TEXT]]  Review agent work\n  conversations [list|show ID|stop ID]  Inspect or stop saving conversations\n  credentials [list|set|delete]  Manage Keychain-saved credentials (write-only)\n  cooperate [list|share|takeover|stop|handback|pause|resume]  Share one tab with one session\n  ui [--agent-ui] [url]        Open a native CrabScape WebKit window\n  doctor [--json] | --reclaim [--yes] [--all | --pid PID]  Inspect or disconnect local sessions\n  serve [--socket PATH | --tcp ADDR | --http [ADDR]] [--token-file FILE] [--person]\n  mcp [--person|--read-only]   Serve MCP JSON-RPC on stdin/stdout\n  audit                        Print recent audit entries\n"
         std.sys.Stdio.write_out(help)?
         return 0
     }
@@ -1945,6 +1932,7 @@ pub fn run_cli() -> u8 needs { std.sys.Random, std.sys.Process, std.sys.Fs, std.
         }
         return cmd_ui(support, url, shell_control)?
     }
+    if cmd == "doctor" { return cmd_doctor(support, rest.slice(1, rest.len()))? }
     if cmd == "serve" {
         let tail = rest.slice(1, rest.len())
         return cmd_serve(support, tail)?

@@ -7,49 +7,31 @@ priv fn find_newline(bytes: [u8]) -> Option<u64> {
     .None
 }
 
-priv fn write_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let os_path = std.path.OsPath.from_str(path.clone())
-    if std.sys.Fs.exists(path.clone())? { std.sys.Fs.remove(path.clone())? }
-    let fd = std.sys.Fs.open_mode_os(os_path, .ReadWriteCreateTrunc, 0o600)?
-    defer std.sys.Fs.close_quiet(move fd)
-    let bytes = std.bytes.of_str(text)
-    std.sys.Fs.write_all(fd, bytes)?
-}
+priv const POLL_LISTENER: u64 = 9223372036854775808
+priv const POLL_SIGNAL: u64 = 9223372036854775807
+priv const POLL_READ_LISTENER: u64 = 9223372036854775806
+priv const MAX_OUTBOX: u64 = 8388608
+priv const HANDSHAKE_NS: u64 = 10000000000
 
-priv fn send_line(fd: std.os.Fd, line: str) needs { std.sys.Net } {
-    let payload = line.clone()
-    payload.push("\n")
-    let bytes = std.bytes.of_str(payload)
-    let _ = try { std.sys.Net.send(fd, bytes)? } catch { _ => () }
-}
-
-pub const POLL_LISTENER: u64 = 9223372036854775808
-pub const POLL_SIGNAL: u64 = 9223372036854775807
-pub const POLL_READ_LISTENER: u64 = 9223372036854775806
-
-pub struct ServeClient {
-    pub inbox: std.bytes.Bytes
-    pub state: McpState
-    pub authenticated: bool
+// Poll tokens never reuse a closed descriptor's identity. A single kqueue
+// batch can contain two notifications for an fd, even after its first close.
+priv struct ServeClient {
+    key: u64
+    fd: i32
+    accepted: u64
+    inbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    outbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    writing: bool = false
+    write_start: u64 = 0
+    close_after: bool = false
+    state: McpState
+    authenticated: bool = false
+    scan: u64 = 0
+    http_key: str = ""
 }
 
 priv fn poll_watch_token(mut poll: std.sys.Poller, fd: i32, raw: u64, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
-    let token = std.sys.Token { raw: raw }
-    let ok: Result<bool, std.sys.IoError> = try {
-        let _ = std.sys.Poll.modify(mut poll, fd, token, interest)?
-        .Ok(true)
-    } catch {
-        _ => {
-            let ok2: Result<bool, std.sys.IoError> = try {
-                let _ = std.sys.Poll.register(mut poll, fd, token, interest)?
-                .Ok(true)
-            } catch {
-                _ => .Ok(false)
-            }
-            ok2
-        }
-    }
-    match ok { .Ok(v) => v, .Err(_) => false }
+    try { std.sys.Poll.register(mut poll, fd, std.sys.Token { raw }, interest)?; true } catch { _ => false }
 }
 
 priv fn poll_close_fd(fd: i32) needs { std.sys.Net } {
@@ -57,371 +39,354 @@ priv fn poll_close_fd(fd: i32) needs { std.sys.Net } {
     std.sys.Net.close_quiet(move f)
 }
 
-priv fn poll_send_line(fd: i32, line: str) needs { std.sys.Net } {
-    let f = std.os.from_raw(fd)
-    send_line(f, line)
-    let _ = std.os.into_raw(move f)
-}
-
 priv fn poll_accept_one(listener: i32, unix: bool) -> Option<i32> needs { std.sys.Net, std.sys.Unix } {
     let f = std.os.from_raw(listener)
     let accepted: Result<std.os.Fd, std.sys.IoError> = try {
-        if unix {
-            .Ok(std.sys.Unix.accept(f)?)
-        } else {
-            .Ok(std.sys.Net.accept(f)?)
-        }
-    } catch {
-        e => .Err(e)
-    }
+        if unix { .Ok(std.sys.Unix.accept(f)?) } else { .Ok(std.sys.Net.accept(f)?) }
+    } catch { e => .Err(e) }
     let _ = std.os.into_raw(move f)
     match accepted {
-        .Ok(client) => .Some(std.os.into_raw(move client))
+        .Ok(client) => {
+            let ok = try { std.sys.Net.set_nonblocking(client, true)?; true } catch { _ => false }
+            if ok { .Some(std.os.into_raw(move client)) }
+            else { std.sys.Net.close_quiet(move client); .None }
+        }
         .Err(_) => .None
     }
 }
 
-priv fn poll_drop_client(mut provider: LocalProvider, mut conns: Map<i32, ServeClient>, mut poll: std.sys.Poller, fd: i32) needs { std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock } {
-    match conns.remove(fd) {
-        .Some(c) => {
-            disconnect_client(mut provider, c.state.session_id)
-        }
-        .None => {}
-    }
-    std.sys.Poll.deregister(mut poll, fd) ?? ()
-    poll_close_fd(fd)
+priv fn drop_connection(mut p: LocalProvider, mut poll: std.sys.Poller, c: ServeClient) needs { std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, kit.Native } {
+    std.sys.Poll.deregister(mut poll, c.fd) ?? ()
+    poll_close_fd(c.fd)
+    if c.state.initialized { disconnect_client(mut p, c.state.session_id) }
 }
 
-pub fn serve_poll(mut provider: LocalProvider, move listener: std.os.Fd, support: str, required_token: Option<str>, unix: bool, disc_path: str, socket_cleanup: str, person: bool, read_listener_raw: i32) -> u8 needs { std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Signals, std.sys.Clock, kit.Native } {
-    let raw_listener = std.os.into_raw(move listener)
-    let poll_res: Result<std.sys.Poller, std.sys.IoError> = try { .Ok(std.sys.Poll.open()?) } catch { e => .Err(e) }
-    let queue = match poll_res {
-        .Ok(q) => q
-        .Err(_) => {
-            poll_close_fd(raw_listener)
-            return 1
+priv fn allow_connection(clients: Map<u64, ServeClient>, kind: str, observer: bool) -> bool {
+    if kind == "http" { return clients.len() < 24 }
+    let count: u64 = 0
+    for key in clients.keys_view() {
+        let c = clients.get_view(key) ?? continue
+        if c.state.read_only == observer { count += 1 }
+    }
+    count < (if kind == "unix" && !observer { 5 } else { 4 })
+}
+
+priv fn ServeClient.enqueue(mut c: ServeClient, text: str) {
+    if text.is_empty() { return }
+    c.outbox.push_str(text)
+    c.outbox.push_byte(10)
+}
+
+priv fn handshake_expired(c: ServeClient, now: u64) -> bool {
+    // A completed POST may have spent up to two minutes in a review sheet.
+    // Once it has a response, only the output deadline applies.
+    !c.state.initialized && c.http_key.is_empty() && !c.close_after && now >= c.accepted && now - c.accepted >= HANDSHAKE_NS
+}
+
+priv fn ServeClient.watch(mut c: ServeClient, mut poll: std.sys.Poller, now: u64) -> bool needs { std.sys.Poll } {
+    if c.outbox.len() > MAX_OUTBOX { return false }
+    let output = !c.outbox.is_empty()
+    if c.close_after && !output { return false }
+    if output == c.writing {
+        return !output || now < c.write_start || now - c.write_start < 30000000000
+    }
+    c.writing = output
+    c.write_start = now
+    let interest = std.sys.Interest.of(.Readable)
+    if output { interest = interest.with(.Writable) }
+    try { std.sys.Poll.modify(mut poll, c.fd, std.sys.Token { raw: c.key }, interest)?; true } catch { _ => false }
+}
+
+priv fn ServeClient.flush(mut c: ServeClient) -> bool needs { std.sys.Net } {
+    if c.outbox.is_empty() { return true }
+    let f = std.os.from_raw(c.fd)
+    let sent: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.send_from(f, c.outbox, 0)?) } catch { e => .Err(e) }
+    let _ = std.os.into_raw(move f)
+    match sent {
+        .Ok(n) => {
+            if n == 0 { return false }
+            let _ = c.outbox.consume(n)
+            !c.close_after || !c.outbox.is_empty()
         }
+        .Err(e) => e.kind == .WouldBlock
     }
-    let ok = poll_watch_token(mut queue, raw_listener, POLL_LISTENER, std.sys.Interest.of(.Readable))
-    if !ok {
-        std.sys.Poll.close(mut queue) ?? ()
-        poll_close_fd(raw_listener)
-        if read_listener_raw >= 0 { poll_close_fd(read_listener_raw) }
-        return 1
+}
+
+priv fn ServeClient.receive(mut c: ServeClient) -> bool needs { std.sys.Net } {
+    let f = std.os.from_raw(c.fd)
+    let read: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(f, mut c.inbox, 65536)?) } catch { e => .Err(e) }
+    let _ = std.os.into_raw(move f)
+    match read {
+        .Ok(n) => n != 0 && c.inbox.len() <= 2 * 1024 * 1024
+        .Err(e) => e.kind == .WouldBlock
     }
-    if read_listener_raw >= 0 {
-        let ok_read = poll_watch_token(mut queue, read_listener_raw, POLL_READ_LISTENER, std.sys.Interest.of(.Readable))
-        if !ok_read {
-            std.sys.Poll.close(mut queue) ?? ()
-            poll_close_fd(raw_listener)
-            poll_close_fd(read_listener_raw)
-            return 1
+}
+
+priv fn handle_lines(mut p: LocalProvider, mut c: ServeClient, token: str) needs { std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Clock, kit.Native } {
+    let support = p.support_dir.clone()
+    while find_newline(c.inbox.view_of()) is .Some(pos) {
+        let line = c.inbox.view_range(0, pos).to_str() ?? ""
+        let _ = c.inbox.consume(pos + 1)
+        if !c.authenticated {
+            let auth = line.trim()
+            if auth.starts_with("AUTH ") && authorized(token, auth[5..auth.len()]) {
+                c.enqueue("{\"auth\":\"ok\"}")
+                c.authenticated = true
+                continue
+            }
+            c.enqueue(rpc_error("null", -32001, "Unauthorized"))
+            c.close_after = true
+            return
         }
+        let reply = mcp_handle_line(mut p, line, mut c.state, support)
+        c.enqueue(reply)
+        if c.state.reject || c.outbox.len() > MAX_OUTBOX { c.close_after = true; return }
     }
-    let watcher_res: Result<std.sys.SignalWatcher, std.sys.IoError> = try { .Ok(std.sys.Signals.open([.Term, .Int])?) } catch { e => .Err(e) }
-    let watcher = match watcher_res {
-        .Ok(w) => w
-        .Err(_) => {
-            std.sys.Poll.close(mut queue) ?? ()
-            poll_close_fd(raw_listener)
-            return 1
-        }
+}
+
+priv fn serve_poll(mut p: LocalProvider, listener: i32, observer: i32, ep: Endpoint, token: str, person: bool) -> u8 needs { std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Signals, std.sys.Clock, kit.Native } {
+    defer poll_close_fd(listener)
+    defer { if observer >= 0 { poll_close_fd(observer) } }
+    let poll = std.sys.Poll.open() ?? return 1
+    defer std.sys.Poll.close(mut poll) ?? ()
+    if !poll_watch_token(mut poll, listener, POLL_LISTENER, std.sys.Interest.of(.Readable)) { return 1 }
+    if observer >= 0 && !poll_watch_token(mut poll, observer, POLL_READ_LISTENER, std.sys.Interest.of(.Readable)) { return 1 }
+    let watcher = std.sys.Signals.open([.Term, .Int]) ?? return 1
+    defer std.sys.Signals.close(move watcher) ?? ()
+    if std.sys.Signals.poll_fd(watcher) is .Some(fd) {
+        if !poll_watch_token(mut poll, std.os.BorrowedFd.raw_fd(fd), POLL_SIGNAL, std.sys.Interest.of(.Readable)) { return 1 }
     }
-    match std.sys.Signals.poll_fd(watcher) {
-        .Some(bfd) => {
-            let sig_fd = std.os.BorrowedFd.raw_fd(bfd)
-            let _ = poll_watch_token(mut queue, sig_fd, POLL_SIGNAL, std.sys.Interest.of(.Readable))
-        }
-        .None => {}
-    }
-    let conns: Map<i32, ServeClient> = Map.new()
+    let support = p.support_dir.clone()
+    let clients: Map<u64, ServeClient> = Map.new()
+    let sessions: Map<str, HttpSession> = Map.new()
     let ready = Vec.with_capacity(std.sys.POLL_BATCH)
     let serial: u64 = 0
     let running = true
-    let suspended = false
-    let discovery = std.sys.Fs.read_text(disc_path) ?? ""
+    let advertised = false
+    let last_sweep = std.sys.Clock.now()
+    let exit_status: u8 = 0
+    let idle = ep.idle_timeout * 1000000000
     while running {
-        if !provider.engine.tabs.is_empty() { kit.Native.pump() }
-        let coop = load_provider_cooperation(provider)
-        let ended = coop.agent_epoch != provider.agent_epoch
+        collect_native_notices(mut p)
+        let coop = load_provider_cooperation(p)
+        let ended = coop.agent_epoch != p.agent_epoch
         let stopped = ended || coop.agents_paused || coop.schema_version != 1
-        if stopped != suspended {
-            suspended = stopped
-            if stopped {
-                if !disc_path.is_empty() { std.sys.Fs.remove(disc_path) ?? () }
-            } else if !discovery.is_empty() {
-                std.sys.write_text(disc_path, discovery) ?? ()
-            }
+        if advertised == stopped {
+            if !publish_endpoint(support, ep, !stopped) { exit_status = 1; break }
+            advertised = !stopped
+            sync_agent_sessions(p, support)
         }
-        let clients = conns.keys()
-        for key in clients {
-            let client = conns.remove(key) ?? continue
-            for line in mcp_background(mut provider, mut client.state, coop) { poll_send_line(key, line) }
-            conns.insert(key, client)
-            if stopped { poll_drop_client(mut provider, mut conns, mut queue, key) }
+        if ep.kind == "http" { http_background(mut p, mut sessions, mut clients, coop, idle, stopped) }
+        let now = std.sys.Clock.now()
+        if now - last_sweep >= 5000000000 {
+            last_sweep = now
+            reap_departed(p)
+        }
+        for key in clients.keys() {
+            let c = clients.remove(key) ?? continue
+            let drop = stopped
+            if !c.http_key.is_empty() {
+                drop = drop || !sessions.contains(c.http_key)
+            } else if !c.state.initialized {
+                drop = drop || handshake_expired(c, now)
+            } else {
+                let peer = c.state.connection
+                drop = drop || (peer.peer_start != 0 && kit.Native.process_start(peer.peer_pid) != peer.peer_start) ||
+                    reclaimed(support, c.state) || (c.outbox.is_empty() && timed_out(c.state, now, idle))
+                if !drop {
+                    let busy = session_busy(c.state)
+                    for line in mcp_background(mut p, mut c.state, coop) { c.enqueue(line) }
+                    if busy && !session_busy(c.state) { c.state.last_request_ns = std.sys.Clock.now() }
+                }
+            }
+            if drop || !c.watch(mut poll, now) { drop_connection(mut p, mut poll, c) }
+            else { clients.insert(key, c) }
         }
         if ended { break }
-        let wait_res: Result<u64, std.sys.IoError> = try {
-            .Ok(std.sys.Poll.wait(mut queue, mut ready, .Some(200000000))?)
-        } catch {
-            _ => .Err(std.sys.io(std.sys.IoKind.Invalid, "poll"))
-        }
-        match wait_res {
-            .Ok(_) => {}
-            .Err(_) => break
-        }
-        for i in 0..ready.len() {
+        let count = std.sys.Poll.wait(mut poll, mut ready, .Some(200000000)) ?? break
+        for i in 0..count {
             let ev = ready[i]
-            if ev.token.raw == POLL_SIGNAL {
-                let _drain: Option<std.sys.Signal> = try { std.sys.Signals.try_recv(watcher)? } catch { _ => .None }
+            let key = ev.token.raw
+            if key == POLL_SIGNAL {
+                let _ = std.sys.Signals.try_recv(watcher) ?? .None
                 running = false
                 break
             }
-            if ev.token.raw == POLL_LISTENER || ev.token.raw == POLL_READ_LISTENER {
-                let listener_fd = if ev.token.raw == POLL_READ_LISTENER { read_listener_raw } else { raw_listener }
-                let observer = ev.token.raw == POLL_READ_LISTENER
-                match poll_accept_one(listener_fd, unix) {
-                    .Some(client_fd) => {
-                        if !suspended && poll_watch_token(mut queue, client_fd, client_fd.to_u64() + 1, std.sys.Interest.of(.Readable)) {
-                            let fresh = McpState.new()
-                            fresh.read_only = observer
-                            fresh.person = person && !observer
-                            serial += 1
-                            fresh.session_id = new_session_id(observer, serial)
-                            conns.insert(client_fd, ServeClient { inbox: std.bytes.Bytes.with_capacity(4096), state: fresh, authenticated: required_token is .None })
-                        } else {
-                            poll_close_fd(client_fd)
-                        }
-                    }
-                    .None => {}
-                }
-                continue
-            }
-            let fd = (ev.token.raw - 1).to_i32()
-            if ev.hangup || ev.error {
-                poll_drop_client(mut provider, mut conns, mut queue, fd)
-                continue
-            }
-            let held = conns.remove(fd)
-            let c = match held {
-                .Some(x) => x
-                .None => continue
-            }
-            let f = std.os.from_raw(fd)
-            let recv_res: Result<u64, std.sys.IoError> = try {
-                .Ok(std.sys.Net.recv(f, mut c.inbox)?)
-            } catch {
-                e => .Err(e)
-            }
-            let _ = std.os.into_raw(move f)
-            let n = match recv_res { .Ok(v) => v, .Err(_) => 0 }
-            if n == 0 || c.inbox.len() > 2 * 1024 * 1024 {
-                conns.insert(fd, c)
-                poll_drop_client(mut provider, mut conns, mut queue, fd)
-                continue
-            }
-            let open = true
-            while find_newline(c.inbox.view_of()) is .Some(pos) {
-                let line = try { c.inbox.view_range(0, pos).to_str()? } catch { _ => "" }
-                let _ = c.inbox.consume(pos + 1)
-                if !c.authenticated {
-                    match required_token.clone() {
-                        .Some(token) => {
-                            let expected = "AUTH "
-                            expected.push(token)
-                            if line.trim() == expected {
-                                poll_send_line(fd, "{\"auth\":\"ok\"}")
-                                c.authenticated = true
-                            } else {
-                                poll_send_line(fd, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32001,\"message\":\"unauthorized\"}}")
-                                open = false
-                                break
-                            }
-                        }
-                        .None => { c.authenticated = true }
-                    }
+            if key == POLL_LISTENER || key == POLL_READ_LISTENER {
+                let read_only = key == POLL_READ_LISTENER
+                let fd = poll_accept_one(if read_only { observer } else { listener }, ep.kind == "unix") ?? continue
+                serial += 1
+                if stopped || !allow_connection(clients, ep.kind, read_only) || !poll_watch_token(mut poll, fd, serial, std.sys.Interest.of(.Readable)) {
+                    poll_close_fd(fd)
                     continue
                 }
-                let resp = mcp_handle_line(mut provider, line, mut c.state, support.clone())
-                if !resp.is_empty() { poll_send_line(fd, resp) }
+                let state = McpState.new()
+                state.read_only = read_only
+                state.person = person && !read_only
+                state.session_id = new_session_id(read_only, serial)
+                state.connection = connection_info(ep.kind, if ep.kind == "unix" { kit.Native.unix_peer(fd) } else { 0 })
+                clients.insert(serial, ServeClient { key: serial, fd, state, authenticated: token.is_empty(), accepted: std.sys.Clock.now() })
+                continue
             }
-            conns.insert(fd, c)
-            if !open {
-                poll_drop_client(mut provider, mut conns, mut queue, fd)
+            let c = clients.remove(key) ?? continue
+            let keep = !ev.error && !ev.hangup
+            if keep && ev.writable { keep = c.flush() }
+            if keep && ev.readable {
+                keep = !c.close_after && c.http_key.is_empty() && c.receive()
+                if keep && ep.kind == "http" {
+                    match parse_http(c.inbox, mut c.scan, ep.port, token) {
+                        .More => {}
+                        .Reply { status } => { http_reply(mut c.outbox, status); c.close_after = true }
+                        .Received { request } => handle_http(mut p, mut sessions, mut c, request, person)
+                    }
+                    if c.close_after || !c.http_key.is_empty() { c.inbox = std.bytes.Bytes.new() }
+                } else if keep { handle_lines(mut p, mut c, token) }
             }
+            if keep { clients.insert(key, c) }
+            else { drop_connection(mut p, mut poll, c) }
         }
     }
-    let remaining = conns.keys()
-    for key in remaining { poll_drop_client(mut provider, mut conns, mut queue, key) }
-    std.sys.Poll.close(mut queue) ?? ()
-    let _closed: Result<(), std.sys.IoError> = try {
-        std.sys.Signals.close(move watcher)?
-        .Ok(())
-    } catch { _ => .Err(std.sys.io(std.sys.IoKind.Invalid, "signals")) }
-    poll_close_fd(raw_listener)
-    if read_listener_raw >= 0 { poll_close_fd(read_listener_raw) }
-    if !disc_path.is_empty() {
-        let _ = try { std.sys.Fs.remove(disc_path.clone())? } catch { _ => () }
+    for key in clients.keys() {
+        let c = clients.remove(key) ?? continue
+        drop_connection(mut p, mut poll, c)
     }
-    if !socket_cleanup.is_empty() {
-        let _ = try { std.sys.Fs.remove(socket_cleanup.clone())? } catch { _ => () }
+    for key in sessions.keys() {
+        let s = sessions.remove(key) ?? continue
+        disconnect_client(mut p, s.state.session_id)
     }
-    0
+    let _ = publish_endpoint(support, ep, false)
+    sync_agent_sessions(p, support)
+    exit_status
+}
+
+priv fn endpoint_token(path: str, http_mode: bool) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let value = ""
+    if !path.is_empty() {
+        let st = std.sys.Fs.stat(path) ?? return .None
+        if st.kind != .File || st.len > 1024 || (http_mode && (st.mode & 0o077) != 0) { return .None }
+        value = (std.sys.Fs.read_text(path) ?? return .None).trim()
+    } else if http_mode {
+        value = std.sys.Env.var("CRAB_AGENT_HTTP_TOKEN") ?? return .None
+    } else { return .Some("") }
+    if value.len() < (if http_mode { 32 } else { 16 }) || value.len() > 1024 { return .None }
+    for ch in value.chars() { if ch <= 32 || ch >= 127 { return .None } }
+    .Some(value)
+}
+
+priv fn remove_socket(path: str, inode: u64) needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) ?? return
+    if inode != 0 && inode == st.inode && (st.mode & 0o170000) == 0o140000 { std.sys.Fs.remove(path) ?? () }
+}
+
+priv fn idle_seconds(http_mode: bool) -> Option<u64> needs { std.sys.Env } {
+    let raw = std.sys.Env.var("CRAB_IDLE_TIMEOUT") ?? return .Some(if http_mode { 1800 } else { 0 })
+    let seconds = std.num.parse_u64(raw) ?? return .None
+    if seconds < 1 || seconds > 604800 { return .None }
+    .Some(seconds)
 }
 
 pub fn cmd_serve(support: str, rest: Vec<str>) -> u8 needs { std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Signals, kit.Native, std.sys.Clock } fails { std.sys.IoError } {
-    let socket_path: Option<str> = .None
-    let tcp_addr: Option<str> = .None
-    let token_file: Option<str> = .None
-    let allow_remote = false
+    let kind = ""
+    let addr = ""
+    let path = ""
     let person = false
-    let i = 0
+    let i: u64 = 0
     while i < rest.len() {
-        let a = rest[i].clone()
-        if a == "--socket" {
-            if i + 1 >= rest.len() { std.sys.Stdio.eprintln("crab: --socket needs a path"); return 2 }
-            socket_path = .Some(rest[i + 1].clone())
-            i += 2
-            continue
-        }
-        if a == "--tcp" {
-            if i + 1 >= rest.len() { std.sys.Stdio.eprintln("crab: --tcp needs an address"); return 2 }
-            tcp_addr = .Some(rest[i + 1].clone())
-            i += 2
-            continue
-        }
-        if a == "--token-file" {
-            if i + 1 >= rest.len() { std.sys.Stdio.eprintln("crab: --token-file needs a path"); return 2 }
-            token_file = .Some(rest[i + 1].clone())
-            i += 2
-            continue
-        }
-        if a == "--tcp-allow-remote" { allow_remote = true; i += 1; continue }
-        if a == "--person" { person = true; i += 1; continue }
-        if a.starts_with("-") { std.sys.Stdio.eprintln("crab: unknown serve option $a"); return 2 }
+        let a = rest[i]
         i += 1
+        if a == "--person" { person = true; continue }
+        if a == "--token-file" && i < rest.len() && path.is_empty() && !rest[i].is_empty() {
+            path = rest[i].clone()
+            i += 1
+            continue
+        }
+        if (a == "--http" || a == "--tcp" || a == "--socket") && kind.is_empty() {
+            kind = if a == "--socket" { "unix" } else { a[2..a.len()].clone() }
+            if i < rest.len() && !rest[i].starts_with("--") && !rest[i].is_empty() {
+                addr = rest[i].clone()
+                i += 1
+                continue
+            }
+            if kind == "http" { addr = "127.0.0.1:0"; continue }
+        }
+        std.sys.Stdio.eprintln("crab: choose one of --socket PATH, --tcp LOOPBACK:PORT or --http [127.0.0.1:PORT]. Remote listeners are disabled.")
+        return 2
     }
-    let p_res: Result<LocalProvider, ()> = try { .Ok(make_provider(support.clone())?) } catch { _ => .Err(()) }
-    let provider = match p_res {
-        .Ok(p) => p,
-        .Err(_) => {
-            if load_workspace_or_report(support.clone()) is .None { return 1 }
-            std.sys.Stdio.eprintln("crab: could not load workspace")
-            return 1
+    if kind.is_empty() {
+        let opt = std.sys.Env.var("CRAB_AGENT_HTTP") ?? ""
+        if opt == "1" || opt == "true" { kind = "http"; addr = "127.0.0.1:0" }
+        else { kind = "unix" }
+    }
+    // A freshly generated bearer is shown once on a terminal. Never put it
+    // in a redirected log, a port announcement, or a discovery record.
+    let interactive = kind == "http" && path.is_empty() && std.sys.Env.var("CRAB_AGENT_HTTP_TOKEN") is .None && std.sys.Stdio.is_tty(2)
+    let token = if interactive { std.enc.hex_str(std.sys.Random.bytes(32) ?? return 1) } else { endpoint_token(path, kind == "http") ?? {
+        std.sys.Stdio.eprintln("crab: provide a single-line token in --token-file. HTTP requires a private file (0600) and at least 32 characters.")
+        return 2
+    } }
+    let idle = idle_seconds(kind == "http") ?? {
+        std.sys.Stdio.eprintln("crab: CRAB_IDLE_TIMEOUT must be 1–604800 seconds")
+        return 2
+    }
+    let provider = make_provider(support) ?? {
+        if load_workspace_or_report(support) is .None { return 1 }
+        std.sys.Stdio.eprintln("crab: could not load workspace")
+        return 1
+    }
+    let pid = std.os.current_pid().to_u64()
+    let ep = Endpoint { kind: kind.clone(), pid, started_at: now_seconds(), process_start: kit.Native.process_start(pid), idle_timeout: idle, epoch: provider.agent_epoch }
+    if !token.is_empty() { ep.auth = if kind == "http" { "bearer" } else { "token" } }
+    if kind != "unix" {
+        if addr.starts_with("localhost:") { addr = "127.0.0.1:${addr[10..addr.len()]}" }
+        if !addr.starts_with("127.0.0.1:") && !(kind == "tcp" && addr.starts_with("[::1]:")) {
+            std.sys.Stdio.eprintln("crab: only loopback addresses are supported")
+            return 2
+        }
+        let sockaddr = std.sys.SocketAddr.parse(addr) ?? { std.sys.Stdio.eprintln("crab: invalid address"); return 2 }
+        let listener = std.sys.Net.listen(sockaddr, std.sys.ListenOptions { backlog: 64 }) ?? { std.sys.Stdio.eprintln("crab: could not listen on $addr"); return 1 }
+        ep.port = std.sys.Net.local_port(listener) ?? 0
+        if ep.port == 0 { std.sys.Net.close_quiet(move listener); return 1 }
+        ep.address = if addr.starts_with("[::1]:") { "[::1]:${ep.port}" } else { "127.0.0.1:${ep.port}" }
+        if token.is_empty() { ep.auth = "loopback-only" }
+        std.sys.Stdio.eprintln("crab: serving MCP on $kind ${ep.address} port ${ep.port}")
+        if interactive { std.sys.Stdio.eprintln("crab: HTTP bearer (shown once for this launch): $token") }
+        return serve_poll(mut provider, std.os.into_raw(move listener), -1, ep, token, person)
+    }
+    if addr.is_empty() {
+        addr = std.path.join(support, "run-$pid.sock")
+        if addr.len() > 98 {
+            let nonce = std.sys.Random.bytes(12) ?? return 1
+            addr = "/tmp/crab-${std.enc.hex_str(nonce)}.sock"
         }
     }
-    let token: Option<str> = match token_file.clone() {
-        .Some(path) => {
-            let text_res: Option<str> = try { .Some(std.sys.Fs.read_text(path.clone())?) } catch { _ => .None }
-            let text = match text_res { .Some(t) => t, .None => "" }
-            let trimmed = text.trim().clone()
-            if trimmed.len() < 16 {
-                std.sys.Stdio.eprintln("crab: token file must contain one line of at least 16 bytes")
-                return 2
-            }
-            .Some(trimmed)
-        }
-        .None => .None
-    }
-    match tcp_addr.clone() {
-        .Some(addr_in) => {
-            let addr = addr_in.clone()
-            if addr.starts_with("localhost:") {
-                let normalized = "127.0.0.1:"
-                normalized.push(addr[10..addr.len()].clone())
-                addr = normalized
-            }
-            let parsed: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse(addr.clone())?) } catch { _ => .None }
-            let sockaddr = match parsed { .Some(x) => x, .None => { std.sys.Stdio.eprintln("crab: invalid TCP address"); return 2 } }
-            let loopback = addr.starts_with("127.0.0.1:") || addr.starts_with("[::1]:")
-            if !loopback && !allow_remote {
-                std.sys.Stdio.eprintln("crab: refusing non-loopback TCP without --tcp-allow-remote")
-                return 2
-            }
-            if !loopback && token is .None {
-                std.sys.Stdio.eprintln("crab: non-loopback TCP requires --token-file")
-                return 2
-            }
-            let listener = try { std.sys.Net.listen(sockaddr, std.sys.ListenOptions { backlog: 64 })? } catch { _ => { std.sys.Stdio.eprintln("crab: could not listen on TCP address"); return 1 } }
-            let port = try { std.sys.Net.local_port(listener)? } catch { _ => 0 }
-            let bound = addr.clone()
-            if bound.ends_with(":0") && port > 0 {
-                let prefix = bound[0..bound.len() - 2]
-                bound = prefix.clone()
-                bound.push(":")
-                std.text.push_u64(mut bound, port.to_u64())
-            }
-            // write discovery for TCP and print notice
-            let disc = "{\"protocol_version\":1,\"scope\":\"blood-serve\",\"pid\":"
-            disc.push(std.text.show(std.os.current_pid()))
-            disc.push(",\"transport\":\"tcp\",\"address\":")
-            disc.push(std.json.encode(bound.clone()))
-            disc.push(",\"port\":")
-            std.text.push_u64(mut disc, port.to_u64())
-            disc.push(",\"auth\":")
-            disc.push(if token is .Some(_) { "\"token\"" } else { "\"loopback-only\"" })
-            disc.push(",\"profile_id\":\"pf_agent\",\"read_only\":false}")
-            let tcp_path = std.path.join(support.clone(), "tcp.json")
-            let written: Option<()> = try { .Some(write_private(tcp_path, disc)?) } catch { _ => .None }
-            let _ = written
-            std.sys.Stdio.eprintln("crab: serving MCP on tcp $addr port $port")
-            return serve_poll(mut provider, move listener, support.clone(), token.clone(), false, tcp_path.clone(), "", person, -1)
-        }
-        .None => {}
-    }
-    let chosen_socket = match socket_path {
-        .Some(s) => s
-        .None => {
-            let dir = std.path.join(support.clone(), "run-")
-            dir.push(std.text.show(std.os.current_pid()))
-            if !std.sys.Fs.exists(dir.clone())? { std.sys.Fs.create_dir(dir.clone())? }
-            let candidate = std.path.join(dir, "read.sock")
-            if candidate.len() > 100 {
-                let fallback = "/tmp/crab-"
-                fallback.push(std.text.show(std.os.current_pid()))
-                fallback.push(".sock")
-                fallback
-            } else {
-                candidate
-            }
+    let parent = std.path.parent(addr) ?? support.clone()
+    if !(std.sys.Fs.exists(parent) ?? true) { std.sys.Fs.create_dir_mode(parent, 0o700)? }
+    let read_socket = "$addr.read"
+    // A crashed server may have left these socket nodes. Require its exact
+    // registered inodes and a dead process before reusing either name.
+    for prior in read_surface(support).endpoints {
+        if prior.kind == "unix" && prior.socket == addr && prior.read_only_socket_path == read_socket && !session_process_alive(prior.pid) {
+            remove_socket(addr, prior.socket_inode)
+            remove_socket(read_socket, prior.observer_inode)
         }
     }
-    let sock_parent = std.path.parent(chosen_socket.clone()) ?? support.clone()
-    if !std.sys.Fs.exists(sock_parent.clone())? { std.sys.Fs.create_dir(sock_parent.clone())? }
-    if std.sys.Fs.exists(chosen_socket.clone())? { std.sys.Fs.remove(chosen_socket.clone())? }
-    let read_socket = chosen_socket.clone()
-    read_socket.push(".read")
-    if std.sys.Fs.exists(read_socket.clone())? { std.sys.Fs.remove(read_socket.clone())? }
-    let read_listener_res: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Unix.listen_with_mode(read_socket.clone(), 64, 0o600)?) } catch { e => .Err(e) }
-    let read_raw: i32 = match read_listener_res {
-        .Ok(fd) => std.os.into_raw(move fd)
-        .Err(_) => -1
+    if addr.len() > 98 || std.sys.Fs.exists(addr)? || std.sys.Fs.exists(read_socket)? {
+        std.sys.Stdio.eprintln("crab: use an unused socket path of at most 98 bytes")
+        return 1
     }
-    let listener_res: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Unix.listen_with_mode(chosen_socket.clone(), 64, 0o600)?) } catch { e => .Err(e) }
-    let listener = match listener_res {
-        .Ok(fd) => fd
-        .Err(_) => {
-            if read_raw >= 0 { poll_close_fd(read_raw) }
-            std.sys.Stdio.eprintln("crab: could not listen on Unix socket")
-            return 1
-        }
-    }
-    let disc = "{\"protocol_version\":1,\"scope\":\"blood-serve\",\"pid\":"
-    disc.push(std.text.show(std.os.current_pid()))
-    disc.push(",\"socket\":")
-    disc.push(std.json.encode(chosen_socket.clone()))
-    if read_raw >= 0 {
-        disc.push(",\"readOnlySocketPath\":")
-        disc.push(std.json.encode(read_socket.clone()))
-    }
-    disc.push(",\"profile_id\":\"pf_agent\",\"read_only\":false}")
-    let disc_path = std.path.join(support.clone(), "blood-agent.json")
-    let written2: Option<()> = try { .Some(write_private(disc_path, disc)?) } catch { _ => .None }
-    let _ = written2
-    std.sys.Stdio.eprintln("crab: serving MCP on unix $chosen_socket")
-    let code = serve_poll(mut provider, move listener, support.clone(), token.clone(), true, disc_path.clone(), chosen_socket.clone(), person, read_raw)
-    if read_raw >= 0 {
-        let _ = try { std.sys.Fs.remove(read_socket.clone())? } catch { _ => () }
-    }
-    return code
+    let writer = std.sys.Unix.listen_with_mode(addr, 64, 0o600) ?? { std.sys.Stdio.eprintln("crab: could not listen on $addr"); return 1 }
+    let writer_fd = std.os.into_raw(move writer)
+    let metadata = std.sys.Fs.stat(addr) ?? { poll_close_fd(writer_fd); return 1 }
+    defer remove_socket(addr, metadata.inode)
+    let read = std.sys.Unix.listen_with_mode(read_socket, 64, 0o600) ?? { poll_close_fd(writer_fd); return 1 }
+    let reader_fd = std.os.into_raw(move read)
+    let read_meta = std.sys.Fs.stat(read_socket) ?? { poll_close_fd(reader_fd); poll_close_fd(writer_fd); return 1 }
+    defer remove_socket(read_socket, read_meta.inode)
+    ep.socket_inode = metadata.inode
+    ep.observer_inode = read_meta.inode
+    ep.socket_mode = metadata.mode & 0o777
+    ep.socket = addr.clone()
+    ep.read_only_socket_path = read_socket.clone()
+    std.sys.Stdio.eprintln("crab: serving MCP on unix $addr")
+    serve_poll(mut provider, writer_fd, reader_fd, ep, token, person)
 }

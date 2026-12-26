@@ -3,6 +3,9 @@ Package {
     version: "0.1.0"
     entry: "crab.app.main"
     deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "jsonrpc", source: .Blood },
+        Dep { name: "ratelimit", source: .Blood },
         Dep { name: "crab-protocol" },
         Dep { name: "crab-state" },
         Dep { name: "crab-agent" },

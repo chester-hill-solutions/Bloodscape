@@ -15,7 +15,7 @@ its README).
 | `crab-agent` | `blood/agent` | Policy engine, grant/session registry, MCP wire serialisation, digest-only audit, reading projections and validation. |
 | `crab-browser` | `blood/browser` | Native WebKit adapter over `kit.call` (`preview_*`): background tabs, navigation/stop, zoom, enriched snapshots/locators, actions, evaluate, capture, bounded page text and history metadata. |
 | `crab-ui` | `blood/ui` | AppKit workspace window host: dark sidebar with drag-reorder tabs, inset selection pill, ellipsis cells, profile/space management menu with session-only private space, tab rename/pin/close context menu, SF-Symbol toolbar with reserved availability, loading/error status pills, bookmark star, Find bar, interactive profile-scoped Library (History/Bookmarks/Downloads/Work/Saved with search/open/restore/remove/clear, live download progress/Cancel/Reveal, work review and session-only Check Result observations), page-chat context strip with Share Page chooser/stale/remove, page-thread panel with unread tab badge and cancel controls, chat Save/Stop Saving with autosaved drafts, site permission sheets and per-profile site memory, shell-control socket with `--agent-ui`, rounded split panes with active-pane outline, Split Right/Down in File menu/context menu, Handoff/Cookies, responsive Agent chat pane, and modal approval prompt. |
-| `crab-app` | `blood/app` | Own-tab provider with all catalogue tools, policy/audit/approval parking, CLI (`crab`), workspace persistence, stdio MCP, Unix/TCP MCP server and discovery files. |
+| `crab-app` | `blood/app` | Own-tab provider with all catalogue tools, policy/audit/approval parking, CLI (`crab`), workspace persistence, local MCP transports, browser notifications and diagnostics. |
 | native-kit | `blood/native-kit` | Vendored CrabScape fork of `contract`, `web`, `media`, `registry` and `kit` runtime packages (Objective-C/WebKit host behind Blood FFI). |
 
 ## Build and run
@@ -47,6 +47,8 @@ window host and run real background-tab tests against `about:blank` pages.
 ./crab --support /tmp/crab-support tool ask_user '{"question":"Which trip?","timeout_ms":60000}' --person
 ./crab --support /tmp/crab-support serve --socket /tmp/crab.sock
 ./crab --support /tmp/crab-support serve --tcp 127.0.0.1:0 --token-file /abs/token
+./crab --support /tmp/crab-support serve --http
+./crab --support /tmp/crab-support doctor --json
 ./crab --support /tmp/crab-support mcp
 ./crab --support /tmp/crab-support mcp --person
 ./crab --support /tmp/crab-support serve --socket /tmp/crab.sock --person
@@ -57,10 +59,60 @@ Workspace, history, audit (JSONL, content-free SHA-256 digests) and settings liv
 there. `workspace.json` uses the v7 envelope; unsupported schema versions are
 refused before decoding.
 
-`serve` writes `blood-agent.json` (Unix `socket`) or `tcp.json` (`address`, `port`,
-`auth`) with mode `0600`. TCP requires `AUTH <token>` as the first line when a
-token file is configured; non-loopback binds require `--tcp-allow-remote` and a
-token. With the browser open, a confirmation-required call waits for the
+### Local MCP transports
+
+Use `crab mcp` for one stdio client. `crab serve` opens a private Unix
+socket and a separate `.read` observer socket, both mode 0600. The Unix
+and loopback TCP line protocols accept `--token-file`; when configured,
+send `AUTH <token>` as the first line. Prefer Unix on a shared Mac. TCP
+without a token allows any local process to connect. Remote binds are refused.
+
+`crab serve --http` opts into `127.0.0.1` on a kernel-assigned port. With a
+terminal attached it shows a fresh 256-bit bearer once. For a noninteractive
+launch, supply `--token-file FILE` (0600, at least 32 printable non-space
+ASCII characters). Use a random token. `CRAB_AGENT_HTTP=1` opts into HTTP
+when no transport was specified. `CRAB_AGENT_HTTP_TOKEN` is a shell-test
+override; process environments may be visible to other tools.
+
+1. Send `POST /mcp` with `Authorization: Bearer …`, `Content-Type:
+   application/json` and a JSON-RPC `initialize` request. Retain the returned
+   `Mcp-Session-Id` header separately from the public session ID.
+2. Include both authorization and session headers on subsequent requests.
+   Use `GET /mcp` for one SSE stream alongside your POST requests. Each
+   `event: message` carries one JSON-RPC notification. `DELETE /mcp` ends
+   the session and closes its stream. Each request uses its own connection.
+3. `GET /healthz` returns an empty 200. All requests require a loopback
+   Host with the actual port. Only absent or `null` Origin is accepted.
+   No CORS or cookie headers are sent.
+
+Stdio and line sockets receive newline-delimited notifications after
+initialization. The `notifications/crab/` methods include `tab_created`,
+`tab_closed`, `space_changed`, `navigation_started`, `navigation_finished`,
+`title_changed`, `load_failed` (with `blocked`), `download_started` and
+`agent_action_completed`. Each host reports its own Agent-profile activity.
+Shared personal pages stay out of this stream. Treat `pageContent` values
+as untrusted data. Offscreen Agent downloads go in `<support>/Agent Downloads`.
+An addressed person-turn notice contains only the turn ID. Notices are
+best-effort, with a bounded queue and no replay; read current state on reconnect.
+
+The private `agent-surface.json` lists listeners; `agent-status.json` lists
+clients, capacities and peer metadata. Both omit authorization and HTTP
+session keys. Legacy `blood-agent.json` and `tcp.json` remain available.
+`crab doctor [--json]` inspects these without connecting. Exit codes: 0
+healthy, 1 absent, 2 paused/unavailable/full, 3 missing or stale status.
+`crab doctor --reclaim` requests a verified Unix or stdio disconnect from
+the host, without signalling processes. Select `--pid PID` or `--all` for
+multiple writers; `--yes` is required without a terminal. End HTTP or TCP
+access in Agent Sessions.
+
+Limits per listener: four writers, four independent Unix observers and
+one extra Unix slot for `crab exec`, `crab run` or `crab tools`. HTTP has
+four sessions. Each session gets 60 requests/second, burst 120. Handshakes
+expire after ten seconds. HTTP sessions expire after 30 idle minutes; line
+and stdio sessions have no default idle deadline. Set `CRAB_IDLE_TIMEOUT`
+to 1–604800 seconds to override. Waiting for a person is exempt.
+
+With the browser open, a confirmation-required call waits for the
 person in **Agent → Review Request…**. The client receives its original RPC
 response after the decision. Without a browser, it gets
 `confirmation_required` with `target: approval:<id>`. A client can list its
@@ -109,7 +161,7 @@ Call `ask_user` and `request_permission` individually, outside `run`.
   media tools. All 74 catalogue descriptors have a dispatch path.
 - **Native surfaces**: background WKWebView tabs, AppKit window + address bar,
   NSAlert approval prompt, tab-bound JS dialogs/file-chooser/HTTP-auth surfaces,
-  Unix/TCP MCP server with read-only observer socket, discovery files, `crab mcp` stdio.
+  Local MCP over stdio, Unix, loopback TCP and authenticated HTTP/SSE, with a read-only Unix observer socket and private discovery files.
 - **Work review**: `submit_work` can start with `drafted`, continue through
   `running` and finish at `readyForReview` (the default for a new result).
   The sidebar displays a quiet, count-only notice. **Agent → Dismiss Agent

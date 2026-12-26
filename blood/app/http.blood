@@ -1,0 +1,199 @@
+namespace crab.app
+
+// The parser owns HTTP framing; the browser accepts one message per connection.
+// Only a small set of headers can affect routing, never a cookie or a query.
+priv struct HttpRequest {
+    method: http.Method
+    session: str
+    revision: str
+    body: str
+}
+
+priv enum HttpInput {
+    More
+    Reply { status: u16 }
+    Received { request: HttpRequest }
+}
+
+priv fn authorized(token: str, candidate: str) -> bool {
+    !token.is_empty() && std.crypto.ct_eq(token, candidate)
+}
+
+priv fn parse_http(rx: [u8], mut scan: u64, port: u16, token: str) -> HttpInput {
+    let req = match http.next_request_with_limits(rx, mut scan, http.ConnLimits { max_head: 16384, max_headers: 64, max_body: 1048576 }) {
+        .More => return .More
+        .Refused { status, .. } => return .Reply { status }
+        .Whole { req } => req
+    }
+    let head = req.head
+    if req.wire_len() != rx.len() || head.minor != 1 || head.expect_continue || head.upgrade { return .Reply { status: 400 } }
+    let off = head.headers.off.to_u64()
+    let end = off + head.headers.len.to_u64()
+    let headers = std.bytes.to_str(rx[off..end]) ?? return .Reply { status: 400 }
+    let fields: Map<str, str> = Map.new()
+    for line in headers.split("\r\n") {
+        if line.is_empty() { continue }
+        let colon = line.find(":") ?? return .Reply { status: 400 }
+        let key = crab.state.lower_ascii(line[..colon])
+        match key {
+            "host" | "authorization" | "origin" | "content-type" | "mcp-session-id" | "mcp-protocol-version" | "content-length" => {
+                if fields.contains(key) { return .Reply { status: 400 } }
+                fields.insert(key, line[colon + 1..line.len()].trim())
+            }
+            "transfer-encoding" | "upgrade" | "expect" => return .Reply { status: 400 }
+            _ => {}
+        }
+    }
+    let host = crab.state.lower_ascii(fields.lookup("host") ?? "")
+    if host != "127.0.0.1:$port" && host != "localhost:$port" { return .Reply { status: 421 } }
+    if fields.lookup("origin") is .Some(origin) && origin != "null" { return .Reply { status: 403 } }
+    if head.method != .Post && head.content_length != 0 { return .Reply { status: 400 } }
+    let path = http.target(rx, head)
+    if path == "/healthz" && head.method == .Get { return .Reply { status: 200 } }
+    let auth = fields.lookup("authorization") ?? ""
+    if !auth.starts_with("Bearer ") || !authorized(token, auth[7..auth.len()]) { return .Reply { status: 401 } }
+    if path != "/mcp" { return .Reply { status: 404 } }
+    if head.method == .Post {
+        let mime = crab.state.lower_ascii(fields.lookup("content-type") ?? "")
+        let pieces = mime.split(";")
+        if pieces.is_empty() || pieces[0].trim() != "application/json" { return .Reply { status: 415 } }
+        if head.content_length == 0 { return .Reply { status: 400 } }
+    } else if head.method != .Get && head.method != .Delete { return .Reply { status: 405 } }
+    let body = std.bytes.to_str(rx[req.body.off.to_u64()..rx.len()]) ?? return .Reply { status: 400 }
+    let session = fields.lookup("mcp-session-id") ?? ""
+    let revision = fields.lookup("mcp-protocol-version") ?? ""
+    if session.len() > 128 || (session.is_empty() && fields.contains("mcp-session-id")) { return .Reply { status: 400 } }
+    .Received { request: HttpRequest { method: head.method, session, revision, body } }
+}
+
+// Response headers are fixed here. A request cannot add CORS or cookie headers.
+priv fn http_reply(mut tx: std.bytes.Bytes, status: u16, body: str = "", session: str = "") {
+    let reply = http.begin_response(mut tx, status, "")
+    http.push_header_lines(mut tx, reply, "Connection: close\r\nCache-Control: no-store\r\n")
+    if !body.is_empty() { http.push_header_lines(mut tx, reply, "Content-Type: application/json\r\n") }
+    if !session.is_empty() { let _ = http.push_header(mut tx, reply, "Mcp-Session-Id", session) }
+    if status == 401 { http.push_header_lines(mut tx, reply, "WWW-Authenticate: Bearer\r\n") }
+    if status == 405 { http.push_header_lines(mut tx, reply, "Allow: POST, GET, DELETE\r\n") }
+    if status == 429 { http.push_header_lines(mut tx, reply, "Retry-After: 1\r\n") }
+    let _ = http.push_header(mut tx, reply, "Content-Length", std.text.show(body.len()))
+    http.finish_headers(mut tx, move reply)
+    tx.push_str(body)
+}
+
+// An open stream and an outstanding POST are separate connections. Only this
+// in-memory table uses the random header value. Status exposes a public id.
+priv struct HttpSession {
+    state: McpState
+    stream: u64 = 0
+    pending: u64 = 0
+    heartbeat: u64 = 0
+}
+
+priv fn session_busy(state: McpState) -> bool {
+    state.waiting is .Some(_) || state.prompt_rpc_id is .Some(_)
+}
+
+priv fn timed_out(state: McpState, now: u64, timeout: u64) -> bool {
+    timeout > 0 && !session_busy(state) && now >= state.last_request_ns && now - state.last_request_ns >= timeout
+}
+
+priv fn handle_http(mut p: LocalProvider, mut sessions: Map<str, HttpSession>, mut c: ServeClient, req: HttpRequest, person: bool) needs { std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Clock, kit.Native } {
+    c.close_after = true
+    let now = std.sys.Clock.now()
+    if req.session.is_empty() {
+        if req.method != .Post { return http_reply(mut c.outbox, 400) }
+        let message = jsonrpc.parse_message(req.body) ?? return http_reply(mut c.outbox, 400, rpc_error("null", -32700, "Parse error"))
+        match message {
+            .Request { request } => {
+                if request.method != "initialize" { return http_reply(mut c.outbox, 400, rpc_error(std.json.encode(request.id), -32602, "Initialize and supply Mcp-Session-Id")) }
+            }
+            _ => return http_reply(mut c.outbox, 400)
+        }
+        if sessions.len() >= 4 { return http_reply(mut c.outbox, 429) }
+        let bytes = std.sys.Random.bytes(32) ?? return http_reply(mut c.outbox, 503)
+        let secret = std.enc.hex_str(bytes)
+        if sessions.contains(secret) { return http_reply(mut c.outbox, 503) }
+        let state = McpState.new()
+        state.connection.channel = "http"
+        state.session_id = new_session_id(false, c.key)
+        state.person = person
+        let root = p.support_dir.clone()
+        let reply = mcp_handle_line(mut p, req.body, mut state, root)
+        if !state.initialized { return http_reply(mut c.outbox, 400, reply) }
+        http_reply(mut c.outbox, 200, reply, secret)
+        sessions.insert(secret, HttpSession { state })
+        return
+    }
+    let session = sessions.remove(req.session) ?? return http_reply(mut c.outbox, 404)
+    if !req.revision.is_empty() && req.revision != session.state.revision {
+        http_reply(mut c.outbox, 400)
+    } else if req.method == .Delete {
+        disconnect_client(mut p, session.state.session_id)
+        return http_reply(mut c.outbox, 200)
+    } else if !session.state.limiter.allow(now) {
+        http_reply(mut c.outbox, 429)
+    } else if req.method == .Get {
+        if session.stream != 0 { http_reply(mut c.outbox, 409) }
+        else {
+            session.stream = c.key
+            p.event_outboxes.insert(session.state.session_id.clone(), [])
+            session.heartbeat = now
+            session.state.last_request_ns = now
+            c.close_after = false
+            c.http_key = req.session.clone()
+            http.begin_event_stream(mut c.outbox, 200, "")
+            http.sse_keepalive(mut c.outbox)
+        }
+    } else {
+        let root = p.support_dir.clone()
+        let was_busy = session_busy(session.state)
+        let response = mcp_handle_line(mut p, req.body, mut session.state, root)
+        if !response.is_empty() { http_reply(mut c.outbox, 200, response) }
+        else if !was_busy && session_busy(session.state) {
+            c.close_after = false
+            c.http_key = req.session.clone()
+            session.pending = c.key
+        } else { http_reply(mut c.outbox, 202) }
+    }
+    sessions.insert(req.session.clone(), session)
+}
+
+priv fn http_background(mut p: LocalProvider, mut sessions: Map<str, HttpSession>, mut clients: Map<u64, ServeClient>, coop: crab.state.CooperationFile, idle: u64, stopped: bool) needs { std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Clock, kit.Native } {
+    let now = std.sys.Clock.now()
+    for key in sessions.keys() {
+        let session = sessions.remove(key) ?? continue
+        if stopped || timed_out(session.state, now, idle) || (session.pending != 0 && !clients.contains(session.pending)) {
+            disconnect_client(mut p, session.state.session_id)
+            continue
+        }
+        if session.pending != 0 && clients.remove(session.pending) is .Some(post) {
+            let answer = poll_person_prompt(mut p, mut session.state, coop)
+            if answer is .None { answer = poll_approval(mut p, mut session.state, coop) }
+            if answer is .Some(reply) {
+                http_reply(mut post.outbox, 200, reply)
+                post.close_after = true
+                post.http_key = ""
+                session.pending = 0
+                session.state.last_request_ns = std.sys.Clock.now()
+            }
+            clients.insert(post.key, post)
+        }
+        if session.stream != 0 {
+            if clients.remove(session.stream) is .Some(stream) {
+                let notes: Vec<str> = []
+                drain_notices(mut p, session.state.session_id, coop, mut notes)
+                notify_turns(p, mut session.state, mut notes, coop)
+                for line in notes { http.sse_event(mut stream.outbox, "message", "", line) }
+                if now >= session.heartbeat && now - session.heartbeat >= 15000000000 {
+                    http.sse_keepalive(mut stream.outbox)
+                    session.heartbeat = now
+                }
+                clients.insert(stream.key, stream)
+            } else {
+                let _ = p.event_outboxes.remove(session.state.session_id)
+                session.stream = 0
+            }
+        }
+        sessions.insert(key.clone(), session)
+    }
+}

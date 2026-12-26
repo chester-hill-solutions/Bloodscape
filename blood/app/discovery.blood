@@ -1,0 +1,375 @@
+namespace crab.app
+
+// One registry can include a Unix listener, a legacy line TCP listener and an
+// HTTP listener in separate processes. Never publish a bearer or HTTP key.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+priv struct Endpoint {
+    @std.Json(rename: "transport")
+    kind: str
+    @std.Json(rename: "protocol_version")
+    version: u64 = 1
+    scope: str = "blood-serve"
+    @std.Json(rename: "profile_id")
+    profile: str = "pf_agent"
+    @std.Json(rename: "read_only")
+    read_only: bool = false
+    pid: u64
+    started_at: f64
+    process_start: u64 = 0
+    socket_inode: u64 = 0
+    observer_inode: u64 = 0
+    socket_mode: u16 = 0
+    idle_timeout: u64 = 0
+    address: str = ""
+    port: u16 = 0
+    socket: str = ""
+    read_only_socket_path: str = ""
+    auth: str = "local"
+    epoch: u64 = 0
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AgentSurface {
+    schema_version: u64 = 1
+    pid: u64 = 0
+    started_at: f64 = 0.0
+    socket_path: str = ""
+    read_only_socket_path: str = ""
+    http_address: str = ""
+    http_port: u16 = 0
+    http_listening: bool = false
+    endpoints: Vec<Endpoint> = []
+}
+
+priv fn read_surface(support: str) -> AgentSurface needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(std.path.join(support, "agent-surface.json")) ?? return AgentSurface {}
+    std.json.decode<AgentSurface>(text) ?? AgentSurface {}
+}
+
+priv fn AgentSurface.add(mut s: AgentSurface, ep: Endpoint) {
+    if s.pid == 0 || ep.kind == "unix" { s.pid = ep.pid; s.started_at = ep.started_at }
+    if ep.kind == "unix" {
+        s.socket_path = ep.socket.clone()
+        s.read_only_socket_path = ep.read_only_socket_path.clone()
+    } else if ep.kind == "http" {
+        s.http_address = "127.0.0.1"
+        s.http_port = ep.port
+        s.http_listening = true
+    }
+    s.endpoints.push(ep.clone())
+}
+
+priv fn endpoint_live(ep: Endpoint, epoch: u64) -> bool needs { std.sys.Process, kit.Native } {
+    ep.epoch == epoch && session_process_alive(ep.pid) && ep.process_start > 0 && kit.Native.process_start(ep.pid) == ep.process_start
+}
+
+priv fn remove_owned(path: str, pid: u64) needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(path) ?? return
+    let fields = parse_args(raw) ?? return
+    if fields.lookup("pid") is .Some(value) && value.as_u64() == .Some(pid) { std.sys.Fs.remove(path) ?? () }
+}
+
+priv fn publish_endpoint(support: str, ep: Endpoint, live: bool) -> bool needs { std.sys.Process, std.sys.Fs, kit.Native } {
+    let path = std.path.join(support, "agent-surface.json")
+    let legacy = std.path.join(support, if ep.kind == "unix" { "blood-agent.json" } else { "tcp.json" })
+    std.sys.Fs.with_lock("$path.lock", .Exclusive, || -> bool {
+        let surface = AgentSurface {}
+        let control = crab.state.load_cooperation(std.path.join(support, "cooperation.json"))
+        if live && (control.schema_version != 1 || control.agents_paused || control.agent_epoch != ep.epoch) { return false }
+        for other in read_surface(support).endpoints {
+            if other.pid == ep.pid && other.started_at == ep.started_at { continue }
+            if !endpoint_live(other, control.agent_epoch) {
+                if other.kind == "unix" { remove_owned(std.path.join(support, "blood-agent.json"), other.pid) }
+                if other.kind == "tcp" { remove_owned(std.path.join(support, "tcp.json"), other.pid) }
+                continue
+            }
+            if live && other.kind == ep.kind { return false }
+            surface.add(other)
+        }
+        if live { surface.add(ep) }
+        if surface.endpoints.is_empty() { std.sys.Fs.remove(path) ?? () }
+        else if !(crab.state.write_text_atomic(path, std.json.encode(surface)) ?? false) { return false }
+        if ep.kind != "http" {
+            if !live { remove_owned(legacy, ep.pid) }
+            else {
+                if !(crab.state.write_text_atomic(legacy, std.json.encode(ep)) ?? false) { return false }
+            }
+        }
+        true
+    }) ?? false
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AgentStatus {
+    schema_version: u64 = 1
+    writer_capacity: u64 = 4
+    read_only_capacity: u64 = 4
+    http_capacity: u64 = 4
+    updated_at: f64
+    sessions: Vec<AgentSessionRow>
+    hosts: Vec<Endpoint>
+    // Original v1 key spellings used by the local CLI and bridge clients.
+    host: Option<Endpoint> = .None
+    @std.Json(rename: "stdio_capacity")
+    stdio_capacity: u64 = 4
+    @std.Json(rename: "stdio_reserved_capacity")
+    stdio_reserved_capacity: u64 = 1
+    @std.Json(rename: "stdio_clients")
+    stdio_clients: Vec<AgentSessionRow> = []
+    @std.Json(rename: "read_only_clients")
+    read_only_clients: Vec<AgentSessionRow> = []
+    @std.Json(rename: "stdio_client")
+    stdio_client: Option<AgentSessionRow> = .None
+    @std.Json(rename: "read_only_client")
+    read_only_client: Option<AgentSessionRow> = .None
+    @std.Json(rename: "http_sessions")
+    http_sessions: Vec<AgentSessionRow> = []
+}
+
+priv fn write_status(support: str, rows: AgentSessions) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let snapshot = AgentStatus { updated_at: now_seconds(), sessions: rows.sessions.clone(), hosts: read_surface(support).endpoints }
+    for ep in snapshot.hosts {
+        if ep.kind == "unix" || snapshot.host is .None { snapshot.host = .Some(ep.clone()) }
+    }
+    for row in rows.sessions {
+        if row.transport == "http" { snapshot.http_sessions.push(row.clone()) }
+        else if row.transport == "unix" || row.transport == "stdio" {
+            if row.read_only { snapshot.read_only_clients.push(row.clone()) }
+            else { snapshot.stdio_clients.push(row.clone()) }
+        }
+    }
+    snapshot.stdio_client = snapshot.stdio_clients.get_cloned(0)
+    snapshot.read_only_client = snapshot.read_only_clients.get_cloned(0)
+    let status = std.path.join(support, "agent-status.json")
+    let sessions = std.path.join(support, "agent-sessions.json")
+    if !(crab.state.write_text_atomic(sessions, std.json.encode(rows)) ?? false) { return false }
+    crab.state.write_text_atomic(status, std.json.encode(snapshot)) ?? false
+}
+
+// A person may ask a bridge to retire a particular connection. The host holds
+// the descriptor and checks its own session id, so no PID ever receives a signal.
+priv fn reclaim_path(support: str, sid: str) -> str {
+    std.path.join(support, "end-${crab.agent.sanitize_session_id(sid)}.request")
+}
+
+priv fn reclaimed(support: str, state: McpState) -> bool needs { std.sys.Fs } {
+    if !state.initialized || support.is_empty() { return false }
+    let path = reclaim_path(support, state.session_id)
+    if !(std.sys.Fs.exists(path) ?? false) { return false }
+    let raw = std.sys.Fs.read_text(path) ?? return false
+    let row = std.json.decode<AgentSessionRow>(raw) ?? return false
+    if row.id != state.session_id || row.pid != std.os.current_pid().to_u64() || row.peer_pid != state.connection.peer_pid ||
+        row.peer_start != state.connection.peer_start || row.transport != state.connection.channel || state.read_only { return false }
+    std.sys.Fs.remove(path) ?? ()
+    true
+}
+
+priv fn connection_info(channel: str, peer: u64) -> crab.agent.Connection needs { kit.Native } {
+    let info = crab.agent.Connection { channel: channel.clone(), peer_pid: peer }
+    if peer != 0 {
+        info.peer_start = kit.Native.process_start(peer)
+        info.peer_name = kit.take(kit.Native.process_name(peer))
+    }
+    info
+}
+
+// The fifth Unix writer is provisional at accept. Re-count at initialize:
+// a normal slot may have freed while this client sent its handshake.
+priv fn admit_session(sessions: crab.agent.SessionRegistry, mut state: McpState, label: str) -> bool {
+    if state.connection.channel == "stdio" { return true }
+    let normal: u64 = 0
+    let overflow = false
+    for id in sessions.live.keys_view() {
+        let s = sessions.live.get_view(id) ?? continue
+        if s.connection.channel != state.connection.channel || crab.protocol.is_read_only(s.grant) != state.read_only { continue }
+        if s.connection.reserved { overflow = true } else { normal += 1 }
+    }
+    if normal < 4 { return true }
+    if !overflow && !state.read_only && state.connection.channel == "unix" &&
+        (label == "crab exec" || label == "crab run" || label == "crab tools") {
+        state.connection.reserved = true
+        return true
+    }
+    false
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Diagnosis {
+    state: str = "not_running"
+    writers: u64 = 0
+    reserved: u64 = 0
+    observers: u64 = 0
+    stale: u64 = 0
+    snapshot: AgentStatus
+}
+
+priv fn peer_alive(row: AgentSessionRow) -> bool needs { std.sys.Process, kit.Native } {
+    if !session_process_alive(row.pid) { return false }
+    if row.host_start != 0 && kit.Native.process_start(row.pid) != row.host_start { return false }
+    if row.peer_pid == 0 { return true }
+    if !session_process_alive(row.peer_pid) { return false }
+    row.peer_start == 0 || kit.Native.process_start(row.peer_pid) == row.peer_start
+}
+
+// Starting a second bridge must not remove the first one's screenshots.
+priv fn sweep_agent_output(root: str, support: str) needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(root) ?? return
+    if st.kind != .Dir { return }
+    let sessions = std.path.join(support, "agent-sessions.json")
+    let _ = std.sys.Fs.with_lock("$sessions.lock", .Exclusive, || -> bool {
+        let rows = AgentSessions {}
+        if std.sys.Fs.exists(sessions) ?? true {
+            let raw = std.sys.Fs.read_text(sessions) ?? return false
+            rows = std.json.decode<AgentSessions>(raw) ?? return false
+        }
+        let keep: Set<str> = Set.new()
+        for row in rows.sessions { let _ = keep.insert(crab.agent.sanitize_session_id(row.id)) }
+        let entries = std.sys.Fs.list(root) ?? return false
+        for entry in entries {
+            if entry.kind == .Dir && entry.name.starts_with("mcp_") && !keep.contains(entry.name) {
+                std.sys.Fs.remove_tree(std.path.join(root, entry.name)) ?? ()
+            }
+        }
+        true
+    }) ?? false
+}
+
+priv fn diagnose(support: str, control: crab.state.CooperationFile) -> Diagnosis needs { std.sys.Fs, std.sys.Process, kit.Native } {
+    let raw = std.sys.Fs.read_text(std.path.join(support, "agent-status.json")) ?? ""
+    let status = (try std.json.decode<AgentStatus>(raw)).ok()
+    let live: Vec<Endpoint> = []
+    let missing_socket = false
+    for host in read_surface(support).endpoints {
+        if !endpoint_live(host, control.agent_epoch) { continue }
+        live.push(host.clone())
+        if host.kind == "unix" {
+            let st = std.sys.Fs.stat(host.socket) ?? { missing_socket = true; continue }
+            if st.inode != host.socket_inode || (st.mode & 0o170777) != 0o140600 { missing_socket = true }
+            let ro = std.sys.Fs.stat(host.read_only_socket_path) ?? { missing_socket = true; continue }
+            if ro.inode != host.observer_inode || (ro.mode & 0o170777) != 0o140600 { missing_socket = true }
+        }
+    }
+    let snapshot = status.clone() ?? AgentStatus { updated_at: 0.0, sessions: [], hosts: [] }
+    let invalid = status is .None || snapshot.schema_version != 1 || live != snapshot.hosts
+    snapshot.hosts = live.clone()
+    let report = Diagnosis { snapshot }
+    let has_bridge = false
+    for row in report.snapshot.sessions {
+        if row.epoch != control.agent_epoch || !peer_alive(row) { report.stale += 1; continue }
+        if row.transport == "stdio" { has_bridge = true }
+        if row.transport != "unix" { continue }
+        if row.read_only { report.observers += 1 }
+        else if row.reserved { report.reserved += 1 }
+        else { report.writers += 1 }
+    }
+    if control.agents_paused { report.state = "paused" }
+    else if live.is_empty() && !has_bridge && !session_process_alive(control.ui_pid) { report.state = "not_running" }
+    else if invalid || report.stale > 0 || control.schema_version != 1 { report.state = "status_unavailable" }
+    else if missing_socket { report.state = "socket_unavailable" }
+    else if report.writers >= 4 && report.reserved >= 1 { report.state = "full" }
+    else { report.state = "healthy" }
+    report
+}
+
+priv fn reclaimable(row: AgentSessionRow, report: Diagnosis, control: crab.state.CooperationFile) -> bool needs { std.sys.Process, kit.Native } {
+    if row.read_only || row.peer_pid == 0 || row.peer_start == 0 || row.epoch != control.agent_epoch ||
+        row.peer_pid == control.ui_pid || row.peer_pid == std.os.current_pid().to_u64() || !peer_alive(row) { return false }
+    if row.peer_name.is_empty() || kit.take(kit.Native.process_name(row.peer_pid)) != row.peer_name { return false }
+    let unix = false
+    for ep in report.snapshot.hosts {
+        if ep.pid == row.peer_pid { return false }
+        if ep.kind == "unix" && ep.pid == row.pid { unix = true }
+    }
+    if row.transport == "unix" { return unix }
+    // Standalone stdio processes can only retire their own connection.
+    row.transport == "stdio" && row.pid == row.peer_pid
+}
+
+priv fn cmd_doctor(support: str, rest: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, kit.Native } fails { std.sys.IoError } {
+    let json = false
+    let reclaim = false
+    let confirmed = false
+    let all = false
+    let pid: u64 = 0
+    let i: u64 = 0
+    while i < rest.len() {
+        let opt = rest[i]
+        i += 1
+        if opt == "--json" { json = true }
+        else if opt == "--reclaim" { reclaim = true }
+        else if opt == "--yes" { confirmed = true }
+        else if opt == "--all" { all = true }
+        else if opt == "--pid" && pid == 0 && i < rest.len() {
+            pid = std.num.parse_u64(rest[i]) ?? 0
+            if pid == 0 || pid > 2147483647 { std.sys.Stdio.eprintln("crab: supply a positive client PID"); return 2 }
+            i += 1
+        } else { std.sys.Stdio.eprintln("crab: unknown or incomplete doctor option: $opt"); return 2 }
+    }
+    if (reclaim && (json || (all && pid != 0))) || (!reclaim && (confirmed || all || pid != 0)) {
+        std.sys.Stdio.eprintln("Usage: crab doctor [--json] | --reclaim [--yes] [--all | --pid PID]")
+        return 2
+    }
+    let control = crab.state.load_cooperation(std.path.join(support, "cooperation.json"))
+    let report = diagnose(support, control)
+    if json { std.sys.Stdio.write_out("${std.json.encode(report)}\n")? }
+    else {
+        let text = "Agent access: ${report.state}\n"
+        if !report.snapshot.hosts.is_empty() {
+            text.push("Unix clients: ${report.writers}/4 · reserved: ${report.reserved}/1 · observers: ${report.observers}/4\n")
+        }
+        for ep in report.snapshot.hosts {
+            let location = if ep.kind == "unix" { ep.socket.clone() } else { ep.address.clone() }
+            text.push("${ep.kind} $location · host ${ep.pid}\n")
+        }
+        for row in report.snapshot.sessions {
+            let mode = if row.read_only { "observer" } else { "writer" }
+            let who = if row.peer_pid != 0 { " · ${row.peer_name} pid ${row.peer_pid}" } else { "" }
+            let stale = if row.epoch == control.agent_epoch && peer_alive(row) { "" } else { " · stale" }
+            text.push("${row.transport} $mode · ${row.name}$who$stale\n")
+        }
+        if report.state == "full" { text.push("Close a client or use crab doctor --reclaim --pid PID.\n") }
+        if report.state == "status_unavailable" { text.push("Session status is missing or stale. Reconnect the local bridge.\n") }
+        std.sys.Stdio.write_out(text)?
+    }
+    if !reclaim || (report.state != "healthy" && report.state != "full") {
+        return match report.state {
+            "healthy" => 0
+            "not_running" => 1
+            "status_unavailable" => 3
+            _ => 2
+        }
+    }
+    let writers = report.snapshot.sessions.filter { row => !row.read_only }
+    if writers.len() > 1 && !all && pid == 0 {
+        std.sys.Stdio.eprintln("crab: multiple writers; select --pid PID or --all")
+        return 2
+    }
+    let selected = writers.filter { row => pid == 0 || row.peer_pid == pid }
+    if selected.is_empty() { std.sys.Stdio.eprintln("crab: no matching writer"); return 2 }
+    for row in selected {
+        if !reclaimable(row, report, control) {
+            std.sys.Stdio.eprintln("crab: cannot confirm the local peer. End this session from Agent Sessions.")
+            return 2
+        }
+    }
+    if !confirmed {
+        if !std.sys.Stdio.is_tty(0) { std.sys.Stdio.eprintln("crab: a non-interactive reclaim requires --yes"); return 2 }
+        std.sys.Stdio.write_out("Disconnect ${selected.len()} writer connection(s) and cancel pending requests? [y/N] ")?
+        let input = std.bytes.Bytes.new()
+        let _ = std.sys.Stdio.read_in(mut input)?
+        let answer = crab.state.lower_ascii((input.to_str() ?? "").trim())
+        if answer != "y" && answer != "yes" { return 2 }
+    }
+    for row in selected {
+        if !reclaimable(row, report, control) || !(crab.state.write_text_atomic(reclaim_path(support, row.id), std.json.encode(row)) ?? false) {
+            std.sys.Stdio.eprintln("crab: could not request disconnect for ${row.id}")
+            return 2
+        }
+        std.sys.Stdio.write_out("Disconnect requested for ${row.id} (pid ${row.peer_pid}).\n")?
+    }
+    0
+}

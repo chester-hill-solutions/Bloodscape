@@ -1,11 +1,23 @@
 namespace crab.agent
 
 @derive(std.Eq, std.Show)
+pub struct Connection {
+    pub channel: str = "stdio"
+    pub peer_pid: u64 = 0
+    pub peer_start: u64 = 0
+    pub peer_name: str = ""
+    pub protocol_version: str = ""
+    pub reserved: bool = false
+}
+
+@derive(std.Eq, std.Show)
 pub struct Session {
     pub id: str
     pub name: str
     pub grant: crab.protocol.SessionGrant
     pub connected_at: f64 = 0.0
+    pub last_request: f64 = 0.0
+    pub connection: Connection = Connection {}
 }
 
 pub struct SessionRegistry {
@@ -17,10 +29,10 @@ pub fn SessionRegistry.new() -> SessionRegistry {
     SessionRegistry { live: Map.new(), revoked: Set.new() }
 }
 
-pub fn SessionRegistry.connect(mut r: SessionRegistry, id: str, name: str, grant: crab.protocol.SessionGrant, connected_at: f64 = 0.0) -> Option<Session> {
+pub fn SessionRegistry.connect(mut r: SessionRegistry, id: str, name: str, grant: crab.protocol.SessionGrant, connected_at: f64 = 0.0, connection: Connection = Connection {}) -> Option<Session> {
     if r.revoked.contains(id.clone()) { return .None }
     if r.live.contains(id.clone()) { return .None }
-    let s = Session { id: id.clone(), name: name.clone(), grant: grant.clone(), connected_at }
+    let s = Session { id: id.clone(), name: name.clone(), grant: grant.clone(), connected_at, last_request: connected_at, connection: connection.clone() }
     r.live.insert(id.clone(), s.clone())
     .Some(s)
 }
