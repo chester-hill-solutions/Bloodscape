@@ -2,9 +2,10 @@ namespace crab.protocol
 
 test "catalog contract" {
     let all = catalog()
-    assert all.len() == 74
+    assert all.len() == 75
     assert all[0].name == "list_windows"
-    assert all[70].name == "media_probe"
+    assert all[71].name == "media_probe"
+    assert capability_for_tool("set_muted") == .Some(.ActTabsOwn)
     let alpha: Vec<str> = []
     for t in all.clone() { alpha.push(t.name.clone()) }
     alpha.sort()

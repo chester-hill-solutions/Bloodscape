@@ -269,10 +269,7 @@ static void BeginSnip(CrabWindowController *ui);
     [_bar setFrameOrigin:NSMakePoint(x,y)];
 }
 - (NSView *)panel:(NSSize)size {
-    NSVisualEffectView *panel = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0,0,size.width,size.height)];
-    panel.material = NSVisualEffectMaterialPopover;
-    panel.blendingMode = NSVisualEffectBlendingModeWithinWindow;
-    panel.state = NSVisualEffectStateActive;
+    NSVisualEffectView *panel = [[CrabPanelView alloc] initWithFrame:NSMakeRect(0,0,size.width,size.height)];
     panel.wantsLayer = YES;
     panel.layer.cornerRadius = 13;
     panel.layer.masksToBounds = YES;

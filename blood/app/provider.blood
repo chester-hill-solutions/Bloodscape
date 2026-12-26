@@ -506,26 +506,23 @@ priv fn scope_proxy(support: str, share: crab.state.CooperationShare) needs { ki
     }))
 }
 
+priv fn live_tab(t: crab.browser.TabState) -> crab.agent.LiveTab {
+    crab.agent.LiveTab {
+        id: t.item_id.clone(), engine_tab_id: t.engine_tab_id.clone(),
+        title: t.title.clone(), url: t.url.clone(), is_loading: t.loading,
+        can_go_back: t.can_go_back, can_go_forward: t.can_go_forward,
+        progress: t.progress, zoom_factor: .Some(t.zoom),
+        is_muted: t.muted, playback_state: t.playback.clone()
+    }
+}
+
 priv fn build_read_context(provider: LocalProvider, own_pid: str) -> crab.agent.ReadContext needs { std.sys.Fs } {
     let ctx = crab.agent.ReadContext.new(provider.workspace.clone(), own_pid.clone())
     ctx.active_window_id = provider.active_window_id.clone()
     ctx.cooperation = load_provider_cooperation(provider.clone())
     ctx.session_id = provider.current_session_id.clone()
     ctx.shared_fresh = provider.shared_fresh.clone()
-    for t in provider.engine.tabs.clone() {
-        ctx.live_tabs.push(crab.agent.LiveTab {
-            id: t.item_id.clone(),
-            engine_tab_id: t.engine_tab_id.clone(),
-            title: t.title.clone(),
-            url: t.url.clone(),
-            is_loading: t.loading,
-            can_go_back: t.history_index > 0,
-            can_go_forward: t.history_index + 1 < t.history.len(),
-            progress: 1.0,
-            zoom_factor: .Some(1.0),
-            is_muted: false,
-        })
-    }
+    for t in provider.engine.tabs { ctx.live_tabs.push(live_tab(t)) }
     ctx
 }
 
@@ -694,9 +691,12 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext) -> Result<crab.protoco
         if coop.find_share_for_session(tid, call.session_id) is .Some(s) {
             let auth = coop.authority(tid, s.profile_id, call.session_id, p.shared_fresh, grant)
             if !auth.can_read { return .Err(tab_refusal(tid, "foreign_item", auth.reason)) }
-            let live = try { p.engine.status(tid)? } catch { e => return .Err(map_engine_error(e)) }
-            let out = "{\"tab\":{\"id\":{\"rawValue\":${std.json.encode(tid)}},\"kind\":\"tab\",\"title\":${std.json.encode(live.title)},\"url\":${std.json.encode(live.url)},\"authority\":${std.json.encode(auth)}}}"
+            let live = try { p.engine.status(tid, true)? } catch { e => return .Err(map_engine_error(e)) }
+            let out = "{\"tab\":{\"id\":{\"rawValue\":${std.json.encode(tid)}},\"kind\":\"tab\",\"title\":${std.json.encode(live.title)},\"url\":${std.json.encode(live.url)},\"authority\":${std.json.encode(auth)}},\"live\":${crab.agent.live_payload(live_tab(live))}}"
             return .Ok(extra_result(call, out, "The shared tab only. Read the page before acting.", .PageContent))
+        }
+        if crab.browser.tab_index(p.engine, tid).is_some() && (try resolve_tab(p, grant, tid)).is_ok() {
+            let _ = try { p.engine.status(tid, true)? } catch { e => return .Err(map_engine_error(e)) }
         }
     }
     if is_read_tool(call.tool.clone()) {
@@ -1146,6 +1146,17 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext) -> Result<crab.protoco
                 return .Ok(crab.protocol.ToolResult { tool: call.tool.clone(), provenance: .AppState, data: out, note: .Some("Load stopped."), call_id: .None })
             }
         }
+    }
+    if call.tool == "set_muted" {
+        let raw = match required_str(args, "tab_id") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let item = try { resolve_tab(p, grant, raw)? } catch { e => return .Err(e) }
+        let invalid = provider_error("invalid_argument", "Send muted as true or false.")
+        let value = arg_value(args, "muted") ?? return .Err(invalid)
+        let muted = value.as_bool() ?? return .Err(invalid)
+        ensure_engine_tab(mut p, item)
+        let live = try { p.engine.set_muted(item, muted)? } catch { e => return .Err(map_engine_error(e)) }
+        let out = "{\"tab_id\":${std.json.encode(item)},\"is_muted\":${std.json.encode(live.muted)},\"playback_state\":${std.json.encode(live.playback)}}"
+        return .Ok(extra_result(call, out, "Muting suspends all media playback in this tab, including video.", .AppState))
     }
     if call.tool == "set_zoom" {
         let tab_id_raw = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }

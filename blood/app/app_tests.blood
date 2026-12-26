@@ -176,6 +176,27 @@ test "provider page tools over native WebKit" {
             .Ok(tr) => assert tr.data.contains("\"zoom\":1.2")
             .Err(e) => fail e
         }
+        let wrong = "{\"tab_id\":${std.json.encode(tab_id)},\"muted\":\"yes\"}"
+        match call(mut p, "set_muted", wrong, "m0") {
+            .Err(e) => assert e.code == "invalid_argument"
+            .Ok(_) => assert false
+        }
+        for muted in [true, true, false] {
+            let value = std.json.encode(muted)
+            let body = "{\"tab_id\":${std.json.encode(tab_id)},\"muted\":$value}"
+            match call(mut p, "set_muted", body, "m1") {
+                .Ok(tr) => assert tr.data.contains("\"is_muted\":$value")
+                .Err(e) => fail e
+            }
+            match call(mut p, "get_tab", tab_arg, "m2") {
+                .Ok(tr) => {
+                    assert tr.data.contains("\"is_muted\":$value")
+                    assert tr.data.contains("\"zoom_factor\":1.2")
+                    if muted { assert tr.data.contains("\"playback_state\":\"suspended\"") }
+                }
+                .Err(e) => fail e
+            }
+        }
         match call(mut p, "stop", tab_arg.clone(), "s1") {
             .Ok(tr) => assert tr.data.contains("\"stopped\":true")
             .Err(e) => fail e

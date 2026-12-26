@@ -62,6 +62,7 @@ pub struct LiveTab {
     pub progress: f64 = 1.0
     pub zoom_factor: Option<f64> = .None
     pub is_muted: bool = false
+    pub playback_state: str = "unknown"
 }
 
 pub struct ReadContext {
@@ -247,7 +248,7 @@ priv fn panes_json(space: crab.state.Space) -> str {
     out
 }
 
-priv fn live_payload(t: LiveTab) -> str {
+pub fn live_payload(t: LiveTab) -> str {
     let out = "{\"is_loading\":"
     out.push(if t.is_loading { "true" } else { "false" })
     out.push(",\"can_go_back\":")
@@ -267,6 +268,7 @@ priv fn live_payload(t: LiveTab) -> str {
     }
     out.push(",\"is_muted\":")
     out.push(if t.is_muted { "true" } else { "false" })
+    out.push(",\"playback_state\":${std.json.encode(t.playback_state)}")
     out.push(",\"unresponsive\":false}")
     out
 }

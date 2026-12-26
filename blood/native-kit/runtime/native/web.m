@@ -95,6 +95,8 @@ static Object ProxyForward(NSString *name, Object args, NSString *script, Object
 - (Object)status {
     return @{@"tabId":_key, @"url":_web.URL.absoluteString ?: @"", @"title":_web.title ?: @"",
         @"loading":@(_web.loading), @"zoom":@(_web.pageZoom), @"viewport":@{@"width":@(_web.bounds.size.width),@"height":@(_web.bounds.size.height)},
+        @"progress":@(_web.estimatedProgress), @"canGoBack":@(_web.canGoBack), @"canGoForward":@(_web.canGoForward),
+        @"muted":@(_muted), @"playback":_muted ? @"suspended" : _playback ?: @"unknown",
         @"visible":@((BOOL)(_window.visible && !_offscreen)),@"offscreen":@(_offscreen),@"handoff":@(_handoff)};
 }
 - (void)dispose {
@@ -275,7 +277,39 @@ void WebCall(NSString *name, Object args, NSString *script, Reply done) {
         return done(forwarded);
     }
     if (!tab) return done(Problem(@"unknown_tab",@"Unknown tab"));
-    if ([name isEqual:@"preview_status"]) return done(tab.status);
+    if ([name isEqual:@"preview_status"] && ![args[@"media"] boolValue]) return done(tab.status);
+    if ([name isEqual:@"preview_mute"] || [name isEqual:@"preview_status"]) {
+        // The public playback API covers subframes and prevents new playback.
+        // It suspends video too. Do not touch microphone or camera capture.
+        Reply finish = Deadline(MIN(3.0,timeout),done);
+        void (^read)(void) = ^{
+            [tab.web requestMediaPlaybackStateWithCompletionHandler:^(WKMediaPlaybackState state) {
+                if (!tab.web.navigationDelegate) return finish(Problem(@"unknown_tab",@"The tab closed"));
+                switch (state) {
+                    case WKMediaPlaybackStateNone: tab.playback=@"none"; break;
+                    case WKMediaPlaybackStatePlaying: tab.playback=@"playing"; break;
+                    case WKMediaPlaybackStatePaused: tab.playback=@"paused"; break;
+                    case WKMediaPlaybackStateSuspended: tab.playback=@"suspended"; break;
+                    default: tab.playback=@"unknown"; break;
+                }
+                finish(tab.status);
+            }];
+        };
+        if ([name isEqual:@"preview_status"]) return read();
+        if (![args[@"muted"] isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)args[@"muted"])!=CFBooleanGetTypeID())
+            return finish(Failure(@"Expected a boolean for muted"));
+        if (tab.changingPlayback) return finish(Problem(@"busy",@"A change to media playback is pending"));
+        BOOL muted = [args[@"muted"] boolValue];
+        if (tab.muted==muted) return read();
+        tab.changingPlayback=YES;
+        WKWebView *view = tab.web;
+        [view setAllMediaPlaybackSuspended:muted completionHandler:^{
+            tab.muted=muted;
+            tab.changingPlayback=NO;
+            read();
+        }];
+        return;
+    }
     if ([name isEqual:@"preview_close"]) { [tab dispose]; return done(@{@"closed":key}); }
     if ([name isEqual:@"preview_handoff"]) return done(Handoff(tab,[args[@"show"] boolValue]));
     if ([name isEqual:@"preview_events"]) {

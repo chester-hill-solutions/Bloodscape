@@ -13,6 +13,8 @@ extern id<WKURLSchemeHandler> Assets(NSString *path);
 @property(strong) NSMutableArray *console, *messages, *network;
 @property(strong) WKNavigation *pending;
 @property BOOL persistent, offscreen, handoff, popups;
+@property BOOL muted, changingPlayback;
+@property(copy) NSString *playback;
 @property(strong) NSMutableArray *events;
 @property(copy) Reply navigation, uploadReply;
 @property(strong) NSURL *upload;

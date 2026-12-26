@@ -123,6 +123,15 @@ test "sharing a point in WebKit produces distinct text and safe element choices"
         for bad in ["secret", "password", "invisible", "hidden", "unsubmitted", "Neighbor text", "draft"] {
             assert !raw.contains(bad)
         }
+        let menu = "(point => {${script}})({menu:true})"
+        let _ = engine.evaluate_value("si_point", "document.querySelector('a').href='https://example.org/route?secret'")?
+        let link = engine.evaluate_value("si_point", menu)?
+        assert link.get("destination")?.as_str() == .Some("https://example.org/route?secret")
+        assert !std.json.encode(link.get("review")?).contains("secret")
+        for unsafe in ["javascript:void(0)", "https://alice:secret@example.org/", "file:///Users"] {
+            let _ = engine.evaluate_value("si_point", "document.querySelector('a').href=${std.json.encode(unsafe)}")?
+            assert engine.evaluate_value("si_point", menu)?.get("destination")?.as_str() == .Some("")
+        }
         let _ = engine.evaluate_value("si_point", r#"(() => {
             const p=document.querySelector('p');
             p.innerHTML='Outside<span style="opacity:0">invisible</span>words';

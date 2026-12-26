@@ -159,41 +159,11 @@ pub fn History.search_in_profile(h: History, profile: crab.protocol.StableId, qu
     history_search(filtered, query, limit)
 }
 
-priv fn history_score(e: HistoryEntry, needle: str) -> u64 {
-    let t = lower_ascii(e.title)
-    let u = lower_ascii(e.url)
-    if t.starts_with(needle) { return 400 }
-    if t.contains(needle) { return 300 }
-    if u.starts_with(needle) { return 200 }
-    if u.contains(needle) { return 100 }
-    0
-}
-
 priv fn history_search(entries: Vec<HistoryEntry>, query: str, limit: u64) -> Vec<HistoryEntry> {
-    let needle = lower_ascii(query.trim())
-    if needle.is_empty() { return entries.slice(0, std.num.min(limit, entries.len())) }
-    let used: Vec<bool> = []
-    for _ in 0..entries.len() { used.push(false) }
+    if limit == 0 || query.trim().is_empty() { return entries.slice(0, std.num.min(limit, entries.len())) }
+    let search = Suggestions { query: query.clone(), rows: [], limit }
+    for e in entries { search.rows.push(Suggestion { title: e.title.clone(), detail: e.url.clone() }) }
     let out: Vec<HistoryEntry> = []
-    for _ in 0..entries.len() {
-        if out.len() >= limit { break }
-        let best: Option<u64> = .None
-        let best_score: u64 = 0
-        for i in 0..entries.len() {
-            if used[i] { continue }
-            let sc = history_score(entries[i].clone(), needle.clone())
-            if sc > 0 && (best is .None || sc > best_score) {
-                best = .Some(i)
-                best_score = sc
-            }
-        }
-        match best {
-            .Some(idx) => {
-                used[idx] = true
-                out.push(entries[idx].clone())
-            }
-            .None => break
-        }
-    }
+    for i in search.order(0.0) { out.push(entries[i].clone()) }
     out
 }

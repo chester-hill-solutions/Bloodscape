@@ -33,10 +33,19 @@ pub fn Settings.default() -> Settings {
 
 pub fn Settings.validate(s: Settings) -> bool fails { SettingsError } {
     if !(s.default_zoom == s.default_zoom) || s.default_zoom < 0.25 || s.default_zoom > 5.0 { fail .InvalidZoom }
-    if !s.search_template.contains("%s") { fail .InvalidSearchTemplate { reason: "search template needs %s" } }
-    let sample = s.search_template.replace("%s", "test")
-    if !is_http_url(sample) { fail .InvalidSearchTemplate { reason: "search template needs an http(s) URL with a host" } }
+    if !valid_search_template(s.search_template) {
+        fail .InvalidSearchTemplate { reason: "Use an HTTP(S) URL with %s after the host, without embedded credentials." }
+    }
     true
+}
+
+// Substituting a search term must never choose the server it is sent to.
+pub fn valid_search_template(template: str) -> bool {
+    if !template.contains("%s") { return false }
+    let sample = template.replace("%s", "test")
+    let a = std.url.parse(sample) ?? return false
+    let b = std.url.parse(template.replace("%s", "other")) ?? return false
+    is_http_url(sample) && a.username().is_empty() && a.password().is_empty() && a.origin() == b.origin()
 }
 
 pub fn Settings.set_search_template(mut s: Settings, t: str) -> bool fails { SettingsError } {

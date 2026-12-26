@@ -10,7 +10,7 @@ its README).
 
 | Package | Path | Responsibility |
 |---|---|---|
-| `crab-protocol` | `blood/protocol` | Stable IDs, session grants/capabilities (including `use:media`), 74-tool catalogue (70 agent tools + 4 native media tools), MCP revision negotiation. |
+| `crab-protocol` | `blood/protocol` | Stable IDs, session grants/capabilities (including `use:media`), 75-tool catalogue (71 agent tools + 4 native media tools), MCP revision negotiation. |
 | `crab-state` | `blood/state` | Workspace v7 model, pane layout tree, profiles/spaces/tabs/folders transitions, history, bookmarks, downloads, settings, omnibox, atomic JSON stores. |
 | `crab-agent` | `blood/agent` | Policy engine, grant/session registry, MCP wire serialisation, digest-only audit, reading projections and validation. |
 | `crab-browser` | `blood/browser` | Native WebKit adapter over `kit.call` (`preview_*`): background tabs, navigation/stop, zoom, enriched snapshots/locators, actions, evaluate, capture, bounded page text and history metadata. |
@@ -182,7 +182,7 @@ Call `ask_user` and `request_permission` individually, outside `run`.
   DOM outline, console/frames/wait/history, screenshots (inline/file/downscaled),
   tables, grep, form field read/write/check, point clicks, file staging, page
   waits, tabs/splits/pin/move/pane-width/restore/bulk-close, plus the four native
-  media tools. All 74 catalogue descriptors have a dispatch path.
+  media tools. All 75 catalogue descriptors have a dispatch path.
 - **Native surfaces**: background WKWebView tabs, AppKit window + address bar,
   NSAlert approval prompt, tab-bound JS dialogs/file-chooser/HTTP-auth surfaces,
   Local MCP over stdio, Unix, loopback TCP and authenticated HTTP/SSE, with a read-only Unix observer socket and private discovery files.
@@ -405,6 +405,41 @@ approval follows its tab; the first open window presents app-wide approvals.
 No additional agent grant is needed to run the browser or granted by opening
 a new window.
 
+## Finding a page or a command
+
+On a new tab, press **⌘L** to type a website or a search. Suggestions search
+tabs in this space and this profile’s bookmarks and recent history. Equally
+good matches prefer tabs, then bookmarks. Arrow
+keys select a suggestion. Return with no selection uses the typed address
+or sends an encoded query to your chosen search provider. Escape restores
+the page address. **⇧⌘O** searches just the tabs in this space.
+
+**⌘K** opens the command palette for the current window. Search by command
+or menu name. For equally good matches, frequently used commands rise, with
+their weight halving every two weeks. `command-usage.json` stores action
+names, counts and timestamps. Private spaces skip that file and offer only
+open tabs as address suggestions.
+
+- **⌘F** searches as you type. Return and ⇧Return move forward and back.
+  WebKit confirms a match. The count estimates non-overlapping occurrences in
+  rendered body text, capped at 999+. For framed or very large pages, or when
+  a match cannot be counted reliably, the bar reports **Found**.
+- Right-click a page to use **Snip**, **Find…**, **Bookmark This Page** or
+  **Print…**. Right-click a link for **Open Link in New Tab**. Links stay
+  separate from **Share with Agent** attachments.
+- Click a playing tab’s speaker to suspend playback. **View → Mute Tab and
+  Pause Media** also works before playback begins. WebKit suspends video as
+  well as audio. **Unmute Tab** releases that suspension; the page may need a
+  fresh Play click. Microphone and camera permissions are unchanged.
+- **⌘P** opens the Mac print sheet. **File → Export as PDF…** saves a copy to
+  the destination you choose. Check the page first: downloads and exports
+  from private spaces remain on disk. Neither operation is an agent tool.
+
+`get_tab` reports `live.is_muted` and `live.playback_state` for a running
+WebKit view. `playing` describes media playback, including silent movies.
+`set_muted` requires `act:tabs(own)`, an Agent tab ID and a boolean `muted`.
+It cannot change a shared personal tab.
+
 ## Downloads and private spaces
 
 Downloads are routed by native-kit into `~/Downloads` with sanitized unique
@@ -420,7 +455,7 @@ written to the shared stores, and private profiles/spaces are stripped from
 
 - **Documented parity gaps**: [RECONCILIATION.md](RECONCILIATION.md) is the
   authoritative matrix. Major open areas:
-  settings, omnibox and command-palette parity, frame targeting and persistence hardening.
+  frame targeting, popup policy and persistence hardening.
   Agent event delivery stays local to this Mac.
 - **Download resume**: transfers can be canceled and revealed, but pause/resume
   and a persistent live-transfer ledger across relaunch are not implemented yet.

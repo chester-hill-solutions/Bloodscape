@@ -53,6 +53,11 @@ priv struct StatusReply {
     pub title: str = ""
     pub loading: bool = false
     pub zoom: f64 = 1.0
+    pub progress: f64 = 0.0
+    pub can_go_back: bool = false
+    pub can_go_forward: bool = false
+    pub muted: bool = false
+    pub playback: str = "unknown"
     pub visible: bool = false
     pub offscreen: bool = false
     pub handoff: bool = false
@@ -144,6 +149,11 @@ pub struct TabState {
     pub title: str
     pub loading: bool = false
     pub zoom: f64 = 1.0
+    pub progress: f64 = 0.0
+    pub can_go_back: bool = false
+    pub can_go_forward: bool = false
+    pub muted: bool = false
+    pub playback: str = "unknown"
     pub history: Vec<HistoryVisit>
     pub history_index: u64
     pub document_version: u64 = 1
@@ -271,6 +281,11 @@ priv fn apply_status(mut e: Engine, item_id: str, status: StatusReply, mode: str
     e.tabs[idx].title = status.title.clone()
     e.tabs[idx].loading = status.loading
     e.tabs[idx].zoom = status.zoom
+    e.tabs[idx].progress = status.progress
+    e.tabs[idx].can_go_back = status.can_go_back
+    e.tabs[idx].can_go_forward = status.can_go_forward
+    e.tabs[idx].muted = status.muted
+    e.tabs[idx].playback = status.playback.clone()
     if mode == "navigate" {
         let keep = prev.history_index + 1
         let hist = prev.history.slice(0, keep)
@@ -376,6 +391,9 @@ pub fn Engine.open_tab(mut e: Engine, item_id: str, url: str, html_override: Opt
         title: status.title.clone(),
         loading: status.loading,
         zoom: status.zoom,
+        progress: status.progress,
+        can_go_back: status.can_go_back, can_go_forward: status.can_go_forward,
+        muted: status.muted, playback: status.playback.clone(),
         history: [HistoryVisit { url: display.clone(), title: status.title.clone() }],
         history_index: 0,
         document_version: 1,
@@ -517,14 +535,12 @@ pub fn Engine.close_tab(mut e: Engine, tab_id: str) -> bool needs { kit.Native }
     }
 }
 
-pub fn Engine.status(mut e: Engine, tab_id: str) -> TabState needs { kit.Native } fails { EngineError } {
+pub fn Engine.status(mut e: Engine, tab_id: str, media: bool = false) -> TabState needs { kit.Native } fails { EngineError } {
     let meta = match tab_by_id(e.clone(), tab_id.clone()) {
         .Some(t) => t
         .None => fail .NoSuchTab { id: tab_id.clone() }
     }
-    let args = "{\"tabId\":"
-    args.push(quoted(meta.item_id.clone()))
-    args.push("}")
+    let args = "{\"tabId\":${quoted(meta.item_id)},\"media\":${std.json.encode(media)}}"
     let resp = kit.call("preview_status", args)
     match map_error(resp.clone(), "status", "") {
         .Some(err) => fail err
@@ -826,6 +842,14 @@ pub fn Engine.stop(mut e: Engine, tab_id: str) -> TabState needs { kit.Native } 
     }
     let status = decode_status(resp)?
     apply_status(mut e, meta.item_id.clone(), status, "status")?
+}
+
+pub fn Engine.set_muted(mut e: Engine, tab_id: str, muted: bool) -> TabState needs { kit.Native } fails { EngineError } {
+    let meta = tab_by_id(e, tab_id) ?? fail .NoSuchTab { id: tab_id.clone() }
+    let args = "{\"tabId\":${quoted(meta.item_id)},\"muted\":${std.json.encode(muted)}}"
+    let reply = kit.call("preview_mute", args)
+    if map_error(reply, "mute", "") is .Some(err) { fail err }
+    apply_status(mut e, meta.item_id, decode_status(reply)?, "status")?
 }
 
 pub fn Engine.set_zoom(mut e: Engine, tab_id: str, factor: f64) -> TabState needs { kit.Native } fails { EngineError } {

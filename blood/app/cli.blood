@@ -876,6 +876,26 @@ pub fn cmd_ui(support: str, url_override: str, shell_control: bool) -> u8 needs 
     }
 }
 
+// UI commands round-trip to Blood on the main event loop. Search returns
+// only indices into the window's own transient list, never executable actions.
+priv fn ui_response(mut inbox: WorkInbox, support: str, input: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let c = std.json.Cursor.new(std.bytes.of_str(input))
+    let kind = c.opt_str("kind") ?? .None
+    if kind == .Some("address") {
+        let tab = (c.opt_str("tab") ?? .None) ?? ""
+        let address = (c.opt_str("input") ?? .None) ?? ""
+        let search = (c.opt_str("search") ?? .None) ?? ""
+        let target = crab.state.resolve_with_search(address, search)
+        let url = match target { .Some(x) => x.url, .None => "" }
+        return "{\"tab\":${std.json.encode(tab)},\"address\":${std.json.encode(url)}}"
+    }
+    if kind == .Some("suggestions") {
+        let request = std.json.decode<crab.state.Suggestions>(input) ?? return "{\"order\":[]}"
+        return "{\"order\":${std.json.encode(request.order(now_seconds()))}}"
+    }
+    inbox_response(mut inbox, support, input)
+}
+
 priv fn run_workspace_ui(support: str, url_override: str, shell_control: bool) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, kit.Native, crab.ui.Ui } fails { std.sys.IoError } {
     if !stall_abandoned_work(support, "") { std.sys.Stdio.eprintln("crab: could not reconcile unfinished work"); return 1 }
     let w = match load_workspace_or_report(support.clone()) { .Some(x) => x, .None => return 1 }
@@ -923,6 +943,8 @@ priv fn run_workspace_ui(support: str, url_override: str, shell_control: bool) -
     state_json.push(std.json.encode(kit.embedded_page_hook()))
     state_json.push(",\"sharePoint\":")
     state_json.push(std.json.encode(crab.browser.share_point_script()))
+    state_json.push(",\"findCount\":")
+    state_json.push(std.json.encode(crab.browser.find_count_script()))
     state_json.push(",\"patch\":")
     state_json.push(std.json.encode(patch_path.clone()))
     state_json.push(",\"support\":")
@@ -956,7 +978,7 @@ priv fn run_workspace_ui(support: str, url_override: str, shell_control: bool) -
     defer { crab.ui.Ui.stop() }
     let inbox = WorkInbox { items: w.work_items.clone() }
     while crab.ui.next_request() is .Some(request) {
-        let reply = inbox_response(mut inbox, support, request)
+        let reply = ui_response(mut inbox, support, request)
         crab.ui.Ui.complete(std.bytes.of_str(reply))
     }
     if std.sys.Fs.exists(patch_path.clone())? {

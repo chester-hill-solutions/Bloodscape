@@ -1,6 +1,6 @@
-# crab-browser — CrabScape in Blood
+# Bloodscape — CrabScape in Blood
 
-**The application is called CrabScape.** The repository remains `crab-browser`.
+**CrabScape** is the native Mac browser in this repository. Its command-line executable is `crab`.
 
 This repository has been rewritten from scratch in [Blood](https://github.com/anomalyco/blood).
 The Blood workspace lives at the root:
@@ -52,7 +52,7 @@ through our [Blood Native Kit fork](https://github.com/wra-sol/native-kit) — *
   snapshots (id/name/href/class/value/editable/in-viewport), real clicks/typing/
   keys/select/scroll, back/forward/reload/stop, zoom, evaluate, capture and
   bounded `preview_text` page text.
-- **Native window UI** — `crab ui [url]` opens a workspace window with a dark
+- **Native window UI** — `crab ui [url]` opens a workspace window with an appearance-aware
   drag-reorder tab sidebar (inset selected pill, clean ellipsis, profile/space
   management menu), tab rename/pin/close context actions, address bar, SF-Symbol
   toolbar, loading/error status pills, zoom, bookmark star, interactive Library
@@ -69,7 +69,8 @@ through our [Blood Native Kit fork](https://github.com/wra-sol/native-kit) — *
   opened spaces on close.
 - **Media tools** — `media_probe`, `film_frames`, `media_transcode` and
   `image_thumbnails` are mapped into the tool catalogue under `use:media`.
-- **Agent surface** — 74-tool catalogue with a dispatchable implementation for
+- **Keyboard and media** — [⌘K, address suggestions, Find and printing](blood/README.md#finding-a-page-or-a-command), a local start page and per-tab playback controls.
+- **Agent surface** — 75-tool catalogue with a dispatchable implementation for
   every descriptor: page capture/text/table/grep/form/upload/waits, tab and
   split-pane operations, pinned/moved tabs, pane widths and restore-last-closed,
   plus immutable grants, policy evaluation, session registry, SHA-256 digest
@@ -134,11 +135,11 @@ blood build crab.app.main -o ./crab
 The Blood rewrite covers the product layers, native WebKit pages, multiple
 AppKit windows, tabs and split panes, handoff and cookie controls, a chat pane and person
 prompt channel, profile/space management with session-only private space, live
-download progress/cancel/reveal, interactive Library/bookmarks/Find, all 74
+download progress/cancel/reveal, interactive Library/bookmarks/Find, all 75
 catalogue tool descriptors, approval parking/UI, and local MCP endpoints
 including the `--person` opt-in, sensitive-site approvals, session grants,
 redacted journal and prompt-injection signals. Remaining gaps reconciled against
 the original ADRs/docs/plans are tracked in
 [blood/RECONCILIATION.md](blood/RECONCILIATION.md):
-settings and browser chrome parity, download pause/resume,
-full-page screenshot stitching, and distribution signing/notarization/real-profile acceptance.
+download pause/resume, full-page screenshot stitching, distribution signing and
+notarization, and real-profile acceptance.

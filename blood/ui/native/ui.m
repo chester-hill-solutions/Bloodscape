@@ -20,11 +20,18 @@ static NSString * const CrabTabType = @"com.crabscape.tab";
 @interface CrabWebView : WKWebView
 @property (nonatomic, copy) NSString *tabID;
 @property (nonatomic, strong) CrabPointRead *contextRead;
+@property (nonatomic, copy) NSString *playback;
+@property (nonatomic) NSTimeInterval mediaDue;
+@property (nonatomic) NSUInteger mediaRequest;
+@property (nonatomic) BOOL muted, changingPlayback;
 @end
 @class CrabClipDraft;
 static NSMutableDictionary<NSString *, CrabClipDraft *> *gClipDrafts;
 static NSMutableDictionary<NSString *, NSDictionary *> *gSentSnips;
 static void StopMarkup(CrabWindowController *ui);
+static void SetSidebarCollapsedState(CrabWindowController *ui, BOOL collapsed);
+static BOOL ChooserContainsClick(CrabWindowController *ui, NSEvent *event);
+static void DismissChooser(CrabWindowController *ui, BOOL restore);
 static void PageClipsChanged(NSString *tab);
 static NSView *ClipDraftRow(CrabWindowController *ui);
 static void DiscardClips(NSString *tab);
@@ -37,7 +44,7 @@ static CrabWindowController *gRequestWindow;
 static NSMutableOrderedSet<NSString *> *gClosedWindows;
 static NSMutableArray<NSDictionary *> *gReopenWindows;
 static NSMutableDictionary<NSString *, NSArray *> *gDiscardedTabs;
-static NSString *gPageHook, *gSharePoint;
+static NSString *gPageHook, *gSharePoint, *gFindCount;
 static NSMutableDictionary<NSString *, NSDictionary *> *gWindowPlacements;
 static BOOL gSaving;
 static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace);
@@ -149,6 +156,7 @@ static NSColor *SidebarFillColor(void) {
 - (BOOL)isOpaque { return NO; }
 - (NSView *)hitTest:(NSPoint)point { return nil; }
 - (void)drawRect:(NSRect)dirtyRect {
+    if (NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceTransparency) return;
     NSColor *base = SidebarFillColor();
     NSGradient *gradient = [[NSGradient alloc] initWithStartingColor:base endingColor:[base colorWithAlphaComponent:0.0]];
     [gradient drawInRect:self.bounds angle:90];
@@ -156,6 +164,38 @@ static NSColor *SidebarFillColor(void) {
 - (void)viewDidChangeEffectiveAppearance {
     [super viewDidChangeEffectiveAppearance];
     [self setNeedsDisplay:YES];
+}
+@end
+
+// Keep floating controls legible over arbitrary page colours. Resolve
+// semantic colours in the view's own appearance, including after a switch.
+@interface CrabPanelView : NSVisualEffectView
+@end
+@implementation CrabPanelView
+- (instancetype)initWithFrame:(NSRect)frame {
+    if (!(self = [super initWithFrame:frame])) return nil;
+    self.material = NSVisualEffectMaterialPopover;
+    self.blendingMode = NSVisualEffectBlendingModeWithinWindow;
+    self.state = NSVisualEffectStateActive;
+    self.wantsLayer = YES;
+    [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(refreshContrast:)
+        name:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification object:nil];
+    [self refreshContrast:nil];
+    return self;
+}
+- (void)refreshContrast:(NSNotification *)note {
+    (void)note;
+    NSWorkspace *workspace = NSWorkspace.sharedWorkspace;
+    [self.effectiveAppearance performAsCurrentDrawingAppearance:^{
+        self.layer.backgroundColor = workspace.accessibilityDisplayShouldReduceTransparency
+            ? NSColor.windowBackgroundColor.CGColor : NULL;
+        self.layer.borderColor = NSColor.labelColor.CGColor;
+        self.layer.borderWidth = workspace.accessibilityDisplayShouldIncreaseContrast ? 1 : 0;
+    }];
+}
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    [self refreshContrast:nil];
 }
 @end
 
@@ -2932,7 +2972,8 @@ static BOOL DropOnPane(CrabWindowController *ui, NSString *pid, id<NSDraggingInf
 - (void)sendEvent:(NSEvent *)event {
     if (event.type == NSEventTypeLeftMouseDown || event.type == NSEventTypeRightMouseDown) {
         CrabWindowController *ui = (id)self.delegate;
-        if (ui && !ui->_retired && ui->_paneViews.count > 1 && !self.attachedSheet) {
+        BOOL hit = ui && !ui->_retired && ChooserContainsClick(ui,event);
+        if (!hit && ui && !ui->_retired && ui->_paneViews.count > 1 && !self.attachedSheet) {
             NSPoint point = [ui->_paneHost convertPoint:event.locationInWindow fromView:nil];
             for (NSString *pid in ui->_paneViews) {
                 if (!NSPointInRect(point, ui->_paneViews[pid].frame)) continue;
@@ -2987,6 +3028,9 @@ static void LayoutPanes(CrabWindowController *ui) {
 
 static void TrackWebView(CrabWindowController *ui, NSString *tid, WKWebView *web);
 
+static NSImage *SnipClaw(void);
+#import "start.h"
+
 // Create views lazily on display. Restoring a workspace never waits for a
 // page load. Each tab keeps its view across selection and window transfers.
 static WKWebView *EmbeddedView(CrabWindowController *ui, NSDictionary *tab, NSString **problem) {
@@ -3012,6 +3056,7 @@ static WKWebView *EmbeddedView(CrabWindowController *ui, NSDictionary *tab, NSSt
 
 static void AttachPaneItems(CrabWindowController *ui) {
     if (!ui->_paneViews) return;
+    DismissChooser(ui,NO);
     if (ui->_markup && gViews[ui->_activeTab].superview != ui->_paneViews[ui->_activePane]) StopMarkup(ui);
     for (NSString *pid in ui->_paneViews) {
         NSView *container = ui->_paneViews[pid];
@@ -3034,6 +3079,7 @@ static void AttachPaneItems(CrabWindowController *ui) {
                 NSURL *url = [NSURL URLWithString:tab[@"url"] ?: @"about:blank"];
                 [web loadRequest:[NSURLRequest requestWithURL:url]];
             }
+            UpdateStartView(ui,web,web.URL.absoluteString ?: tab[@"url"]);
         } else {
             BOOL noTabs = (ui->_tabs.count == 0);
             NSImageView *icon = [[NSImageView alloc] initWithFrame:NSZeroRect];
@@ -3085,7 +3131,7 @@ static void UpdateAddress(CrabWindowController *ui) {
         NSDictionary *tab = TabForId(ui, ui->_activeTab);
         if (tab) url = tab[@"url"];
     }
-    ui->_address.stringValue = url ?: @"";
+    ui->_address.stringValue = [url isEqual:@"about:blank"] ? @"" : url ?: @"";
 }
 
 static void UpdateWindowTitle(CrabWindowController *ui) {
@@ -3150,6 +3196,7 @@ static void CheckPendingNavigation(CrabWindowController *ui, NSString *tabId);
         if (!ui || gViews[tab] != self.web) return;
         if ([key isEqualToString:@"loading"] && nowLoading) {
             PageClipsChanged(tab);
+            if ([ui->_activeTab isEqual:tab] && !ui->_findBar.hidden) [ui closeFind:nil];
             if (!gTabDocumentVersions) gTabDocumentVersions = [NSMutableDictionary dictionary];
             NSInteger version = [gTabDocumentVersions[tab] integerValue] + 1;
             gTabDocumentVersions[tab] = @(version);
@@ -3190,6 +3237,7 @@ static void CheckPendingNavigation(CrabWindowController *ui, NSString *tabId) {
     NSMutableDictionary *row = FindTabOwner(tabId)[@"tab"];
     NSString *previous = row[@"url"];
     NSString *address = web.URL.absoluteString;
+    if (address.length && TabForId(ui,tabId)) UpdateStartView(ui,web,address);
     if (address.length && ![address isEqual:previous]) row[@"url"] = address;
     if (![row[@"renamed"] boolValue] && web.title.length && ![web.title isEqual:row[@"title"]]) {
         row[@"title"] = web.title;
@@ -3264,7 +3312,7 @@ static void UpdateControlAvailability(CrabWindowController *ui) {
     WKWebView *web = ui->_activeTab ? gViews[ui->_activeTab] : nil;
     BOOL hasTab = (ui->_activeTab.length > 0 && web != nil);
     if (ui->_closeButton) ui->_closeButton.enabled = hasTab;
-    if (ui->_snipButton) ui->_snipButton.enabled = hasTab && !web.loading;
+    if (ui->_snipButton) ui->_snipButton.enabled = hasTab && !web.loading && WebOrigin(web.URL).length > 0;
     if (ui->_backButton) ui->_backButton.enabled = hasTab && web.canGoBack;
     if (ui->_forwardButton) ui->_forwardButton.enabled = hasTab && web.canGoForward;
     if (ui->_reloadButton) ui->_reloadButton.enabled = hasTab;
@@ -3466,6 +3514,8 @@ static NSDictionary *InsertSplit(NSDictionary *node, NSString *targetPane, NSStr
 
 @interface CrabTabCellView : NSTableCellView
 @property (nonatomic, strong) NSTextField *coopBadge;
+@property (nonatomic, strong) NSButton *speaker;
+@property (nonatomic, strong) NSLayoutConstraint *speakerWidth;
 @end
 @implementation CrabTabCellView
 - (void)setBackgroundStyle:(NSBackgroundStyle)style {
@@ -3477,7 +3527,40 @@ static NSDictionary *InsertSplit(NSDictionary *node, NSString *targetPane, NSStr
 }
 @end
 
+// Only inspect already-created views. A sleeping tab stays asleep, and a
+// moved tab's reply is routed to its current window.
+static void ReadPlayback(NSString *tid, NSNumber *setMuted) {
+    CrabWebView *web = (CrabWebView *)gViews[tid];
+    if (![web isKindOfClass:CrabWebView.class] || web.changingPlayback) return;
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    if (!setMuted && (web.mediaDue > now || web.loading || !WebOrigin(web.URL).length)) return;
+    web.mediaDue = now+1.5;
+    web.changingPlayback = setMuted != nil;
+    NSUInteger token = ++web.mediaRequest;
+    NSDictionary *args = setMuted ? @{@"tabId":tid,@"muted":setMuted} : @{@"tabId":tid,@"media":@YES};
+    WebCall(setMuted ? @"preview_mute" : @"preview_status",args,@"",^(Object result) {
+        if (web!=gViews[tid] || token!=web.mediaRequest) return;
+        web.changingPlayback = NO;
+        if (result[@"error"]) {
+            if (setMuted) ShowError(@"Couldn’t change playback in this tab. Try again after the page loads.");
+            return;
+        }
+        BOOL muted = [result[@"muted"] boolValue];
+        NSString *state = ConversationString(result,@"playback");
+        if (muted==web.muted && [state isEqual:web.playback]) return;
+        web.muted = muted;
+        web.playback = state;
+        CrabWindowController *ui = ControllerForTab(tid);
+        if (!ui || !TabForId(ui,tid)) return;
+        NSUInteger index = [ui->_tabs indexOfObjectIdenticalTo:(id)TabForId(ui,tid)];
+        if (index!=NSNotFound && index < (NSUInteger)ui->_table.numberOfRows)
+            [ui->_table reloadDataForRowIndexes:[NSIndexSet indexSetWithIndex:index] columnIndexes:[NSIndexSet indexSetWithIndex:0]];
+    });
+}
 
+static NSString *MediaCommand(CrabWebView *web) {
+    return web.muted ? @"Unmute Tab" : @"Mute Tab and Pause Media";
+}
 
 // Agent Mode shares only display-safe decisions across the process boundary.
 // The caller, RPC id, arguments and action stay in the process that parked them.
@@ -4160,9 +4243,91 @@ static NSMutableDictionary *BlankTab(NSString *url) {
     return [@{@"id":UniqueUIId(@"tab"), @"title":@"New Tab", @"url":url, @"pinned":@NO, @"existing":@NO} mutableCopy];
 }
 
+#import "chooser.h"
 #import "windows.h"
 
 @implementation CrabWindowController
+- (void)showCommands:(id)sender {
+    if (self->_chooser.mode == ChoiceCommands) DismissChooser(self,YES);
+    else OpenChooser(self,ChoiceCommands);
+}
+- (void)showTabs:(id)sender { OpenChooser(self,ChoiceTabs); }
+- (void)focusLocation:(id)sender {
+    DismissChooser(self,NO);
+    if (!self->_activeTab.length) { [self newTab:nil]; return; }
+    [self->_window makeFirstResponder:self->_address];
+    [self->_address selectText:nil];
+}
+- (void)toggleSidebar:(id)sender { SetSidebarCollapsedState(self,!self->_sidebarCollapsed); }
+- (void)actualSize:(id)sender {
+    if (!self->_activeTab.length) return;
+    gViews[self->_activeTab].pageZoom = 1;
+    UpdateControlAvailability(self);
+}
+- (void)toggleMute:(id)sender {
+    NSString *tid = [sender isKindOfClass:NSButton.class] ? [sender identifier] : self->_activeTab;
+    if (!tid.length || !TabForId(self,tid)) return;
+    CrabWebView *web = (CrabWebView *)gViews[tid];
+    if ([web isKindOfClass:CrabWebView.class]) ReadPlayback(tid,web.muted ? @NO : @YES);
+}
+- (void)printPage:(id)sender {
+    WKWebView *web = self->_activeTab.length ? gViews[self->_activeTab] : nil;
+    if (!web || web.loading || self->_window.attachedSheet || self->_markup || !WebOrigin(web.URL).length) { NSBeep(); return; }
+    NSPrintInfo *info = NSPrintInfo.sharedPrintInfo.copy;
+    info.horizontalPagination = NSPrintingPaginationModeFit;
+    NSPrintOperation *operation = [web printOperationWithPrintInfo:info];
+    operation.showsPrintPanel = YES;
+    operation.showsProgressPanel = YES;
+    [operation runOperationModalForWindow:self->_window delegate:nil didRunSelector:NULL contextInfo:NULL];
+}
+- (void)exportPDF:(id)sender {
+    WKWebView *web = self->_activeTab.length ? gViews[self->_activeTab] : nil;
+    if (!web || web.loading || self->_window.attachedSheet || self->_markup || !WebOrigin(web.URL).length) { NSBeep(); return; }
+    NSDictionary *source = PageSource(self,web);
+    NSUInteger intent = ++self->_captureIntent;
+    NSSavePanel *save = NSSavePanel.savePanel;
+    save.title = @"Export Page as PDF";
+    save.allowedFileTypes = @[@"pdf"];
+    save.nameFieldStringValue = @"Page.pdf";
+    NSString *directory = SettingsString(@"downloadDir",@"");
+    if (directory.isAbsolutePath) save.directoryURL = [NSURL fileURLWithPath:directory isDirectory:YES];
+    save.message = ActiveProfileIncognito(self) ? @"This saves a copy of the private page on disk." : @"Save a copy of this page.";
+    [save beginSheetModalForWindow:self->_window completionHandler:^(NSModalResponse response) {
+        if (response != NSModalResponseOK || self->_retired) return;
+        NSURL *destination = save.URL;
+        if (!destination.isFileURL || !CaptureCurrent(self,source,web,intent)) {
+            ShowError(@"The page changed before export. Review it and try again."); return;
+        }
+        [web createPDFWithConfiguration:nil completionHandler:^(NSData *data,NSError *error) {
+            if (self->_retired) return;
+            if (!CaptureCurrent(self,source,web,intent)) {
+                ShowError(@"The page changed during export. No PDF was saved."); return;
+            }
+            if (error || !data.length || !BNKWritePrivateData(destination.path,data)) {
+                ShowError(@"The PDF couldn’t be saved. Check the destination and try again.");
+            }
+        }];
+    }];
+}
+- (BOOL)control:(NSControl *)control textView:(NSTextView *)editor doCommandBySelector:(SEL)command {
+    (void)editor;
+    if (control == self->_address) {
+        if (self->_chooser && [self->_chooser handle:command]) return YES;
+        if (command == @selector(cancelOperation:)) {
+            UpdateAddress(self);
+            [self->_window makeFirstResponder:self->_activeTab.length ? gViews[self->_activeTab] : nil];
+            return YES;
+        }
+    }
+    if (control == self->_findField) {
+        if (command == @selector(cancelOperation:)) { [self closeFind:control]; return YES; }
+        if (command == @selector(insertNewline:) || command == @selector(insertLineBreak:)) {
+            [self performFind:(NSApp.currentEvent.modifierFlags & NSEventModifierFlagShift) != 0];
+            return YES;
+        }
+    }
+    return NO;
+}
 - (void)showSetup:(id)sender {
     [self->_agentPanel orderOut:nil];
     if (!self->_setupPanel) self->_setupPanel = [[CrabAgentSetup alloc] initForWindow:self];
@@ -4273,13 +4438,24 @@ static NSMutableDictionary *BlankTab(NSString *url) {
         badge.lineBreakMode = NSLineBreakByTruncatingTail;
         [cell addSubview:badge];
         cell.coopBadge = badge;
+        NSButton *speaker = [NSButton buttonWithTitle:@"" target:self action:@selector(toggleMute:)];
+        speaker.imagePosition = NSImageOnly;
+        speaker.bordered = NO;
+        speaker.translatesAutoresizingMaskIntoConstraints = NO;
+        cell.speaker = speaker;
+        cell.speakerWidth = [speaker.widthAnchor constraintEqualToConstant:0];
+        [cell addSubview:speaker];
         [field setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
         [badge setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
         [NSLayoutConstraint activateConstraints:@[
             [field.leadingAnchor constraintEqualToAnchor:cell.leadingAnchor constant:16],
             [field.trailingAnchor constraintLessThanOrEqualToAnchor:cell.trailingAnchor constant:-10],
             [field.centerYAnchor constraintEqualToAnchor:cell.centerYAnchor],
-            [badge.trailingAnchor constraintEqualToAnchor:cell.trailingAnchor constant:-10],
+            cell.speakerWidth,
+            [speaker.heightAnchor constraintEqualToConstant:30],
+            [speaker.centerYAnchor constraintEqualToAnchor:cell.centerYAnchor],
+            [speaker.trailingAnchor constraintEqualToAnchor:cell.trailingAnchor constant:-8],
+            [badge.trailingAnchor constraintEqualToAnchor:speaker.leadingAnchor constant:-2],
             [badge.widthAnchor constraintLessThanOrEqualToConstant:108],
             [badge.centerYAnchor constraintEqualToAnchor:cell.centerYAnchor],
             [badge.leadingAnchor constraintGreaterThanOrEqualToAnchor:field.trailingAnchor constant:8],
@@ -4295,6 +4471,16 @@ static NSMutableDictionary *BlankTab(NSString *url) {
         NSUInteger unread = UnreadCountForTab(tab[@"id"]);
         if (unread > 0) title = [title stringByAppendingFormat:@"  • %lu", (unsigned long)unread];
         cell.textField.stringValue = title;
+        CrabWebView *web = (CrabWebView *)gViews[tab[@"id"]];
+        BOOL audio = [web isKindOfClass:CrabWebView.class] && (web.muted || [web.playback isEqual:@"playing"]);
+        cell.speaker.hidden = !audio;
+        cell.speakerWidth.constant = audio ? 30 : 0;
+        if (audio) {
+            cell.speaker.identifier = tab[@"id"];
+            cell.speaker.image = SymbolImage(web.muted ? @"speaker.slash.fill" : @"speaker.wave.2.fill", @"", 13, NSFontWeightMedium, NSColor.labelColor);
+            cell.speaker.toolTip = MediaCommand(web);
+            cell.speaker.accessibilityLabel = [NSString stringWithFormat:@"%@ — %@", MediaCommand(web), title];
+        }
         NSString *badgeText = CooperationBadgeForTab(tab[@"id"]);
         cell.coopBadge.stringValue = badgeText;
         cell.coopBadge.hidden = (badgeText.length == 0);
@@ -4309,6 +4495,7 @@ static NSMutableDictionary *BlankTab(NSString *url) {
         cell.textField.stringValue = @"";
         cell.coopBadge.stringValue = @"";
         cell.coopBadge.hidden = YES;
+        cell.speaker.hidden = YES;
         cell.toolTip = @"";
     }
     return cell;
@@ -4327,7 +4514,11 @@ static NSMutableDictionary *BlankTab(NSString *url) {
         BOOL taken = [share[@"takenOver"] boolValue];
         BOOL canShare = ![FindTabOwner(self->_activeTab)[@"isIncognito"] boolValue] && WebOrigin(gViews[self->_activeTab].URL).length;
         for (NSMenuItem *item in menu.itemArray) {
-            if (item.action == @selector(togglePinTab:)) {
+            if (item.action == @selector(toggleMute:)) {
+                CrabWebView *web = (CrabWebView *)gViews[self->_activeTab];
+                item.title = MediaCommand(web);
+                item.enabled = web && !web.changingPlayback;
+            } else if (item.action == @selector(togglePinTab:)) {
                 item.title = pinned ? @"Unpin Tab" : @"Pin Tab";
             } else if (item.tag == 900) {
                 item.hidden = !share;
@@ -4456,7 +4647,36 @@ static NSMutableDictionary *BlankTab(NSString *url) {
 - (void)newWindow:(id)sender { NewBrowserWindow(self, nil, nil); }
 - (void)reopenWindow:(id)sender { ReopenBrowserWindow(); }
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
-    if (self->_retired) return NO;
+    // Leave keyboard shortcuts such as ⇧⌘G to the frontmost system sheet.
+    if (self->_retired || self->_window.attachedSheet) return NO;
+    SEL action = item.action;
+    WKWebView *web = self->_activeTab.length ? gViews[self->_activeTab] : nil;
+    if (action == @selector(showCommands:) || action == @selector(showTabs:))
+        return !self->_window.attachedSheet && !self->_markup && !self->_pageConsent;
+    if (action == @selector(printPage:) || action == @selector(exportPDF:))
+        return web && !web.loading && WebOrigin(web.URL).length && !self->_window.attachedSheet && !self->_markup;
+    if (action == @selector(back:)) return web.canGoBack;
+    if (action == @selector(forward:)) return web.canGoForward;
+    if (action == @selector(stop:)) return web.loading;
+    if (action == @selector(toggleMute:)) {
+        CrabWebView *view = (CrabWebView *)web;
+        item.title = MediaCommand(view);
+        return view && !view.changingPlayback;
+    }
+    if (action == @selector(reload:)) return web.URL && ![web.URL.absoluteString isEqual:@"about:blank"];
+    if (action == @selector(handoff:)) return self->_handoffButton.enabled;
+    if (action == @selector(toggleBookmark:)) {
+        item.title = ProfileHasBookmark(web.URL.absoluteString,self->_space[@"profileId"]) ? @"Remove Bookmark" : @"Bookmark This Page";
+        return self->_bookmarkButton.enabled;
+    }
+    if (action == @selector(togglePinTab:)) {
+        item.title = web && [TabForId(self,self->_activeTab)[@"pinned"] boolValue] ? @"Unpin Tab" : @"Pin Tab";
+        return web != nil;
+    }
+    if (action == @selector(zoomIn:)) return self->_zoomInButton.enabled;
+    if (action == @selector(zoomOut:)) return self->_zoomOutButton.enabled;
+    if (action == @selector(showFind:) || action == @selector(findNext:) || action == @selector(findPrevious:) ||
+        action == @selector(actualSize:) || action == @selector(showCookies:) || action == @selector(renameTab:)) return web != nil;
     if (item.action == @selector(reviewClips:)) return self->_activeTab && gClipDrafts[self->_activeTab] && !self->_markup && !self->_window.attachedSheet;
     if (item.action == @selector(snip:)) return self->_snipButton.enabled && !self->_window.attachedSheet;
     if (item.action == @selector(shareSelection:)) return self->_activeTab.length && !self->_markup && !self->_window.attachedSheet;
@@ -4471,7 +4691,18 @@ static NSMutableDictionary *BlankTab(NSString *url) {
     if (!wid.length) { NewBrowserWindow(self, self->_activeTab, nil); return; }
     if (!MoveBrowserTab(self, self->_activeTab, WindowWithID(wid), nil, -1)) NSBeep();
 }
+- (void)windowDidResignKey:(NSNotification *)note {
+    if (note.object == self->_window) DismissChooser(self,YES);
+}
+- (void)windowDidEndSheet:(NSNotification *)note {
+    if (note.object != self->_window) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!self->_retired && NSApp.active && !NSApp.keyWindow && !self->_window.attachedSheet &&
+            FrontWindow()==self && self->_window.visible) [self->_window makeKeyWindow];
+    });
+}
 - (void)windowDidResize:(NSNotification *)note {
+    if (self->_chooser) [self->_chooser filter];
     LayoutPanes(self);
     UpdateChatVisibility(self);
 }
@@ -4502,24 +4733,28 @@ static NSMutableDictionary *BlankTab(NSString *url) {
     UpdateControlAvailability(self);
 }
 - (void)navigate:(id)sender {
+    DismissChooser(self,NO);
     WKWebView *web = self->_activeTab ? gViews[self->_activeTab] : nil;
     if (!web || !self->_address) return;
     NSString *raw = [self->_address.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if (!raw.length) return;
-    if (![raw containsString:@"://"] && ![raw hasPrefix:@"about:"]) {
-        BOOL hasSpace = [raw rangeOfCharacterFromSet:NSCharacterSet.whitespaceCharacterSet].location != NSNotFound;
-        BOOL looksLikeHost = !hasSpace && ([raw containsString:@"."] || [raw hasPrefix:@"localhost"] || [raw hasPrefix:@"127."] || [raw hasPrefix:@"["]);
-        if (!looksLikeHost) {
-            NSString *template = SettingsString(@"searchTemplate", @"https://duckduckgo.com/?q=%s");
-            NSString *encoded = [raw stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLQueryAllowedCharacterSet] ?: raw;
-            if ([template containsString:@"%s"]) raw = [template stringByReplacingOccurrencesOfString:@"%s" withString:encoded];
-            else raw = [@"https://" stringByAppendingString:raw];
-        } else {
-            raw = [@"https://" stringByAppendingString:raw];
-        }
+    if (gUiRequest) { NSBeep(); return; }
+    // Route typed addresses, including configurable search queries and
+    // loopback hosts, through the same resolver as the rest of the browser.
+    gUiRequest = [NSJSONSerialization dataWithJSONObject:@{@"kind":@"address", @"input":raw,
+        @"search":SettingsString(@"searchTemplate",@"https://duckduckgo.com/?q=%s"), @"tab":self->_activeTab} options:0 error:nil];
+    gRequestWindow = self;
+}
+- (void)openResolvedAddress:(NSDictionary *)reply {
+    if (self->_retired || ![reply[@"tab"] isEqual:self->_activeTab]) return;
+    WKWebView *web = gViews[self->_activeTab];
+    NSURL *url = [NSURL URLWithString:reply[@"address"]];
+    if (!web || url.user || url.password || (!WebOrigin(url).length && ![url.absoluteString isEqual:@"about:blank"])) {
+        ShowError(@"Enter an HTTP or HTTPS address, or type words to search.");
+        return;
     }
-    NSURL *url = [NSURL URLWithString:raw];
-    if (!url) return;
+    self->_address.stringValue = [url.absoluteString isEqual:@"about:blank"] ? @"" : url.absoluteString;
+    [self->_window makeFirstResponder:web];
     NSString *tid = self->_activeTab;
     gPendingURLs[tid] = url.absoluteString;
     [gTabErrors removeObjectForKey:tid];
@@ -4823,23 +5058,64 @@ static NSMutableDictionary *BlankTab(NSString *url) {
     LibraryClearHistory(self);
     RefreshLibraryTable(self);
 }
+// WebKit owns Find highlighting, scrolling and the keyboard selection. It
+// reports only a boolean. Count rendered text in an isolated world and omit
+// the number when WebKit matched something outside that text (e.g. a frame).
 - (void)performFind:(BOOL)backwards {
-    WKWebView *web = self->_activeTab ? gViews[self->_activeTab] : nil;
+    WKWebView *web = self->_activeTab.length ? gViews[self->_activeTab] : nil;
     if (!web || !self->_findField) return;
+    if (self->_findBar.hidden) [self showFind:nil];
     NSString *query = self->_findField.stringValue ?: @"";
-    if (!query.length) { self->_findStatus.stringValue = @""; return; }
+    NSString *tid = self->_activeTab;
+    NSUInteger token = ++self->_findGeneration;
     WKFindConfiguration *config = [WKFindConfiguration new];
     config.backwards = backwards;
     config.caseSensitive = NO;
     config.wraps = YES;
+    if (!query.length) {
+        self->_findStatus.stringValue = @"";
+        [web findString:@"" withConfiguration:config completionHandler:^(WKFindResult *result) { (void)result; }];
+        return;
+    }
+    self->_findStatus.stringValue = @"Searching…";
+    BOOL (^current)(void) = ^BOOL{
+        return !self->_retired && token==self->_findGeneration && !self->_findBar.hidden &&
+            [tid isEqual:self->_activeTab] && web==gViews[tid] && [query isEqual:self->_findField.stringValue];
+    };
+    void (^report)(NSString *) = ^(NSString *text) {
+        if (!current()) return;
+        self->_findStatus.stringValue = text;
+        NSAccessibilityPostNotificationWithUserInfo(self->_findStatus,NSAccessibilityAnnouncementRequestedNotification,
+            @{NSAccessibilityAnnouncementKey:text,NSAccessibilityPriorityKey:@(NSAccessibilityPriorityLow)});
+    };
     [web findString:query withConfiguration:config completionHandler:^(WKFindResult *result) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            self->_findStatus.stringValue = result.matchFound ? @"Match" : @"Not found";
-        });
+        if (!current()) return;
+        if (!result.matchFound) { report(@"No matches"); return; }
+        [web callAsyncJavaScript:gFindCount arguments:@{@"query":query} inFrame:nil
+            inContentWorld:WKContentWorld.defaultClientWorld completionHandler:^(id value,NSError *error) {
+            NSInteger count = [value isKindOfClass:NSNumber.class] && !error ? [value integerValue] : 0;
+            report(!count ? @"Found" : count==1 ? @"1 match" : count>999 ? @"999+ matches" :
+                   [NSString stringWithFormat:@"%ld matches",(long)count]);
+        }];
     }];
+}
+- (void)findAfterTyping {
+    NSUInteger token = ++self->_findGeneration;
+    self->_findStatus.stringValue = @"";
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_MSEC),dispatch_get_main_queue(), ^{
+        if (token==self->_findGeneration && !self->_retired && !self->_findBar.hidden)
+            [self performFind:NO];
+    });
 }
 - (void)chatSend:(id)sender { SendChatMessage(self, self->_chatInput.stringValue); }
 - (void)controlTextDidChange:(NSNotification *)notification {
+    if (notification.object == self->_findField) { [self findAfterTyping]; return; }
+    if (notification.object == self->_address) {
+        if (!self->_address.stringValue.length) DismissChooser(self,NO);
+        else if (self->_chooser && self->_chooser.mode==ChoiceAddress) [self->_chooser filter];
+        else OpenChooser(self,ChoiceAddress);
+        return;
+    }
     if (notification.object != self->_chatInput || !self->_activeTab.length || !self->_chatInput) return;
     FitChatDraft(self);
     if (!self->_markup) self->_captureIntent++;
@@ -4953,10 +5229,14 @@ static NSMutableDictionary *BlankTab(NSString *url) {
 - (void)findNext:(id)sender { [self performFind:NO]; }
 - (void)findPrevious:(id)sender { [self performFind:YES]; }
 - (void)closeFind:(id)sender {
+    self->_findGeneration++;
     if (self->_findBar) self->_findBar.hidden = YES;
     if (self->_findStatus) self->_findStatus.stringValue = @"";
     WKWebView *web = self->_activeTab ? gViews[self->_activeTab] : nil;
-    if (web) [self->_window makeFirstResponder:web];
+    if (web) {
+        [web findString:@"" withConfiguration:nil completionHandler:^(WKFindResult *result) { (void)result; }];
+        if (sender) [self->_window makeFirstResponder:web];
+    }
 }
 - (void)splitRight:(id)sender { SplitActive(self, YES); }
 - (void)splitDown:(id)sender { SplitActive(self, NO); }
@@ -5150,8 +5430,11 @@ static NSMutableDictionary *BlankTab(NSString *url) {
 }
 - (void)settingsSave:(id)sender {
     NSString *search = [self->_settingsSearchField.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    if (![search containsString:@"%s"] || !([search hasPrefix:@"http://"] || [search hasPrefix:@"https://"])) {
-        ShowError(@"Search template needs an http(s) URL containing %s.");
+    NSURL *example = [NSURL URLWithString:[search stringByReplacingOccurrencesOfString:@"%s" withString:@"test"]];
+    NSURL *other = [NSURL URLWithString:[search stringByReplacingOccurrencesOfString:@"%s" withString:@"other"]];
+    if (![search containsString:@"%s"] || !WebOrigin(example).length || example.user || example.password ||
+        ![WebOrigin(example) isEqual:WebOrigin(other)]) {
+        ShowError(@"Use an HTTP or HTTPS address with %s after the host. Leave out usernames and passwords.");
         return;
     }
     NSString *zoomText = [self->_settingsZoomField.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
@@ -5972,6 +6255,8 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
 
 static void SelectTab(CrabWindowController *ui, NSString *tabId) {
     if (!tabId.length || ui->_retired || !TabForId(ui, tabId)) return;
+    DismissChooser(ui,NO);
+    if (!ui->_findBar.hidden && ![ui->_activeTab isEqual:tabId]) [ui closeFind:nil];
     if (ui->_handoffActive && ui->_activeTab.length && ![ui->_activeTab isEqual:tabId]) {
         NSString *old = ui->_activeTab;
         WebCall(@"preview_handoff", @{@"tabId": old, @"show": @NO}, @"", ^(Object result) {
@@ -6962,6 +7247,46 @@ static void InstallBrowserMenus(CrabWindowController *ui) {
     findItem.target = ui;
     [editMenu addItem:findItem];
     editItem.submenu = editMenu;
+    [fileMenu addItem:NSMenuItem.separatorItem];
+    [fileMenu addItemWithTitle:@"Print…" action:@selector(printPage:) keyEquivalent:@"p"].target = ui;
+    [fileMenu addItemWithTitle:@"Export as PDF…" action:@selector(exportPDF:) keyEquivalent:@""].target = ui;
+    [editMenu insertItemWithTitle:@"Undo" action:@selector(undo:) keyEquivalent:@"z" atIndex:0];
+    [editMenu insertItemWithTitle:@"Redo" action:@selector(redo:) keyEquivalent:@"Z" atIndex:1];
+    [editMenu insertItem:NSMenuItem.separatorItem atIndex:2];
+    [editMenu insertItemWithTitle:@"Cut" action:@selector(cut:) keyEquivalent:@"x" atIndex:3];
+    [editMenu insertItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c" atIndex:4];
+    [editMenu insertItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v" atIndex:5];
+    [editMenu insertItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a" atIndex:6];
+    [editMenu insertItem:NSMenuItem.separatorItem atIndex:7];
+    [editMenu addItemWithTitle:@"Find Next" action:@selector(findNext:) keyEquivalent:@"g"].target = ui;
+    [editMenu addItemWithTitle:@"Find Previous" action:@selector(findPrevious:) keyEquivalent:@"G"].target = ui;
+    NSMenuItem *viewItem = [NSMenuItem new];
+    [main addItem:viewItem];
+    NSMenu *viewMenu = [[NSMenu alloc] initWithTitle:@"View"];
+    [viewMenu addItemWithTitle:@"Command Palette…" action:@selector(showCommands:) keyEquivalent:@"k"].target = ui;
+    [viewMenu addItemWithTitle:@"Open Location…" action:@selector(focusLocation:) keyEquivalent:@"l"].target = ui;
+    [viewMenu addItemWithTitle:@"Switch to Tab…" action:@selector(showTabs:) keyEquivalent:@"O"].target = ui;
+    NSMenuItem *toggle = [viewMenu addItemWithTitle:@"Toggle Sidebar" action:@selector(toggleSidebar:) keyEquivalent:@"s"];
+    toggle.keyEquivalentModifierMask = NSEventModifierFlagOption | NSEventModifierFlagCommand;
+    toggle.target = ui;
+    [viewMenu addItem:NSMenuItem.separatorItem];
+    [viewMenu addItemWithTitle:@"Back" action:@selector(back:) keyEquivalent:@"["].target = ui;
+    [viewMenu addItemWithTitle:@"Forward" action:@selector(forward:) keyEquivalent:@"]"].target = ui;
+    [viewMenu addItemWithTitle:@"Reload Page" action:@selector(reload:) keyEquivalent:@"r"].target = ui;
+    [viewMenu addItemWithTitle:@"Stop Loading" action:@selector(stop:) keyEquivalent:@"."].target = ui;
+    [viewMenu addItem:NSMenuItem.separatorItem];
+    [viewMenu addItemWithTitle:@"Actual Size" action:@selector(actualSize:) keyEquivalent:@"0"].target = ui;
+    [viewMenu addItemWithTitle:@"Zoom In" action:@selector(zoomIn:) keyEquivalent:@"="].target = ui;
+    [viewMenu addItemWithTitle:@"Zoom Out" action:@selector(zoomOut:) keyEquivalent:@"-"].target = ui;
+    [viewMenu addItem:NSMenuItem.separatorItem];
+    [viewMenu addItemWithTitle:@"Rename Tab…" action:@selector(renameTab:) keyEquivalent:@""].target = ui;
+    [viewMenu addItemWithTitle:@"Pin Tab" action:@selector(togglePinTab:) keyEquivalent:@""].target = ui;
+    [viewMenu addItemWithTitle:@"Mute Tab and Pause Media" action:@selector(toggleMute:) keyEquivalent:@""].target = ui;
+    [viewMenu addItemWithTitle:@"Bookmark This Page" action:@selector(toggleBookmark:) keyEquivalent:@"d"].target = ui;
+    [viewMenu addItemWithTitle:@"Site Permissions…" action:@selector(showPermissions:) keyEquivalent:@""].target = ui;
+    [viewMenu addItemWithTitle:@"Cookies…" action:@selector(showCookies:) keyEquivalent:@""].target = ui;
+    [viewMenu addItemWithTitle:@"Handoff" action:@selector(handoff:) keyEquivalent:@""].target = ui;
+    viewItem.submenu = viewMenu;
     NSMenuItem *agentItem = [NSMenuItem new];
     [main addItem:agentItem];
     NSMenu *agentMenu = [[NSMenu alloc] initWithTitle:@"Agent"];
@@ -7011,6 +7336,7 @@ static void InstallBrowserMenus(CrabWindowController *ui) {
     windowItem.submenu = windowMenu;
     [NSApp setMainMenu:main];
     [NSApp setWindowsMenu:windowMenu];
+    LoadCommandUsage();
 }
 
 static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace) {
@@ -7042,6 +7368,8 @@ static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace) {
             styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable)
             backing:NSBackingStoreBuffered defer:NO];
         window.title = @"CrabScape";
+        if (NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion)
+            window.animationBehavior = NSWindowAnimationBehaviorNone;
         window.tabbingMode = NSWindowTabbingModeDisallowed;
         window.releasedWhenClosed = NO;
         window.delegate = ui;
@@ -7297,6 +7625,7 @@ static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace) {
         ctxSplitDown.target = ui;
         [ui->_tabMenu addItem:ctxSplitDown];
         [ui->_tabMenu addItem:[NSMenuItem separatorItem]];
+        [ui->_tabMenu addItemWithTitle:@"Mute Tab and Pause Media" action:@selector(toggleMute:) keyEquivalent:@""].target = ui;
         NSMenuItem *ctxRename = [[NSMenuItem alloc] initWithTitle:@"Rename Tab…" action:@selector(renameTab:) keyEquivalent:@""];
         ctxRename.target = ui;
         ctxRename.tag = 11;
@@ -7360,7 +7689,11 @@ static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace) {
         NSButton *zoomOut = ToolbarIconButton(@"minus.magnifyingglass", @"Zoom Out", ui, @selector(zoomOut:));
         NSButton *zoomIn = ToolbarIconButton(@"plus.magnifyingglass", @"Zoom In", ui, @selector(zoomIn:));
         ui->_address = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 500, 26)];
-        ui->_address.placeholderString = @"Enter a URL";
+        ui->_address.placeholderString = @"Search or enter a website";
+        ui->_address.accessibilityLabel = @"Address and search";
+        ui->_address.bezelStyle = NSTextFieldRoundedBezel;
+        ui->_address.focusRingType = NSFocusRingTypeExterior;
+        ui->_address.delegate = ui;
         ui->_address.target = ui;
         ui->_address.action = @selector(navigate:);
         [ui->_address setContentHuggingPriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
@@ -7400,11 +7733,7 @@ static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace) {
         [ui->_paneHost registerForDraggedTypes:@[CrabTabType]];
         [content addSubview:bar];
         [content addSubview:ui->_paneHost];
-        ui->_statusBanner = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, 360, 30)];
-        ui->_statusBanner.material = NSVisualEffectMaterialHUDWindow;
-        ui->_statusBanner.blendingMode = NSVisualEffectBlendingModeWithinWindow;
-        ui->_statusBanner.state = NSVisualEffectStateActive;
-        ui->_statusBanner.wantsLayer = YES;
+        ui->_statusBanner = [[CrabPanelView alloc] initWithFrame:NSMakeRect(0, 0, 360, 30)];
         ui->_statusBanner.layer.cornerRadius = 15;
         ui->_statusBanner.layer.masksToBounds = YES;
         ui->_statusBanner.translatesAutoresizingMaskIntoConstraints = NO;
@@ -7436,19 +7765,16 @@ static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace) {
         statusStack.translatesAutoresizingMaskIntoConstraints = NO;
         [ui->_statusBanner addSubview:statusStack];
         [content addSubview:ui->_statusBanner];
-        ui->_findBar = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, 360, 36)];
-        ui->_findBar.material = NSVisualEffectMaterialHUDWindow;
-        ui->_findBar.blendingMode = NSVisualEffectBlendingModeWithinWindow;
-        ui->_findBar.state = NSVisualEffectStateActive;
-        ui->_findBar.wantsLayer = YES;
+        ui->_findBar = [[CrabPanelView alloc] initWithFrame:NSMakeRect(0, 0, 360, 36)];
         ui->_findBar.layer.cornerRadius = 18;
         ui->_findBar.layer.masksToBounds = YES;
         ui->_findBar.translatesAutoresizingMaskIntoConstraints = NO;
         ui->_findBar.hidden = YES;
         ui->_findField = [[NSSearchField alloc] initWithFrame:NSZeroRect];
         ui->_findField.placeholderString = @"Find in page";
-        ui->_findField.target = ui;
-        ui->_findField.action = @selector(findNext:);
+        ui->_findField.delegate = (id<NSSearchFieldDelegate>)ui;
+        ui->_findField.accessibilityLabel = @"Find in page";
+        ui->_findField.focusRingType = NSFocusRingTypeExterior;
         ui->_findField.translatesAutoresizingMaskIntoConstraints = NO;
         [ui->_findField.widthAnchor constraintEqualToConstant:200].active = YES;
         ui->_findStatus = [NSTextField labelWithString:@""];
@@ -7456,7 +7782,7 @@ static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace) {
         ui->_findStatus.textColor = NSColor.secondaryLabelColor;
         ui->_findStatus.alignment = NSTextAlignmentCenter;
         ui->_findStatus.translatesAutoresizingMaskIntoConstraints = NO;
-        [ui->_findStatus.widthAnchor constraintEqualToConstant:68].active = YES;
+        [ui->_findStatus.widthAnchor constraintEqualToConstant:94].active = YES;
         NSButton *findPrev = ToolbarIconButton(@"chevron.up", @"Previous Match", ui, @selector(findPrevious:));
         NSButton *findNext = ToolbarIconButton(@"chevron.down", @"Next Match", ui, @selector(findNext:));
         NSButton *findClose = ToolbarIconButton(@"xmark", @"Close Find", ui, @selector(closeFind:));
@@ -7572,13 +7898,14 @@ uint64_t crab_ui_open_workspace(const void *stateBytes, size_t stateLen) {
         NSData *data = [NSData dataWithBytes:stateBytes length:stateLen];
         NSDictionary *state = [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:nil];
         if (![state isKindOfClass:NSDictionary.class]) return 0;
-        [NSApplication sharedApplication];
+        [CrabBrowserApplication sharedApplication];
         gWindows = [NSMutableArray array];
         gReopenWindows = [NSMutableArray array];
         gDiscardedTabs = [NSMutableDictionary dictionary];
         gWindowPlacements = [NSMutableDictionary dictionary];
         gPageHook = state[@"pageHook"] ?: @"";
         gSharePoint = state[@"sharePoint"];
+        gFindCount = state[@"findCount"];
         gClosedWindows = [NSMutableOrderedSet orderedSet];
         gApplicationDelegate = [CrabApplicationDelegate new];
         [NSApp setDelegate:gApplicationDelegate];
@@ -7670,7 +7997,11 @@ void crab_ui_complete(const void *bytes, size_t length) {
         id result = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:bytes length:length] options:0 error:nil];
         CrabWindowController *ui = gRequestWindow ?: FrontWindow();
         gRequestWindow = nil;
-        PresentWorkResponse(ui, [result isKindOfClass:NSDictionary.class] ? result : nil);
+        if ([result isKindOfClass:NSDictionary.class] && [result[@"order"] isKindOfClass:NSArray.class]) {
+            if (ui && !ui->_retired) [ui->_chooser showOrder:result[@"order"]];
+        } else if ([result isKindOfClass:NSDictionary.class] && [result[@"address"] isKindOfClass:NSString.class]) {
+            [ui openResolvedAddress:result];
+        } else PresentWorkResponse(ui, [result isKindOfClass:NSDictionary.class] ? result : nil);
     }
 }
 
@@ -7683,6 +8014,7 @@ uint64_t crab_ui_run(void) {
         }
         static NSTimeInterval lastDownloadPoll;
         while (!gClosed) {
+            if (!gUiRequest && FrontWindow()) RankChoices(FrontWindow());
             if (gUiRequest) return gUiRequest.length;
             @autoreleasepool {
                 NSTimeInterval wait = (gShellListenFd >= 0 || gAgentProxyListenFd >= 0) ? 0.05 : 0.2;
@@ -7697,6 +8029,7 @@ uint64_t crab_ui_run(void) {
                     lastDownloadPoll = now;
                     RefreshCooperation();
                     for (CrabWindowController *ui in gWindows.copy) {
+                        for (NSDictionary *tab in ui->_tabs) ReadPlayback(tab[@"id"],nil);
                         UpdateSiteButton(ui);
                         RefreshChatPane(ui);
                         RefreshAgentMode(ui);

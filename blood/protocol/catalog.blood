@@ -1,6 +1,7 @@
 namespace crab.protocol
 
-// Generated from rust/crab-agent/tests/fixtures/catalog.json (74 descriptors: 70 agent tools + 4 native media tools).
+// Based on rust/crab-agent/tests/fixtures/catalog.json. The Blood surface also
+// exposes WebKit playback suspension through set_muted.
 
 priv fn d(name: str, title: str, summary: str, schema: str, returns_page_content: bool) -> ToolDescriptor {
     ToolDescriptor { name: name.clone(), title: title.clone(), summary: summary.clone(), input_schema: schema.clone(), returns_page_content }
@@ -51,6 +52,7 @@ pub fn catalog() -> Vec<ToolDescriptor> {
         d("stop", "Stop loading", "Stop the tab's current load.", "{\"type\":\"object\",\"properties\":{\"tab_id\":{\"type\":\"string\",\"description\":\"The tab whose load should stop: its durable `si_*` id (preferred) or a live `tb_*` handle.\"}},\"required\":[\"tab_id\"]}", false),
         d("go_back", "Go back", "Step back in the tab's own navigation history.", "{\"type\":\"object\",\"properties\":{\"tab_id\":{\"type\":\"string\",\"description\":\"The tab to step back: its durable `si_*` id (preferred) or a live `tb_*` handle.\"}},\"required\":[\"tab_id\"]}", false),
         d("go_forward", "Go forward", "Step forward in the tab's own navigation history.", "{\"type\":\"object\",\"properties\":{\"tab_id\":{\"type\":\"string\",\"description\":\"The tab to step forward: its durable `si_*` id (preferred) or a live `tb_*` handle.\"}},\"required\":[\"tab_id\"]}", false),
+        d("set_muted", "Set tab mute", "Mute or unmute one Agent tab. WebKit suspends all media playback, including video. This does not change microphone or camera capture.", "{\"type\":\"object\",\"properties\":{\"tab_id\":{\"type\":\"string\"},\"muted\":{\"type\":\"boolean\"}},\"required\":[\"tab_id\",\"muted\"]}", false),
         d("set_zoom", "Set zoom", "Set a tab's zoom explicitly; 0 is 100%.", "{\"type\":\"object\",\"properties\":{\"tab_id\":{\"type\":\"string\",\"description\":\"The tab to zoom: its durable `si_*` id (preferred) or a live `tb_*` handle.\"},\"level\":{\"type\":\"number\",\"description\":\"Zoom level; 0 is 100%, each step is roughly 20%. Values outside −2…2 are clamped to that range.\"}},\"required\":[\"tab_id\",\"level\"]}", false),
         d("set_pane_width", "Set pane width", "Choose how wide the pane showing a tab renders its page.", "{\"type\":\"object\",\"properties\":{\"tab_id\":{\"type\":\"string\",\"description\":\"A tab in this session's own space, addressed by durable `si_*` id or live `tb_*` handle.\"},\"width\":{\"type\":\"string\",\"enum\":[\"contain\",\"1024\",\"1280\",\"1440\"],\"description\":\"contain fits the pane; 1024/1280/1440 render a fixed viewport width and let the pane scroll horizontally.\"},\"width_px\":{\"type\":\"integer\",\"minimum\":320,\"maximum\":2400,\"description\":\"An exact viewport width in points, rendered instead of the preset. Absent means the preset governs; choosing a preset later drops the override. Refused outside 320–2400, not clamped.\"}},\"required\":[\"tab_id\",\"width\"]}", false),
         d("cycle_pane_width", "Cycle pane width", "Advance the pane showing a tab through contain → 1024 → 1280 → 1440 → contain. Use it when a page renders a collapsed layout at a narrow width and controls do not behave; the result names the mode now in effect. Any custom width_px override is dropped.", "{\"type\":\"object\",\"properties\":{\"tab_id\":{\"type\":\"string\",\"description\":\"A tab in this session's own space, addressed by durable `si_*` id or live `tb_*` handle.\"}},\"required\":[\"tab_id\"]}", false),
@@ -138,6 +140,7 @@ pub fn capability_for_tool(tool: str) -> Option<Capability> {
         "go_back" => .Some(.ActTabsOwn)
         "go_forward" => .Some(.ActTabsOwn)
         "set_zoom" => .Some(.ActTabsOwn)
+        "set_muted" => .Some(.ActTabsOwn)
         "set_pane_width" => .Some(.ActTabsOwn)
         "cycle_pane_width" => .Some(.ActTabsOwn)
         "restore_last_closed" => .Some(.ActTabsOwn)

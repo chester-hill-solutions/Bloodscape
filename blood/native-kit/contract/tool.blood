@@ -9,7 +9,7 @@ pub struct Tool {
 
 priv fn kind(key: str) -> str {
     match key {
-        "includeImage" | "open" | "clear" | "lockOrigin" | "save" | "preferSpeed" | "offscreen" | "marks" | "show" | "blockAssets" | "popups" | "safari" | "native" | "byLabel" | "accumulate" | "accept" => "boolean",
+        "includeImage" | "open" | "clear" | "lockOrigin" | "save" | "preferSpeed" | "offscreen" | "marks" | "show" | "media" | "muted" | "blockAssets" | "popups" | "safari" | "native" | "byLabel" | "accumulate" | "accept" => "boolean",
         "width" | "height" | "count" | "maxSize" | "columns" | "bitrate" | "timeoutMs" | "maxBytes" => "integer",
         "x" | "y" | "deltaX" | "deltaY" | "level" => "number",
         "seconds" | "frames" | "paths" => "array",

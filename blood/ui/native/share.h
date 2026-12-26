@@ -624,6 +624,7 @@ static void ReviewPageRequest(CrabWindowController *ui, NSString *question, NSSt
 // being tracked, so never hit-test again when Share with Agent is clicked.
 @interface CrabPointRead : NSObject
 @property(nonatomic,copy) NSDictionary *source, *result;
+@property(nonatomic,copy) NSURL *destination;
 @property(nonatomic,copy) void (^ready)(NSDictionary *);
 @property(nonatomic) BOOL finished;
 @property(nonatomic) NSTimeInterval clicked;
@@ -636,7 +637,13 @@ static CrabPointRead *ReadPoint(CrabWindowController *ui, WKWebView *web, NSDict
     read.source = PageSource(ui, web);
     [web callAsyncJavaScript:gSharePoint arguments:@{@"point":point} inFrame:nil inContentWorld:WKContentWorld.defaultClientWorld
         completionHandler:^(id result, NSError *error) {
-            if (!error && [result isKindOfClass:NSDictionary.class]) read.result = result;
+            if (!error && [result isKindOfClass:NSDictionary.class]) {
+                if ([point[@"menu"] boolValue]) {
+                    read.result = result[@"review"];
+                    NSURL *url = [NSURL URLWithString:ConversationString(result,@"destination")];
+                    if (WebOrigin(url).length && !url.user && !url.password) read.destination = url;
+                } else read.result = result;
+            }
             read.finished = YES;
             if (read.ready) read.ready(read.result);
             read.ready = nil;
@@ -655,7 +662,7 @@ static CrabPointRead *ReadPoint(CrabWindowController *ui, WKWebView *web, NSDict
         self.loading || !gSharePoint.length || NSIsEmptyRect(self.bounds)) return;
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
     if (!self.isFlipped) p.y = NSHeight(self.bounds)-p.y;
-    self.contextRead = ReadPoint(ui, self, @{@"x":@(p.x/NSWidth(self.bounds)), @"y":@(p.y/NSHeight(self.bounds))});
+    self.contextRead = ReadPoint(ui, self, @{@"x":@(p.x/NSWidth(self.bounds)), @"y":@(p.y/NSHeight(self.bounds)), @"menu":@YES});
     self.contextRead.clicked = event.timestamp;
 }
 - (void)rightMouseDown:(NSEvent *)event {
@@ -667,22 +674,80 @@ static CrabPointRead *ReadPoint(CrabWindowController *ui, WKWebView *web, NSDict
     else self.contextRead = nil;
     [super mouseDown:event];
 }
+- (void)openLink:(NSMenuItem *)item {
+    CrabPointRead *read = item.representedObject;
+    CrabWindowController *ui = ControllerForTab(_tabID);
+    if (!ui || ui->_window.attachedSheet) return;
+    BOOL window = item.tag==1;
+    NSUInteger intent = ++ui->_captureIntent;
+    __weak CrabPointRead *weakRead = read;
+    void (^open)(NSDictionary *) = ^(NSDictionary *result) {
+        (void)result;
+        CrabPointRead *click = weakRead;
+        if (!click.destination || !CaptureCurrent(ui,click.source,self,intent) || ui->_window.attachedSheet) {
+            NSBeep(); return;
+        }
+        if (window) {
+            if (!ActiveProfileIncognito(ui)) NewBrowserWindow(ui,nil,click.destination.absoluteString);
+        } else {
+            ui->_newTabPendingURL = click.destination.absoluteString;
+            [ui newTab:nil];
+        }
+    };
+    if (read.finished) open(read.result);
+    else read.ready = open;
+}
 - (void)willOpenMenu:(NSMenu *)menu withEvent:(NSEvent *)event {
     [super willOpenMenu:menu withEvent:event];
     CrabPointRead *read = self.contextRead;
     self.contextRead = nil;
     CrabWindowController *ui = ControllerForTab(_tabID);
     if (!ui || self != gViews[_tabID] || ![_tabID isEqual:ui->_activeTab] || self.loading || !gSharePoint.length) return;
+    NSMenuItem *newWindow = nil;
     for (NSMenuItem *item in menu.itemArray) {
         if ([item.identifier isEqual:@"WKMenuItemIdentifierPaste"] || item.action == @selector(paste:)) return;
+        if ([item.identifier isEqual:@"WKMenuItemIdentifierOpenLinkInNewWindow"]) newWindow = item;
     }
     if (!read || NSProcessInfo.processInfo.systemUptime-read.clicked > 3) read = ReadPoint(ui, self, @{});
-    if (read.finished && !read.result) return;
-    NSMenuItem *share = [menu insertItemWithTitle:@"Share with Agent" action:@selector(shareSelection:) keyEquivalent:@"" atIndex:0];
-    share.target = ui;
-    share.representedObject = read;
-    share.image = [NSImage imageWithSystemSymbolName:@"text.quote" accessibilityDescription:nil];
-    [menu insertItem:NSMenuItem.separatorItem atIndex:1];
+    NSInteger index = 0;
+    if (!read.finished || read.result) {
+        NSMenuItem *share = [menu insertItemWithTitle:@"Share with Agent" action:@selector(shareSelection:) keyEquivalent:@"" atIndex:index++];
+        share.target = ui;
+        share.representedObject = read;
+        share.image = [NSImage imageWithSystemSymbolName:@"text.quote" accessibilityDescription:nil];
+    }
+    // WebKit can build its menu before the isolated hit test finishes.
+    // In that case wait for the original, tab-bound read on activation.
+    BOOL canOpen = read.destination || (newWindow && !read.finished && read.clicked>0);
+    if (newWindow) {
+        NSInteger position = [menu indexOfItem:newWindow];
+        [menu removeItem:newWindow];
+        if (canOpen && !ActiveProfileIncognito(ui)) {
+            NSMenuItem *window = [menu insertItemWithTitle:newWindow.title action:@selector(openLink:) keyEquivalent:@"" atIndex:position];
+            window.tag = 1;
+            window.target = self;
+            window.representedObject = read;
+        }
+    }
+    if (canOpen) {
+        NSMenuItem *link = [menu insertItemWithTitle:@"Open Link in New Tab" action:@selector(openLink:) keyEquivalent:@"" atIndex:index++];
+        link.target = self;
+        link.representedObject = read;
+        link.toolTip = read.destination.absoluteString;
+        link.image = [NSImage imageWithSystemSymbolName:@"plus.square" accessibilityDescription:nil];
+    }
+    if (WebOrigin(self.URL).length) {
+        NSMenuItem *snip = [menu insertItemWithTitle:@"Snip" action:@selector(snip:) keyEquivalent:@"" atIndex:index++];
+        snip.image = SnipClaw();
+        snip.target = ui;
+    }
+    if (index && menu.numberOfItems > index) [menu insertItem:NSMenuItem.separatorItem atIndex:index];
+    if (WebOrigin(self.URL).length && !canOpen && ![read.result[@"text"] length]) {
+        [menu addItem:NSMenuItem.separatorItem];
+        [menu addItemWithTitle:@"Bookmark This Page" action:@selector(toggleBookmark:) keyEquivalent:@""].target = ui;
+        [menu addItemWithTitle:@"Find…" action:@selector(showFind:) keyEquivalent:@""].target = ui;
+        [menu addItemWithTitle:@"Print…" action:@selector(printPage:) keyEquivalent:@""].target = ui;
+    }
 }
 @end
 

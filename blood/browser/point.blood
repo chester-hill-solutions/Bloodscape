@@ -124,7 +124,37 @@ pub fn share_point_script() -> str {
             }
         }
         if (!text && !element) return null;
-        return {text,element,anchor:text ? boxOf(bounds) : element.box,viewportWidth:innerWidth};
+        const review = {text,element,anchor:text ? boxOf(bounds) : element.box,viewportWidth:innerWidth};
+        // Only the native context menu can request this separate destination.
+        // Keep it out of both representations of the attachment.
+        if (!point.menu) return review;
+        const link = el.closest('a[href]');
+        let destination = '';
+        if (link && !link.hasAttribute('download')) {
+            try {
+                const u = new URL(link.getAttribute('href'),link.baseURI);
+                if ((u.protocol==='https:' || u.protocol==='http:') && !u.username && !u.password && u.href.length<=8192)
+                    destination = u.href;
+            } catch {}
+        }
+        return {review,destination};
     "#)
     js
+}
+
+// Count only in plain, single-document pages. WKFindResult remains the
+// authority for an actual hit. Return just a number, never the page text.
+pub fn find_count_script() -> str {
+    r#"
+        if (!query || query.length>8192 || frames.length || !document.body) return 0;
+        const text = document.body.innerText;
+        if (text.length>2000000) return 0;
+        const body = text.toLowerCase(), needle = query.toLowerCase();
+        let n=0, pos=0;
+        while (n<=999 && (pos=body.indexOf(needle,pos))!==-1) {
+            ++n;
+            pos+=needle.length;
+        }
+        return n;
+    "#
 }

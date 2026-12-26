@@ -12,6 +12,10 @@ native link step can see their C/Objective-C sources.
 
 Fork improvements carried here:
 
+- `preview_status` can query WebKit playback and reports live progress, back
+  and forward availability and zoom. `preview_mute` uses the public media
+  suspension API. The native contract type-checks both boolean arguments.
+
 - The host can create a tab with the same WebKit configuration, profile and
   script as `preview_open`, attach its view to a browser pane and then start
   navigation. Restoring windows never waits for a remote page to finish.
