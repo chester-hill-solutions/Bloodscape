@@ -681,7 +681,10 @@ person-channel
 chat/ask_user timeout, and UI patch operations for tab rename/pin,
 profile/space creation, terminal download records and stripping session-only
 private profiles). Sign-in coverage includes S256 PKCE, callback validation,
-profile isolation, transient URL handling, credential consent and actual
-WebKit field checks. The native runner checks Website Data with disposable
-WebKit profiles, then verifies deletion and isolation in a new process.
+profile isolation, transient URL handling and credential consent. A loopback
+server verifies WebKit’s form POST, 303 redirect, HttpOnly cookie, isolation
+between temporary stores and logout. The native runner uses simulated Mac
+owner decisions and an in-memory Keychain for Google account review. It
+also checks Website Data with disposable WebKit profiles and verifies the
+surviving cookie and local preference in a new process.
 See [Sign-in](SIGN-IN.md) for local build requirements.

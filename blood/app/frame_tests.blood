@@ -20,8 +20,7 @@ test "document-scoped tools reject malformed frames and mismatched handles" {
     assert frame_approval("https://example.com", .ActPage).is_none()
 }
 
-// A real WebKit fixture. No external site or installed server; the two local
-// host names deliberately have different origins. Bound every listener wait.
+// Both WebKit tests use a loopback server. Bound every listener wait.
 priv fn fixture_ready(fd: i32, deadline: u64) -> bool needs { std.sys.Poll, std.sys.Clock } {
     let poll = std.sys.Poll.open() ?? return false
     defer std.sys.Poll.close(mut poll) ?? ()
@@ -31,31 +30,66 @@ priv fn fixture_ready(fd: i32, deadline: u64) -> bool needs { std.sys.Poll, std.
     now < deadline && (std.sys.Poll.wait(mut poll, mut ready, .Some(deadline - now)) ?? 0) > 0
 }
 
-priv fn serve_frame_pages(raw: i32, port: u16) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv struct FixturePage {
+    path: str
+    html: str = ""
+    post: str = ""
+    cookie: str = ""
+    redirect: str = ""
+    set_cookie: str = ""
+}
+
+// Use the same HTTP framing as the local MCP server. WebKit can send the
+// form body separately from its headers. Never echo it in a failed test.
+priv fn fixture_response(rx: [u8], req: http.WireRequest, page: FixturePage) -> Option<std.bytes.Bytes> {
+    if req.wire_len() != rx.len() || req.head.chunked || http.target(rx, req.head) != page.path { return .None }
+    if req.head.method != (if page.post.is_empty() { http.Method.Get } else { http.Method.Post }) { return .None }
+    let body = http.text(rx, req.body.off.to_u64(), rx.len()) ?? return .None
+    if body != page.post { return .None }
+    let cookie = http.header(rx, req.head, "Cookie") ?? std.bytes.Span { off: 0, len: 0 }
+    let start = cookie.off.to_u64()
+    if (http.text(rx, start, start + cookie.len.to_u64()) ?? return .None) != page.cookie { return .None }
+    let tx = std.bytes.Bytes.new()
+    let reply = http.begin_response(mut tx, if page.redirect.is_empty() { 200 } else { 303 }, "")
+    http.push_header_lines(mut tx, reply, "Connection: close\r\nCache-Control: no-store\r\nContent-Type: text/html; charset=utf-8\r\n")
+    if !page.redirect.is_empty() { let _ = http.push_header(mut tx, reply, "Location", page.redirect) }
+    if !page.set_cookie.is_empty() { let _ = http.push_header(mut tx, reply, "Set-Cookie", page.set_cookie) }
+    let _ = http.push_header(mut tx, reply, "Content-Length", std.text.show(page.html.len()))
+    http.finish_headers(mut tx, move reply)
+    tx.push_str(page.html)
+    .Some(tx)
+}
+
+priv fn serve_fixture(raw: i32, pages: Vec<FixturePage>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let listener = std.os.from_raw(raw)
     defer std.sys.Net.close_quiet(move listener)
-    // Cold WebKit startup runs concurrently with this listener. Keep one
-    // navigation budget for both documents, including abandoned connections.
+    // Include cold WebKit startup and abandoned connections in one budget.
     let deadline = std.sys.Clock.now() + 15_000_000_000
     let page: u64 = 0
-    while page < 2 {
+    while page < pages.len() {
         if !fixture_ready(raw, deadline) { return "waiting for connection $page" }
         let client = std.sys.Net.accept_nonblocking(listener) ?? return "accepting connection $page"
         let fd = std.os.into_raw(move client)
         let conn = std.os.from_raw(fd)
         defer std.sys.Net.close_quiet(move conn)
-        if !fixture_ready(fd, deadline) { return "waiting for request $page" }
         let rx = std.bytes.Bytes.new()
-        if (std.sys.Net.recv_upto(conn, mut rx, 8192) ?? return "reading request $page") == 0 { continue }
-        let body = if page == 0 {
-            "<!doctype html><title>Frames</title><input id='value' value='main'><label for='pw'>Password</label><input type='password' autocomplete='current-password' id='pw' required><iframe name='remote' width='520' height='180' src='http://localhost:$port/child'></iframe><iframe name='local' srcdoc='<p>Same origin</p>'></iframe><iframe sandbox='allow-scripts' srcdoc='<p>Sandbox</p>'></iframe>"
-        } else {
-            "<!doctype html><title>Remote</title><h1>Child content</h1><input id='value' value='child'><button onclick='this.textContent=event.isTrusted'>Press</button><input type='password' value='never-return'><table><tbody><tr><td>Songbird</td></tr></tbody></table>"
+        let scan: u64 = 0
+        loop {
+            if !fixture_ready(fd, deadline) { return "waiting for request $page" }
+            if (std.sys.Net.recv_upto(conn, mut rx, 8192) ?? return "reading request $page") == 0 {
+                if rx.is_empty() { break }
+                return "truncated request $page"
+            }
+            let req = match http.next_request_with_limits(rx.view_of(), mut scan, http.ConnLimits { max_head: 16384, max_headers: 64, max_body: 4096 }) {
+                .More => continue
+                .Refused { .. } => return "invalid HTTP request $page"
+                .Whole { req } => req
+            }
+            let bytes = fixture_response(rx.view_of(), req, pages[page]) ?? return "unexpected method, path, form or cookie on request $page"
+            if (std.sys.Net.send_from(conn, bytes, 0) ?? 0) != bytes.len() { return "writing response $page" }
+            page += 1
+            break
         }
-        let bytes = std.bytes.Bytes.new()
-        bytes.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")
-        if (std.sys.Net.send_from(conn, bytes, 0) ?? 0) != bytes.len() { return "writing response $page" }
-        page += 1
     }
     ""
 }
@@ -75,7 +109,12 @@ test "WebKit frame tree reads and trusted actions bind the exact tab document an
         let fd = std.os.into_raw(move listener)
         let tab = "si_frame_test"
         scope {
-            let server = fork { serve_frame_pages(fd, port) }
+            // These two local host names deliberately have different origins.
+            let pages: Vec<FixturePage> = [
+                FixturePage { path: "/", html: "<!doctype html><title>Frames</title><input id='value' value='main'><label for='pw'>Password</label><input type='password' autocomplete='current-password' id='pw' required><iframe name='remote' width='520' height='180' src='http://localhost:$port/child'></iframe><iframe name='local' srcdoc='<p>Same origin</p>'></iframe><iframe sandbox='allow-scripts' srcdoc='<p>Sandbox</p>'></iframe>" },
+                FixturePage { path: "/child", html: "<!doctype html><title>Remote</title><h1>Child content</h1><input id='value' value='child'><button onclick='this.textContent=event.isTrusted'>Press</button><input type='password' value='never-return'><table><tbody><tr><td>Songbird</td></tr></tbody></table>" },
+            ]
+            let server = fork { serve_fixture(fd, pages) }
             let result = try p.engine.open_tab(tab, "http://127.0.0.1:$port/", .None)
             let problem = std.tasks.Task.join(move server).ok() ?? "joining listener"
             if !problem.is_empty() { std.sys.Stdio.eprintln("frame fixture: $problem") }

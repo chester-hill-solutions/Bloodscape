@@ -93,3 +93,71 @@ test "A verified subject and email may be reviewed once for the originating prof
         }
     }
 }
+
+// Give the listener a chance to report any mismatched request before failing.
+// WebKit can publish a title change after didFinish, so check the document.
+priv fn visit_login(origin: str) -> str needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
+    let p = LocalProvider.new(test_workspace())
+    let tab = "si_agent"
+    let account = "$origin/account"
+    let _ = p.engine.open_tab(tab, "$origin/login", .None) ?? return "opening login"
+    defer { let _ = p.engine.close_tab(tab) }
+    let fields = p.engine.elements(tab, .Some("input[type=password]"), 1) ?? return "reading fields"
+    if fields.len() != 1 { return "finding password" }
+    p.engine.password_field(tab, fields[0].handle, "$origin/login", .Some("test+value")) ?? return "entering password"
+    let buttons = p.engine.elements(tab, .Some("button"), 1) ?? return "reading buttons"
+    if buttons.len() != 1 { return "finding submit" }
+    let _ = p.engine.click(tab, buttons[0].handle) ?? return "submitting form"
+    let wait = r##"{"tab_id":"si_agent","selector":"#signed-in","timeout_ms":5000}"##
+    let done = frame_call(mut p, "wait_for_selector", wait) ?? return "observing redirect"
+    if !done.contains("\"addressable\":true") || !done.contains("\"timed_out\":false") { return "verifying sign-in" }
+    let current = p.engine.status(tab) ?? return "reading destination"
+    if current.url != account { return "wrong destination" }
+    let hidden = p.engine.evaluate_value(tab, "document.cookie === ''") ?? return "checking HttpOnly"
+    if hidden.as_bool() != .Some(true) { return "cookie visible to script" }
+
+    let peer = "si_login_peer"
+    let _ = p.engine.open_tab(peer, account, .None) ?? return "opening independent tab"
+    defer { let _ = p.engine.close_tab(peer) }
+    let fresh = p.engine.evaluate_value(peer, "document.title") ?? return "reading independent tab"
+    if fresh.as_str() != .Some("Signed out") { return "independent tab signed in" }
+    let result = p.engine.navigate(tab, "$origin/logout") ?? return "signing out"
+    let final_page = p.engine.evaluate_value(tab, "document.title") ?? return "reading logout page"
+    if result.url != account || final_page.as_str() != .Some("Signed out") { return "verifying logout" }
+    ""
+}
+
+// Exercise WebKit's form navigation and cookie jar together. The server
+// checks the wire requests; JavaScript can never read the HttpOnly session.
+test "website sign-in posts the form, follows a 303, isolates the session and signs out" {
+    provide { std.sys.Host, kit.Native, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        let origin = "http://127.0.0.1:${std.sys.Net.local_port(listener) ?? 0}"
+        let fd = std.os.into_raw(move listener)
+        let session = "session=fixture-only"
+        let form = """
+            <!doctype html>
+            <form action="/session" method="post">
+                <input name="user" value="reader">
+                <label>Password <input name="pw" type="password" autocomplete="current-password"></label>
+                <button>Sign in</button>
+            </form>
+            """
+        let pages: Vec<FixturePage> = [
+            FixturePage { path: "/login", html: form },
+            FixturePage { path: "/session", post: "user=reader&pw=test%2Bvalue", redirect: "/account", set_cookie: "$session; HttpOnly; SameSite=Lax; Path=/" },
+            FixturePage { path: "/account", cookie: session.clone(), html: "<!doctype html><title>Account</title><h1 id='signed-in'>Signed in</h1>" },
+            FixturePage { path: "/account", html: "<!doctype html><title>Signed out</title>" },
+            FixturePage { path: "/logout", cookie: session, redirect: "/account", set_cookie: "session=; HttpOnly; Path=/; Max-Age=0" },
+            FixturePage { path: "/account", html: "<!doctype html><title>Signed out</title>" },
+        ]
+        scope {
+            let server = fork { serve_fixture(fd, pages) }
+            let visited = visit_login(origin)
+            let problem = std.tasks.Task.join(move server).ok() ?? "joining listener"
+            if !problem.is_empty() { std.sys.Stdio.eprintln("sign-in fixture: $problem") }
+            if !visited.is_empty() { std.sys.Stdio.eprintln("sign-in browser: $visited") }
+            assert problem.is_empty() && visited.is_empty()
+        }
+    }
+}

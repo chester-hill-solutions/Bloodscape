@@ -243,11 +243,15 @@ static void PutCookie(WKWebsiteDataStore *store, NSString *domain) {
     Until(^BOOL{ return saved; });
 }
 
-static NSUInteger CountCookies(WKWebsiteDataStore *store) {
-    __block NSArray *items;
+static NSArray<NSHTTPCookie *> *FixtureCookies(WKWebsiteDataStore *store) {
+    __block NSArray<NSHTTPCookie *> *items;
     [store.httpCookieStore getAllCookies:^(NSArray *cookies) { items = cookies; }];
     Until(^BOOL{ return items != nil; });
-    return items.count;
+    return items;
+}
+
+static NSUInteger CountCookies(WKWebsiteDataStore *store) {
+    return FixtureCookies(store).count;
 }
 
 // A live document in each store exercises the same WebKit network process
@@ -432,14 +436,21 @@ static void TestRelaunch(NSString *support) {
         // hasn't started this store's network process. Open a read-only
         // page first, just as a restored browser tab does.
         WKWebView *page = PreferencePage(store, NO);
-        NSUInteger cookies = CountCookies(store);
-        if (store == regular) CHECK(cookies == 0);
-        else CHECK(cookies == 1);
+        NSArray<NSHTTPCookie *> *cookies = FixtureCookies(store);
+        NSUInteger expected = store == regular ? 0 : 1;
+        if (cookies.count != expected)
+            fprintf(stderr, "Relaunch: expected %lu cookies, found %lu\n", (unsigned long)expected, (unsigned long)cookies.count);
+        CHECK(cookies.count == expected);
+        if (expected) {
+            NSHTTPCookie *cookie = cookies.firstObject;
+            CHECK(cookie.HTTPOnly && cookie.secure && [cookie.domain isEqual:@"mail.example.org"]);
+            CHECK([cookie.name isEqual:@"session"] && [cookie.value isEqual:@"fixture-only"]);
+        }
         __block NSArray *stored;
         [store fetchDataRecordsOfTypes:[NSSet setWithObject:WKWebsiteDataTypeLocalStorage]
             completionHandler:^(NSArray *records) { stored = records; }];
         Until(^BOOL{ return stored != nil; });
-        CHECK(stored.count == (store == regular ? 0 : 1));
+        CHECK(stored.count == expected);
         CheckPreference(page, store == regular);
     }
     puts("Relaunch: cleared profile stayed empty and the other profile kept its cookie and preference.");
