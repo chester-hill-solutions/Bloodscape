@@ -1,8 +1,7 @@
 namespace crab.state
 
 pub fn Workspace.to_envelope_json(w: Workspace) -> str {
-    let env = WorkspaceEnvelope { schema_version: WORKSPACE_SCHEMA_VERSION, document: w.clone() }
-    env.document.work_items = w.work_items.filter { item => !item.is_private }
+    let env = WorkspaceEnvelope { schema_version: WORKSPACE_SCHEMA_VERSION, document: public_workspace(w) }
     std.json.encode(env)
 }
 
@@ -19,8 +18,9 @@ pub fn parse_workspace(text: str) -> Workspace fails { StateError } {
     }
     if ver != WORKSPACE_SCHEMA_VERSION { fail .UnsupportedSchemaVersion(ver) }
     let env = try { std.json.decode<WorkspaceEnvelope>(text)? } catch { std.json.Bad { .. } => fail .InvalidDocument { message: "invalid workspace document" } }
-    env.document.work_items = env.document.work_items.filter { item => !item.is_private }
-    env.document
+    let w = public_workspace(env.document)
+    fresh_agent_page(mut w)
+    w
 }
 
 pub fn load_workspace(path: str) -> Option<Workspace> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, StateError } {
@@ -92,7 +92,9 @@ priv fn merge_values(move old: std.json.Value, move new: std.json.Value) -> std.
                         for i in 0..nks.len() {
                             if nks[i] == oks[j] { present = true; break }
                         }
-                        if !present {
+                        // Omitting a known optional field can be a deliberate clear.
+                        if !present && oks[j] != "paneLayout" && oks[j] != "activePaneID" &&
+                           oks[j] != "activeSpaceID" && oks[j] != "retainedAgentTabIDs" {
                             std.buf.push(mut out_k, oks[j].clone())
                             std.buf.push(mut out_v, own_value(ovs[j]))
                         }
@@ -110,7 +112,7 @@ priv fn merge_values(move old: std.json.Value, move new: std.json.Value) -> std.
                     let nis = std.buf.view_of(ni)
                     for i in 0..nis.len() {
                         let item = own_value(nis[i])
-                        let id_new = value_identity(item.clone())
+                        let id_new = value_identity(item)
                         let merged = item.clone()
                         match id_new {
                             .Some(id) => {

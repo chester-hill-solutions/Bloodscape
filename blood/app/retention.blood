@@ -1,0 +1,211 @@
+namespace crab.app
+
+// MCP hosts have separate WebKit instances. Only Agent-space sidebar state
+// and its own undo stack cross that boundary. The workspace lock serializes
+// readers and publishers; neither waiting for WebKit nor user review holds it.
+@derive(std.Json, std.Eq)
+priv struct LiveAgentTabs {
+    epoch: u64
+    spaces: Vec<crab.state.Space> = []
+    closed: Vec<crab.state.ArchiveEntry> = []
+}
+
+priv fn live_tabs(w: crab.state.Workspace, epoch: u64) -> LiveAgentTabs {
+    let live = LiveAgentTabs { epoch }
+    for win in w.windows {
+        for space in win.spaces {
+            if crab.state.is_agent_space(w, space) { live.spaces.push(space.clone()) }
+        }
+    }
+    for row in w.archive {
+        let pi = crab.state.profile_index(w, row.profile_id.raw_value) ?? continue
+        if w.profiles[pi].is_agent_profile && !w.profiles[pi].is_incognito { live.closed.push(row.clone()) }
+    }
+    if live.closed.len() > 25 { live.closed = live.closed.slice(live.closed.len() - 25, live.closed.len()) }
+    live
+}
+
+priv fn join_live_tabs(support: str) -> bool needs { std.sys.Fs, kit.Native } {
+    let opened = kit.Native.transient_open(std.bytes.of_str(std.path.join(support, "agent-tabs.lock")))
+    if opened != 2 { return opened == 1 }
+    // No browser or provider holds the previous lease. A crash can leave
+    // ownership rows for the old blank tab; they do not govern the new one.
+    let path = std.path.join(support, "cooperation.json")
+    std.sys.Fs.with_lock("$path.lock", .Exclusive, || -> bool {
+        let coop = crab.state.load_cooperation(path)
+        if coop.schema_version != 1 { return false }
+        if coop.writers.is_empty() && coop.unclaimed_tabs.is_empty() && coop.person_tabs.is_empty() { return true }
+        coop.writers = []
+        coop.unclaimed_tabs = []
+        coop.person_tabs = []
+        crab.state.save_cooperation(path, coop)
+    }) ?? false
+}
+
+priv fn enter_runtime(support: str) -> bool needs { std.sys.Fs, kit.Native } {
+    let path = workspace_path(support)
+    std.sys.Fs.with_lock("$path.lock", .Exclusive, || -> bool { join_live_tabs(support) }) ?? false
+}
+
+priv fn read_live_tabs(support: str, epoch: u64) -> Option<crab.state.Workspace> needs { std.sys.Fs, kit.Native } {
+    if !join_live_tabs(support) { return .None }
+    let w = (crab.state.load_workspace(workspace_path(support)) ?? return .None) ?? return .None
+    let n = kit.Native.transient_read()
+    if n == 0 { return .None }
+    if n == 1 { return .Some(w) }
+    let live = std.json.decode<LiveAgentTabs>(kit.take(n - 1)) ?? return .None
+    if live.epoch != epoch { return .Some(w) }
+    for space in live.spaces {
+        let loc = crab.state.window_id_for_space(w, space.id.raw_value) ?? continue
+        if !crab.state.is_agent_space(w, space) || w.windows[loc.0].spaces[loc.1].profile_id != space.profile_id { return .None }
+        w.windows[loc.0].spaces[loc.1] = space.clone()
+    }
+    for entry in live.closed { w.archive.push(entry.clone()) }
+    // A crash after the durable keep, before publication to the other
+    // processes, must never return the same id to Agent control.
+    for id in w.retained_agent_tab_ids {
+        for space in live.spaces {
+            if crab.state.find_item_in_space(space, id.raw_value).is_none() { continue }
+            let loc = crab.state.window_id_for_space(w, space.id.raw_value) ?? continue
+            let wid = w.windows[loc.0].id.clone()
+            if !(crab.state.close_tab(mut w, wid, space.id, id, false, 0.0) ?? false) { return .None }
+        }
+    }
+    .Some(w)
+}
+
+priv fn publish_tabs(live: LiveAgentTabs) -> bool needs { kit.Native } {
+    kit.Native.transient_write(std.bytes.of_str(std.json.encode(live))) == 1
+}
+
+priv fn agent_address(w: crab.state.Workspace, id: str) -> Option<str> {
+    let loc = crab.state.item_location(w, id) ?? return .None
+    let space = w.windows[loc.0].spaces[loc.1].clone()
+    if !crab.state.is_agent_space(w, space) { return .None }
+    let item = crab.state.space_item(space, loc.2, loc.3) ?? return .None
+    item.url()
+}
+
+priv fn refresh_workspace(mut p: LocalProvider) -> bool needs { std.sys.Fs, kit.Native } {
+    if p.support_dir.is_empty() { return true }
+    let path = workspace_path(p.support_dir)
+    let support = p.support_dir.clone()
+    let epoch = p.agent_epoch
+    let latest = std.sys.Fs.with_lock("$path.lock", .Exclusive, || -> Option<crab.state.Workspace> {
+        read_live_tabs(support, epoch)
+    }) ?? return false
+    let w = latest ?? return false
+    // Do not reuse the previous process-local document after another
+    // writer navigates, closes or hands it to the person.
+    for tab in p.engine.tabs.clone() {
+        let old = agent_address(p.workspace, tab.item_id)
+        if old.is_some() && old != agent_address(w, tab.item_id) {
+            let _ = p.engine.close_tab(tab.item_id)
+        }
+    }
+    p.workspace = w
+    true
+}
+
+priv fn publish_workspace(p: LocalProvider, before: crab.state.Workspace) -> bool needs { std.sys.Fs, kit.Native } {
+    if p.support_dir.is_empty() || p.workspace == before { return true }
+    let path = workspace_path(p.support_dir)
+    std.sys.Fs.with_lock("$path.lock", .Exclusive, || -> bool {
+        let control = load_provider_cooperation(p)
+        if control.schema_version != 1 || control.agent_epoch != p.agent_epoch { return false }
+        let latest = read_live_tabs(p.support_dir, p.agent_epoch) ?? return false
+        // Agent calls only edit live tabs or explicitly submitted work. A
+        // sidebar edit must never replace a newer personal window or review.
+        if p.workspace.work_items != before.work_items {
+            if latest.work_items != before.work_items { return false }
+            latest.work_items = p.workspace.work_items.clone()
+            return crab.state.save_workspace(path, latest) ?? false
+        }
+        let old = live_tabs(before, p.agent_epoch)
+        let after = live_tabs(p.workspace, p.agent_epoch)
+        if after == old { return true }
+        if live_tabs(latest, p.agent_epoch) != old { return false }
+        publish_tabs(after)
+    }) ?? false
+}
+
+@derive(std.Json)
+priv struct AgentResult {
+    id: str
+    url: str
+}
+
+@derive(std.Json)
+priv struct KeepRequest {
+    epoch: u64
+    id: str
+    url: str
+    space: str
+    profile: str
+    open: bool
+}
+
+priv fn keep_error(message: str) -> str {
+    "{\"agentTabs\":[],\"problem\":${std.json.encode(message)}}"
+}
+
+// Called by the person through AppKit only. Freshly validate the selected
+// address, destination and launch epoch; never transfer the live document.
+priv fn keep_result_locked(support: str, request: KeepRequest, mut w: crab.state.Workspace) -> str needs { std.sys.Fs, kit.Native } {
+    let changed = "This tab or space changed. Open Keep Agent Tab again to review the current address."
+    let loc = crab.state.window_id_for_space(w, request.space) ?? return keep_error("Choose a saved space in a regular profile. New spaces become available after reopening the browser.")
+    if w.windows[loc.0].spaces[loc.1].profile_id.raw_value != request.profile ||
+        !crab.state.retain_agent_tab(mut w, request.id, request.url, request.space) { return keep_error(changed) }
+    let path = std.path.join(support, "cooperation.json")
+    let unavailable = keep_error("Couldn’t save the tab. Check the support folder and available disk space.")
+    std.sys.Fs.with_lock("$path.lock", .Exclusive, || -> str {
+        let coop = crab.state.load_cooperation(path)
+        if coop.schema_version != 1 || coop.agent_epoch != request.epoch || coop.find_share(request.id).is_some() { return keep_error(changed) }
+        let previous = coop.clone()
+        coop.forget_tab(request.id)
+        coop.person_tabs.push(request.id.clone())
+        if !crab.state.save_cooperation(path, coop) { return unavailable.clone() }
+        if !(crab.state.save_workspace(workspace_path(support), w) ?? false) {
+            let _ = crab.state.save_cooperation(path, previous)
+            return unavailable.clone()
+        }
+        let _ = publish_tabs(live_tabs(w, request.epoch))
+        "{\"agentTabs\":[],\"kept\":${std.json.encode(request)}}"
+    }) ?? unavailable
+}
+
+priv fn agent_tab_request(support: str, input: str, keep: bool) -> str needs { std.sys.Fs, kit.Native } {
+    let path = workspace_path(support)
+    let unavailable = keep_error("Couldn’t read Agent tabs. Check the support folder and try again.")
+    std.sys.Fs.with_lock("$path.lock", .Exclusive, || -> str {
+        let coop = crab.state.load_cooperation(std.path.join(support, "cooperation.json"))
+        if coop.schema_version != 1 { return unavailable.clone() }
+        let w = read_live_tabs(support, coop.agent_epoch) ?? return unavailable.clone()
+        if keep {
+            let request = std.json.decode<KeepRequest>(input) ?? return keep_error("Couldn’t identify the selected tab. Reopen Keep Agent Tab.")
+            return keep_result_locked(support, request, mut w)
+        }
+        let rows: Vec<AgentResult> = []
+        for win in w.windows {
+            for space in win.spaces {
+                if !crab.state.is_agent_space(w, space) { continue }
+                for tab in project_space(space, win.id.raw_value, "").tabs {
+                    if !crab.state.safe_result_url(tab.url) || coop.person_tabs.contains(tab.id) { continue }
+                    rows.push(AgentResult { id: tab.id.clone(), url: tab.url.clone() })
+                }
+            }
+        }
+        "{\"agentTabs\":${std.json.encode(rows)},\"epoch\":${coop.agent_epoch}}"
+    }) ?? unavailable
+}
+
+priv fn archive_on_launch(support: str, at: f64) -> Option<crab.state.Workspace> needs { std.sys.Fs } {
+    let path = workspace_path(support)
+    std.sys.Fs.with_lock("$path.lock", .Exclusive, || -> Option<crab.state.Workspace> {
+        let w = (crab.state.load_workspace(path) ?? return .None) ?? return .None
+        if !crab.state.archive_retained_tabs(mut w, at) { return .None }
+        trim_archive(mut w, [], .None)
+        if !(crab.state.save_workspace(path, w) ?? false) { return .None }
+        .Some(w)
+    }) ?? .None
+}

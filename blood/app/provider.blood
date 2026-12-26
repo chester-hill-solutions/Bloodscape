@@ -332,15 +332,11 @@ priv fn item_exists_anywhere(ws: crab.state.Workspace, item_id: str) -> bool {
     crab.state.item_location(ws, item_id) is .Some(_)
 }
 
-priv fn next_workspace_id(ws: crab.state.Workspace, prefix: str) -> str {
-    let n: u64 = 1
-    loop {
-        let s = prefix.clone()
-        s.push("_")
-        std.text.push_u64(mut s, n)
-        if !crab.state.stable_id_is_in_use(ws.clone(), crab.protocol.id(s.clone())) { break s }
-        n += 1
-    }
+priv fn next_workspace_id(ws: crab.state.Workspace, prefix: str) -> str needs { std.sys.Random } fails { ProviderError } {
+    let bytes = std.sys.Random.bytes(16) ?? fail provider_error("state_unavailable", "Could not create a tab identifier.")
+    let id = "${prefix}_${std.enc.hex_str(bytes)}"
+    if crab.state.stable_id_is_in_use(ws, crab.protocol.id(id)) { fail provider_error("state_unavailable", "Please retry opening this tab.") }
+    id
 }
 
 priv fn canonical_file_url(raw: str) -> str needs { std.sys.Fs } {
@@ -733,8 +729,8 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext) -> Result<crab.protoco
         }
         let window_id = p.workspace.windows[space.0].id.raw_value.clone()
         let space_id = p.workspace.windows[space.0].spaces[space.1].id.raw_value.clone()
-        let item_id = next_workspace_id(p.workspace.clone(), "si_b")
-        let pane_id = next_workspace_id(p.workspace.clone(), "pn_b")
+        let item_id = try { next_workspace_id(p.workspace, "si_b")? } catch { e => return .Err(e) }
+        let pane_id = try { next_workspace_id(p.workspace, "pn_b")? } catch { e => return .Err(e) }
         let res_tmp: Result<crab.browser.TabState, ProviderError> = try { .Ok(p.engine.open_tab(item_id.clone(), url.clone(), .None)?) } catch { e => .Err(map_engine_error(e)) };
             match res_tmp {
             .Ok(_) => {}

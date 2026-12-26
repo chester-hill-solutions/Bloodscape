@@ -3,6 +3,89 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 
+// One opaque, process-shared buffer per workspace. The lifetime lock has
+// no contents. Blood holds its workspace lock while joining, reading,
+// publishing. A crashed last owner leaves no restorable lease.
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <stdatomic.h>
+
+enum { TransientLimit = 4 * 1024 * 1024 };
+typedef struct {
+    _Atomic(uint64_t) header;
+    unsigned char slots[2][TransientLimit];
+} TransientBuffer;
+static TransientBuffer *Transient;
+static int Lifetime = -1;
+static char BufferName[32];
+
+void bnk_host_transient_close(void) {
+    if (Lifetime == -1) return;
+    munmap(Transient, sizeof(*Transient));
+    if (flock(Lifetime, LOCK_EX | LOCK_NB) == 0) shm_unlink(BufferName);
+    close(Lifetime);
+    Lifetime = -1;
+    Transient = NULL;
+}
+
+uint64_t bnk_host_transient_open(const void *bytes, size_t len) {
+    @autoreleasepool {
+        NSString *path = Text(bytes, len);
+        if (!path.length) return 0;
+        struct stat st;
+        int lease = open(path.fileSystemRepresentation, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
+        if (lease < 0) return 0;
+        if (fstat(lease, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
+            (st.st_mode & 0077) || st.st_nlink != 1 || st.st_size) { close(lease); return 0; }
+        char name[32];
+        snprintf(name, sizeof(name), "/bnk%08x%016llx", (unsigned)st.st_dev, (unsigned long long)st.st_ino);
+        if (Lifetime >= 0) { close(lease); return strcmp(name, BufferName) == 0; }
+        BOOL first = flock(lease, LOCK_EX | LOCK_NB) == 0;
+        if (!first && (errno != EWOULDBLOCK || flock(lease, LOCK_SH | LOCK_NB))) { close(lease); return 0; }
+        if (first && shm_unlink(name) && errno != ENOENT) { close(lease); return 0; }
+        int fd = shm_open(name, first ? O_RDWR | O_CREAT | O_EXCL : O_RDWR, 0600);
+        if (fd < 0) { close(lease); return 0; }
+        BOOL valid = (!first || !ftruncate(fd, sizeof(TransientBuffer))) && !fstat(fd, &st) &&
+            st.st_uid == geteuid() && !(st.st_mode & 0077) && st.st_size >= (off_t)sizeof(TransientBuffer);
+        void *mapping = valid ? mmap(NULL, sizeof(TransientBuffer), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+        close(fd);
+        if (mapping == MAP_FAILED || (first && flock(lease, LOCK_SH | LOCK_NB))) {
+            if (mapping != MAP_FAILED) munmap(mapping, sizeof(TransientBuffer));
+            if (first) shm_unlink(name);
+            close(lease);
+            return 0;
+        }
+        Lifetime = lease;
+        Transient = mapping;
+        strlcpy(BufferName, name, sizeof(BufferName));
+        return first ? 2 : 1;
+    }
+}
+
+// Publish the slot number and byte count together. An interrupted write
+// cannot overwrite the previously committed snapshot.
+uint64_t bnk_host_transient_write(const void *bytes, size_t len) {
+    if (!Transient || len > TransientLimit) return 0;
+    unsigned slot = (atomic_load(&Transient->header) & 1) ^ 1;
+    memcpy(Transient->slots[slot], bytes, len);
+    atomic_store(&Transient->header, ((uint64_t)len << 1) | slot);
+    return 1;
+}
+
+uint64_t bnk_host_transient_read(void) {
+    @autoreleasepool {
+        if (!Transient) return 0;
+        uint64_t h = atomic_load(&Transient->header), len = h >> 1;
+        if (len > TransientLimit) return 0;
+        if (!len) return 1;
+        uint64_t n = Store([NSData dataWithBytes:Transient->slots[h & 1] length:len]);
+        return n == len ? len + 1 : 0;
+    }
+}
+
 // LOCAL_PEERPID is available on connected Unix sockets only. Never infer a
 // remote process from a client-supplied name or the port of a TCP connection.
 uint64_t bnk_host_unix_peer(int32_t fd) {

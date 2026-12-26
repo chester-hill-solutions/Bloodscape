@@ -209,6 +209,7 @@
 - (void)runWorkCheck:(id)sender;
 - (void)closeObservation:(id)sender;
 - (void)showAgents:(id)sender;
+- (void)keepAgentTab:(id)sender;
 - (void)showSetup:(id)sender;
 - (void)changeAgent:(id)sender;
 - (void)reviewAgent:(id)sender;

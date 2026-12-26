@@ -1,0 +1,125 @@
+namespace crab.state
+
+// A live Agent space belongs to the running browser. Its WebKit documents,
+// pane ids, folders and closed-tab undo state never enter the saved session.
+pub fn is_agent_space(w: Workspace, space: Space) -> bool {
+    for profile in w.profiles {
+        if profile.id == space.profile_id { return profile.is_agent_profile && !profile.is_incognito }
+    }
+    false
+}
+
+pub fn safe_result_url(raw: str) -> bool {
+    if raw.len() > 8192 || !is_http_url(raw) || raw.contains("\\") { return false }
+    let parsed = std.url.parse(raw) ?? return false
+    if !parsed.username().is_empty() || !parsed.password().is_empty() || parsed.origin() == "null" { return false }
+    for ch in raw.chars() {
+        if ch <= 32 || ch == 127 || (ch >= 8234 && ch <= 8238) || (ch >= 8294 && ch <= 8297) { return false }
+    }
+    true
+}
+
+// Keep the exact reviewed web address, never an agent's cookies, document,
+// pending permissions or session. From this point the normal profile owns it.
+pub fn retain_agent_tab(mut w: Workspace, id: str, expected_url: str, dest: str) -> bool {
+    let loc = item_location(w, id) ?? return false
+    let target = window_id_for_space(w, dest) ?? return false
+    let source = w.windows[loc.0].spaces[loc.1].clone()
+    let destination = w.windows[target.0].spaces[target.1].clone()
+    if !is_agent_space(w, source) || w.windows[loc.0].mode != .Normal || w.windows[target.0].mode != .Normal { return false }
+    let pi = profile_index(w, destination.profile_id.raw_value) ?? return false
+    if w.profiles[pi].is_agent_profile || w.profiles[pi].is_incognito { return false }
+    let item = space_item(source, loc.2, loc.3) ?? return false
+    if !(item.content.kind is .Tab) || item.url() != .Some(expected_url.clone()) || !safe_result_url(expected_url) { return false }
+    let wid = w.windows[loc.0].id.clone()
+    if !(close_tab(mut w, wid, source.id, item.id, false, 0.0) ?? false) { return false }
+    if item_location(w, id) is .Some(_) { return false }
+    w.windows[target.0].spaces[target.1].unpinned.push(make_tab_item(item.id, .None, .Some(expected_url.clone())))
+    if !w.retained_agent_tab_ids.contains(item.id) { w.retained_agent_tab_ids.push(item.id.clone()) }
+    true
+}
+
+// Redact on both read and write: old files may contain an entire Agent or
+// private space, including its undo stack. Preserve the public topology.
+priv fn public_workspace(w: Workspace) -> Workspace {
+    let out = w.clone()
+    out.work_items = w.work_items.filter { row => !row.is_private }
+    out.profiles = w.profiles.filter { p => !p.is_incognito }
+    let regular: Set<str> = Set.new()
+    let agents: Set<str> = Set.new()
+    for p in out.profiles {
+        if p.is_agent_profile { let _ = agents.insert(p.id.raw_value.clone()) }
+        else { let _ = regular.insert(p.id.raw_value.clone()) }
+    }
+    out.windows = w.windows.filter { win => win.mode != .Incognito }
+    for wi in 0..out.windows.len() {
+        let win = out.windows[wi].clone()
+        win.spaces = win.spaces.filter { sp => regular.contains(sp.profile_id.raw_value) || agents.contains(sp.profile_id.raw_value) }
+        let personal: Option<crab.protocol.StableId> = .None
+        for sp in mut win.spaces {
+            if agents.contains(sp.profile_id.raw_value) {
+                sp = Space { id: sp.id.clone(), title: sp.title.clone(), profile_id: sp.profile_id.clone(), theme: sp.theme.clone() }
+            } else if personal.is_none() || win.active_space_id == .Some(sp.id.clone()) { personal = .Some(sp.id.clone()) }
+        }
+        if win.active_space_id.is_some() { win.active_space_id = personal }
+        out.windows[wi] = win
+    }
+    out.archive = w.archive.filter { entry => regular.contains(entry.profile_id.raw_value) }
+    out.retained_agent_tab_ids = []
+    for id in w.retained_agent_tab_ids {
+        if out.retained_agent_tab_ids.contains(id) { continue }
+        if item_location(out, id.raw_value).is_some() {
+            out.retained_agent_tab_ids.push(id.clone())
+            continue
+        }
+        // Earlier documents can mark a retained item inside the Agent
+        // space. Adopt only those marked web tabs into a public sidebar.
+        let old = item_location(w, id.raw_value) ?? continue
+        let space = w.windows[old.0].spaces[old.1].clone()
+        if w.windows[old.0].mode != .Normal || !agents.contains(space.profile_id.raw_value) { continue }
+        let item = space_item(space, old.2, old.3) ?? continue
+        let address = item.url() ?? continue
+        if !safe_result_url(address) { continue }
+        let wi = window_index(out, w.windows[old.0].id) ?? continue
+        for si in 0..out.windows[wi].spaces.len() {
+            if !regular.contains(out.windows[wi].spaces[si].profile_id.raw_value) { continue }
+            out.windows[wi].spaces[si].unpinned.push(make_tab_item(id, .None, .Some(address.clone())))
+            out.retained_agent_tab_ids.push(id.clone())
+            break
+        }
+    }
+    out
+}
+
+// A new runtime starts with one clean blank page regardless of what the
+// last session browsed. A kept si_agent must never be reused by a writer.
+priv fn fresh_agent_page(mut w: Workspace) {
+    let tab = "si_agent"
+    let pane = "pn_agent"
+    let n: u64 = 0
+    while stable_id_is_in_use(w, crab.protocol.id(tab)) || stable_id_is_in_use(w, crab.protocol.id(pane)) {
+        n += 1
+        tab = "si_agent_$n"
+        pane = "pn_agent_$n"
+    }
+    for wi in 0..w.windows.len() {
+        for si in 0..w.windows[wi].spaces.len() {
+            if !is_agent_space(w, w.windows[wi].spaces[si]) { continue }
+            let sid = w.windows[wi].spaces[si].id.clone()
+            let wid = w.windows[wi].id.clone()
+            let _ = open_tab(mut w, wid, sid, crab.protocol.id(pane), crab.protocol.id(tab), .Some("Agent tab"), .Some("about:blank"), true) ?? false
+            return
+        }
+    }
+}
+
+pub fn archive_retained_tabs(mut w: Workspace, at: f64) -> bool {
+    for id in w.retained_agent_tab_ids.clone() {
+        let loc = item_location(w, id.raw_value) ?? continue
+        let wid = w.windows[loc.0].id.clone()
+        let sid = w.windows[loc.0].spaces[loc.1].id.clone()
+        if !(close_tab(mut w, wid, sid, id, true, at) ?? false) { return false }
+    }
+    w.retained_agent_tab_ids = []
+    true
+}

@@ -2,6 +2,7 @@ namespace crab.app
 
 pub fn main() -> u8 needs { std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Signals } {
     provide { kit.Native, crab.ui.Ui } {
+        defer kit.Native.transient_close()
         let res: Result<u8, std.sys.IoError> = try { .Ok(run_cli()?) } catch { _ => .Err(std.sys.io_of(std.os.EIO, "cli")) }
         match res {
             .Ok(code) => code

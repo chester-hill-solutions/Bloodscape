@@ -63,3 +63,7 @@ Fork improvements carried here:
   files, distinguish missing from unreadable data and install recovery copies
   without replacing existing files. The UI and permission store use the same
   mode-0600 atomic writer.
+- The host's transient buffer is POSIX shared memory, mode 0600, with two
+  4 MiB slots. Blood serializes access under the workspace lock. The last
+  process unlinks it; the first process always discards a leftover object
+  after an unclean exit. The lifetime lock itself never contains data.

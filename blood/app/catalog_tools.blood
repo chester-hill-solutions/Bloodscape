@@ -200,7 +200,7 @@ priv fn ct_action_check(resp: str) -> Result<(), ProviderError> {
     }
 }
 
-pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.json.Value>, grant: crab.protocol.SessionGrant) -> Result<Option<crab.protocol.ToolResult>, ProviderError> needs { std.sys.Fs, std.sys.Clock, kit.Native } {
+pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.json.Value>, grant: crab.protocol.SessionGrant) -> Result<Option<crab.protocol.ToolResult>, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
     let tool = call.tool.clone()
     let own_pid = grant.profile_id.raw_value.clone()
     if tool == "screenshot" {
@@ -823,8 +823,8 @@ pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.
             }
         }
         if url.is_empty() { url = "about:blank" }
-        let new_item = next_workspace_id(p.workspace.clone(), "si_split")
-        let new_pane = next_workspace_id(p.workspace.clone(), "pn_split")
+        let new_item = try { next_workspace_id(p.workspace, "si_split")? } catch { e => return .Err(e) }
+        let new_pane = try { next_workspace_id(p.workspace, "pn_split")? } catch { e => return .Err(e) }
         let open_res: Result<crab.browser.TabState, ProviderError> = try { .Ok(p.engine.open_tab(new_item.clone(), url.clone(), .None)?) } catch { e => .Err(map_engine_error(e)) }
         match open_res { .Ok(_) => {}, .Err(e) => return .Err(e) }
         let split_res: Result<bool, ProviderError> = try { .Ok(crab.state.split_pane(mut p.workspace, crab.protocol.id(wid.clone()), crab.protocol.id(sid.clone()), crab.protocol.id(source_pane.clone()), crab.protocol.id(new_pane.clone()), crab.protocol.id(new_item.clone()), .None, .Some(url.clone()), .Row, false)?) } catch { e => .Err(map_state_error(e)) }
@@ -1131,7 +1131,7 @@ pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.
                 .None => return .Err(provider_error("state_unavailable", "No own space is available for restore."))
             }
         }
-        let new_pane = next_workspace_id(p.workspace.clone(), "pn_restore")
+        let new_pane = try { next_workspace_id(p.workspace, "pn_restore")? } catch { e => return .Err(e) }
         let restored: Result<str, ProviderError> = try { .Ok(crab.state.restore_last_closed_tab(mut p.workspace, crab.protocol.id(wid.clone()), crab.protocol.id(sid.clone()), crab.protocol.id(new_pane.clone()))?.raw_value.clone()) } catch { e => .Err(map_state_error(e)) }
         let tab_id = match restored { .Ok(id) => id, .Err(e) => return .Err(e) }
         ensure_engine_tab(mut p, tab_id.clone())

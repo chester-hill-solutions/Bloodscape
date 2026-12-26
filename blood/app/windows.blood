@@ -304,17 +304,22 @@ priv fn reconcile_windows(mut w: crab.state.Workspace, scene: UiScene) -> bool {
         let result = crab.state.close_window(mut w, pf_id(closed)) ?? return false
         if result != .Closed { return false }
     }
+    trim_archive(mut w, scene.closed_windows, .Some(spaces))
+    true
+}
+
+priv fn trim_archive(mut w: crab.state.Workspace, closed: Vec<str>, spaces: Option<Set<str>>) {
     let counts: Map<str, u64> = Map.new()
     let i = w.archive.len()
     while i > 0 {
         i -= 1
         let space = w.archive[i].space_id.raw_value.clone()
         let n = counts.get(space) ?? 0
-        if scene.closed_windows.contains(w.archive[i].window_id.raw_value) || (spaces.contains(space) && n >= 25) {
+        let limit = match spaces { .Some(ids) => ids.contains(space), .None => true }
+        if closed.contains(w.archive[i].window_id.raw_value) || (limit && n >= 25) {
             let _ = w.archive.try_remove(i)
         } else { counts.insert(space, n + 1) }
     }
-    true
 }
 
 priv fn apply_ui_patch(mut w: crab.state.Workspace, text: str, support: str) -> bool needs { std.sys.Fs } {

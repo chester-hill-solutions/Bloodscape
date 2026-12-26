@@ -95,7 +95,7 @@ static NSString *CommandSymbol(NSString *key, NSMenuItem *item) {
         @"toggleBookmark:":@"star", @"showPermissions:":@"lock", @"showCookies:":@"internaldrive",
         @"handoff:":@"hand.raised", @"shareSelection:":@"text.quote", @"snip:":@"crop",
         @"reviewClips:":@"paperclip", @"showSetup:":@"person.crop.circle.badge.plus", @"reviewAgent:":@"checkmark.shield",
-        @"showWork:":@"tray", @"pauseAgents:":@"pause.circle", @"endAgents:":@"stop.circle",
+        @"showWork:":@"tray", @"keepAgentTab:":@"rectangle.badge.plus", @"pauseAgents:":@"pause.circle", @"endAgents:":@"stop.circle",
         @"showHistory:":@"clock", @"showBookmarks:":@"star", @"showDownloads:":@"arrow.down.circle", @"showSaved:":@"bookmark"
     };
     return symbols[key] ?: ([item.menu.title isEqual:@"Agent"] ? @"person.2" : @"command");

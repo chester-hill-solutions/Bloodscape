@@ -1,0 +1,99 @@
+namespace crab.app
+
+test "durable workspace drops Agent and private data and keeps only a reviewed address under person control" {
+    let w = default_workspace()
+    let wid = pf_id("ws_1")
+    let sid = pf_id("sp_agent")
+    let id = pf_id("si_agent")
+    let address = "https://results.test/kept"
+    assert crab.state.update_tab_url(mut w, id, .Some(address.clone()))?
+    assert crab.state.open_tab(mut w, wid, sid, pf_id("p2"), pf_id("si_transient"), .Some("Scratch"), .Some("https://transient.test/"), true)?
+    assert crab.state.open_tab(mut w, wid, sid, pf_id("p3"), pf_id("si_closed"), .None, .Some("https://closed.test/"), true)?
+    assert crab.state.close_tab(mut w, wid, sid, pf_id("si_closed"), true, 3.0)?
+    w.profiles.push(crab.state.Profile { id: pf_id("pf_inc"), storage_id: "inc", name: "private name", is_incognito: true, is_agent_profile: false })
+    let _ = crab.state.push_space(mut w, wid, pf_id("pf_inc"), pf_id("sp_inc"), pf_id("p4"), pf_id("si_private"), "Private", .None, .Some("https://private.test/"), true)?
+    assert !crab.state.retain_agent_tab(mut w, "si_agent", address, "sp_inc")
+    assert !crab.state.retain_agent_tab(mut w, "si_agent", "https://changed.test/", "sp_personal")
+    let legacy = std.json.encode(crab.state.WorkspaceEnvelope { schema_version: 7, document: w.clone() })
+    let empty = crab.state.parse_workspace(legacy)?
+    let safe = empty.to_envelope_json()
+    for secret in ["kept", "transient.test", "closed.test", "private.test", "private name", "si_agent", "si_transient", "si_private"] {
+        assert !safe.contains(secret)
+    }
+    assert crab.state.item_location(empty, "si_agent").is_some()
+    assert crab.state.retain_agent_tab(mut w, "si_agent", address, "sp_personal")
+    let saved = w.to_envelope_json()
+    assert saved.contains("retainedAgentTabIDs") && saved.contains(address)
+    assert !saved.contains("transient.test") && !saved.contains("closed.test") && !saved.contains("private.test")
+    let restored = crab.state.parse_workspace(saved)?
+    assert restored.retained_agent_tab_ids == [id.clone()]
+    let loc = crab.state.item_location(restored, "si_agent") ?? { assert false; return }
+    assert restored.windows[loc.0].spaces[loc.1].profile_id == pf_id("pf_personal")
+    assert restored.windows[0].spaces[1].unpinned.len() == 1
+    assert restored.windows[0].spaces[1].unpinned[0].url() == .Some("about:blank")
+    assert restored.windows[0].spaces[1].unpinned[0].id != id
+    assert crab.state.archive_retained_tabs(mut restored, 9.0)
+    assert restored.archive.len() == 1 && restored.archive[0].id == id && restored.retained_agent_tab_ids.is_empty()
+    assert crab.state.restore_archived_item(mut restored, wid, pf_id("sp_personal"), id)?
+}
+
+test "legacy retention marks survive migration but do not adopt credentials, files or unsafe URL schemes" {
+    let w = default_workspace()
+    w.retained_agent_tab_ids = [pf_id("si_agent")]
+    for address in ["file:///tmp/local", "data:text/html,hello", "https://user:token@example.org/", "javascript:alert(1)", "about:blank", "https://a.test/\ntrick"] {
+        let _ = crab.state.update_tab_url(mut w, pf_id("si_agent"), .Some(address.clone()))?
+        assert !crab.state.safe_result_url(address)
+        assert !crab.state.retain_agent_tab(mut w, "si_agent", address, "sp_personal")
+        assert !w.to_envelope_json().contains("retainedAgentTabIDs")
+    }
+    let _ = crab.state.update_tab_url(mut w, pf_id("si_agent"), .Some("https://kept.test/"))?
+    let raw = std.json.encode(crab.state.WorkspaceEnvelope { schema_version: 7, document: w })
+    let restored = crab.state.parse_workspace(raw)?
+    assert restored.retained_agent_tab_ids == [pf_id("si_agent")]
+    assert restored.windows[0].spaces[0].unpinned[1].url() == .Some("https://kept.test/")
+}
+
+test "live tabs cross provider reads, stay off disk and become personal only on a fresh explicit keep" {
+    provide { std.sys.Host, kit.Native } {
+        let temp = std.test.TempDir.with_prefix("crab-live-tabs")?
+        defer std.test.TempDir.close_quiet(move temp)
+        defer kit.Native.transient_close()
+        let support = temp.path()
+        let w = load_or_init_workspace(support)?
+        let path = workspace_path(support)
+        let p = LocalProvider.new(w)
+        p.support_dir = support.clone()
+        assert refresh_workspace(mut p)
+        let old = p.workspace.clone()
+        let url = "https://agent.test/result"
+        let _ = crab.state.update_tab_url(mut p.workspace, pf_id("si_agent"), .Some(url.clone()))?
+        assert publish_workspace(p, old)
+        let other = LocalProvider.new(w)
+        other.support_dir = support.clone()
+        assert refresh_workspace(mut other)
+        assert agent_address(other.workspace, "si_agent") == .Some(url.clone())
+        assert !std.sys.Fs.read_text(path)?.contains("agent.test")
+        assert agent_tab_request(support, "{}", false).contains(url)
+        let request = KeepRequest { id: "si_agent", url: "https://stale.test/", profile: "pf_personal", space: "sp_personal", epoch: 0, open: false }
+        let changed = r#"{"kind":"keep_agent_tab","epoch":0,"id":"si_agent","space":"sp_personal","profile":"pf_personal","url":"https://stale.test/","open":false}"#
+        assert agent_tab_request(support, changed, true).contains("This tab or space changed")
+        request.url = url.clone()
+        request.epoch = 1
+        assert agent_tab_request(support, std.json.encode(request), true).contains("problem")
+        request.epoch = 0
+        assert agent_tab_request(support, std.json.encode(request), true).contains("\"kept\"")
+        assert !agent_tab_request(support, "{}", false).contains(url)
+        assert agent_tab_request(support, std.json.encode(request), true).contains("problem")
+        let stale = p.workspace.clone()
+        let _ = crab.state.update_tab_url(mut p.workspace, pf_id("si_agent"), .Some("https://later.test/"))?
+        assert !publish_workspace(p, stale)
+        assert refresh_workspace(mut other)
+        assert agent_address(other.workspace, "si_agent").is_none()
+        assert !item_owned_by_profile(other.workspace, "pf_agent", "si_agent")
+        let disk = std.sys.Fs.read_text(path)?
+        assert disk.contains(url) && !disk.contains("later.test") && disk.contains("retainedAgentTabIDs")
+        let archived = archive_on_launch(support, 37.0) ?? { assert false; return }
+        assert archived.archive.len() == 1 && archived.retained_agent_tab_ids.is_empty()
+        assert !std.sys.Fs.read_text(path)?.contains("retainedAgentTabIDs")
+    }
+}

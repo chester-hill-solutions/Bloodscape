@@ -1,6 +1,10 @@
 namespace kit
 
 pub extern service Native {
+    fn transient_open(path: [u8]) -> u64 = "bnk_host_transient_open";
+    fn transient_read() -> u64 = "bnk_host_transient_read";
+    fn transient_write(data: [u8]) -> u64 = "bnk_host_transient_write";
+    fn transient_close() -> () = "bnk_host_transient_close";
     fn unix_peer(fd: i32) -> u64 = "bnk_host_unix_peer";
     fn process_start(pid: u64) -> u64 = "bnk_host_process_start";
     fn process_name(pid: u64) -> u64 = "bnk_host_process_name";

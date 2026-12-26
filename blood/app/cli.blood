@@ -202,6 +202,7 @@ priv fn agent_permission_scope(w: crab.state.Workspace) -> str {
 
 pub fn make_provider(support: str) -> LocalProvider needs { std.sys.Fs, std.sys.Env, std.sys.Clock, kit.Native } fails { std.sys.IoError, std.Malformed, crab.state.StateError } {
     let ws = load_or_init_workspace(support.clone())?
+    if !enter_runtime(support) { fail crab.state.StateError.InvalidDocument { message: "could not open the live Agent tabs" } }
     let p = LocalProvider.new(ws)
     p.support_dir = support.clone()
     p.agent_epoch = load_provider_cooperation(p).agent_epoch
@@ -770,9 +771,12 @@ pub fn cmd_ui(support: str, url_override: str, shell_control: bool) -> u8 needs 
 
 // UI commands round-trip to Blood on the main event loop. Search returns
 // only indices into the window's own transient list, never executable actions.
-priv fn ui_response(mut inbox: WorkInbox, support: str, input: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+priv fn ui_response(mut inbox: WorkInbox, support: str, input: str) -> str needs { std.sys.Fs, std.sys.Clock, kit.Native } {
     let c = std.json.Cursor.new(std.bytes.of_str(input))
     let kind = c.opt_str("kind") ?? .None
+    if kind == .Some("agent_tabs") || kind == .Some("keep_agent_tab") {
+        return agent_tab_request(support, input, kind == .Some("keep_agent_tab"))
+    }
     if kind == .Some("address") {
         let tab = (c.opt_str("tab") ?? .None) ?? ""
         let address = (c.opt_str("input") ?? .None) ?? ""
@@ -837,8 +841,7 @@ priv fn run_workspace_ui(support: str, url_override: str, shell_control: bool) -
     if !finish_ui_patch(support, false) { return pending_notice(support) }
     if !stall_abandoned_work(support, "") { return ui_store_blocked(support, "workspace.json") }
     let w = load_workspace_or_report(support) ?? return ui_store_blocked(support, "workspace.json")
-    let scene = project_scene(w, url_override)
-    if scene.windows.is_empty() { return ui_store_blocked(support, "workspace.json") }
+    if !enter_runtime(support) { ui_storage_notice(support, "Agent tabs are unavailable", "Check the permissions on agent-tabs.lock and reopen CrabScape.") }
     let patch_path = std.path.join(support, "ui-patch.json")
     let history = crab.state.inspect_history(std.path.join(support, "history.json"), 500) ?? {
         ui_storage_notice(support, "History is unavailable", "CrabScape couldn’t read or back up history.json. Visits won’t be recorded this session. Check permissions and free space, then reopen CrabScape.")
@@ -856,6 +859,11 @@ priv fn run_workspace_ui(support: str, url_override: str, shell_control: bool) -
         ui_storage_notice(support, "CrabScape saved recovery copies", "Some browser data was damaged. The affected lists or settings will start fresh. The original data is available in the support folder:\n\n$files")
     }
     let settings = loaded.value
+    if !settings.restore_session_on_launch && !w.retained_agent_tab_ids.is_empty() {
+        w = archive_on_launch(support, now_seconds()) ?? return ui_store_blocked(support, "workspace.json")
+    }
+    let scene = project_scene(w, url_override)
+    if scene.windows.is_empty() { return ui_store_blocked(support, "workspace.json") }
     configure_launch(mut scene, w, settings, url_override)
     let settings_json = std.json.encode(settings)
     let state_json = "{\"scene\":"

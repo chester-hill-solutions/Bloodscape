@@ -4102,6 +4102,9 @@ static void OpenAgentPanel(CrabWindowController *ui) {
         ui->_agentGrant.textColor = NSColor.secondaryLabelColor;
         ui->_reviewSummary = PanelLabel(view, @"", 13, NSFontWeightMedium);
         NSTextField *activity = PanelLabel(view, @"Recent activity", 14, NSFontWeightSemibold);
+        NSButton *keep = [NSButton buttonWithTitle:@"Keep Agent Tab…" target:ui action:@selector(keepAgentTab:)];
+        keep.translatesAutoresizingMaskIntoConstraints = NO;
+        [view addSubview:keep];
         ui->_agentPicker = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
         ui->_agentPicker.target = ui;
         ui->_agentPicker.action = @selector(changeAgent:);
@@ -4144,6 +4147,8 @@ static void OpenAgentPanel(CrabWindowController *ui) {
             [ui->_reviewSummary.centerYAnchor constraintEqualToAnchor:ui->_reviewButton.centerYAnchor],
             [activity.leadingAnchor constraintEqualToAnchor:scroll.leadingAnchor],
             [activity.topAnchor constraintEqualToAnchor:ui->_reviewButton.bottomAnchor constant:18],
+            [keep.trailingAnchor constraintEqualToAnchor:scroll.trailingAnchor],
+            [keep.centerYAnchor constraintEqualToAnchor:activity.centerYAnchor],
             [scroll.topAnchor constraintEqualToAnchor:activity.bottomAnchor constant:10],
             [scroll.bottomAnchor constraintEqualToAnchor:ui->_agentPause.topAnchor constant:-18],
             [ui->_agentPause.leadingAnchor constraintEqualToAnchor:scroll.leadingAnchor],
@@ -4210,6 +4215,7 @@ static NSMutableDictionary *BlankTab(NSString *url) {
 
 #import "chooser.h"
 #import "windows.h"
+#import "agent_tabs.h"
 
 @implementation CrabWindowController
 - (void)showCommands:(id)sender {
@@ -4303,6 +4309,12 @@ static NSMutableDictionary *BlankTab(NSString *url) {
 - (void)snip:(id)sender { BeginSnip(self); }
 - (void)reviewClips:(id)sender { ReviewClips(self, nil); }
 - (void)removeClips:(id)sender { DiscardClips(self->_activeTab); }
+- (void)keepAgentTab:(id)sender {
+    if (self->_window.attachedSheet || self->_retired) return;
+    [self->_agentPanel orderOut:nil];
+    [self->_window makeKeyAndOrderFront:nil];
+    RequestAgentTabs(self, @{@"kind":@"agent_tabs"});
+}
 - (void)showAgents:(id)sender {
     if (sender == self->_agentButton && self->_approvalRows.count) { ShowNextApproval(self); return; }
     OpenAgentPanel(self);
@@ -4618,6 +4630,7 @@ static NSMutableDictionary *BlankTab(NSString *url) {
     WKWebView *web = self->_activeTab.length ? gViews[self->_activeTab] : nil;
     if (action == @selector(showCommands:) || action == @selector(showTabs:))
         return !self->_window.attachedSheet && !self->_markup && !self->_pageConsent;
+    if (action == @selector(keepAgentTab:)) return !ActiveProfileIncognito(self);
     if (action == @selector(printPage:) || action == @selector(exportPDF:))
         return web && !web.loading && WebOrigin(web.URL).length && !self->_window.attachedSheet && !self->_markup;
     if (action == @selector(back:)) return web.canGoBack;
@@ -7274,6 +7287,7 @@ static void InstallBrowserMenus(CrabWindowController *ui) {
     [agentMenu addItemWithTitle:@"Review Attachments…" action:@selector(reviewClips:) keyEquivalent:@""].target = ui;
     gReviewMenu = [agentMenu addItemWithTitle:@"Review Request…" action:@selector(reviewAgent:) keyEquivalent:@""];
     gReviewMenu.target = ui;
+    [agentMenu addItemWithTitle:@"Keep Agent Tab…" action:@selector(keepAgentTab:) keyEquivalent:@""].target = ui;
     [agentMenu addItemWithTitle:@"Review Work…" action:@selector(showWork:) keyEquivalent:@""].target = ui;
     gDismissWork = [agentMenu addItemWithTitle:@"Dismiss Agent Alert" action:@selector(dismissWork:) keyEquivalent:@""];
     gDismissWork.target = ui;
@@ -7974,6 +7988,8 @@ void crab_ui_complete(const void *bytes, size_t length) {
         gRequestWindow = nil;
         if ([result isKindOfClass:NSDictionary.class] && [result[@"order"] isKindOfClass:NSArray.class]) {
             if (ui && !ui->_retired) [ui->_chooser showOrder:result[@"order"]];
+        } else if ([result isKindOfClass:NSDictionary.class] && [result[@"agentTabs"] isKindOfClass:NSArray.class]) {
+            ShowAgentResults(ui, result);
         } else if ([result isKindOfClass:NSDictionary.class] && [result[@"address"] isKindOfClass:NSString.class]) {
             [ui openResolvedAddress:result];
         } else PresentWorkResponse(ui, [result isKindOfClass:NSDictionary.class] ? result : nil);

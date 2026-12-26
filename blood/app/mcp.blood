@@ -212,25 +212,6 @@ priv fn client_label(params: Map<str, std.json.Value>) -> str {
     crab.agent.redact_shapes(name)
 }
 
-// A second stdio provider may have changed the Agent space since our previous call.
-// Read-only tools and disconnects must never publish an old workspace snapshot.
-priv fn refresh_workspace(mut p: LocalProvider) -> bool needs { std.sys.Fs } {
-    if p.support_dir.is_empty() { return true }
-    let ws = crab.state.load_workspace(workspace_path(p.support_dir)) ?? return false
-    p.workspace = ws ?? return false
-    true
-}
-
-priv fn publish_workspace(p: LocalProvider, before: crab.state.Workspace) -> bool needs { std.sys.Fs } {
-    if p.support_dir.is_empty() || p.workspace == before { return true }
-    let path = workspace_path(p.support_dir)
-    std.sys.Fs.with_lock("$path.lock", .Exclusive, || -> bool {
-        let disk = crab.state.load_workspace(path) ?? return false
-        if disk != .Some(before.clone()) { return false }
-        crab.state.save_workspace(path, p.workspace) ?? false
-    }) ?? false
-}
-
 priv fn execute_mcp(mut p: LocalProvider, call: CallContext) -> Result<crab.protocol.ToolResult, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
     if !refresh_workspace(mut p) {
         return .Err(provider_error("state_unavailable", "Could not safely load the workspace."))

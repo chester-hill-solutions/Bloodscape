@@ -405,6 +405,29 @@ approval follows its tab; the first open window presents app-wide approvals.
 No additional agent grant is needed to run the browser or granted by opening
 a new window.
 
+### Keep a result from an Agent tab
+
+Choose **Agent → Keep Agent Tab…** or open it from Agent Sessions or ⌘K.
+Review the full address and the destination space. **Keep in Sidebar** saves
+the tab without loading it. **Take Over and Open** also selects it and loads
+the page with your profile’s cookies. Both end the agent’s access. If the
+address changes during review, reopen the picker and check the new address.
+The picker accepts HTTP(S) pages without embedded credentials and requires
+a saved, nonprivate destination space.
+
+The saved result is an address. Unsaved form state, the Agent profile’s
+cookies, document handles, permissions and control do not transfer. You can
+share the tab again explicitly. Kept tabs reopen as personal tabs, or go
+into Recently Closed when **Restore session on launch** is off.
+
+Unmarked Agent tabs, including pinned tabs and the Agent undo list, live
+only while the browser or a connected host keeps the workspace open.
+MCP processes share this sidebar state in memory. Each process still runs
+its own WebKit documents. The empty `agent-tabs.lock` file tracks their
+lifetime. After the last process exits or crashes, a fresh Agent space
+starts with one blank tab. Submitted work and saved replies have their own
+retention rules.
+
 ## Finding a page or a command
 
 On a new tab, press **⌘L** to type a website or a search. Suggestions search
