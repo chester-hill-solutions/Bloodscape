@@ -338,10 +338,17 @@ Call `ask_user`, `request_permission` and `fill_secret` individually, outside `r
   `move_tab_beside`, `toggle_sidebar`, `open_settings`, `quit`.
   Compatible with `scripts/shell-control.py` argument aliases. Check `ok`
   before proceeding. Edits are refused while CrabScape is active, during
-  protected editing or review, while any tab has an unfinished address
-  edit, and on minimized target windows. `state` omits drafts and sign-in
-  URLs. `review_request` directs the person to the Agent menu. Locking
-  closes the socket.
+  protected editing or review, and on minimized target windows. Finish any
+  address, Settings or agent setup edits first. An unsent chat message,
+  attachment or pending website request protects its tab from navigation,
+  closure and quit, even after you switch tabs or spaces.
+  `move_tab` and `close_tab` can target a background tab without selecting
+  or loading it. `navigate` accepts an optional `tab_id` to check that the expected
+  tab is still selected. The shell never turns input into a search.
+  Every reply omits drafts and sign-in URLs. A private space reports
+  `private: true` and keeps its tab IDs and layout, with URLs, titles and
+  the space name left blank. `review_request` directs the person to the
+  Agent menu. Locking closes the socket.
 - **Explicit tab cooperation (decision B)**: connect a writer, then use the
   tab menu’s **Share with Agent Session…** on a loaded, nonprivate HTTP(S)
   page. Check the origin and session in that window before choosing **Share**.
@@ -372,7 +379,9 @@ Call `ask_user`, `request_permission` and `fill_secret` individually, outside `r
   Crossing origins, stopping a share or disconnecting ends access.
 - **Working beside an agent:** reads can continue while you type. Actions on
   a visible tab return `person_busy` while its window is active or you have
-  a draft, editor or review open. A focused web form or selected text also
+  an editor or review open. Unsent chat messages, attachments and unfinished
+  addresses protect the shared tab even after you switch away.
+  A focused web form or selected text also
   blocks editing and navigation. A background tab stays in the background.
   Shared clicks and text entry address elements without taking keyboard
   focus; `press_key` requires an agent-owned tab. For a tall shared page,

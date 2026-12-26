@@ -264,10 +264,32 @@ static NSDictionary *LayoutWithoutPane(NSDictionary *node, NSString *pid) {
     return trimmed;
 }
 
+// Reflect the current tab after a row change without treating the table's
+// selection notification as a request to switch pages.
+static void SyncTabSelection(CrabWindowController *ui, BOOL reload) {
+    BOOL previous = ui->_updating;
+    ui->_updating = YES;
+    if (reload) [ui->_table reloadData];
+    NSUInteger row = TabIndex(ui,ui->_activeTab);
+    if (row == NSNotFound) [ui->_table deselectAll:nil];
+    else [ui->_table selectRowIndexes:[NSIndexSet indexSetWithIndex:row] byExtendingSelection:NO];
+    ui->_updating = previous;
+}
+
+static void ReorderTab(CrabWindowController *ui, NSInteger from, NSInteger destination) {
+    NSInteger index = MAX(0, MIN(destination, (NSInteger)ui->_tabs.count-1));
+    if (index == from) return;
+    NSMutableDictionary *tab = ui->_tabs[from];
+    [ui->_tabs removeObjectAtIndex:from];
+    [ui->_tabs insertObject:tab atIndex:index];
+    SyncTabSelection(ui,YES);
+    if (!ActiveProfileIncognito(ui)) WorkspaceChanged();
+}
+
 // Remove only the presentation. A transfer retains the live WebKit view,
 // history, document version, unsent draft, session and share generation.
 static void RemoveTabRow(CrabWindowController *ui, NSString *tid) {
-    NSUInteger index = [ui->_tabs indexOfObjectIdenticalTo:(id)TabForId(ui, tid)];
+    NSUInteger index = TabIndex(ui,tid);
     if (index == NSNotFound) return;
     BOOL active = [ui->_activeTab isEqual:tid];
     if (active) {
@@ -275,7 +297,9 @@ static void RemoveTabRow(CrabWindowController *ui, NSString *tid) {
         ui->_activeTab = nil;
     }
     [ui->_tabs removeObjectAtIndex:index];
-    NSArray *remaining = [ui->_tabs valueForKey:@"id"];
+    // Only a selected tab needs a replacement. Removing another row
+    // must leave unloaded tabs and the selected pane untouched.
+    NSArray *remaining = active ? [ui->_tabs valueForKey:@"id"] : nil;
     for (NSString *pid in ui->_paneItems.allKeys) {
         if (![ui->_paneItems[pid] isEqual:tid]) continue;
         NSString *replacement = nil;
@@ -287,14 +311,21 @@ static void RemoveTabRow(CrabWindowController *ui, NSString *tid) {
         } else {
             ui->_layout = LayoutWithoutPane(ui->_layout, pid);
             [ui->_paneItems removeObjectForKey:pid];
+            [ui->_paneViews[pid] removeFromSuperview];
+            [ui->_paneViews removeObjectForKey:pid];
             if ([ui->_activePane isEqual:pid]) ui->_activePane = ui->_paneItems.allKeys.firstObject;
         }
     }
+    SyncTabSelection(ui,YES);
+    if (!active) {
+        LayoutPanes(ui);
+        UpdateControlAvailability(ui);
+        SaveActiveSpaceState(ui);
+        return;
+    }
     if (ui->_tabs.count) {
-        NSString *next = ui->_activeTab ?: ui->_paneItems[ui->_activePane];
+        NSString *next = ui->_paneItems[ui->_activePane];
         if (!next.length) next = remaining[MIN(index, remaining.count - 1)];
-        BuildPaneHost(ui);
-        [ui->_table reloadData];
         SelectTab(ui, next);
         SaveActiveSpaceState(ui);
         return;
@@ -304,6 +335,30 @@ static void RemoveTabRow(CrabWindowController *ui, NSString *tid) {
         if (other != ui->_space && [other[@"tabs"] count]) { SwitchToSpace(ui, other); return; }
     }
     [ui->_window performClose:nil];
+}
+
+static BOOL CloseBrowserTab(CrabWindowController *ui, NSString *tid) {
+    if (ui->_retired || !tid.length || ui->_window.attachedSheet) return NO;
+    NSMutableDictionary *tab = (id)TabForId(ui, tid);
+    if (!tab || ReviewClosingDownloads(ui,tid,NO,^{ CloseBrowserTab(ui,tid); })) return NO;
+    // A final selected tab closes its window. Keep it in the window undo
+    // stack, without ever putting private browsing into that stack.
+    if (gWindows.count > 1 && ui->_tabs.count == 1 && [tid isEqual:ui->_activeTab]) {
+        BOOL otherTabs = NO;
+        for (NSDictionary *space in ui->_spaceChoices) {
+            if (space != ui->_space && [space[@"tabs"] count]) { otherTabs = YES; break; }
+        }
+        if (!otherTabs) { [ui closeWindow:nil]; return ui->_retired || gClosed; }
+    }
+    SaveActiveSpaceState(ui);
+    if (!ActiveProfileIncognito(ui)) {
+        tab[@"closedAt"] = @(NSDate.date.timeIntervalSince1970);
+        [ui->_space[@"recentlyClosed"] addObject:tab];
+    }
+    SyncSavedConversationForTabIfSaved(ui, tid);
+    ReleaseBrowserTab(ui, tid);
+    RemoveTabRow(ui, tid);
+    return YES;
 }
 
 static BOOL MoveBrowserTab(CrabWindowController *from, NSString *tid, CrabWindowController *to, NSString *pane, NSInteger position) {

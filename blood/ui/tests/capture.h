@@ -207,6 +207,9 @@ static void TestPreferences(CrabWindowController *ui, TestWorkPanel *panel, NSWi
     ui->_settingsSearchField.stringValue = search;
     ui->_settingsRestoreCheckbox.state = NSControlStateValueOff;
     ui->_settingsDownloadField.stringValue = folder;
+    RefuseEdits(ui->_windowId);
+    CHECK(![Shell(@"close_window",ui->_windowId)[@"ok"] boolValue] && !ui->_retired);
+    CHECK(![Shell(@"quit",ui->_windowId)[@"ok"] boolValue] && !gClosed);
     void (^save)(void) = ^{ [ui settingsSave:nil]; };
     Choose(other, ^{ save(); [ui settingsCancel:nil]; });
     minimized = ui->_window;
@@ -717,6 +720,9 @@ static void TestPageActions(void) {
     ui->_setupPanel = setup;
     setup.chosen = @"reader";
     setup.question.stringValue = @"My question";
+    CHECK(UnsentWork(ui,tid));
+    RefuseEdits(ui->_windowId);
+    CHECK([setup.question.stringValue isEqual:@"My question"] && !setup.dismissed);
     Choose(setup, ^{ [setup prepareQuestion:nil]; });
     CHECK(setup.reading && !setup.review.enabled);
     ResignApplication();

@@ -171,6 +171,7 @@
 - (void)zoomOut:(id)sender;
 - (void)zoomIn:(id)sender;
 - (void)navigate:(id)sender;
+- (void)openAddress:(NSURL *)url;
 - (void)newTab:(id)sender;
 - (void)closeTab:(id)sender;
 - (void)reopenTab:(id)sender;

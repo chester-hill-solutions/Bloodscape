@@ -287,6 +287,111 @@ static void TestWebsiteSignIn(CrabWindowController *ui) {
     puts("Website sign-in: challenge, composition, close, Cancel, Stop, navigation, stale reply, wrong window and retry passed.");
 }
 
+static void TestShellTabs(CrabWindowController *ui) {
+    NSString *initial = ui->_activeTab, *window = ui->_windowId;
+    CHECK(ShellMayEdit() && !ActiveProfileIncognito(ui));
+    NewBrowserTab(ui,nil,NO);
+    NSString *tid = ui->_activeTab;
+    CrabWebView *web = ActiveBrowserPage(ui);
+    Until(^BOOL{ return !web.loading; });
+    CHECK([ui->_window makeFirstResponder:web]);
+    // Shell input isn't an address draft or a search. Neither a delayed
+    // reply nor a rejected resolution may replace what the person sees.
+    [web loadHTMLString:@"<title>Working page</title>" baseURL:[NSURL URLWithString:@"https://work.example.test/notes"]];
+    Until(^BOOL{ return !web.loading && [web.title isEqual:@"Working page"] && [ui->_address.stringValue isEqual:web.URL.absoluteString]; });
+    NSString *before = web.URL.absoluteString;
+    CHECK(![ShellTab(@"navigate",window,initial)[@"ok"] boolValue] && !gUiRequest);
+    CHECK([ShellRequest(@"navigate",window,tid,@"unfinished words")[@"ok"] boolValue]);
+    NSDictionary *query = PendingCommand(@"address");
+    CHECK([query[@"input"] isEqual:@"unfinished words"] && [query[@"search"] isEqual:@""]);
+    CHECK([ui->_address.stringValue isEqual:before] && !web.addressDraft);
+    CompleteCommand(@{@"tab":tid,@"address":@""});
+    CHECK([ui->_address.stringValue isEqual:before] && !web.loading && !confirmation);
+    CHECK([ShellTab(@"navigate",window,tid)[@"ok"] boolValue]);
+    Choose(ui->_window, ^{ CompleteCommand(@{@"tab":tid,@"address":@"about:blank"}); });
+    CHECK([ui->_address.stringValue isEqual:before] && [web.URL.absoluteString isEqual:before] && !web.loading);
+    CHECK([ShellTab(@"navigate",window,tid)[@"ok"] boolValue]);
+    DraftForPage(PageSource(ui,web)).note = @"New attachment";
+    CompleteCommand(@{@"tab":tid,@"address":@"about:blank"});
+    CHECK([ui->_address.stringValue isEqual:before] && [web.URL.absoluteString isEqual:before] && !web.loading);
+    DiscardClips(tid);
+    CHECK([ShellTab(@"navigate",window,tid)[@"ok"] boolValue]);
+    CHECK([PageString(web,@"history.replaceState({},'', '/revision'); location.pathname") isEqual:@"/revision"]);
+    Until(^BOOL{ return [web.URL.path isEqual:@"/revision"]; });
+    CompleteCommand(@{@"tab":tid,@"address":@"about:blank"});
+    CHECK(!web.loading && [web.URL.path isEqual:@"/revision"]);
+    CHECK([ShellTab(@"navigate",window,tid)[@"ok"] boolValue]);
+    CompleteCommand(@{@"tab":tid,@"address":@"about:blank"});
+    Until(^BOOL{ return !web.loading && [web.URL.absoluteString isEqual:@"about:blank"] && !ui->_address.stringValue.length; });
+    ui->_chatInput.stringValue = @"Next question";
+    NSNotification *changed = [NSNotification notificationWithName:NSControlTextDidChangeNotification object:ui->_chatInput];
+    [ui controlTextDidChange:changed];
+    CHECK(ShellMayEdit() && !ui->_chatInput.currentEditor);
+    void (^protected)(void) = ^{
+        for (NSString *op in @[@"navigate",@"close_tab",@"close_window",@"quit"]) {
+            if ([op isEqual:@"navigate"] && ![tid isEqual:ui->_activeTab]) continue;
+            NSDictionary *result = ShellTab(op,window,tid);
+            CHECK(![result[@"ok"] boolValue] && [result[@"notice"] hasPrefix:@"Browser in use"]);
+            CHECK(![result.description containsString:@"Next question"] && ![result.description containsString:@"Unsent note"]);
+            CHECK(!gClosed && !ui->_retired && !gUiRequest && !confirmation && gViews[tid] == web);
+        }
+    };
+    protected();
+    CHECK(![Shell(@"quit",@"ws_1")[@"ok"] boolValue] && !gClosed);
+    SelectTab(ui,initial);
+    CHECK(!web.window && [gChatDrafts[tid] isEqual:@"Next question"]);
+    protected();
+    SelectTab(ui,tid);
+    CHECK([ui->_chatInput.stringValue isEqual:@"Next question"]);
+    ui->_chatInput.stringValue = @"";
+    [ui controlTextDidChange:changed];
+    DraftForPage(PageSource(ui,web)).note = @"Unsent note";
+    protected();
+    SelectTab(ui,initial);
+    protected();
+    DiscardClips(tid);
+    __block NSUInteger replies = 0;
+    [web.UIDelegate webView:web runJavaScriptConfirmPanelWithMessage:@"Review me" initiatedByFrame:(id)[TestFrame new]
+        completionHandler:^(BOOL accept) { CHECK(!accept); replies++; }];
+    protected();
+    CHECK(!replies && [ui->_activeTab isEqual:initial]);
+    BNKCancelPageRequests(tid);
+    CHECK(replies == 1);
+
+    // Closing a named background tab must not briefly select or load it.
+    NSView *container = gViews[initial].superview;
+    NSResponder *responder = ui->_window.firstResponder;
+    NSUInteger intent = ui->_captureIntent;
+    NewBrowserTab(ui,nil,YES);
+    NSString *lazy = ui->_tabs.lastObject[@"id"];
+    CHECK(!gViews[lazy]);
+    CHECK([ShellTab(@"move_tab",window,lazy)[@"ok"] boolValue]);
+    CHECK(!gViews[lazy] && [ui->_activeTab isEqual:initial] && [ui->_tabs.lastObject[@"id"] isEqual:tid]);
+    CHECK([ui->_tabs[ui->_table.selectedRow][@"id"] isEqual:initial] && ui->_captureIntent == intent);
+    for (NSString *target in @[lazy,tid]) {
+        CHECK([ShellTab(@"close_tab",window,target)[@"ok"] boolValue]);
+        CHECK([ui->_activeTab isEqual:initial] && !gViews[target] && !TabForId(ui,target));
+        CHECK([[ui->_space[@"recentlyClosed"] lastObject][@"id"] isEqual:target]);
+        CHECK(ui->_captureIntent == intent && ui->_window.firstResponder == responder && gViews[initial].superview == container);
+    }
+    CHECK(![ShellTab(@"close_tab",window,tid)[@"ok"] boolValue] && !NSApp.active);
+    SplitActive(ui,YES);
+    NSString *split = ui->_activeTab;
+    SelectTab(ui,initial);
+    CHECK(ui->_paneItems.count == 2 && gViews[initial].superview == container);
+    CHECK([ui->_window makeFirstResponder:gViews[initial]]);
+    responder = ui->_window.firstResponder;
+    intent = ui->_captureIntent;
+    NewBrowserTab(ui,nil,YES);
+    lazy = ui->_tabs.lastObject[@"id"];
+    CHECK([ShellTab(@"close_tab",window,split)[@"ok"] boolValue]);
+    CHECK(ui->_paneItems.count == 1 && ui->_paneViews.count == 1 && [ui->_layout[@"kind"] isEqual:@"pane"]);
+    CHECK(!gViews[lazy] && [ui->_activeTab isEqual:initial] && gViews[initial].superview == container);
+    CHECK(!((CrabPaneView *)container).dropOverlay.layer.borderWidth && ui->_window.firstResponder == responder && ui->_captureIntent == intent);
+    CHECK([ShellTab(@"close_tab",window,lazy)[@"ok"] boolValue]);
+    puts("Shell tabs: preserved drafts, attachments, pending reviews, lazy tabs and the current pane.");
+}
+
 // Exercise the actual menu targets, WebKit delegate, KVO, history and
 // field editor together. The only server is a disposable loopback fixture.
 static void TestNavigation(CrabWindowController *ui) {

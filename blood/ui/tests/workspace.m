@@ -168,15 +168,23 @@ static NSDictionary *Space(NSString *name) {
         @"panes":@{@"main":name}, @"layout":@{@"kind":@"pane", @"paneID":@"main"}, @"recentlyClosed":@[]};
 }
 
-static NSDictionary *Shell(NSString *op, NSString *window) {
+static NSDictionary *ShellRequest(NSString *op, NSString *window, NSString *tab, NSString *url) {
     NSDictionary *request = @{@"op":op, @"window_id":window, @"target_window":@"two",
-        @"tab_id":[window stringByAppendingString:@"-other"], @"url":@"about:blank"};
+        @"tab_id":tab, @"url":url};
     NSString *line = [[NSString alloc] initWithData:Encoded(request) encoding:NSUTF8StringEncoding];
     NSString *reply = HandleShellControlRequest(FrontWindow(), line);
     NSDictionary *result = [NSJSONSerialization JSONObjectWithData:[reply dataUsingEncoding:NSUTF8StringEncoding]
         options:0 error:nil];
     CHECK([result[@"op"] isEqual:op] && result[@"ok"]);
     return result;
+}
+
+static NSDictionary *ShellTab(NSString *op, NSString *window, NSString *tab) {
+    return ShellRequest(op,window,tab,@"about:blank");
+}
+
+static NSDictionary *Shell(NSString *op, NSString *window) {
+    return ShellTab(op,window,[window stringByAppendingString:@"-other"]);
 }
 
 static void RefuseEdits(NSString *window) {
@@ -1024,6 +1032,18 @@ static void TestInterruptedLaunch(NSString *support, BOOL recovered) {
             CHECK([ActiveBrowserPage(second).addressDraft isEqual:@"private draft"]);
         });
         NewBrowserTab(second,@"https://private.example.test/secret",YES);
+        CrabWebView *privatePage = ActiveBrowserPage(second);
+        [privatePage loadHTMLString:@"<title>Confidential notes</title>" baseURL:[NSURL URLWithString:@"https://private.example.test/notes"]];
+        Until(^BOOL{ return !privatePage.loading && [privatePage.title isEqual:@"Confidential notes"]; });
+        second->_space[@"title"] = @"Personal diary";
+        for (NSString *op in @[@"state",@"navigate"]) {
+            NSDictionary *snapshot = Shell(op,second->_windowId);
+            CHECK([snapshot[@"ok"] boolValue] == [op isEqual:@"state"]);
+            CHECK([snapshot[@"private"] boolValue] && [snapshot[@"tabs"] count] == 2);
+            CHECK(![snapshot.description containsString:@"private.example.test"] && ![snapshot.description containsString:@"Confidential"]);
+            CHECK(![snapshot.description containsString:@"Personal diary"] && ![snapshot.description containsString:@"private draft"]);
+            CHECK(![snapshot[@"url"] length] && ![snapshot[@"title"] length] && ![snapshot[@"address"] length]);
+        }
         AppendOp(@{@"kind":@"bookmark_add", @"profile_id":second->_space[@"profileId"], @"url":@"https://private.example.test/bookmark", @"at":@5});
         CheckpointWindows(gCheckpointDue);
         CHECK(gCheckpointWriting);
@@ -1047,6 +1067,10 @@ static void TestInterruptedLaunch(NSString *support, BOOL recovered) {
     CHECK([shelf[@"tabs"][0][@"url"] isEqual:gHistory[0][@"url"]]);
     shelf[@"tabs"][0][@"url"] = @"about:blank";
     SwitchToSpace(first,shelf);
+    CHECK(!first->_activeTab && !gViews[first->_tabs[0][@"id"]] && first->_table.selectedRow == -1);
+    NewBrowserTab(first,nil,YES);
+    NSString *unused = first->_tabs.lastObject[@"id"];
+    CHECK(!gViews[unused] && [ShellTab(@"close_tab",first->_windowId,unused)[@"ok"] boolValue]);
     CHECK(!first->_activeTab && !gViews[first->_tabs[0][@"id"]] && first->_table.selectedRow == -1);
     // A person can click the address field in an empty pane. Typing
     // should start a separate tab, leaving the restored one unloaded.
@@ -1075,6 +1099,7 @@ static void TestInterruptedLaunch(NSString *support, BOOL recovered) {
     TestNavigation(FrontWindow());
     TestWebsiteSignIn(FrontWindow());
     TestFind(FrontWindow());
+    TestShellTabs(FrontWindow());
     TestUnsupportedTab(first);
     TestBrowserTabCapacity(first);
     RegisterAgentWindow(NO);

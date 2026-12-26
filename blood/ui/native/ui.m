@@ -76,6 +76,7 @@ static BOOL gSaving;
 static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace);
 static BOOL RequestQuit(void);
 static BOOL ShellMayEdit(void);
+static BOOL ResolveNavigation(CrabWindowController *ui, NSString *input, BOOL typed);
 static BOOL MoveBrowserTab(CrabWindowController *from, NSString *tab, CrabWindowController *to, NSString *pane, NSInteger position);
 static BOOL CanMoveBrowserTab(CrabWindowController *from, NSString *tid, CrabWindowController *to);
 static void NewBrowserTab(CrabWindowController *ui, NSString *address, BOOL background);
@@ -296,9 +297,15 @@ static NSColor *SidebarFillColor(void) {
 }
 @end
 
+static NSUInteger TabIndex(CrabWindowController *ui, NSString *tid) {
+    for (NSUInteger i = 0; i < ui->_tabs.count; i++)
+        if ([ui->_tabs[i][@"id"] isEqual:tid]) return i;
+    return NSNotFound;
+}
+
 static NSDictionary *TabForId(CrabWindowController *ui, NSString *tabId) {
-    for (NSDictionary *tab in ui->_tabs) if ([tab[@"id"] isEqual:tabId]) return tab;
-    return nil;
+    NSUInteger index = TabIndex(ui,tabId);
+    return index == NSNotFound ? nil : ui->_tabs[index];
 }
 
 static NSString *RowProfileId(NSDictionary *row) {
@@ -3178,8 +3185,13 @@ static void LayoutNode(CrabWindowController *ui, NSDictionary *node, NSRect rect
     NSString *kind = node[@"kind"];
     if ([kind isEqual:@"pane"]) {
         NSString *pid = node[@"paneID"];
-        NSView *view = ui->_paneViews[pid];
-        if (view) view.frame = rect;
+        CrabPaneView *view = (id)ui->_paneViews[pid];
+        view.frame = rect;
+        BOOL multi = ui->_paneViews.count > 1;
+        BOOL active = multi && [pid isEqual:ui->_activePane];
+        view.dropOverlay.layer.borderWidth = multi ? (active ? 2.0 : 1.0) : 0.0;
+        view.dropOverlay.layer.borderColor = (active ? NSColor.controlAccentColor :
+            [NSColor.separatorColor colorWithAlphaComponent:0.55]).CGColor;
         return;
     }
     if (![kind isEqual:@"split"]) return;
@@ -3314,11 +3326,6 @@ static void AttachPaneItems(CrabWindowController *ui) {
             pv.dropOverlay.wantsLayer = YES;
             pv.dropOverlay.layer.cornerRadius = 8.0;
             pv.dropOverlay.layer.masksToBounds = YES;
-            BOOL multi = (ui->_paneViews.count > 1);
-            BOOL active = multi && [pid isEqualToString:ui->_activePane];
-            pv.dropOverlay.layer.borderWidth = multi ? (active ? 2.0 : 1.0) : 0.0;
-            NSColor *border = active ? NSColor.controlAccentColor : [NSColor.separatorColor colorWithAlphaComponent:0.55];
-            pv.dropOverlay.layer.borderColor = border.CGColor;
             if (container.subviews.lastObject != pv.dropOverlay) [container addSubview:pv.dropOverlay];
         }
     }
@@ -3822,7 +3829,7 @@ static void ReadPlayback(NSString *tid, NSNumber *setMuted) {
         web.playback = state;
         CrabWindowController *ui = ControllerForTab(tid);
         if (!ui || !TabForId(ui,tid)) return;
-        NSUInteger index = [ui->_tabs indexOfObjectIdenticalTo:(id)TabForId(ui,tid)];
+        NSUInteger index = TabIndex(ui,tid);
         if (index!=NSNotFound && index < (NSUInteger)ui->_table.numberOfRows)
             [ui->_table reloadDataForRowIndexes:[NSIndexSet indexSetWithIndex:index] columnIndexes:[NSIndexSet indexSetWithIndex:0]];
     });
@@ -4580,13 +4587,11 @@ static void NewBrowserTab(CrabWindowController *ui, NSString *address, BOOL back
     }
     [ui->_table scrollRowToVisible:ui->_tabs.count-1];
     SelectTab(ui,tab[@"id"]);
-    if (url) {
+    if (url && NSApp.active) {
         [ui->_window makeFirstResponder:gViews[tab[@"id"]]];
-    } else if (address.length && ![address isEqual:@"about:blank"]) {
-        // Raw input from shell control uses the address bar's Blood resolver.
-        ui->_address.stringValue = address;
-        [ui navigate:nil];
-    } else if (!ui->_address.currentEditor) {
+    } else if (!url && address.length && ![address isEqual:@"about:blank"]) {
+        ResolveNavigation(ui,address,NO);
+    } else if (NSApp.active && !ui->_address.currentEditor) {
         [ui->_window makeFirstResponder:ui->_address];
         [ui->_address.currentEditor selectAll:nil];
     }
@@ -4646,9 +4651,51 @@ static void ShowSavedConversationTranscript(NSPanel *host, NSDictionary *thread,
     [sheet beginSheetModalForWindow:host completionHandler:^(__unused NSModalResponse result) {}];
 }
 
+static BOOL HasChatDraft(CrabWindowController *ui, NSString *tab) {
+    return gChatDrafts[tab].length || ([ui->_activeTab isEqual:tab] && ui->_chatInput.stringValue.length);
+}
+
 static BOOL DraftInUse(CrabWindowController *ui, NSString *tab) {
-    return [gChatDraftEdited containsObject:tab] || gDraftQuestions[tab] || gChatDrafts[tab].length ||
-        ([ui->_activeTab isEqual:tab] && (ui->_chatInput.stringValue.length || ui->_chatInput.currentEditor));
+    return [gChatDraftEdited containsObject:tab] || gDraftQuestions[tab] || HasChatDraft(ui,tab) ||
+        ([ui->_activeTab isEqual:tab] && ui->_chatInput.currentEditor);
+}
+
+// A cleared draft can still count as an edit when restoring a conversation.
+// Protect only actual unsent work when a background action could discard it.
+static BOOL UnsentWork(CrabWindowController *ui, NSString *tab) {
+    return HasChatDraft(ui,tab) || gClipDrafts[tab] ||
+        ([ui->_setupPanel.sourceTab isEqual:tab] && ui->_setupPanel.question.stringValue.length);
+}
+
+static BOOL ShellMayReplaceTab(CrabWindowController *ui, NSString *tab) {
+    return tab.length && !UnsentWork(ui,tab) && !BNKPageRequests(tab).count;
+}
+
+// Only input submitted from the address field can become a search. Resolve
+// shell destinations in Blood without putting raw input in the window.
+static BOOL ResolveNavigation(CrabWindowController *ui, NSString *input, BOOL typed) {
+    CrabWebView *web = ActiveBrowserPage(ui);
+    NSString *raw = [input stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!web || !raw.length) return NO;
+    NSString *search = typed ? SettingsString(@"searchTemplate",@"https://duckduckgo.com/?q=%s") : @"";
+    NSData *request = Encoded(@{@"kind":@"address", @"input":raw, @"search":search, @"tab":ui->_activeTab});
+    InteractionCheck current = TrackInteraction(ui,ui->_window,typed ? ui->_address : nil);
+    NSString *address = CommittedAddress(web);
+    NSNumber *version = gTabDocumentVersions[ui->_activeTab] ?: @0;
+    return QueueUIRequest(request, ^(NSDictionary *result) {
+        if (!current() || web != ActiveBrowserPage(ui) || ![result[@"tab"] isEqual:ui->_activeTab]) return;
+        if (typed) {
+            if (!BrowserWindowReady(ui) || ![input isEqual:ui->_address.stringValue] ||
+                [(NSTextView *)ui->_address.currentEditor hasMarkedText]) return;
+        } else {
+            if (!ShellMayEdit() || ui->_window.miniaturized || !ShellMayReplaceTab(ui,ui->_activeTab)) return;
+            if (address && (![address isEqual:CommittedAddress(web)] ||
+                ![version isEqual:gTabDocumentVersions[ui->_activeTab] ?: @0])) return;
+        }
+        NSURL *url = TabDestination(ConversationString(result,@"address"));
+        if (url) [ui openAddress:url];
+        else if (typed) PanelNotice(ui->_window,@"Enter an HTTP or HTTPS address, or type words to search.");
+    });
 }
 
 static void OpenSavedThread(CrabWindowController *ui, NSDictionary *thread) {
@@ -5187,16 +5234,7 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     }
 }
 - (void)menuDidClose:(NSMenu *)menu {
-    if (menu == self->_profilePopup.menu && self->_activeTab.length) {
-        self->_updating = YES;
-        for (NSUInteger i = 0; i < self->_tabs.count; i++) {
-            if ([self->_tabs[i][@"id"] isEqual:self->_activeTab]) {
-                [self->_table selectRowIndexes:[NSIndexSet indexSetWithIndex:i] byExtendingSelection:NO];
-                break;
-            }
-        }
-        self->_updating = NO;
-    }
+    if (menu == self->_profilePopup.menu) SyncTabSelection(self,NO);
 }
 - (void)tableViewSelectionDidChange:(NSNotification *)notification {
     if (notification.object == self->_libraryTable) {
@@ -5237,21 +5275,9 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     CrabWindowController *source = ControllerForTab(tid);
     if (!source || info.draggingSource != source->_table || tableView != self->_table) return NO;
     if (source != self) return MoveBrowserTab(source, tid, self, nil, row);
-    NSInteger from = NSNotFound;
-    for (NSUInteger i = 0; i < self->_tabs.count; i++) {
-        if ([self->_tabs[i][@"id"] isEqual:tid]) { from = (NSInteger)i; break; }
-    }
+    NSInteger from = TabIndex(self,tid);
     if (from == NSNotFound) return NO;
-    NSInteger insert = row;
-    if (from < insert) insert--;
-    if (insert < 0) insert = 0;
-    if (insert >= (NSInteger)self->_tabs.count) insert = (NSInteger)self->_tabs.count - 1;
-    if (insert == from) return YES;
-    NSMutableDictionary *tab = self->_tabs[(NSUInteger)from];
-    [self->_tabs removeObjectAtIndex:(NSUInteger)from];
-    [self->_tabs insertObject:tab atIndex:(NSUInteger)insert];
-    [tableView reloadData];
-    SelectTab(self, tab[@"id"]);
+    ReorderTab(self,from,row > from ? row-1 : row);
     return YES;
 }
 - (void)tableView:(NSTableView *)tableView draggingSession:(NSDraggingSession *)session endedAtPoint:(NSPoint)screenPoint operation:(NSDragOperation)operation {
@@ -5374,30 +5400,10 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     UpdateControlAvailability(self);
 }
 - (void)navigate:(id)sender {
-    if (_retired || gLocked || ((sender || NSApp.active) && !ChosenWindow(_window)) || [(NSTextView *)_address.currentEditor hasMarkedText]) return;
+    if (_retired || !ChosenWindow(_window) || ComposingText(_window)) return;
     DismissChooser(self,NO);
-    WKWebView *web = self->_activeTab ? gViews[self->_activeTab] : nil;
-    if (!web || !self->_address) return;
-    NSString *raw = [self->_address.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    if (!raw.length) return;
     if (gUiRequest) { PanelNotice(_window, @"Another browser update is in progress. Try again."); return; }
-    // Route typed addresses, including configurable search queries and
-    // loopback hosts, through the same resolver as the rest of the browser.
-    NSData *request = [NSJSONSerialization dataWithJSONObject:@{@"kind":@"address", @"input":raw,
-        @"search":SettingsString(@"searchTemplate",@"https://duckduckgo.com/?q=%s"), @"tab":self->_activeTab} options:0 error:nil];
-    BOOL foreground = NSApp.active;
-    NSString *input = _address.stringValue;
-    InteractionCheck current = TrackInteraction(self, _window, _address);
-    QueueUIRequest(request, ^(NSDictionary *result) {
-        if (!current() || ![input isEqual:self->_address.stringValue] || web != gViews[self->_activeTab] ||
-            [(NSTextView *)self->_address.currentEditor hasMarkedText]) return;
-        if (foreground ? !BrowserWindowReady(self) : !ShellMayEdit() || self->_window.miniaturized) return;
-        if (![result[@"tab"] isEqual:self->_activeTab]) return;
-        NSString *address = ConversationString(result, @"address");
-        NSURL *url = TabDestination(address);
-        if (url) [self openAddress:url];
-        else PanelNotice(self->_window, @"Enter an HTTP or HTTPS address, or type words to search.");
-    });
+    ResolveNavigation(self,_address.stringValue,YES);
 }
 - (void)openAddress:(NSURL *)url {
     WKWebView *web = gViews[self->_activeTab];
@@ -5411,27 +5417,7 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
 }
 - (void)newTab:(id)sender { NewBrowserTab(self,nil,NO); }
 - (void)closeTab:(id)sender {
-    if (!self->_activeTab.length || self->_window.attachedSheet) return;
-    NSString *tid = self->_activeTab;
-    if (ReviewClosingDownloads(self,tid,NO,^{ [self closeTab:nil]; })) return;
-    // A final tab closes its window. Keep it in the window undo stack,
-    // without ever putting private browsing into that stack.
-    if (gWindows.count > 1 && self->_tabs.count == 1) {
-        BOOL otherTabs = NO;
-        for (NSDictionary *space in self->_spaceChoices) {
-            if (space != self->_space && [space[@"tabs"] count]) { otherTabs = YES; break; }
-        }
-        if (!otherTabs) { [self closeWindow:nil]; return; }
-    }
-    SaveActiveSpaceState(self);
-    if (!ActiveProfileIncognito(self)) {
-        NSMutableDictionary *tab = (id)TabForId(self, tid);
-        tab[@"closedAt"] = @(NSDate.date.timeIntervalSince1970);
-        [self->_space[@"recentlyClosed"] addObject:tab];
-    }
-    SyncSavedConversationForTabIfSaved(self, tid);
-    ReleaseBrowserTab(self, tid);
-    RemoveTabRow(self, tid);
+    CloseBrowserTab(self, _activeTab);
 }
 - (void)reopenTab:(id)sender {
     NSMutableArray *closed = self->_space[@"recentlyClosed"];
@@ -7039,13 +7025,7 @@ static void SelectTab(CrabWindowController *ui, NSString *tabId) {
         if ([ui->_paneItems[pid] isEqual:tabId]) { ui->_activePane = pid; break; }
     }
     if (ui->_activePane.length && tab) ui->_paneItems[ui->_activePane] = tabId;
-    ui->_updating = YES;
-    NSUInteger row = NSNotFound;
-    for (NSUInteger i = 0; i < ui->_tabs.count; i++) {
-        if ([ui->_tabs[i][@"id"] isEqual:tabId]) { row = i; break; }
-    }
-    if (row != NSNotFound) [ui->_table selectRowIndexes:[NSIndexSet indexSetWithIndex:row] byExtendingSelection:NO];
-    ui->_updating = NO;
+    SyncTabSelection(ui,NO);
     AttachPaneItems(ui);
     if (!ui->_address.currentEditor) UpdateAddress(ui);
     UpdateWindowTitle(ui);
@@ -7471,12 +7451,12 @@ static NSDictionary *ProxyGrant(NSDictionary *scope, NSString *tid, NSURL *desti
 
 static BOOL SharedPageBusy(CrabWebView *web) {
     CrabWindowController *ui = ControllerForTab(web.tabID);
-    if (!ui || ui->_retired || web.addressDraft) return YES;
+    if (!ui || ui->_retired || web.addressDraft || UnsentWork(ui,web.tabID) || ui->_window.attachedSheet) return YES;
     // A detached background tab has no editor or first responder to disturb.
     if (!web.window && ![web.tabID isEqual:ui->_activeTab]) return NO;
     NSWindow *window = ui->_window;
     return web.window != window || (NSApp.active && NSApp.keyWindow == window) ||
-        window.attachedSheet || ui->_reviewSheet || ui->_approvalSheet || ui->_handoff ||
+        ui->_reviewSheet || ui->_approvalSheet || ui->_handoff ||
         [window.firstResponder isKindOfClass:NSTextView.class] || LibraryOpensInBackground(ui);
 }
 
@@ -7750,23 +7730,27 @@ static NSString *ShellSnapshotJSON(CrabWindowController *ui, NSString *op, BOOL 
     WKWebView *web = ui->_activeTab.length ? gViews[ui->_activeTab] : nil;
     NSDictionary *tab = ui->_activeTab.length ? TabForId(ui, ui->_activeTab) : nil;
     NSString *url = CommittedAddress(web) ?: (tab[@"url"] ?: @"");
-    BOOL transient = TransientAddress(url);
-    out[@"url"] = transient ? @"" : (url ?: @"");
+    // Keep structural IDs for targeting. Even a refusal returns a snapshot,
+    // so apply the same privacy rule to every operation and every tab.
+    BOOL private = ActiveProfileIncognito(ui);
+    out[@"private"] = @(private);
+    BOOL hidden = private || TransientAddress(url);
+    out[@"url"] = hidden ? @"" : (url ?: @"");
     // A resigned field editor can leave an unsubmitted address in the
     // control. The shell gets only the document's committed address.
-    out[@"address"] = transient || ui->_address.currentEditor ? @"" : CurrentTabAddress(ui);
-    out[@"title"] = transient ? @"Sign in" : WebTitle(web, tab[@"title"]);
+    out[@"address"] = hidden || ui->_address.currentEditor ? @"" : CurrentTabAddress(ui);
+    out[@"title"] = private ? @"" : hidden ? @"Sign in" : WebTitle(web, tab[@"title"]);
     out[@"space_id"] = ui->_space[@"id"] ?: @"";
-    out[@"space_title"] = ui->_space[@"title"] ?: @"";
+    out[@"space_title"] = private ? @"" : ui->_space[@"title"] ?: @"";
     out[@"profile_id"] = ui->_space[@"profileId"] ?: @"";
     out[@"sidebar_collapsed"] = @(ui->_sidebarCollapsed);
     out[@"layout"] = ui->_layout ?: @{};
     NSMutableArray *tabs = [NSMutableArray array];
     for (NSDictionary *row in ui->_tabs) {
-        BOOL hidden = TransientAddress(row[@"url"]);
+        BOOL hidden = private || TransientAddress(row[@"url"]);
         [tabs addObject:@{
             @"id": row[@"id"] ?: @"",
-            @"title": hidden ? @"Sign in" : PageTitle(row[@"title"]),
+            @"title": private ? @"" : hidden ? @"Sign in" : PageTitle(row[@"title"]),
             @"url": hidden ? @"" : (row[@"url"] ?: @""),
             @"pinned": @([row[@"pinned"] boolValue]),
             @"sharing": CooperationBadgeForTab(row[@"id"])
@@ -7786,6 +7770,13 @@ static NSString *ShellSnapshotJSON(CrabWindowController *ui, NSString *op, BOOL 
     return data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"{\"ok\":false,\"notice\":\"snapshot encoding failed\"}";
 }
 
+static BOOL ShellMayCloseWindow(CrabWindowController *ui) {
+    for (NSDictionary *space in ui->_spaceChoices)
+        for (NSDictionary *row in space[@"tabs"])
+            if (!ShellMayReplaceTab(ui,row[@"id"])) return NO;
+    return YES;
+}
+
 static BOOL ShellMayEdit(void) {
     // WebKit owns the page's editing state. Don't try to infer from its
     // DOM whether it is safe to take the foreground tab away from a person.
@@ -7794,8 +7785,15 @@ static BOOL ShellMayEdit(void) {
     for (WKWebView *web in gViews.objectEnumerator)
         if ([web isKindOfClass:CrabWebView.class] && ((CrabWebView *)web).addressDraft) return NO;
     for (CrabWindowController *ui in gWindows) {
-        if (ui->_handoff || ui->_window.attachedSheet || ui->_settingsPanel.attachedSheet ||
+        if (ui->_handoff || ui->_window.attachedSheet || ui->_settingsPanel.attachedSheet || ui->_setupPanel.question.stringValue.length ||
             ui->_chooser || ui->_markup || ui->_pageConsent || ui->_reviewSheet || ui->_approvalSheet || EditingText(ui->_window)) return NO;
+        // A checkbox or parked field may no longer have a field editor.
+        // Closing or moving the last tab can close its whole window.
+        if (ui->_settingsPanel.visible && ui->_settingsSnapshot) {
+            NSMutableDictionary *shown = ui->_settingsSnapshot.mutableCopy;
+            shown[@"defaultZoom"] = [shown[@"defaultZoom"] stringValue];
+            if (![shown isEqual:SettingsFields(ui)]) return NO;
+        }
     }
     for (NSWindow *window in NSApp.windows) {
         if (window.visible && (window.attachedSheet || EditingText(window))) return NO;
@@ -7822,7 +7820,8 @@ static NSString *HandleShellControlRequest(CrabWindowController *ui, NSString *l
     if ([op isEqual:@"review_request"])
         return ShellSnapshotJSON(ui, op, NO, @"Choose Agent → Review Request in CrabScape");
     if (!ShellMayEdit() || (ui->_window.miniaturized && ![op isEqual:@"quit"]))
-        return ShellSnapshotJSON(ui, op, NO, @"Browser in use. Finish address edits and reviews, then leave the window in the background.");
+        return ShellSnapshotJSON(ui, op, NO, @"Browser in use. Finish edits and reviews, then leave the window in the background.");
+    NSString *busy = @"Browser in use. Finish pending edits and page requests first.";
     if ([op isEqual:@"new_window"] || [op isEqual:@"tear_out"]) {
         NSString *tid = ShellArgString(req, @[@"item", @"tab_id"]);
         BOOL tear = [op isEqual:@"tear_out"];
@@ -7843,7 +7842,7 @@ static NSString *HandleShellControlRequest(CrabWindowController *ui, NSString *l
         return ShellSnapshotJSON(ui, op, YES, @"");
     }
     if ([op isEqual:@"close_window"]) {
-        if (ui->_window.attachedSheet) return ShellSnapshotJSON(ui, op, NO, @"Finish the current sheet first");
+        if (!ShellMayCloseWindow(ui)) return ShellSnapshotJSON(ui, op, NO, busy);
         if (ActiveDownloads(ui->_windowId,nil).count) return ShellSnapshotJSON(ui, op, NO, @"Downloads are active in this window.");
         [ui closeWindow:nil];
         return ShellSnapshotJSON(FrontWindow(), op, ui->_retired || gClosed, @"");
@@ -7854,11 +7853,13 @@ static NSString *HandleShellControlRequest(CrabWindowController *ui, NSString *l
     }
     if ([op isEqualToString:@"navigate"]) {
         NSString *url = ShellArgString(req, @[@"url"]);
+        NSString *tid = ShellArgString(req, @[@"tab_id", @"id", @"tab", @"item"]);
         if (!url.length) return ShellSnapshotJSON(ui, op, NO, @"navigate needs url");
         if (!ui->_activeTab.length) return ShellSnapshotJSON(ui, op, NO, @"No active tab");
-        ui->_address.stringValue = url;
-        [ui navigate:nil];
-        return ShellSnapshotJSON(ui, op, YES, @"navigation requested");
+        if (tid.length && ![tid isEqual:ui->_activeTab]) return ShellSnapshotJSON(ui, op, NO, @"The selected tab changed.");
+        if (!ShellMayReplaceTab(ui,ui->_activeTab)) return ShellSnapshotJSON(ui, op, NO, busy);
+        BOOL queued = ResolveNavigation(ui,url,NO);
+        return ShellSnapshotJSON(ui, op, queued, queued ? @"navigation requested" : @"Couldn’t request navigation.");
     }
     if ([op isEqualToString:@"new_tab"]) {
         NSString *url = ShellArgString(req, @[@"url"]);
@@ -7877,15 +7878,15 @@ static NSString *HandleShellControlRequest(CrabWindowController *ui, NSString *l
         return ShellSnapshotJSON(ui, op, YES, @"");
     }
     if ([op isEqualToString:@"close_tab"]) {
-        if (ui->_window.attachedSheet) return ShellSnapshotJSON(ui, op, NO, @"Finish the current sheet first");
         NSString *tid = ShellArgString(req, @[@"tab_id", @"id", @"tab", @"item"]);
-        if (tid.length && !TabForId(ui, tid)) return ShellSnapshotJSON(ui, op, NO, @"Unknown tab");
-        if (!tid.length && !ui->_activeTab.length) return ShellSnapshotJSON(ui, op, NO, @"No active tab");
-        if (ActiveDownloads(ui->_windowId,tid.length ? tid : ui->_activeTab).count)
+        if (!tid.length) tid = ui->_activeTab;
+        if (!tid.length) return ShellSnapshotJSON(ui, op, NO, @"No active tab");
+        if (!TabForId(ui, tid)) return ShellSnapshotJSON(ui, op, NO, @"Unknown tab");
+        if (!ShellMayReplaceTab(ui,tid)) return ShellSnapshotJSON(ui, op, NO, busy);
+        if (ActiveDownloads(ui->_windowId,tid).count)
             return ShellSnapshotJSON(ui, op, NO, @"This tab has an active download.");
-        if (tid.length && ![tid isEqualToString:ui->_activeTab]) SelectTab(ui, tid);
-        [ui closeTab:nil];
-        return ShellSnapshotJSON(ui->_retired ? FrontWindow() : ui, op, YES, @"");
+        BOOL closed = CloseBrowserTab(ui,tid);
+        return ShellSnapshotJSON(ui->_retired ? FrontWindow() : ui, op, closed, closed ? @"" : @"Couldn’t close the tab.");
     }
     if ([op isEqualToString:@"split"]) {
         NSString *arr = ShellArgString(req, @[@"arrangement", @"orientation", @"direction", @"axis"]);
@@ -7935,10 +7936,7 @@ static NSString *HandleShellControlRequest(CrabWindowController *ui, NSString *l
     if ([op isEqualToString:@"move_tab"]) {
         NSString *tid = ShellArgString(req, @[@"tab_id", @"id", @"tab", @"item"]);
         if (!tid.length) tid = ui->_activeTab ?: @"";
-        NSInteger from = NSNotFound;
-        for (NSUInteger i = 0; i < ui->_tabs.count; i++) {
-            if ([ui->_tabs[i][@"id"] isEqualToString:tid]) { from = (NSInteger)i; break; }
-        }
+        NSInteger from = TabIndex(ui,tid);
         if (from == NSNotFound) return ShellSnapshotJSON(ui, op, NO, @"Unknown tab");
         NSInteger insert = from;
         NSString *dir = ShellArgString(req, @[@"direction", @"to"]);
@@ -7950,15 +7948,7 @@ static NSString *HandleShellControlRequest(CrabWindowController *ui, NSString *l
         } else {
             insert = from - 1;
         }
-        if (insert < 0) insert = 0;
-        if (insert >= (NSInteger)ui->_tabs.count) insert = (NSInteger)ui->_tabs.count - 1;
-        if (insert != from) {
-            NSMutableDictionary *row = ui->_tabs[(NSUInteger)from];
-            [ui->_tabs removeObjectAtIndex:(NSUInteger)from];
-            [ui->_tabs insertObject:row atIndex:(NSUInteger)insert];
-            [ui->_table reloadData];
-        }
-        SelectTab(ui, tid);
+        ReorderTab(ui,from,insert);
         return ShellSnapshotJSON(ui, op, YES, @"");
     }
     if ([op isEqualToString:@"move_tab_beside"]) {
@@ -7991,6 +7981,7 @@ static NSString *HandleShellControlRequest(CrabWindowController *ui, NSString *l
     }
     if ([op isEqualToString:@"quit"]) {
         if (ActiveDownloads(nil,nil).count) return ShellSnapshotJSON(ui, op, NO, @"Downloads are active.");
+        for (CrabWindowController *owner in gWindows) if (!ShellMayCloseWindow(owner)) return ShellSnapshotJSON(ui, op, NO, busy);
         BOOL ok = RequestQuit();
         return ShellSnapshotJSON(ui, op, ok, ok ? @"quitting" : @"Couldn’t save the windows. Check available space and try again.");
     }
