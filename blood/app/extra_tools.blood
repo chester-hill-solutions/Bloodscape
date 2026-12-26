@@ -130,7 +130,7 @@ priv fn fill_saved_login(mut p: LocalProvider, approval: ParkedCall, args: Map<s
     extra_result(call, std.json.encode(out), "Saved credential entered into the field; value not returned.", .PageContent)
 }
 
-pub fn extra_tool(mut p: LocalProvider, call: CallContext, frame_id: str) -> Result<Option<crab.protocol.ToolResult>, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
+pub fn extra_tool(mut p: LocalProvider, call: CallContext, frame_id: str, shared: bool) -> Result<Option<crab.protocol.ToolResult>, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
     let args_res: Result<Map<str, std.json.Value>, ProviderError> = try { .Ok(parse_args(call.arguments.clone())?) } catch { e => .Err(e) }
     let args = match args_res { .Ok(a) => a, .Err(e) => return .Err(e) }
     let grant = call.grant.clone()
@@ -356,7 +356,7 @@ pub fn extra_tool(mut p: LocalProvider, call: CallContext, frame_id: str) -> Res
     if tool == "ask_user" || tool == "request_permission" {
         return begin_person_prompt(mut p, call, args)
     }
-    match catalog_tool(mut p, call.clone(), args.clone(), grant.clone(), frame_id) {
+    match catalog_tool(mut p, call.clone(), args.clone(), grant.clone(), frame_id, shared) {
         .Ok(.Some(tr)) => return .Ok(.Some(tr))
         .Ok(.None) => {}
         .Err(e) => return .Err(e)

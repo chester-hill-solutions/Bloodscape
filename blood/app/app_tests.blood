@@ -1505,9 +1505,15 @@ test "cooperation invalidates parked approvals, resume reads and stale reshares"
         match p.execute(act) { .Err(e) => assert e.code == "fresh_read_required", _ => assert false }
         let _ = p.shared_fresh.insert(replacement.read_key())
         match p.execute(act) { .Err(e) => assert e.code == "confirmation_required", _ => assert false }
+        c.shares[0].page_revision = "replacement-document"
+        assert crab.state.save_cooperation(path, c)
+        match p.execute(act) { .Err(e) => assert e.code == "fresh_read_required", _ => assert false }
+        let _ = p.shared_fresh.insert(c.shares[0].read_key())
+        match p.resolve_approval(2, .AllowOnce) { .Err(e) => assert e.code == "stale_approval", _ => assert false }
+        match p.execute(act) { .Err(e) => assert e.code == "confirmation_required", _ => assert false }
         assert c.take_over("si_personal")
         assert crab.state.save_cooperation(path, c)
-        match p.resolve_approval(2, .AllowOnce) { .Err(e) => assert e.code == "foreign_item", _ => assert false }
+        match p.resolve_approval(3, .AllowOnce) { .Err(e) => assert e.code == "foreign_item", _ => assert false }
         assert p.parked.is_empty()
         std.sys.write_text(path, "{broken")?
         let broken = crab.state.load_cooperation(path)

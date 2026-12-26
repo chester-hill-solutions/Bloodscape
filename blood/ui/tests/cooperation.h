@@ -188,17 +188,24 @@ static void TestTabConsent(CrabWindowController *ui, CrabWebView *web) {
         shares[0] = share;
         return YES;
     }));
-    NSDictionary *scope = @{@"tabId":tid, @"sessionID":writer[@"id"], @"generation":@"1", @"sharedAt":@"123.125"};
-    CHECK(ProxyMayAccess(scope,tid,nil));
-    CHECK(!ProxyMayAccess(scope,tid,[NSURL URLWithString:@"https://name@review.example.test/path"]));
-    CHECK(!ProxyMayAccess(scope,tid,[NSURL URLWithString:@"https://review.example.test/oauth?code=example"]));
-    CHECK(!ProxyMayAccess(scope,tid,[NSURL URLWithString:@"https://other.example.test"]));
+    NSDictionary *scope = @{@"tabId":tid, @"sessionID":writer[@"id"], @"generation":@"1", @"sharedAt":@"123.125",
+        @"origin":origin, @"profileID":share[@"profileID"], @"access":@"read"};
+    CHECK(ProxyGrant(scope,tid,nil));
+    NSMutableDictionary *changedScope = scope.mutableCopy;
+    changedScope[@"origin"] = @"https://different.example.test";
+    CHECK(!ProxyGrant(changedScope,tid,nil));
+    changedScope[@"origin"] = origin;
+    changedScope[@"profileID"] = @"another";
+    CHECK(!ProxyGrant(changedScope,tid,nil));
+    CHECK(!ProxyGrant(scope,tid,[NSURL URLWithString:@"https://name@review.example.test/path"]));
+    CHECK(!ProxyGrant(scope,tid,[NSURL URLWithString:@"https://review.example.test/oauth?code=example"]));
+    CHECK(!ProxyGrant(scope,tid,[NSURL URLWithString:@"https://other.example.test"]));
     CHECK(WritePrivateJSON(path, (@{@"sessions":@[writer,writer]})));
-    CHECK(!ProxyMayAccess(scope,tid,nil));
+    CHECK(!ProxyGrant(scope,tid,nil));
     CHECK(WritePrivateJSON(path, registry));
     CHECK(BNKWithStoreLock(CooperationFilePath(), ^BOOL{
         RevokeShare(share);
-        CHECK(ShareInRoot(LoadCooperationRoot(),tid) && !ProxyMayAccess(scope,tid,nil));
+        CHECK(ShareInRoot(LoadCooperationRoot(),tid) && !ProxyGrant(scope,tid,nil));
         return YES;
     }));
     FlushRevocations();

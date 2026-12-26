@@ -362,10 +362,20 @@ Call `ask_user`, `request_permission` and `fill_secret` individually, outside `r
   authorized write claims one. Reads, failed writes and observer calls do not.
 - The authenticated local `agent-tab.sock` and `agent-tab.token` (0600) route
   page calls to WebKit in the UI process. Each call is bound to the live tab,
-  exact origin, profile, session and generation. Read the page after sharing,
-  handback, resume and navigation before acting. Shared access excludes tab
-  organization, credentials, cookie export and other tabs. Crossing origins,
-  stopping a share or disconnecting ends access.
+  exact origin, profile, session and generation. A reload at the same URL or a
+  change of address within a page invalidates previous reads and approvals.
+  Read the page again after sharing, handback, resume or navigation. A wait can
+  follow an approved navigation within the origin; it cannot authorize a write.
+  Crossing origins, stopping a share or disconnecting ends access.
+- **Working beside an agent:** reads can continue while you type. Actions on
+  a visible tab return `person_busy` while its window is active or you have
+  a draft, editor or review open. A focused web form or selected text also
+  blocks editing and navigation. A background tab stays in the background.
+  Shared clicks and text entry address elements without taking keyboard
+  focus; `press_key` requires an agent-owned tab. For a tall shared page,
+  `screenshot` captures the viewport and reports `is_truncated` when a full
+  page was requested. Sharing excludes prior documents’ console messages,
+  network logs, tab organization, credentials, cookie export and other tabs.
 - **CLI utilities**: `crab settings [get|reset|set KEY VALUE]` manages
   `settings.json` (search template, default zoom, download directory, session
   restore). **Settings…** (`⌘,`) reads the same file. **Save** writes the

@@ -88,6 +88,8 @@ static BOOL CanDownload(BNKTab *tab) {
 - (void)webView:(WKWebView *)view didCommitNavigation:(WKNavigation *)nav {
     if (self.provisional == nav) self.provisional = nil;
     self.navigationRevision++;
+    // A share of this document must not reveal a previous site's log.
+    if (NavigationHost(view)) [self.console removeAllObjects];
 }
 - (void)webView:(WKWebView *)view didFinishNavigation:(WKNavigation *)nav {
     if (self.provisional == nav) self.provisional = nil;

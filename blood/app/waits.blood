@@ -168,7 +168,7 @@ priv fn run_wait(mut p: LocalProvider, request: PageWait, deferred: bool) -> Res
 priv fn wait_revoked(p: LocalProvider, w: PageWait, coop: crab.state.CooperationFile) -> bool {
     if coop.schema_version != 1 || coop.agents_paused || coop.agent_epoch != p.agent_epoch { return true }
     if coop.find_share(w.tab) is .Some(s) {
-        return coop.paused || s.taken_over || s.session_id != w.call.session_id || w.share_key != .Some(s.read_key())
+        return coop.paused || s.taken_over || s.session_id != w.call.session_id || w.share_key != .Some(s.grant_key())
     }
     w.share_key.is_some() || coop.person_tabs.contains(w.tab) || !item_owned_by_profile(p.workspace, w.call.grant.profile_id.raw_value, w.tab)
 }

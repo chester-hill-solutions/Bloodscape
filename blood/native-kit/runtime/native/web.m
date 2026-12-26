@@ -18,6 +18,12 @@ uint64_t bnk_host_has_events(const void *bytes, size_t len) {
 static NSString *ProxySocketPath;
 static NSDictionary *ProxyScope;
 NSView *BNKView(NSString *tab) { return tabs[tab ?: @"default"].web; }
+NSString *BNKMainDocument(NSString *key) {
+    BNKTab *tab = tabs[key];
+    NSString *document = tab.mainDocument;
+    if (!document || tab.provisional || !tab.documents[document]) return nil;
+    return document;
+}
 NSDictionary *BNKRecentPermission(NSString *tab) { return [tabs[tab ?: @"default"] recentPermission]; }
 NSArray *BNKPageRequests(NSString *tab) { return [tabs[tab] pageRequests]; }
 void BNKCancelPageRequests(NSString *tab) { [tabs[tab] resetPageRequests]; }

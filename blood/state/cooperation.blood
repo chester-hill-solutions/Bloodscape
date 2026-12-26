@@ -12,14 +12,22 @@ pub struct CooperationShare {
     pub shared_at: f64 = 0.0
     pub generation: u64 = 1
     @std.Json(omit_empty)
+    pub page_revision: str = ""
+    @std.Json(omit_empty)
     pub handback_note: Option<str> = .None
     pub origin: str = ""
     pub taken_over: bool = false
 }
 
 // The timestamp distinguishes a new share after Stop from generation 1 of the old share.
+pub fn CooperationShare.grant_key(s: CooperationShare) -> str {
+    "${s.session_id}|${s.tab_id}|${s.profile_id}|${s.origin}|${s.generation}|${s.shared_at}"
+}
+
+// A wait can follow a navigation. A write or an approval can only apply to
+// the page read by this session, even when the address has not changed.
 pub fn CooperationShare.read_key(s: CooperationShare) -> str {
-    "${s.session_id}|${s.tab_id}|${s.generation}|${s.shared_at}"
+    "${s.grant_key()}|${s.page_revision}"
 }
 
 @derive(std.Json, std.Eq, std.Show)

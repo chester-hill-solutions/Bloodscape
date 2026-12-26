@@ -96,6 +96,14 @@ pub fn script(name: str) -> str {
               }, true);
               addEventListener('pageshow', e => { if (e.isTrusted && !id) start(); }, true);
               const current = wanted => !!id && id === wanted && document === initialDocument;
+              // AppKit cannot see a caret or a selection inside WebKit.
+              // Check in the same isolated-world turn as the mutation.
+              const editing = () => {
+                let el = document.activeElement;
+                while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
+                return el?.isContentEditable || el?.matches('input,textarea,select,iframe,frame') ||
+                  getSelection()?.isCollapsed === false;
+              };
               // DOMContentLoaded is later than readyState=interactive when
               // deferred scripts are still running. Ignore synthetic events.
               let parsed = document.readyState === 'complete';
@@ -175,7 +183,7 @@ pub fn script(name: str) -> str {
                 const y = box.y + owner.clientTop + parseFloat(style.paddingTop) + point.y;
                 return document.elementFromPoint(x,y) === owner ? {x,y} : null;
               };
-              Object.defineProperty(globalThis,'__bnkFrame',{value:Object.freeze({current, describe, translate, remember, lookup, matches, roleOf, observe, sensitive})});
+              Object.defineProperty(globalThis,'__bnkFrame',{value:Object.freeze({current, describe, translate, remember, lookup, matches, roleOf, observe, sensitive, editing})});
               start();
             })();
         "#,
@@ -257,7 +265,7 @@ pub fn script(name: str) -> str {
               action==='scroll' ? window : document.activeElement;
             const end = performance.now()+Math.max(0,(options.timeoutMs??15000)-150);
             let el = resolve();
-            while (!el && !locator?.startsWith('aria-ref=') && performance.now()<end) {
+            while (!el && !options.sharedOrigin && !locator?.startsWith('aria-ref=') && performance.now()<end) {
               await new Promise(done=>setTimeout(done,30)); el = resolve();
             }
             if (options.frameId && !globalThis.__bnkFrame?.current(options.frameId)) throw Error('BNK_FRAME_GONE');
@@ -336,7 +344,8 @@ pub fn script(name: str) -> str {
             if (action==='click') {
               el.scrollIntoView({block:'nearest',behavior:'instant'});
               const r=el.getBoundingClientRect();
-              el.focus(); el.click();
+              if (!options.sharedOrigin) el.focus();
+              el.click();
               return {x:r.x+r.width/2,y:r.y+r.height/2,role,coordinates:self===top?'tab_viewport':'frame_viewport'};
             }
             if (action==='type') {
@@ -359,7 +368,7 @@ pub fn script(name: str) -> str {
                 if (text===undefined) return true;
                 // No focus change or page callback between validation and write.
                 globalThis.__bnkFrame.sensitive(el);
-              } else el.focus();
+              } else if (!options.sharedOrigin) el.focus();
               if (!password && el.isContentEditable) el.textContent = (clear?'':el.textContent)+text;
               else {
                 if (el.readOnly || !['INPUT','TEXTAREA'].includes(el.tagName) || el.type==='file')
@@ -374,6 +383,7 @@ pub fn script(name: str) -> str {
         "#,
         "preview_send" => r#"return dispatchEvent(new CustomEvent('native-message',{detail:options.message}));"#,
         "preview_trace" => r#"
+            if (options.sharedOrigin) return [];
             const events = performance.getEntriesByType('resource').slice(-200).map(e=>({
               url:e.name.slice(0,2048),type:e.initiatorType,start:e.startTime,duration:e.duration,
               bytes:e.transferSize,status:e.responseStatus||0}));

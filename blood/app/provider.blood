@@ -475,16 +475,22 @@ priv struct ProxyScope {
     tokenFile: str
     sessionID: str
     tabId: str
+    profileID: str
+    origin: str
     generation: str
     sharedAt: str
+    pageRevision: str
+    access: str
 }
 
-priv fn scope_proxy(support: str, share: crab.state.CooperationShare) needs { kit.Native } {
+priv fn scope_proxy(support: str, share: crab.state.CooperationShare, access: str = "observe") needs { kit.Native } {
     let _ = kit.call("preview_set_proxy", std.json.encode(ProxyScope {
         socket: std.path.join(support, "agent-tab.sock"),
         tokenFile: std.path.join(support, "agent-tab.token"),
         sessionID: share.session_id.clone(), tabId: share.tab_id.clone(),
+        profileID: share.profile_id.clone(), origin: share.origin.clone(),
         generation: std.text.show(share.generation), sharedAt: std.text.show(share.shared_at),
+        pageRevision: share.page_revision.clone(), access: access.clone(),
     }))
 }
 
@@ -897,7 +903,7 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext, confirmed: Option<Park
         let handle = match required_str(args.clone(), "handle") { .Ok(s) => s, .Err(e) => return .Err(e) }
         let item_id = try { resolve_tab(p.clone(), grant.clone(), tab_id_raw.clone())? } catch { e => return .Err(e) }
         ensure_engine_tab(mut p, item_id.clone())
-        let delivery = try { p.engine.click(item_id, handle)? } catch { e => return .Err(map_engine_error(e)) }
+        let delivery = try { p.engine.click(item_id, handle, share_key.is_some())? } catch { e => return .Err(map_engine_error(e)) }
         let page = delivery.page
         sync_url(mut p, item_id.clone(), page.url.clone())
         let out = "{\"tab_id\":"
@@ -1198,7 +1204,7 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext, confirmed: Option<Park
         let note = "Native media via Blood Native Kit."
         return .Ok(crab.protocol.ToolResult { tool: call.tool.clone(), provenance: .AppState, data: resp, note: .Some(note), call_id: .None })
     }
-    match extra_tool(mut p, call.clone(), frame_id) {
+    match extra_tool(mut p, call.clone(), frame_id, share_key.is_some()) {
         .Ok(.Some(tr)) => return .Ok(tr)
         .Ok(.None) => {}
         .Err(e) => return .Err(e)
@@ -1392,10 +1398,12 @@ priv fn execute_checked(mut p: LocalProvider, call: CallContext, confirmed: Opti
     if reserve && !change_writer(p.support_dir, call.session_id, tab_id, .Claim) {
         return .Err(tab_refusal(tab_id, "foreign_item", "Unable to reserve this tab for the session."))
     }
-    if share is .Some(s) {
-        scope_proxy(p.support_dir, s)
+    let reads_page = capability is .ReadPage && !page_wait_tool(tool) && tool != "get_dialog" && tool != "get_surfaces"
+    let wait_grant: Option<str> = if share is .Some(s) {
+        scope_proxy(p.support_dir, s, if write { "write" } else if reads_page { "read" } else { "observe" })
         let _ = p.engine.register_shared_tab(tab_id, s.origin)
-    }
+        .Some(s.grant_key())
+    } else { .None }
     if share is .None && (own || tool == "open_tab" || tool == "restore_last_closed") && !p.support_dir.is_empty() &&
         crab.protocol.grant_permits(grant, .ActTabsOwn) && p.engine.download_directory.is_empty() {
         let dir = std.path.join(p.support_dir, "Agent Downloads")
@@ -1404,9 +1412,12 @@ priv fn execute_checked(mut p: LocalProvider, call: CallContext, confirmed: Opti
             p.engine.download_directory = dir
         }
     }
-    let result = dispatch(mut p, ecall, confirmed, frame_id, frame_url, share_key, deferred)
+    let result = dispatch(mut p, ecall, confirmed, frame_id, frame_url, wait_grant, deferred)
     if share is .Some(_) {
         let _ = kit.call("preview_set_proxy", "{\"socket\":\"\"}")
+        if result is .Err(e) && (e.code == "fresh_read_required" || e.code == "stale_authority") {
+            if share_key is .Some(key) { let _ = p.shared_fresh.remove(key) }
+        }
     }
     if result is .Err(e) && e.code == "wait_pending" {
         // The navigation has already happened. Keep its writer reservation
@@ -1427,7 +1438,12 @@ priv fn execute_checked(mut p: LocalProvider, call: CallContext, confirmed: Opti
     match result {
         .Ok(tr) => {
             if share_key is .Some(key) {
-                if capability is .ReadPage && !page_wait_tool(tool) && tool != "get_dialog" && tool != "get_surfaces" {
+                if reads_page {
+                    // Bound the cache to one document per session and tab.
+                    let prefix = "${call.session_id}|$tab_id|"
+                    for prior in p.shared_fresh.clone().items_view() {
+                        if prior.starts_with(prefix) { let _ = p.shared_fresh.remove(prior) }
+                    }
                     let _ = p.shared_fresh.insert(key.clone())
                 }
                 if tool == "navigate" || tool == "handle_dialog" || tool == "cancel_surface" {

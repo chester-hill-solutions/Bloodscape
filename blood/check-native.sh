@@ -15,6 +15,7 @@ if [[ -z "$crab" ]]; then
     crab="$scratch/crab"
     (cd ..; blood build crab.app.main -o "$crab")
 fi
+(cd ..; blood run crab.app.fixture.main > "$scratch/hooks.json")
 cc=(xcrun clang -fobjc-arc -Wall -Wextra -Werror -framework AppKit -framework WebKit -framework Security)
 kit=native-kit/runtime
 

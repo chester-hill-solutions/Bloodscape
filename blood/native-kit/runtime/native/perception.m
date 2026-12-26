@@ -9,10 +9,14 @@ void PageScript(BNKTab *tab, NSString *body, Object args, BOOL isolated, Reply d
     // Verify inside the same script invocation as the operation, including
     // on every wait retry. Never fall back to the main document on failure.
     if (wanted) body = [@"if (!globalThis.__bnkFrame?.current(options.frameId)) throw Error('BNK_FRAME_GONE');\n" stringByAppendingString:body];
+    if (args[@"sharedDocument"]) body = [@"if (!top.__bnkFrame?.current(options.sharedDocument) || top.location.href !== new URL(options.sharedAddress).href) throw Error('BNK_PAGE_CHANGED');\n"
+        "if (options.sharedWrite && (top.__bnkFrame.editing() || globalThis.__bnkFrame.editing())) throw Error('BNK_PERSON_BUSY');\n" stringByAppendingString:body];
     if (args[@"sharedOrigin"] && (isolated || wanted)) body = [@"if (globalThis.origin === 'null' || globalThis.origin !== options.sharedOrigin) throw Error('BNK_ORIGIN_CHANGED');\n" stringByAppendingString:body];
     [tab.web callAsyncJavaScript:body arguments:@{@"options":args} inFrame:frame inContentWorld:world
         completionHandler:^(id value, NSError *error) {
             NSString *message = error.userInfo[@"WKJavaScriptExceptionMessage"];
+            if ([message containsString:@"BNK_PAGE_CHANGED"]) return done(Problem(@"fresh_read_required",@"The shared page changed. Read it again."));
+            if ([message containsString:@"BNK_PERSON_BUSY"]) return done(Problem(@"person_busy",@"The person is editing or has selected text in this page."));
             if (wanted && (error.code == WKErrorJavaScriptInvalidFrameTarget || [message containsString:@"BNK_FRAME_GONE"]))
                 return done(Problem(@"no_such_frame",@"The frame document changed. Call list_frames again."));
             if ([message containsString:@"BNK_FRAME_TARGET"]) return done(Problem(@"not_actionable",@"Choose the target inside the frame with list_frames and get_element_handles."));
@@ -123,16 +127,18 @@ void Perceive(BNKTab *tab, NSString *name, Object args, NSString *script, Reply 
     PageScript(tab,script,args,YES,^(Object js) {
         if (js[@"error"]) return done(js);
         if ([name isEqual:@"preview_trace"]) {
-            NSArray *events = [tab.network arrayByAddingObjectsFromArray:js[@"value"]];
+            NSArray *events = args[@"sharedOrigin"] ? @[] : [tab.network arrayByAddingObjectsFromArray:js[@"value"]];
             Object trace = @{@"consoleEntries":tab.console.copy, @"networkEntries":events};
-            if ([args[@"clear"] boolValue]) { [tab.console removeAllObjects]; [tab.network removeAllObjects]; }
+            if (!args[@"sharedOrigin"] && [args[@"clear"] boolValue]) { [tab.console removeAllObjects]; [tab.network removeAllObjects]; }
             return done(trace);
         }
         if ([args[@"compact"] boolValue]) return done(js[@"value"]);
         NSMutableDictionary *snapshot = [tab.status mutableCopy];
         [snapshot addEntriesFromDictionary:js[@"value"]];
-        snapshot[@"consoleEntries"] = tab.console.copy;
-        snapshot[@"networkEntries"] = tab.network.copy;
+        if (!args[@"sharedOrigin"]) {
+            snapshot[@"consoleEntries"] = tab.console.copy;
+            snapshot[@"networkEntries"] = tab.network.copy;
+        }
         NSString *output = args[@"output"];
         if (!output && [args[@"save"] boolValue]) output = [NSTemporaryDirectory() stringByAppendingPathComponent:
             [NSUUID.UUID.UUIDString stringByAppendingPathExtension:@"png"]];

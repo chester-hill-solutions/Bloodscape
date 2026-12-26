@@ -91,6 +91,7 @@ static void RequestLink(CrabWebView *web, NSURL *url, NSString *via, NSString *m
     self.activatedLink = nil;
 }
 - (void)bnkStartedNavigation:(WKNavigation *)navigation {
+    InvalidateSharedRead(self);
     [self clearLinkInput];
     self.blockedLink = nil;
     self.pageError = nil;

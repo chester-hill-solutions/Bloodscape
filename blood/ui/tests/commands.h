@@ -66,6 +66,161 @@ static NSDictionary *RunCLI(NSString *executable, NSArray *args) {
     return data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
 }
 
+// The actual stdio client, UI socket and WebKit document participate. All
+// pages are inline fixtures, with no contact to a web server.
+static void TestSharedPage(CrabWindowController *ui, NSDictionary *writer,
+                           void (^send)(NSNumber *, NSString *, NSDictionary *), NSDictionary *(^receive)(NSNumber *)) {
+    NSWindow *window = ui->_window;
+    NSString *prior = ui->_activeTab;
+    NewBrowserTab(ui,nil,NO);
+    NSString *tid = ui->_activeTab;
+    CrabWebView *web = (id)gViews[tid];
+    CHECK(web == BNKView(tid) && web.window == window && [window makeFirstResponder:web]);
+    NSURL *url = [NSURL URLWithString:@"https://review.example.test/report"];
+    void (^load)(NSString *) = ^(NSString *title) {
+        NSString *html = [NSString stringWithFormat:@"<title>%@</title><p>Local report</p><input id='note' value='draft'>"
+            "<button id='check' onclick='this.textContent=\"Done\"'>Ready</button><div style='height:3000px'></div>"
+            "<script>console.log(document.title+' message')</script>", title];
+        [web loadHTMLString:html baseURL:url];
+        Until(^BOOL{ return !web.loading && [web.title isEqual:title] && [web.URL isEqual:url]; });
+    };
+    load(@"First");
+    CHECK(UpdateCooperation(^BOOL(NSMutableDictionary *root, NSMutableArray *shares) {
+        (void)root;
+        [shares addObject:@{@"tabID":tid, @"profileID":ui->_space[@"profileId"], @"sessionID":writer[@"id"],
+            @"origin":WebOrigin(url), @"sharedAt":@456.125, @"generation":@1, @"takenOver":@NO}];
+        return YES;
+    }));
+    __block NSUInteger next = 20;
+    NSDictionary *(^call)(NSString *, NSDictionary *) = ^NSDictionary *(NSString *tool, NSDictionary *args) {
+        NSMutableDictionary *input = args.mutableCopy;
+        if (![tool isEqual:@"get_cooperation"]) input[@"tab_id"] = tid;
+        NSNumber *rid = @(next++);
+        send(rid, @"tools/call", @{@"name":tool, @"arguments":input});
+        NSDictionary *reply = receive(rid);
+        NSMutableDictionary *result = [reply[@"structuredContent"] mutableCopy];
+        CHECK(result);
+        if (result[@"data"]) result[@"data"] = [NSJSONSerialization JSONObjectWithData:
+            [result[@"data"] dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+        return result;
+    };
+    NSDictionary *field = @{@"selector":@"#note"}, *edit = @{@"selector":@"#note", @"value":@"written"};
+    CHECK([call(@"set_field",edit)[@"code"] isEqual:@"fresh_read_required"]);
+    CHECK([call(@"get_field",field).description containsString:@"draft"]);
+    CHECK([call(@"set_field",edit)[@"tool"] isEqual:@"set_field"]);
+    CHECK([call(@"get_field",field).description containsString:@"written"]);
+    CHECK([call(@"get_console",@{}).description containsString:@"First message"]);
+    load(@"Replacement");
+    CHECK([call(@"set_field",edit)[@"code"] isEqual:@"fresh_read_required"]);
+    CHECK([call(@"wait_for_selector",field)[@"tool"] isEqual:@"wait_for_selector"]);
+    CHECK([call(@"set_field",edit)[@"code"] isEqual:@"fresh_read_required"]);
+    NSString *log = call(@"get_console",@{}).description;
+    CHECK([log containsString:@"Replacement message"] && ![log containsString:@"First message"]);
+    CHECK([call(@"get_field",field).description containsString:@"draft"]);
+    Choose(window,^{
+        CHECK([call(@"set_field",edit)[@"code"] isEqual:@"person_busy"]);
+    });
+    CHECK([window makeFirstResponder:ui->_address]);
+    NSTextView *editor = (id)ui->_address.currentEditor;
+    editor.string = @"working address";
+    [editor setMarkedText:@"かな" selectedRange:NSMakeRange(1,0) replacementRange:NSMakeRange(2,4)];
+    NSRange marked = editor.markedRange, selection = editor.selectedRange;
+    NSString *text = editor.string.copy;
+    CHECK([call(@"get_page_text",@{}).description containsString:@"Local report"]);
+    CHECK([call(@"set_field",edit)[@"code"] isEqual:@"person_busy"]);
+    CHECK([window.firstResponder isEqual:editor] && [editor.string isEqual:text] && editor.hasMarkedText &&
+          NSEqualRanges(editor.markedRange,marked) && NSEqualRanges(editor.selectedRange,selection));
+    [editor unmarkText];
+    editor.string = url.absoluteString;
+    CHECK([window makeFirstResponder:web]);
+    CHECK([call(@"get_field",field).description containsString:@"draft"]);
+    CHECK([PageString(web,@"history.pushState({},'', '/report?page=2'); location.search") isEqual:@"?page=2"]);
+    Until(^BOOL{ return [web.URL.query isEqual:@"page=2"] && !web.sharedRead; });
+    CHECK([call(@"set_field",edit)[@"code"] isEqual:@"fresh_read_required"]);
+    CHECK([call(@"get_field",field).description containsString:@"draft"]);
+    CHECK([PageString(web,@"note.focus();note.setSelectionRange(1,4);document.activeElement.id") isEqual:@"note"]);
+    CHECK([call(@"set_field",edit)[@"code"] isEqual:@"person_busy"]);
+    CHECK([PageString(web,@"[note.value,note.selectionStart,note.selectionEnd].join(',')") isEqual:@"draft,1,4"]);
+    CHECK([PageString(web,@"note.blur();getSelection().selectAllChildren(document.querySelector('p'));getSelection().toString()")
+        isEqual:@"Local report"]);
+    CHECK([call(@"set_field",edit)[@"code"] isEqual:@"person_busy"]);
+    CHECK([PageString(web,@"getSelection().removeAllRanges();getSelection().toString()") isEqual:@""]);
+    CHECK([call(@"set_field",edit)[@"tool"] isEqual:@"set_field"]);
+    // Leave a real WebKit reply outstanding while another process holds
+    // the cooperation lock. It must not renew access to the old revision.
+    NSDictionary *grant = ShareInRoot(LoadCooperationRoot(),tid);
+    NSDictionary *read = @{@"tabId":tid,@"sessionID":writer[@"id"],@"sharedAt":@"456.125",
+        @"origin":grant[@"origin"],@"profileID":grant[@"profileID"],
+        @"generation":@"1",@"pageRevision":grant[@"pageRevision"],@"access":@"read"};
+    CHECK(BNKWithStoreLock(CooperationFilePath(), ^BOOL{
+        __block NSDictionary *late;
+        SharedPageCall(read,@"preview_text",@{@"tabId":tid},@"return {text:'previous content'};",^(Object result) {
+            CHECK(!late);
+            late = result;
+        });
+        CHECK(!late && web.sharedRead);
+        InvalidateSharedRead(web);
+        Until(^BOOL{ return late != nil; });
+        CHECK([late[@"code"] isEqual:@"fresh_read_required"] && !late[@"result"] && !web.sharedRead);
+        CHECK([grant isEqual:ShareInRoot(LoadCooperationRoot(),tid)]);
+        return YES;
+    }));
+    FlushRevocations();
+    CHECK(!gChangedShares.count && ![grant isEqual:ShareInRoot(LoadCooperationRoot(),tid)]);
+    CHECK([call(@"set_field",edit)[@"code"] isEqual:@"fresh_read_required"]);
+    NSRect bounds = web.bounds;
+    NSDictionary *capture = call(@"screenshot",@{@"full_page":@YES, @"max_pixel_size":@96});
+    CHECK([capture[@"data"][@"is_truncated"] boolValue] && [capture[@"data"][@"bytes"] integerValue] &&
+          NSEqualRects(web.bounds,bounds) && [PageString(web,@"String(scrollY)") isEqual:@"0"]);
+    NSDictionary *buttons = call(@"get_element_handles",@{@"selector":@"#check"});
+    NSString *button = [buttons[@"data"][@"elements"] firstObject][@"handle"];
+    CHECK(button.length && [call(@"click",@{@"handle":button})[@"data"][@"delivered"] boolValue]);
+    CHECK([PageString(web,@"[document.activeElement.tagName,check.textContent].join()") isEqual:@"BODY,Done"]);
+    NSDictionary *nodes = call(@"get_element_handles",field);
+    NSString *handle = [nodes[@"data"][@"elements"] firstObject][@"handle"];
+    CHECK(handle.length);
+    SelectTab(ui,prior);
+    CHECK(!web.window && [window makeFirstResponder:ui->_address]);
+    NSResponder *responder = window.firstResponder;
+    NSDictionary *key = @{@"handle":handle, @"key":@"Enter"};
+    CHECK([call(@"press_key",key)[@"code"] isEqual:@"not_actionable"]);
+    NSDictionary *append = @{@"handle":handle,@"text":@"!"};
+    CHECK([call(@"type_text",append).description containsString:@"written!"]);
+    CHECK([PageString(web,@"document.activeElement.tagName") isEqual:@"BODY"]);
+    CHECK(!web.window && window.firstResponder == responder && [ui->_activeTab isEqual:prior]);
+    CHECK([window makeFirstResponder:nil]);
+    SelectTab(ui,tid);
+    CHECK([window makeFirstResponder:web]);
+    // The agent commits a real WebKit navigation; supply the response
+    // inline so this standalone test never resolves a network address.
+    NSString *nextURL = @"https://review.example.test/next";
+    SEL sel = @selector(loadRequest:);
+    Method method = class_getInstanceMethod(CrabWebView.class,sel);
+    IMP original = method_getImplementation(method);
+    IMP fixture = imp_implementationWithBlock(^WKNavigation *(WKWebView *view, NSURLRequest *request) {
+        CHECK(view == web && [request.URL.absoluteString isEqual:nextURL]);
+        return [view loadHTMLString:@"<title>Next</title><p>Next report</p><input id='note'>" baseURL:request.URL];
+    });
+    CHECK(class_addMethod(CrabWebView.class,sel,fixture,method_getTypeEncoding(method)));
+    NSDictionary *navigate = @{@"url":nextURL,@"wait_for":@"content_quiet",@"quiet_ms":@50};
+    CHECK([PageString(web,@"note.focus();note.value") isEqual:@"written!"]);
+    CHECK([call(@"navigate",navigate)[@"code"] isEqual:@"person_busy"]);
+    CHECK([PageString(web,@"note.blur();location.search") isEqual:@"?page=2"]);
+    NSDictionary *receipt = call(@"navigate",navigate);
+    class_replaceMethod(CrabWebView.class,sel,original,method_getTypeEncoding(method));
+    imp_removeBlock(fixture);
+    CHECK([receipt[@"tool"] isEqual:@"navigate"] && [receipt[@"data"][@"settled"] boolValue]);
+    CHECK([web.URL.absoluteString isEqual:nextURL] && !web.sharedRead);
+    CHECK([call(@"set_field",edit)[@"code"] isEqual:@"fresh_read_required"]);
+    CHECK([call(@"get_page_text",@{}).description containsString:@"Next report"]);
+    CHECK([call(@"type_text",append)[@"code"] isEqual:@"no_such_frame"]);
+    CHECK([call(@"set_field",edit)[@"tool"] isEqual:@"set_field"]);
+    [ui closeTab:nil];
+    CHECK(!ShareInRoot(LoadCooperationRoot(),tid));
+    SelectTab(ui,prior);
+    puts("Shared page: real writer, navigation, same-URL replacement, fresh reads, protected input and detached tabs passed.");
+}
+
 // Cross the real process boundary: Blood parks a call, AppKit reads and
 // decides it, and the same stdio client receives the original RPC id.
 static void TestApprovalBridge(NSString *executable) {
@@ -87,6 +242,7 @@ static void TestApprovalBridge(NSString *executable) {
         __block NSDictionary *result = nil;
         Until(^BOOL{
             if (result) return YES;
+            ProcessAgentProxy();
             struct pollfd fd = {.fd = output.fileHandleForReading.fileDescriptor, .events = POLLIN};
             if (poll(&fd, 1, 0) > 0) {
                 NSData *data = output.fileHandleForReading.availableData;
@@ -153,6 +309,7 @@ static void TestApprovalBridge(NSString *executable) {
     send(@6, @"tools/call", @{@"name":@"get_cooperation", @"arguments":@{}});
     NSDictionary *summary = receive(@6);
     CHECK(![summary[@"isError"] boolValue] && [summary.description containsString:@"Read the changes"]);
+    TestSharedPage(ui,writer,send,receive);
     [input.fileHandleForWriting closeFile];
     Until(^BOOL{ return !agent.running; });
     CHECK(agent.terminationStatus == 0 && !LiveAgentSessions(YES).count && !NSApp.active);

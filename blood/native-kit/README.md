@@ -34,9 +34,14 @@ Fork improvements carried here:
   distinguish a policy block from a load error; title changes are observed
   even after navigation finishes.
 
-- `preview_set_proxy` scopes a single shared tab call to the person’s local UI
-  socket, tab ID, session, generation and share time. The UI checks the live
-  origin and scope before dispatch and again before returning results.
+- `preview_set_proxy` scopes a shared tab call to the local UI socket, tab,
+  profile, origin, session, generation, share time, page revision and access
+  (`observe`, `read` or `write`). The UI validates the live grant on dispatch
+  and reply. `BNKMainDocument` identifies the isolated WebKit document. A
+  shared mutation checks its address, focused editor and text selection in
+  the renderer. Embedded views never acquire a window for native input.
+  Shared snapshots omit diagnostics; console reads exclude network events
+  and the host clears the previous document’s console at navigation commit.
 
 - `preview_wait_for(sample: true)` returns a single bounded observation and
   the tab status together. During provisional navigation or an unresponsive

@@ -7,6 +7,8 @@ pub enum EngineError {
     NoSuchFrame
     NotATable
     StaleAuthority
+    FreshReadRequired
+    PersonBusy
     OriginChanged
     OutOfRange { field: str, reason: str }
     InvalidSelector { selector: str }
@@ -22,6 +24,8 @@ pub fn EngineError.code(e: EngineError) -> str {
         .NoSuchHandle { .. } => "no_such_handle"
         .NotATable => "not_a_table"
         .StaleAuthority => "stale_authority"
+        .FreshReadRequired => "fresh_read_required"
+        .PersonBusy => "person_busy"
         .NoSuchFrame => "no_such_frame"
         .OriginChanged => "origin_changed"
         .OutOfRange { .. } => "out_of_range"
@@ -38,6 +42,8 @@ pub fn EngineError.message(e: EngineError) -> str {
         .NoSuchTab { id } => "No tab with id $id."
         .NotATable => "The selector matched a non-table element."
         .StaleAuthority => "The shared page or its authority changed."
+        .FreshReadRequired => "Read the current shared page again before acting."
+        .PersonBusy => "The person is using this page. Wait for them to finish."
         .NoSuchFrame => "The frame is no longer available. Call list_frames again."
         .OriginChanged => "The web origin changed or is outside this share."
         .NoSuchHandle { handle } => "No element handle $handle in this document."
@@ -230,6 +236,8 @@ priv fn map_error(resp: str, action: str, handle: str) -> Option<EngineError> {
             let code = (c.opt_str("code") ?? .None) ?? ""
             if code == "not_a_table" { return .Some(.NotATable) }
             if code == "stale_authority" { return .Some(.StaleAuthority) }
+            if code == "fresh_read_required" { return .Some(.FreshReadRequired) }
+            if code == "person_busy" { return .Some(.PersonBusy) }
             if code == "no_such_frame" { return .Some(.NoSuchFrame) }
             if code == "origin_changed" { return .Some(.OriginChanged) }
             if code == "not_actionable" { return .Some(.NotActionable { handle: handle.clone() }) }
@@ -654,7 +662,7 @@ pub struct ClickResult {
     pub point: ClickPoint
 }
 
-pub fn Engine.click(mut e: Engine, tab_id: str, handle: str) -> ClickResult needs { kit.Native } fails { EngineError } {
+pub fn Engine.click(mut e: Engine, tab_id: str, handle: str, shared: bool = false) -> ClickResult needs { kit.Native } fails { EngineError } {
     let meta = match tab_by_id(e.clone(), tab_id.clone()) {
         .Some(t) => t
         .None => fail .NoSuchTab { id: tab_id.clone() }
@@ -671,7 +679,8 @@ pub fn Engine.click(mut e: Engine, tab_id: str, handle: str) -> ClickResult need
         .None => {}
     }
     let reply = std.json.decode<ClickReply>(resp) ?? fail .Unavailable { reason: "invalid click receipt" }
-    wait_idle(meta.item_id.clone())
+    // Shared pages support bounded isolated-world observations only.
+    if !shared { wait_idle(meta.item_id.clone()) }
     let sargs = "{\"tabId\":"
     sargs.push(quoted(meta.item_id.clone()))
     sargs.push("}")

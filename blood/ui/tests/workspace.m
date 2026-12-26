@@ -289,6 +289,17 @@ static void WaitFor(int line, BOOL (^ready)(void)) {
     CHECK(NSApp.active == active);
 }
 
+static NSString *PageString(WKWebView *page, NSString *script) {
+    __block NSString *value;
+    [page evaluateJavaScript:script completionHandler:^(id result, NSError *error) {
+        if (error) fprintf(stderr, "%s\n", error.description.UTF8String);
+        CHECK(!error && [result isKindOfClass:NSString.class]);
+        value = result;
+    }];
+    Until(^BOOL{ return value != nil; });
+    return value;
+}
+
 #import "commands.h"
 #import "prompts.h"
 #import "cooperation.h"
@@ -439,16 +450,7 @@ static void TestHandoff(CrabWindowController *ui, NSUUID *uuid) {
     NSURL *url = [NSURL URLWithString:@"https://handoff.example.test:8443/edit?draft=local"];
     [page loadHTMLString:@"<title>Editor</title><label for='draft'>Message</label><input id='draft'>" baseURL:url];
     Until(^BOOL{ return !page.loading && [page.title isEqual:@"Editor"] && [page.URL isEqual:url]; });
-    NSString *(^evaluate)(NSString *) = ^NSString *(NSString *script) {
-        __block NSString *value;
-        [page evaluateJavaScript:script completionHandler:^(id result, NSError *error) {
-            CHECK(!error && [result isKindOfClass:NSString.class]);
-            value = result;
-        }];
-        Until(^BOOL{ return value != nil; });
-        return value;
-    };
-    CHECK([evaluate(@"document.getElementById('draft').value='Unsent'") isEqual:@"Unsent"]);
+    CHECK([PageString(page,@"document.getElementById('draft').value='Unsent'") isEqual:@"Unsent"]);
     NSView *pane = page.superview;
     NSNumber *version = gTabDocumentVersions[tab];
     void (^open)(void) = ^{ [ui handoff:nil]; };
@@ -484,7 +486,7 @@ static void TestHandoff(CrabWindowController *ui, NSUUID *uuid) {
     CHECK(!CanMoveBrowserTab(ui, tab, nil) && !confirmation);
     [sheet.contentView layoutSubtreeIfNeeded];
     CHECK(NSWidth(page.frame) > 300 && NSHeight(page.frame) > 210);
-    CHECK([evaluate(@"document.getElementById('draft').value += ' edit'") isEqual:@"Unsent edit"]);
+    CHECK([PageString(page,@"document.getElementById('draft').value += ' edit'") isEqual:@"Unsent edit"]);
     Choose(other, ^{ [sheet finish:nil]; });
     AttachPaneItems(ui);
     CHECK(done && page.window == sheet);
@@ -497,7 +499,7 @@ static void TestHandoff(CrabWindowController *ui, NSUUID *uuid) {
     CHECK(!done && !ui->_handoff && page.window == window && page.superview == pane && !cancelled);
     BNKCancelPageRequests(tab);
     CHECK(cancelled && [version isEqual:gTabDocumentVersions[tab]]);
-    CHECK([evaluate(@"document.getElementById('draft').value") isEqual:@"Unsent edit"]);
+    CHECK([PageString(page,@"document.getElementById('draft').value") isEqual:@"Unsent edit"]);
     Choose(window, open);
     CHECK(done && ui->_handoff != sheet);
     Choose(ui->_handoff, ^{ [sheet performClose:nil]; });
@@ -787,7 +789,10 @@ int main(int argc, char **argv) {
         CHECK(argc == 3);
         NSDictionary *profile = @{@"id":@"sample", @"name":@"Sample", @"storageID":@"sample", @"uuid":@"",
             @"spaces":@[Space(@"one"), Space(@"two")]};
-        NSData *scene = Encoded(@{@"support":[NSString stringWithUTF8String:argv[1]], @"toolNames":@[@"fill_secret",@"navigate",@"open_tab"],
+        NSArray *hooks = [NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:@"hooks.json"] options:0 error:nil];
+        CHECK(hooks.count == 2 && [hooks[0] length] && [hooks[1] length]);
+        NSData *scene = Encoded(@{@"pageHook":hooks[0], @"frameHook":hooks[1],
+            @"support":[NSString stringWithUTF8String:argv[1]], @"toolNames":@[@"fill_secret",@"navigate",@"open_tab"],
             @"scene":@{@"focusedWindow":@"one", @"profiles":@[profile],
                 @"windows":@[@{@"id":@"one", @"activeSpace":@"one"}, @{@"id":@"two", @"activeSpace":@"two"}]}});
         NSString *marker = [[NSString stringWithUTF8String:argv[1]] stringByAppendingPathComponent:@"browser-lock"];

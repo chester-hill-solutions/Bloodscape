@@ -105,6 +105,10 @@ void Input(BNKTab *tab, Object args, NSString *script, Reply done) {
     BOOL native = key || upload || [args[@"native"] boolValue] || (tab.offscreen && !args[@"native"]);
     if (scrollTo || [@[@"right_click",@"select_option",@"type"] containsObject:action]) native = NO;
     if ([action isEqual:@"hover"] && !args[@"native"]) native = NO;
+    // A shared tab can be detached while another tab is on screen. Never
+    // reparent it to an input window or make it first responder.
+    if (native && args[@"sharedOrigin"])
+        return done(Problem(@"not_actionable",@"Native keyboard and pointer events are unavailable on a shared page."));
     if (native && !tab.window) {
         if (tab.web.superview) return done(Failure(@"Use host input for an embedded view"));
         Present(tab,YES);

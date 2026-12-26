@@ -170,7 +170,7 @@ priv fn ct_action_check(resp: str) -> Result<(), ProviderError> {
     }
 }
 
-pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.json.Value>, grant: crab.protocol.SessionGrant, frame_id: str) -> Result<Option<crab.protocol.ToolResult>, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
+pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.json.Value>, grant: crab.protocol.SessionGrant, frame_id: str, shared: bool) -> Result<Option<crab.protocol.ToolResult>, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
     let tool = call.tool.clone()
     let own_pid = grant.profile_id.raw_value.clone()
     if tool == "screenshot" {
@@ -191,7 +191,8 @@ pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.
         if page_h > 20000 { page_h = 20000 }
         let target_w = std.num.min(vw, 4096)
         let target_h = if full_page { std.num.min(page_h, 4096) } else { vh }
-        let did_resize = full_page && target_h > vh
+        // A screenshot must never resize the person's WebKit view.
+        let did_resize = !shared && full_page && target_h > vh
         if did_resize { ct_resize(p.clone(), item.clone(), target_w, target_h) }
         let cap_args = "{\"tabId\":"
         cap_args.push(std.json.encode(item.clone()))
@@ -209,7 +210,7 @@ pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.
         let iw = match obj_get_extra(shot.clone(), "width") { .Some(v) => ct_val_u64(v) ?? 0, .None => 0 }
         let ih = match obj_get_extra(shot.clone(), "height") { .Some(v) => ct_val_u64(v) ?? 0, .None => 0 }
         let png = try { std.enc.base64_decode_vec(std.bytes.of_str(data_b64.clone()), .Standard)? } catch { _ => return .Err(provider_error("unavailable", "invalid PNG data")) }
-        let captured_h = if full_page { target_h } else { vh }
+        let captured_h = if did_resize { target_h } else { vh }
         let truncated_page = full_page && page_h > captured_h
         let out = "{\"tab_id\":"
         out.push(std.json.encode(item.clone()))
@@ -449,7 +450,9 @@ pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.
         out.push(",\"delivered\":true,\"character_count\":")
         std.text.push_u64(mut out, text.len())
         if diff_mode != "none" {
-            let after_js = "(() => { const el = document.activeElement; if (!el || (globalThis.__bnkFrame?.sensitive(el) ?? ['password','file','hidden'].includes(el.type))) return ''; return el.isContentEditable ? (el.innerText || '') : String(el.value ?? ''); })()"
+            // The addressed element need not have focus. Never read a
+            // different field just because the person left their caret there.
+            let after_js = "(() => { const el = globalThis.__bnkFrame?.lookup(${std.json.encode(handle)}); if (!el || globalThis.__bnkFrame.sensitive(el)) return ''; return el.isContentEditable ? (el.innerText || '') : String(el.value ?? ''); })()"
             let after_s = match ct_eval_obj(p, item, after_js, frame_id) { .Ok(v) => ct_val_str(v) ?? "", .Err(_) => "" }
             let preview = if after_s.len() > 120 { after_s[..after_s.floor_char_boundary(120)].clone() } else { after_s.clone() }
             out.push(",\"diff\":{\"changed\":true,\"added_chars\":")
@@ -461,7 +464,7 @@ pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.
             out.push("}")
         }
         out.push("}")
-        return .Ok(.Some(extra_result(call, out, "Text typed through native input.", .PageContent)))
+        return .Ok(.Some(extra_result(call, out, "Text appended to the addressed element.", .PageContent)))
     }
     if tool == "click_at" {
         let tab_id = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }

@@ -1,5 +1,30 @@
 namespace crab.app
 
+test "shared waits follow a new page within one grant and stop at a change of authority" {
+    provide { std.sys.Host } {
+        let provider = LocalProvider.new(test_workspace())
+        let c = crab.state.CooperationFile {}
+        let share = crab.state.CooperationShare { tab_id: "si_personal", profile_id: "pf_personal",
+            session_id: "writer", origin: "https://example.test", shared_at: 1.25 }
+        let call = CallContext { session_id: "writer", grant: local_agent_grant(), call_id: "wait",
+            tool: "wait_for_navigation", arguments: "{}" }
+        let w = new_wait(call, Map.new(), share.tab_id, "", .Some(share.grant_key()))?
+        c.shares.push(share.clone())
+        assert !wait_revoked(provider, w, c)
+        c.shares[0].page_revision = "new-page"
+        assert !wait_revoked(provider, w, c)
+        assert share.read_key() != c.shares[0].read_key()
+        c.shares[0].origin = "https://other.example.test"
+        assert wait_revoked(provider, w, c)
+        c.shares[0] = share.clone()
+        c.shares[0].profile_id = "another"
+        assert wait_revoked(provider, w, c)
+        c.shares[0] = share.clone()
+        c.shares[0].generation += 1
+        assert wait_revoked(provider, w, c)
+    }
+}
+
 test "WebKit waits measure the requested state and return the last observed DOM on timeout" {
     provide { std.sys.Host, kit.Native } {
         let p = LocalProvider.new(test_workspace())

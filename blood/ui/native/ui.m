@@ -30,6 +30,8 @@ static NSString * const CrabTabType = @"com.crabscape.tab";
 @property (nonatomic, strong) NSEvent *linkEvent;
 @property (nonatomic, copy) NSString *activatedLink;
 @property (nonatomic, copy) NSDictionary *blockedLink;
+@property (nonatomic, copy) NSDictionary *sharedRead;
+@property (nonatomic) NSUInteger shareRevision;
 @end
 @interface CrabWebView (Navigation) <BNKNavigationHost, WKScriptMessageHandler>
 - (void)clearLinkInput;
@@ -1883,6 +1885,7 @@ static NSUInteger LoopbackHTTPPort(void) {
 // A closed tab or a change of origin revokes access immediately, even if
 // another process holds the store lock. Only retire that grant on retry.
 static NSMutableDictionary<NSString *, NSDictionary *> *gRevokedShares;
+static NSMutableDictionary<NSString *, NSDictionary *> *gChangedShares;
 
 static void RetireShare(NSMutableDictionary *root, NSMutableArray *shares, NSDictionary *share) {
     [shares removeObject:share];
@@ -1896,21 +1899,43 @@ static void RetireShare(NSMutableDictionary *root, NSMutableArray *shares, NSDic
 }
 
 static void FlushRevocations(void) {
-    if (!gRevokedShares.count) return;
-    NSDictionary *pending = gRevokedShares.copy;
+    if (!gRevokedShares.count && !gChangedShares.count) return;
+    NSDictionary *pending = gRevokedShares.copy, *changes = gChangedShares.copy;
     __block BOOL unchanged = NO;
     BOOL saved = UpdateCooperation(^BOOL(NSMutableDictionary *root, NSMutableArray *shares) {
-        NSUInteger before = shares.count;
+        unchanged = YES;
         for (NSDictionary *share in shares.copy) {
-            NSDictionary *prior = pending[share[@"tabID"]];
+            NSString *tid = share[@"tabID"];
+            NSDictionary *prior = pending[tid];
             if ([prior[@"sessionID"] isEqual:share[@"sessionID"]] &&
-                [ConversationNumber(prior, @"sharedAt") isEqual:ConversationNumber(share, @"sharedAt")])
+                [ConversationNumber(prior, @"sharedAt") isEqual:ConversationNumber(share, @"sharedAt")]) {
                 RetireShare(root, shares, share);
+                unchanged = NO;
+            } else if ([changes[tid] isEqual:share]) {
+                // Only a read of the previous page needs invalidation. Keep
+                // the grant, handback note and any navigation wait intact.
+                NSMutableDictionary *next = share.mutableCopy;
+                next[@"pageRevision"] = NSUUID.UUID.UUIDString;
+                shares[[shares indexOfObjectIdenticalTo:share]] = next;
+                unchanged = NO;
+            }
         }
-        unchanged = shares.count == before;
         return !unchanged;
     });
-    if (saved || unchanged) [gRevokedShares removeObjectsForKeys:pending.allKeys];
+    if (saved || unchanged) {
+        [gRevokedShares removeObjectsForKeys:pending.allKeys ?: @[]];
+        [gChangedShares removeObjectsForKeys:changes.allKeys ?: @[]];
+    }
+}
+
+static void InvalidateSharedRead(CrabWebView *web) {
+    web.shareRevision++;
+    NSDictionary *grant = web.sharedRead[@"grant"];
+    if (!grant) return;
+    web.sharedRead = nil;
+    if (!gChangedShares) gChangedShares = [NSMutableDictionary dictionary];
+    gChangedShares[web.tabID] = grant;
+    FlushRevocations();
 }
 
 static void RevokeShare(NSDictionary *share) {
@@ -3199,6 +3224,8 @@ static void SyncWebViewState(CrabWindowController *ui, NSString *tabId);
             NSURL *url = [newValue isKindOfClass:NSURL.class] ? newValue : nil;
             if (share && (url.user || url.password || TransientAddress(url.absoluteString) || ![WebOrigin(url) isEqual:share[@"origin"]]))
                 RevokeShare(share);
+            else if (share && ![change[NSKeyValueChangeOldKey] isEqual:newValue])
+                InvalidateSharedRead((id)self.web);
         }
         SyncWebViewState(ui, tab);
     });
@@ -3217,7 +3244,7 @@ static void TrackWebView(CrabWindowController *ui, NSString *tid, WKWebView *web
     watcher.tabId = tid;
     gWebObservers[tid] = watcher;
     [web addObserver:watcher forKeyPath:@"loading" options:NSKeyValueObservingOptionNew context:&CrabWebKVO];
-    [web addObserver:watcher forKeyPath:@"URL" options:NSKeyValueObservingOptionNew context:&CrabWebKVO];
+    [web addObserver:watcher forKeyPath:@"URL" options:NSKeyValueObservingOptionNew|NSKeyValueObservingOptionOld context:&CrabWebKVO];
     [web addObserver:watcher forKeyPath:@"title" options:NSKeyValueObservingOptionNew context:&CrabWebKVO];
 }
 
@@ -7020,9 +7047,8 @@ static BOOL AgentProxyAllowedCall(NSString *name) {
     static NSArray<NSString *> *allowed = nil;
     if (!allowed) {
         allowed = @[@"preview_status", @"preview_text", @"preview_snapshot", @"preview_act", @"preview_frames",
-                    @"preview_wait_for", @"preview_navigate", @"preview_back", @"preview_forward",
-                    @"preview_reload", @"preview_stop", @"preview_zoom", @"preview_trace",
-                    @"preview_capture", @"preview_evaluate", @"preview_events", @"preview_dialog",
+                    @"preview_wait_for", @"preview_navigate", @"preview_trace",
+                    @"preview_capture", @"preview_evaluate", @"preview_dialog",
                     @"preview_dialog_resolve", @"preview_surfaces", @"preview_cancel_surface"];
     }
     return [allowed containsObject:name ?: @""];
@@ -7123,26 +7149,124 @@ static void StartAgentProxyServer(NSString *support) {
     gAgentProxyWaiting = [NSMutableSet set];
 }
 
-static BOOL ProxyMayAccess(NSDictionary *scope, NSString *tid, NSURL *destination) {
-    if (gLocked || gClosed || !tid.length || gRevokedShares[tid] || ![scope isKindOfClass:NSDictionary.class] || ![tid isEqual:scope[@"tabId"]]) return NO;
+static NSDictionary *ProxyGrant(NSDictionary *scope, NSString *tid, NSURL *destination) {
+    if (gLocked || gClosed || !tid.length || gRevokedShares[tid] || ![scope isKindOfClass:NSDictionary.class] || ![tid isEqual:scope[@"tabId"]]) return nil;
     CrabWindowController *ui = ControllerForTab(tid);
-    if (!ui || (ui->_handoff && [tid isEqual:ui->_activeTab])) return NO;
+    if (!ui || ui->_retired || (ui->_handoff && [tid isEqual:ui->_activeTab])) return nil;
     NSURL *url = gViews[tid].URL;
     if (url.user || url.password || destination.user || destination.password ||
-        TransientAddress(url.absoluteString) || TransientAddress(destination.absoluteString)) return NO;
+        TransientAddress(url.absoluteString) || TransientAddress(destination.absoluteString)) return nil;
     NSDictionary *root = LoadCooperationRoot();
     NSDictionary *share = ShareInRoot(root, tid);
     NSDictionary *owner = FindTabOwner(tid);
+    NSDictionary *writer = nil;
+    for (NSDictionary *entry in TabWriters())
+        if ([entry[@"id"] isEqual:share[@"sessionID"]]) writer = entry;
     if (!share || !owner || ConversationNumber(root, @"uiPID").intValue != getpid() ||
         ![ConversationNumber(root, @"agentEpoch") isEqual:ConversationNumber(gCooperation, @"agentEpoch")] ||
-        ![[TabWriters() valueForKey:@"id"] containsObject:share[@"sessionID"]] ||
+        !writer || ([scope[@"access"] isEqual:@"write"] && ![writer[@"grants"] containsObject:@"act:page"]) ||
+        (destination && ![writer[@"grants"] containsObject:@"act:tabs(own)"]) ||
         [owner[@"isIncognito"] boolValue] || [root[@"paused"] boolValue] || [root[@"agentsPaused"] boolValue] ||
         [share[@"takenOver"] boolValue] || ![owner[@"profileId"] isEqual:share[@"profileID"]] ||
+        ![share[@"profileID"] isEqual:scope[@"profileID"]] || ![share[@"origin"] isEqual:scope[@"origin"]] ||
         ![share[@"sessionID"] isEqual:scope[@"sessionID"]] ||
         CooperationGeneration(share) != (NSUInteger)ConversationString(scope, @"generation").integerValue ||
-        fabs(ConversationNumber(share, @"sharedAt").doubleValue - ConversationString(scope, @"sharedAt").doubleValue) > 0.000001) return NO;
+        fabs(ConversationNumber(share, @"sharedAt").doubleValue - ConversationString(scope, @"sharedAt").doubleValue) > 0.000001) return nil;
     NSString *origin = ConversationString(share, @"origin");
-    return origin.length && [origin isEqual:WebOrigin(url)] && (!destination || [origin isEqual:WebOrigin(destination)]);
+    if (!origin.length || ![origin isEqual:WebOrigin(url)] || (destination && ![origin isEqual:WebOrigin(destination)])) return nil;
+    return share;
+}
+
+static BOOL SharedPageBusy(CrabWebView *web) {
+    CrabWindowController *ui = ControllerForTab(web.tabID);
+    if (!ui || ui->_retired) return YES;
+    // A detached background tab has no editor or first responder to disturb.
+    if (!web.window && ![web.tabID isEqual:ui->_activeTab]) return NO;
+    NSWindow *window = ui->_window;
+    return web.window != window || (NSApp.active && NSApp.keyWindow == window) ||
+        window.attachedSheet || ui->_reviewSheet || ui->_approvalSheet || ui->_handoff ||
+        [window.firstResponder isKindOfClass:NSTextView.class] || LibraryOpensInBackground(ui);
+}
+
+static void SharedPageCall(NSDictionary *scope, NSString *name, NSDictionary *args, NSString *script, Reply done) {
+    NSString *tid = ConversationString(args, @"tabId");
+    BOOL navigate = [name isEqual:@"preview_navigate"];
+    NSURL *destination = navigate ? WebDestination(ConversationString(args, @"url")) : nil;
+    NSDictionary *grant = ProxyGrant(scope,tid,destination);
+    CrabWebView *web = (id)gViews[tid];
+    NSDictionary *stale = @{@"ok":@NO, @"code":@"stale_authority", @"error":@"The shared page or its authority changed."};
+    if (!grant || !web || web != BNKView(tid) || (navigate && !destination) ||
+        args[@"output"] || [args[@"save"] boolValue] || ([args[@"clear"] boolValue] && [name isEqual:@"preview_trace"]) ||
+        ([name isEqual:@"preview_wait_for"] && ![args[@"sample"] boolValue])) return done(stale);
+    NSString *access = ConversationString(scope,@"access");
+    BOOL scriptCall = [@[@"preview_evaluate",@"preview_text",@"preview_snapshot",@"preview_trace",@"preview_act"] containsObject:name];
+    BOOL read = [access isEqual:@"read"] && (scriptCall || [name isEqual:@"preview_capture"] || [name isEqual:@"preview_frames"]);
+    BOOL write = navigate || [name isEqual:@"preview_act"] || [name isEqual:@"preview_dialog_resolve"] ||
+        [name isEqual:@"preview_cancel_surface"] || ([name isEqual:@"preview_evaluate"] && [access isEqual:@"write"]);
+    if ((write && ![access isEqual:@"write"]) || (scriptCall && !read && !write) ||
+        ([name isEqual:@"preview_capture"] && !read)) return done(stale);
+    NSString *document = BNKMainDocument(tid);
+    NSURL *address = web.URL;
+    NSUInteger revision = web.shareRevision;
+    NSDictionary *fresh = @{@"ok":@NO, @"code":@"fresh_read_required", @"error":@"Read the current shared page again before acting."};
+    NSDictionary *busy = @{@"ok":@NO, @"code":@"person_busy", @"error":@"The person is using this page."};
+    if (read || write) {
+        if (gChangedShares[tid] || !document || web.loading ||
+            ![ConversationString(grant,@"pageRevision") isEqual:scope[@"pageRevision"]]) return done(fresh);
+        // WebKit can report a URL change before the queued KVO observer
+        // runs. Never let a later read renew the previous approval.
+        if ([web.sharedRead[@"grant"] isEqual:grant] && (![web.sharedRead[@"document"] isEqual:document] ||
+            ![web.sharedRead[@"address"] isEqual:address])) {
+            InvalidateSharedRead(web);
+            return done(fresh);
+        }
+        if (write) {
+            if (![web.sharedRead[@"grant"] isEqual:grant]) return done(fresh);
+            if (SharedPageBusy(web)) return done(busy);
+            [web clearLinkInput];
+        }
+    }
+    NSMutableDictionary *scoped = args.mutableCopy;
+    scoped[@"sharedOrigin"] = grant[@"origin"];
+    // Even selector-only operations run against an isolated, identified
+    // document. A replacement between dispatch and evaluation cannot inherit them.
+    if (scriptCall || navigate) {
+        if (!scoped[@"frameId"]) scoped[@"frameId"] = document;
+        scoped[@"sharedDocument"] = document;
+        scoped[@"sharedAddress"] = address.absoluteString;
+        scoped[@"sharedWrite"] = @(write);
+    }
+    NSDictionary *(^check)(BOOL) = ^NSDictionary *(BOOL afterNavigation) {
+        NSDictionary *current = ProxyGrant(scope,tid,destination);
+        if (!current || gViews[tid] != web || web != BNKView(tid)) return stale;
+        // A successful navigate names a new document by design. Its receipt
+        // still requires the same session, generation, profile and origin.
+        if ((read || write) && !afterNavigation && (web.loading || gChangedShares[tid] ||
+            revision != web.shareRevision || ![current isEqual:grant] ||
+            ![document isEqual:BNKMainDocument(tid)] || ![address isEqual:web.URL])) return fresh;
+        return nil;
+    };
+    Reply finish = ^(Object result) {
+        NSDictionary *issue = check(navigate);
+        if (issue) return done(issue);
+        if (read && result && !result[@"error"])
+            web.sharedRead = @{@"grant":grant, @"document":document, @"address":address};
+        done(@{@"ok":@YES, @"result":result ?: @{}});
+    };
+    if (!navigate) return WebCall(name, scoped, script, finish);
+
+    // A native navigation would discard a caret or selection even though
+    // it needs no DOM input. Run the same isolated check before loading.
+    NSUInteger input = gInputRevision;
+    scoped[@"expression"] = @"true";
+    scoped[@"timeoutMs"] = @1500;
+    WebCall(@"preview_evaluate",scoped,@"",^(Object probe) {
+        NSDictionary *issue = check(NO);
+        if (issue) return done(issue);
+        if (probe[@"error"]) return done(@{@"ok":@YES, @"result":probe});
+        if (![probe[@"value"] isEqual:@YES] || gInputRevision != input || SharedPageBusy(web)) return done(busy);
+        WebCall(name,args,script,finish);
+    });
 }
 
 static void ProcessAgentProxy(void) {
@@ -7220,31 +7344,13 @@ static void ProcessAgentProxy(void) {
             AgentProxySendAndClose(cfd, @{@"ok": @NO, @"error": @"Proxy operation is not allowed"});
             continue;
         }
-        NSDictionary *scope = req[@"scope"];
-        NSString *tid = ConversationString(args, @"tabId");
-        BOOL navigate = [name isEqual:@"preview_navigate"];
-        NSURL *destination = navigate ? [NSURL URLWithString:ConversationString(args, @"url")] : nil;
-        NSDictionary *stale = @{@"ok":@NO, @"code":@"stale_authority", @"error":@"The shared page or its authority changed."};
-        if ((navigate && !destination) || !ProxyMayAccess(scope, tid, destination)) {
-            AgentProxySendAndClose(cfd, stale);
-            continue;
-        }
-        // A page action must never borrow a person's unconsumed click.
-        if ([name isEqual:@"preview_act"]) [(CrabWebView *)gViews[tid] clearLinkInput];
-        // The provider cannot broaden a personal share to a third-party iframe.
-        NSMutableDictionary *scopedArgs = [args mutableCopy];
-        scopedArgs[@"sharedOrigin"] = WebOrigin(gViews[tid].URL) ?: @"";
         [gAgentProxyWaiting addObject:key];
-        WebCall(name, scopedArgs, script, ^(Object result) {
-            void (^finish)(void) = ^{
-                // Lock already closed this descriptor. A new launch can
-                // reuse the number, never the original proxy token.
-                if (![token isEqual:gAgentProxyToken] || ![gAgentProxyWaiting containsObject:key]) return;
-                [gAgentProxyWaiting removeObject:key];
-                AgentProxySendAndClose(cfd, ProxyMayAccess(scope, tid, nil) ?
-                    @{@"ok": @YES, @"result": result ?: @{}} : stale);
-            };
-            if ([NSThread isMainThread]) finish(); else dispatch_async(dispatch_get_main_queue(), finish);
+        SharedPageCall(req[@"scope"], name, args, script, ^(Object reply) {
+            // Lock already closed this descriptor. A new launch can reuse
+            // the number, never the original proxy token.
+            if (![token isEqual:gAgentProxyToken] || ![gAgentProxyWaiting containsObject:key]) return;
+            [gAgentProxyWaiting removeObject:key];
+            AgentProxySendAndClose(cfd, reply);
         });
     }
 }
@@ -8640,6 +8746,7 @@ void crab_ui_stop(void) {
         }
         [gWindows removeAllObjects];
         gRevokedShares = nil;
+        gChangedShares = nil;
     }
 }
 
