@@ -102,6 +102,11 @@ only their open tabs. Older workspaces with shared storage IDs can
 [separate their profiles](SIGN-IN.md#separate-older-profiles) without
 deleting the old sessions or saved logins.
 
+Choose **View → Cookies…** to see which cookies the profile holds. Search by
+domain or cookie name. The list shows Secure and HttpOnly flags and the
+expiry date or **Session**. It omits values and paths. To clear a site's
+data, switch to **Websites** and review the removal there.
+
 ### Page requests and focus
 
 Launch and restoration leave the foreground application alone. Click a browser
@@ -641,8 +646,9 @@ written to the shared stores, and private profiles/spaces are stripped from
   `ask_user` and `request_permission` both return structured
   answered/approved/declined/cancelled decisions.
 - **Handoff and cookies**: Handoff toggles the native-kit persistent-profile view
-  for the active tab and Cookies opens a JSON viewer; cookie writes remain
-  native-kit's restricted `bnk_test_` preference path.
+  for the active tab. Cookies opens the profile's read-only list in Website
+  Data. Cookie writes through native-kit remain restricted to `bnk_test_`
+  preferences in temporary loopback fixtures.
 - **Unknown-field preservation**: `save_workspace` merges against the existing
   JSON file at the same path, preserving unknown envelope/document/window/space/
   item/pane/theme/profile fields; saving a loaded document to a brand-new path

@@ -28,7 +28,6 @@
     NSButton *_stopButton;
     NSButton *_zoomOutButton;
     NSButton *_zoomInButton;
-    NSButton *_cookiesButton;
     NSButton *_libraryButton;
     BOOL _handoffActive;
     BOOL _updating;
@@ -203,7 +202,6 @@
 - (void)findPrevious:(id)sender;
 - (void)closeFind:(id)sender;
 - (void)handoff:(id)sender;
-- (void)showCookies:(id)sender;
 - (void)showLibrary:(id)sender;
 - (void)showWork:(id)sender;
 - (void)workApprove:(id)sender;

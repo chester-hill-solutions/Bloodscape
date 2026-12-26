@@ -243,16 +243,14 @@ static void PutCookie(WKWebsiteDataStore *store, NSString *domain) {
     Until(^BOOL{ return saved; });
 }
 
-static NSArray<NSHTTPCookie *> *FixtureCookies(WKWebsiteDataStore *store) {
+static NSArray<NSHTTPCookie *> *FixtureCookies(WKWebsiteDataStore *store, int line) {
     __block NSArray<NSHTTPCookie *> *items;
     [store.httpCookieStore getAllCookies:^(NSArray *cookies) { items = cookies; }];
-    Until(^BOOL{ return items != nil; });
+    WaitFor(line, ^BOOL{ return items != nil; });
     return items;
 }
 
-static NSUInteger CountCookies(WKWebsiteDataStore *store) {
-    return FixtureCookies(store).count;
-}
+#define CountCookies(store) FixtureCookies(store, __LINE__).count
 
 // A live document in each store exercises the same WebKit network process
 // lifetime as an open tab. The inline page loads no external resources.
@@ -283,17 +281,70 @@ static void CheckPreference(WKWebView *page, BOOL cleared) {
 static void CheckWebsiteData(CrabSiteData *panel, int line) {
     NSString *operation = panel.status.stringValue;
     WaitFor(line, ^BOOL{ return !panel.busy; });
-    if (!panel.records || [panel.status.stringValue hasPrefix:@"Some data remains"]) {
+    if (!panel.rows || [panel.status.stringValue hasPrefix:@"Some data remains"]) {
         NSLog(@"Website Data at line %d (%@): %@ (%@)", line, operation, panel.status.stringValue, panel.records.allKeys);
         for (NSString *name in panel.records) NSLog(@"%@: %@", name, SiteDataKinds(panel.records[name]));
     }
-    CHECK(panel.records);
+    CHECK(panel.rows && (panel.showingCookies ? !panel.records : panel.records != nil));
+}
+
+static void ShowCookies(CrabSiteData *panel, BOOL cookies) {
+    CHECK(panel.section.enabled);
+    panel.section.selectedSegment = cookies ? 1 : 0;
+    CHECK([panel.section sendAction:panel.section.action to:panel.section.target]);
+    CHECK(panel.busy && !panel.section.enabled && !panel.removeAll.enabled && !panel.removeSite.enabled);
+    WaitForWebsiteData(panel);
+    [panel.contentView layoutSubtreeIfNeeded];
+    CHECK(panel.showingCookies == cookies && panel.table.numberOfColumns == (cookies ? 4 : 2));
+    CHECK(panel.removeSite.hidden == cookies && panel.removeAll.hidden == cookies);
+    CHECK(panel.table.enclosingScrollView.frame.size.height > 100 && !panel.table.enclosingScrollView.hasAmbiguousLayout);
+    CHECK(NSMaxX([panel.table rectOfColumn:panel.table.numberOfColumns - 1]) <= NSMaxX(panel.table.visibleRect));
+    if (cookies) {
+        CHECK([panel.table tableColumnWithIdentifier:@"Protection"].width >= 110);
+        CHECK([panel.table tableColumnWithIdentifier:@"Expires"].width >= 150);
+    }
+    CHECK(panel.initialFirstResponder == panel.search && panel.section.enabled);
+}
+
+static void TestCookieList(CrabSiteData *panel) {
+    CHECK(!AgentProxyAllowedCall(@"preview_cookies") && !AgentProxyAllowedCall(@"preview_set_cookies"));
+    NSHTTPCookie *session = [NSHTTPCookie cookieWithProperties:@{
+        NSHTTPCookieName:@"preference", NSHTTPCookieValue:@"value-not-for-display", NSHTTPCookieDomain:@"example.org",
+        NSHTTPCookiePath:@"/callback/path-not-for-display"}];
+    NSDictionary *summary = CookieSummary(session);
+    CHECK(([summary isEqual:@{@"Website":@"example.org", @"Name":@"preference", @"Protection":@"—", @"Expires":@"Session"}]));
+    ShowCookies(panel, YES);
+    CHECK(panel.matches.count == 2 && !panel.removeAll.enabled);
+    NSDictionary *row = panel.matches.firstObject;
+    CHECK(row.count == 4 && [row[@"Website"] isEqual:@"mail.example.org"] && [row[@"Name"] isEqual:@"session"]);
+    CHECK([row[@"Protection"] isEqual:@"Secure, HttpOnly"] && [row[@"Expires"] length] && ![row[@"Expires"] isEqual:@"Session"]);
+    CHECK(![panel.rows.description containsString:@"fixture-only"]);
+    for (NSTableColumn *column in panel.table.tableColumns) {
+        NSTextField *cell = (id)[panel tableView:panel.table viewForTableColumn:column row:0];
+        CHECK([cell.stringValue isEqual:row[column.identifier]] && [cell.toolTip isEqual:cell.stringValue]);
+    }
+    [panel.table selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];
+    CHECK(!panel.selectedSite && !panel.removeSite.enabled);
+    AsFrontmost(^{ [panel confirmRemoval:panel.removeSite]; [panel confirmRemoval:panel.removeAll]; });
+    CHECK(!confirmation && !panel.busy);
+    panel.search.stringValue = @"fixture-only";
+    [panel filter];
+    CHECK(!panel.matches.count && [panel.status.stringValue hasPrefix:@"No cookies match"]);
+    panel.search.stringValue = @"SESSION";
+    [panel filter];
+    CHECK(panel.matches.count == 2);
+    panel.search.stringValue = @"ORG";
+    [panel filter];
+    CHECK(panel.matches.count == 1 && [panel.status.stringValue isEqual:@"1 cookie"]);
+    ShowCookies(panel, NO);
+    CHECK([panel.search.stringValue isEqual:@"ORG"] && panel.matches.count == 1 && !panel.removeAll.enabled);
 }
 
 static void TestWebsiteData(void) {
     CrabWindowController *ui = WindowWithID(@"one");
     NSMutableDictionary *profile = ProfileForId(@"sample");
-    NSUUID *otherID = NSUUID.UUID;
+    NSString *otherStorage = UniqueUIId(@"web");
+    NSUUID *otherID = [[NSUUID alloc] initWithUUIDString:NativeProfileUUID(otherStorage)];
     NSString *storage = UniqueUIId(@"web");
     NSUUID *uuid = [[NSUUID alloc] initWithUUIDString:NativeProfileUUID(storage)];
     @autoreleasepool {
@@ -305,6 +356,7 @@ static void TestWebsiteData(void) {
         WKWebsiteDataStore *other = [WKWebsiteDataStore dataStoreForIdentifier:otherID];
         CHECK(regular.persistent && [regular.identifier isEqual:uuid]);
         [ui showSiteData:nil];
+        [ui showCookies:nil];
         CHECK(!ui->_siteData);
         CrabSiteData *panel = [[TestSitePanel alloc] initForWindow:ui];
         ui->_siteData = panel;
@@ -312,7 +364,7 @@ static void TestWebsiteData(void) {
         [panel reload:nil];
         CHECK(panel.canBecomeKeyWindow && panel.busy && !panel.removeAll.enabled);
         WaitForWebsiteData(panel);
-        CHECK(!panel.sites.count && !panel.removeSite.enabled);
+        CHECK(!panel.matches.count && !panel.removeSite.enabled);
         CHECK([panel.status.stringValue hasPrefix:@"No website data"]);
         WKWebView *page = PreferencePage(regular, YES);
         WKWebView *peer = PreferencePage(other, YES);
@@ -333,12 +385,10 @@ static void TestWebsiteData(void) {
             }
             return a && b;
         });
-        CHECK(panel.sites.count == 2 && panel.removeAll.enabled && !panel.removeSite.enabled);
+        CHECK(panel.matches.count == 2 && panel.removeAll.enabled && !panel.removeSite.enabled);
         CHECK([SiteDataKinds(panel.records[@"example.org"]) containsString:@"Cookies"]);
         CHECK([SiteDataKinds(panel.records[@"example.org"]) containsString:@"Storage"]);
-        panel.search.stringValue = @"ORG";
-        [panel filter];
-        CHECK(panel.sites.count == 1 && !panel.removeAll.enabled);
+        TestCookieList(panel);
         [panel.table selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];
         CHECK([panel.selectedSite isEqual:@"example.org"] && panel.removeSite.enabled);
         // Real inactive actions and stale confirmations cannot start deletion.
@@ -365,7 +415,7 @@ static void TestWebsiteData(void) {
         Respond(NSAlertSecondButtonReturn);
         CHECK(panel.busy);
         WaitForWebsiteData(panel);
-        CHECK(panel.records.count == 1 && panel.records[@"example.com"] && !panel.sites.count);
+        CHECK(panel.records.count == 1 && panel.records[@"example.com"] && !panel.matches.count);
         CHECK(CountCookies(regular) == 1 && CountCookies(other) == 1);
         CheckPreference(page, YES);
         CheckPreference(peer, NO);
@@ -378,6 +428,8 @@ static void TestWebsiteData(void) {
         WaitForWebsiteData(panel);
         CHECK(!panel.records.count && [panel.status.stringValue hasPrefix:@"All website data removed"]);
         CHECK(!CountCookies(regular) && CountCookies(other) == 1);
+        ShowCookies(panel, YES);
+        CHECK(!panel.matches.count && [panel.status.stringValue hasPrefix:@"No cookies in"]);
         [panel done:nil];
 
         // Multiple private tabs have separate memory stores for the same site.
@@ -391,8 +443,11 @@ static void TestWebsiteData(void) {
         }
         CrabSiteData *session = [[TestSitePanel alloc] initForWindow:ui];
         ui->_siteData = session;
-        [session reload:nil];
-        WaitForWebsiteData(session);
+        ShowCookies(session, YES);
+        CHECK(session.matches.count == temporary.count);
+        ForgetPrivateStore(gViews[@"two"]);
+        CHECK(!session.matches.count && !session.rows && !session.stores);
+        ShowCookies(session, NO);
         CHECK([session.records[@"example.org"] count] == temporary.count);
         session.search.stringValue = @"example";
         [session filter];
@@ -411,15 +466,16 @@ static void TestWebsiteData(void) {
         WaitForWebsiteData(session);
         for (WKWebsiteDataStore *store in temporary) CHECK(!CountCookies(store));
         CHECK(CountCookies(other) == 1);
-        [session reload:nil];
+        session.section.selectedSegment = 1;
+        [session reload:session.section];
         CloseSiteDataFor(ui);
-        CHECK(!ui->_siteData && !session.current);
+        CHECK(!ui->_siteData && !session.current && !session.rows && !session.matches);
         profile[@"isIncognito"] = @NO;
         profile[@"storageID"] = @"sample";
     }
     CHECK(BNKWritePrivateData([gSupportPath stringByAppendingPathComponent:@"stores.json"],
-        Encoded(@{@"storageID":storage, @"uuid":uuid.UUIDString, @"other":otherID.UUIDString})));
-    puts("Website data: HttpOnly cookies, local storage, site removal, whole profile, private tabs and isolation passed.");
+        Encoded(@{@"storageID":storage, @"uuid":uuid.UUIDString, @"other":otherStorage})));
+    puts("Website data: cookie metadata, hidden values, local storage, site removal, whole profile, private tabs and isolation passed.");
 }
 
 // The runner removes this entire temporary home after both processes exit.
@@ -428,15 +484,24 @@ static void TestRelaunch(NSString *support) {
     StartQuietApplication();
     NSDictionary *profile = ReadJSONFile([support stringByAppendingPathComponent:@"stores.json"]);
     WKWebsiteDataStore *regular = SiteStores(profile).firstObject;
-    NSUUID *otherID = [[NSUUID alloc] initWithUUIDString:profile[@"other"]];
-    CHECK(regular && otherID && ![regular.identifier isEqual:otherID]);
-    WKWebsiteDataStore *other = [WKWebsiteDataStore dataStoreForIdentifier:otherID];
+    NSMutableDictionary *retained = [@{@"id":@"retained", @"name":@"Retained", @"storageID":profile[@"other"],
+        @"uuid":NativeProfileUUID(profile[@"other"])} mutableCopy];
+    WKWebsiteDataStore *other = SiteStores(retained).firstObject;
+    CHECK(regular && other && ![regular.identifier isEqual:other.identifier]);
+    // Opening Cookies before any page has loaded must work on macOS 15.
+    gProfiles = [NSMutableArray arrayWithObject:retained];
+    CrabWindowController *ui = [CrabWindowController new];
+    ui->_space = [@{@"profileId":retained[@"id"]} mutableCopy];
+    ui->_siteData = [[TestSitePanel alloc] initForWindow:ui];
+    ShowCookies(ui->_siteData, YES);
+    CHECK(ui->_siteData.rows.count == 1 && [ui->_siteData.rows.firstObject[@"Name"] isEqual:@"session"]);
+    CloseSiteDataFor(ui);
     for (WKWebsiteDataStore *store in @[regular, other]) {
         // On macOS 15, getAllCookies can return an empty array if WebKit
         // hasn't started this store's network process. Open a read-only
         // page first, just as a restored browser tab does.
         WKWebView *page = PreferencePage(store, NO);
-        NSArray<NSHTTPCookie *> *cookies = FixtureCookies(store);
+        NSArray<NSHTTPCookie *> *cookies = FixtureCookies(store, __LINE__);
         NSUInteger expected = store == regular ? 0 : 1;
         if (cookies.count != expected)
             fprintf(stderr, "Relaunch: expected %lu cookies, found %lu\n", (unsigned long)expected, (unsigned long)cookies.count);

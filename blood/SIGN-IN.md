@@ -82,6 +82,13 @@ WebKit groups sites by domain, so removing `example.org` can also sign you
 out of `mail.example.org`. Clear the search to enable **Remove All…** for
 the whole profile. Both actions ask for confirmation.
 
+Choose **Cookies** in this sheet or **View → Cookies…** to inspect cookies
+for the same profile. Search by domain or name. Each row shows whether the
+cookie requires a secure connection (**Secure**), is hidden from page scripts
+(**HttpOnly**) and when it expires. **Session** means there is no persistent
+expiry. The list omits cookie values and paths. Switch to **Websites** for
+removal. A search stays in place when you switch views.
+
 Removal clears cookies, including HttpOnly cookies, caches and local website
 storage. Save offline work first. An open page can store data again. Close
 its tabs and choose **Refresh** to check. In a private profile, the list

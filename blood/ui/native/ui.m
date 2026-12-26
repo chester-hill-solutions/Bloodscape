@@ -3406,7 +3406,6 @@ static void UpdateControlAvailability(CrabWindowController *ui) {
     if (ui->_zoomOutButton) ui->_zoomOutButton.enabled = hasTab && web.pageZoom > 0.26;
     if (ui->_zoomInButton) ui->_zoomInButton.enabled = hasTab && web.pageZoom < 3.99;
     if (ui->_handoffButton) ui->_handoffButton.enabled = hasTab && ui->_profileUUID.length > 0;
-    if (ui->_cookiesButton) ui->_cookiesButton.enabled = hasTab;
     if (ui->_libraryButton) ui->_libraryButton.enabled = YES;
     UpdateBookmarkState(ui);
 }
@@ -4816,7 +4815,7 @@ static void NewBrowserTab(CrabWindowController *ui, NSString *address, BOOL back
     if (action == @selector(zoomIn:)) return self->_zoomInButton.enabled;
     if (action == @selector(zoomOut:)) return self->_zoomOutButton.enabled;
     if (action == @selector(showFind:) || action == @selector(findNext:) || action == @selector(findPrevious:) ||
-        action == @selector(actualSize:) || action == @selector(showCookies:) || action == @selector(renameTab:)) return web != nil;
+        action == @selector(actualSize:) || action == @selector(renameTab:)) return web != nil;
     if (item.action == @selector(reviewClips:)) return self->_activeTab && gClipDrafts[self->_activeTab] && !self->_markup && !self->_window.attachedSheet;
     if (item.action == @selector(snip:)) return self->_snipButton.enabled && !self->_window.attachedSheet;
     if (item.action == @selector(shareSelection:)) return self->_activeTab.length && !self->_markup && !self->_window.attachedSheet;
@@ -6390,24 +6389,6 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
         UpdateWindowTitle(self);
     });
 }
-- (void)showCookies:(id)sender {
-    if (!self->_activeTab.length) return;
-    NSString *tid = self->_activeTab;
-    WKWebView *web = gViews[tid];
-    NSNumber *document = gTabDocumentVersions[tid] ?: @0;
-    WebCall(@"preview_cookies", @{@"tabId": tid}, @"", ^(Object result) {
-        if (!NSApp.active || gLocked || self->_retired || !self->_window.keyWindow || self->_window.attachedSheet ||
-            ![self->_activeTab isEqual:tid] || web != gViews[tid] || ![document isEqual:gTabDocumentVersions[tid] ?: @0]) return;
-        NSDictionary *cookies = result[@"cookies"] ?: result;
-        NSData *data = [NSJSONSerialization dataWithJSONObject:cookies options:NSJSONWritingPrettyPrinted error:nil];
-        NSString *text = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"{}";
-        NSAlert *alert = [[NSAlert alloc] init];
-        alert.messageText = @"Cookies";
-        alert.informativeText = text.length > 4000 ? [text substringToIndex:4000] : text;
-        [alert addButtonWithTitle:@"Close"];
-        [alert beginSheetModalForWindow:self->_window completionHandler:nil];
-    });
-}
 @end
 
 static void SelectTab(CrabWindowController *ui, NSString *tabId) {
@@ -7936,6 +7917,7 @@ static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace) {
         ui->_snipButton.toolTip = @"Capture and draw on part of this page (⇧⌘S)";
         ui->_snipButton.accessibilityLabel = @"Snip";
         NSButton *cookies = [NSButton buttonWithTitle:@"Cookies" target:ui action:@selector(showCookies:)];
+        cookies.toolTip = @"Review cookies for this profile without showing their values";
         NSButton *library = [NSButton buttonWithTitle:@"Library" target:ui action:@selector(showLibrary:)];
         ui->_backButton = back;
         ui->_forwardButton = forward;
@@ -7943,7 +7925,6 @@ static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace) {
         ui->_stopButton = stop;
         ui->_zoomOutButton = zoomOut;
         ui->_zoomInButton = zoomIn;
-        ui->_cookiesButton = cookies;
         ui->_libraryButton = library;
         for (NSButton *b in @[ui->_snipButton, ui->_handoffButton, cookies, library]) {
             b.bezelStyle = NSBezelStyleTexturedRounded;
