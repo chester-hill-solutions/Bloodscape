@@ -96,7 +96,7 @@ static void ShowAgentResults(CrabWindowController *ui, NSMutableDictionary *targ
     [sheet beginSheetModalForWindow:ui->_window completionHandler:^(NSModalResponse response) {
         if (response != NSAlertFirstButtonReturn && response != NSAlertSecondButtonReturn) return;
         NSDictionary *selected = picker.selectedItem.representedObject;
-        AfterSheet(ui, ui->_window, sheet, ^{
+        AfterSheet(ui, ui->_window, sheet.window, ^{
             if (ui->_captureIntent != intent || ui->_space != target || ![target[@"id"] isEqual:space] ||
                 ![target[@"profileId"] isEqual:profile] || !BrowserWindowReady(ui) || EditingText(ui->_window)) return;
             RequestAgentTabs(ui, @{@"kind":@"keep_agent_tab", @"space":space, @"profile":profile,

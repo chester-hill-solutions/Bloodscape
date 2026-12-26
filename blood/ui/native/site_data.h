@@ -352,7 +352,7 @@ static void ForgetPrivateStore(WKWebView *web) {
     NSUInteger token = _generation;
     [alert beginSheetModalForWindow:self completionHandler:^(NSModalResponse response) {
         if (response != NSAlertSecondButtonReturn) return;
-        AfterSheet(self.owner, self, alert, ^{
+        AfterSheet(self.owner, self, alert.window, ^{
             if (token == self.generation) [self removeConfirmed:site];
         });
     }];
@@ -448,7 +448,7 @@ static void ForgetPrivateStore(WKWebView *web) {
     [alert addButtonWithTitle:@"Separate & Quit"].hasDestructiveAction = YES;
     [alert beginSheetModalForWindow:self completionHandler:^(NSModalResponse response) {
         if (response != NSAlertSecondButtonReturn) return;
-        AfterSheet(self.owner, self, alert, ^{
+        AfterSheet(self.owner, self, alert.window, ^{
             if ([self validateMigration] && RequestQuit()) gSeparateStorage = gAccessFD >= 0 ? 2 : 1;
         });
     }];

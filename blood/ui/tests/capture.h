@@ -1,7 +1,24 @@
+#import <PDFKit/PDFKit.h>
+
+@interface TestPrint : NSObject
+@property BOOL showsPrintPanel, showsProgressPanel;
+@property(weak) NSWindow *parent;
+@end
+@implementation TestPrint
+- (void)runOperationModalForWindow:(NSWindow *)window delegate:(id)delegate didRunSelector:(SEL)selector contextInfo:(void *)context {
+    CHECK(!_parent && ChosenWindow(window) && !delegate && !selector && !context);
+    CHECK(_showsPrintPanel && _showsProgressPanel);
+    _parent = window;
+}
+@end
+
 // Hold the result of a real, isolated WebKit read until the test delivers
 // it. Actions in between use the browser's own address and chat editors.
 @interface TestCapturePage : CrabWebView
 @property(copy) void (^deliver)(void);
+@property BOOL failSnapshot;
+@property NSUInteger exports;
+@property(strong) TestPrint *print;
 @end
 
 @implementation TestCapturePage
@@ -11,6 +28,30 @@
     [super evaluateJavaScript:script inFrame:frame inContentWorld:world completionHandler:^(id value, NSError *error) {
         CHECK(!error && value && !self.deliver);
         self.deliver = ^{ reply(value, nil); };
+    }];
+}
+- (void)takeSnapshotWithConfiguration:(WKSnapshotConfiguration *)config completionHandler:(void (^)(NSImage *, NSError *))reply {
+    CHECK(NSEqualRects(config.rect, self.bounds));
+    if (_failSnapshot) {
+        _failSnapshot = NO;
+        self.deliver = ^{ reply(nil, [NSError errorWithDomain:NSCocoaErrorDomain code:NSUserCancelledError userInfo:nil]); };
+        return;
+    }
+    [super takeSnapshotWithConfiguration:config completionHandler:^(NSImage *image, NSError *error) {
+        CHECK(image && !error && !self.deliver);
+        self.deliver = ^{ reply(image, nil); };
+    }];
+}
+- (NSPrintOperation *)printOperationWithPrintInfo:(NSPrintInfo *)info {
+    CHECK(!_print && info.horizontalPagination == NSPrintingPaginationModeFit);
+    _print = [TestPrint new];
+    return (id)_print;
+}
+- (void)createPDFWithConfiguration:(WKPDFConfiguration *)config completionHandler:(void (^)(NSData *, NSError *))reply {
+    _exports++;
+    [super createPDFWithConfiguration:config completionHandler:^(NSData *data, NSError *error) {
+        CHECK(data.length && !error && !self.deliver);
+        self.deliver = ^{ reply(data, nil); };
     }];
 }
 @end
@@ -33,6 +74,197 @@ static void DeliverRead(TestCapturePage *page, NSWindow *host) {
         dispatch_async(dispatch_get_main_queue(), ^{ finished = YES; });
         Until(^BOOL{ return finished; });
     });
+}
+
+static void TestSnip(CrabWindowController *ui, TestCapturePage *page) {
+    NSWindow *window = ui->_window, *other = WindowWithID(@"one")->_window;
+    Choose(other, ^{ [ui snip:nil]; });
+    CHECK(!ui->_markup && !page.deliver);
+    Choose(window, ^{ [ui snip:nil]; });
+    CHECK(ui->_markup && window.firstResponder == ui->_markup);
+    DeliverRead(page, window);
+    CrabMarkup *editor = ui->_markup;
+    CHECK([editor current] && editor.frozen);
+    Choose(window, ^{ [editor captureDetails:nil]; });
+    CHECK(confirmation == editor.details);
+    AnswerPicker(other, NSAlertFirstButtonReturn);
+    CHECK(NSIsEmptyRect(editor.crop));
+    Choose(window, ^{ [editor captureDetails:nil]; });
+    AnswerPicker(window, NSAlertFirstButtonReturn);
+    CHECK(NSEqualRects(editor.crop, editor.bounds) && editor.preview.enabled);
+
+    // Render the real frozen image, then switch to typing while the
+    // background crop is still in flight.
+    Choose(window, ^{ [editor previewImage:nil]; });
+    CHECK(editor.rendering && [window makeFirstResponder:ui->_address]);
+    NSTextView *field = (id)ui->_address.currentEditor;
+    CHECK(field && field == window.firstResponder);
+    field.string = @"still writing";
+    field.selectedRange = NSMakeRange(2,5);
+    Until(^BOOL{ return !editor.rendering; });
+    CHECK(editor.review.png.length && field == window.firstResponder);
+    CHECK(NSEqualRanges(field.selectedRange, NSMakeRange(2,5)));
+    NSEvent *enter = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0
+        timestamp:0 windowNumber:window.windowNumber context:nil characters:@"\r" charactersIgnoringModifiers:@"\r"
+        isARepeat:NO keyCode:36];
+    Choose(window, ^{ CHECK(![editor performKeyEquivalent:enter]); });
+    Choose(window, ^{ [editor keyDown:enter]; });
+    Choose(other, ^{ [editor attach:nil]; });
+    CHECK(!gClipDrafts[page.tabID] && ui->_markup == editor);
+    Choose(window, ^{ PageClipsChanged(page.tabID); });
+    CHECK(!ui->_markup && field == window.firstResponder && [field.string isEqual:@"still writing"]);
+    CHECK(NSEqualRanges(field.selectedRange, NSMakeRange(2,5)));
+
+    CHECK([window makeFirstResponder:page]);
+    page.failSnapshot = YES;
+    Choose(window, ^{ [ui snip:nil]; });
+    DeliverRead(page, other);
+    CHECK(!ui->_markup && !gClipDrafts[page.tabID]);
+    CHECK(!ui->_statusBanner.hidden && [ui->_statusLabel.stringValue containsString:@"capture"]);
+    CHECK(ui->_reviewPopup.hidden && !ui->_dismissNotice.hidden);
+    Choose(other, ^{ [ui dismissNotice:nil]; });
+    CHECK(page.captureError);
+    Choose(window, ^{
+        BlockLink(page, PageSource(ui, page), NO);
+        CHECK(page.blockedLink && [ui->_statusLabel.stringValue isEqual:@"Pop-up blocked"]);
+        [ui dismissNotice:nil];
+    });
+    CHECK(!page.blockedLink && [ui->_statusLabel.stringValue isEqual:page.captureError]);
+    Choose(window, ^{ [ui->_dismissNotice performClick:nil]; });
+    CHECK(ui->_statusBanner.hidden);
+
+    // A cancelled read cannot restore the overlay or create a draft.
+    Choose(window, ^{
+        [ui snip:nil];
+        [ui->_markup cancelOperation:nil];
+        CHECK(!ui->_markup && window.firstResponder == page);
+    });
+    DeliverRead(page, window);
+    CHECK(!ui->_markup && !gClipDrafts[page.tabID]);
+    // A deliberate Return still previews and attaches to the same chat.
+    BOOL hidden = ui->_chatPane.hidden;
+    ui->_chatPane.hidden = NO;
+    Choose(window, ^{ [ui snip:nil]; });
+    DeliverRead(page, window);
+    editor = ui->_markup;
+    Choose(window, ^{
+        editor.crop = editor.bounds;
+        [editor update];
+        [editor keyDown:enter];
+        CHECK(editor.rendering);
+        Until(^BOOL{ return !editor.rendering; });
+        CHECK(editor.review && [editor ownsFocus]);
+        [editor keyDown:enter];
+    });
+    CHECK(!ui->_markup && gClipDrafts[page.tabID].snip == editor.review);
+    CHECK(![PageSessionRecordForTab(page.tabID)[@"turns"] count]);
+    DiscardClips(page.tabID);
+    CHECK([window makeFirstResponder:page]);
+    ui->_chatPane.hidden = hidden;
+    puts("Snip: real capture, sheet ownership, background preview, draft focus and passive failure passed.");
+}
+
+// Replace the system destination picker, never its web page or PDF data.
+@interface TestSavePanel : TestWorkPanel
+@property(copy) NSString *nameFieldStringValue, *message;
+@property(copy) NSArray *allowedFileTypes;
+@property(copy) NSURL *URL, *directoryURL;
+@property(copy) void (^finish)(NSModalResponse);
+@end
+@implementation TestSavePanel
+- (void)beginSheetModalForWindow:(NSWindow *)window completionHandler:(void (^)(NSModalResponse))handler {
+    CHECK(NSApp.active && chosenWindow == window && !self.finish);
+    CHECK([self.allowedFileTypes isEqual:@[@"pdf"]] && [self.nameFieldStringValue isEqual:@"Page.pdf"]);
+    self.finish = handler;
+}
+@end
+
+static void TestExport(CrabWindowController *ui, TestCapturePage *page) {
+    NSWindow *window = ui->_window, *other = WindowWithID(@"one")->_window;
+    TestSavePanel *save = [TestSavePanel new];
+    save.URL = [NSURL fileURLWithPath:[gSupportPath stringByAppendingPathComponent:@"test.pdf"]];
+    Method open = class_getClassMethod(NSSavePanel.class, @selector(savePanel));
+    IMP fixture = imp_implementationWithBlock(^id(id type) { (void)type; return save; });
+    IMP original = method_setImplementation(open, fixture);
+    void (^attempt)(void) = ^{ [ui printPage:nil]; [ui exportPDF:nil]; };
+    Choose(other, attempt);
+    minimized = window;
+    Choose(window, attempt);
+    minimized = nil;
+    MetadataPolicy policy = gRememberMetadata;
+    gRememberMetadata = NULL; // Treat the page as a sensitive sign-in URL.
+    Choose(window, attempt);
+    gRememberMetadata = policy;
+    CHECK(!page.print && !save.finish);
+    Choose(window, ^{ [ui printPage:nil]; });
+    CHECK(page.print.parent == window);
+    void (^export)(NSWindow *, NSModalResponse) = ^(NSWindow *key, NSModalResponse result) {
+        Choose(window, ^{ [ui exportPDF:nil]; });
+        CHECK(save.finish);
+        Choose(key, ^{ save.finish(result); });
+        save.finish = nil;
+    };
+    export(window, NSModalResponseCancel);
+    export(other, NSModalResponseOK);
+    Choose(window, ^{ [ui exportPDF:nil]; });
+    NSNumber *version = gTabDocumentVersions[page.tabID];
+    gTabDocumentVersions[page.tabID] = @(version.unsignedLongLongValue+1);
+    Choose(window, ^{ save.finish(NSModalResponseOK); });
+    save.finish = nil;
+    gTabDocumentVersions[page.tabID] = version;
+    CHECK(!page.exports && ![NSFileManager.defaultManager fileExistsAtPath:save.URL.path]);
+
+    // The OK reply can run one turn before the sheet detaches.
+    Choose(window, ^{ [ui exportPDF:nil]; });
+    finishingParent = window;
+    finishingSheet = save;
+    Choose(save, ^{ save.finish(NSModalResponseOK); });
+    save.finish = nil;
+    finishingParent = finishingSheet = nil;
+    Choose(window, ^{ Until(^BOOL{ return page.exports == 1; }); });
+    DeliverRead(page, other);
+    NSData *pdf = [NSData dataWithContentsOfURL:save.URL];
+    PDFDocument *document = [[PDFDocument alloc] initWithData:pdf];
+    CHECK(document.pageCount == 1 && [document.string containsString:@"A short passage."]);
+    struct stat info;
+    CHECK(!stat(save.URL.fileSystemRepresentation, &info) && (info.st_mode & 0777) == 0600);
+    NSURL *saved = save.URL;
+    save.URL = [saved URLByAppendingPathComponent:@"missing.pdf"];
+    export(window, NSModalResponseOK);
+    DeliverRead(page, other);
+    save.URL = saved;
+    CHECK([pdf isEqual:[NSData dataWithContentsOfURL:save.URL]]);
+    CHECK(!ui->_statusBanner.hidden && [ui->_statusLabel.stringValue containsString:@"PDF"]);
+    Choose(window, ^{ [ui->_dismissNotice performClick:nil]; });
+    CHECK(ui->_statusBanner.hidden);
+    CHECK([NSFileManager.defaultManager removeItemAtURL:save.URL error:nil]);
+
+    export(window, NSModalResponseOK);
+    gTabDocumentVersions[page.tabID] = @(version.unsignedLongLongValue+1);
+    DeliverRead(page, other);
+    CHECK(![NSFileManager.defaultManager fileExistsAtPath:save.URL.path]);
+    gTabDocumentVersions[page.tabID] = version;
+    NSMutableDictionary *profile = ProfileForId(ui->_space[@"profileId"]);
+    profile[@"isIncognito"] = @YES;
+    Choose(window, ^{ [ui exportPDF:nil]; });
+    CHECK([save.message containsString:@"private"]);
+    profile[@"isIncognito"] = @NO;
+    Choose(window, ^{ save.finish(NSModalResponseOK); });
+    save.finish = nil;
+    CHECK(page.exports == 3);
+    save.URL = [NSURL URLWithString:@"https://example.test/not-a-file"];
+    export(window, NSModalResponseOK);
+    CHECK(page.exports == 3 && page.captureError);
+    save.URL = saved;
+    export(window, NSModalResponseOK);
+    NSString *storage = profile[@"storageID"];
+    profile[@"storageID"] = @"different";
+    DeliverRead(page, window);
+    profile[@"storageID"] = storage;
+    CHECK(![NSFileManager.defaultManager fileExistsAtPath:save.URL.path] && !page.captureError);
+    method_setImplementation(open, original);
+    imp_removeBlock(fixture);
+    puts("Export: wrong window, cancellation, real PDF, private file mode, write failure and changed document passed.");
 }
 
 static void TestPageActions(void) {
@@ -58,6 +290,8 @@ static void TestPageActions(void) {
     RefreshAgentMode(ui);
     CHECK(!ExistingConversation(ui) && PersonRecipient(@"reader"));
     CHECK(!SharedContextsForSession(psid, NO).count);
+    TestSnip(ui, page);
+    TestExport(ui, page);
 
     // Mount the real review in a hidden test panel. The popover must never
     // reach the Window Server, even if the action under test regresses.

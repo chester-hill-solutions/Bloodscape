@@ -150,6 +150,8 @@ resize it, and Option changes the step to ten points. C/P/A/B/R select crop,
 pen, arrow, box and redaction. Use ⌘Z to undo a mark, Return to preview and
 Escape to cancel. Attaching only stages the image. Use **Agent → Review
 Attachments…** or the attachment row to inspect or remove it before sending.
+While you type in another field, Snip leaves Return and ⌘Z with that field.
+Locking the browser cancels an open capture.
 
 An authenticated recipient pulls the same addressed turn through MCP.
 `image_turn_id` associates one PNG content block with a waiting turn;
@@ -558,8 +560,10 @@ open tabs as address suggestions.
   well as audio. **Unmute Tab** releases that suspension; the page may need a
   fresh Play click. Microphone and camera permissions are unchanged.
 - **⌘P** opens the Mac print sheet. **File → Export as PDF…** saves a copy to
-  the destination you choose. Check the page first: downloads and exports
-  from private spaces remain on disk. Neither operation is an agent tool.
+  the destination you choose. After you confirm, you can work in another
+  window while the PDF finishes. Keep the original page open and unchanged.
+  Capture and save errors appear on that page. Downloads and exports from
+  private spaces remain on disk. Neither operation is an agent tool.
 
 `get_tab` reports `live.is_muted` and `live.playback_state` for a running
 WebKit view. `playing` describes media playback, including silent movies.

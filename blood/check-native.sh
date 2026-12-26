@@ -30,7 +30,7 @@ fi
 "${cc[@]}" -Wno-deprecated-declarations ui/tests/workspace.m "$kit"/native/*.m \
     -framework LocalAuthentication -framework AuthenticationServices -framework AVFoundation \
     -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreGraphics \
-    -framework CoreText -framework ImageIO -framework UniformTypeIdentifiers -lz -o "$scratch/workspace"
+    -framework CoreText -framework ImageIO -framework UniformTypeIdentifiers -framework PDFKit -lz -o "$scratch/workspace"
 
 export HOME="$scratch/home" CFFIXED_USER_HOME="$scratch/home"
 cd "$scratch"

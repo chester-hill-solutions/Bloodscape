@@ -499,7 +499,7 @@ static void TestDelayedCommands(void) {
     Choose(window, ^{ CompleteCommand(@{@"link":@"background"}); });
     CHECK(one->_tabs.count == count && [web.blockedLink[@"destination"] isEqual:destination.absoluteString]);
     CHECK(typing == window.firstResponder && [typing.string isEqual:@"still typing"]);
-    [one dismissPopup:nil];
+    Choose(window, ^{ [one dismissNotice:nil]; });
     CHECK([window makeFirstResponder:web]);
     Choose(window, ^{
         RequestLink(web, destination, @"link", @"GET", nil);

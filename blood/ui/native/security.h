@@ -306,6 +306,7 @@ static void LockWorkspace(void) {
     ShutdownAgentProxy();
     for (CrabWindowController *ui in gWindows) {
         DismissChooser(ui,NO);
+        StopMarkup(ui);
         [ui->_pageConsent close];
         NSWindow *approval = ui->_approvalSheet.window;
         if (approval.sheetParent) [approval.sheetParent endSheet:approval returnCode:NSModalResponseAbort];
@@ -315,6 +316,7 @@ static void LockWorkspace(void) {
         CrabWebView *view = (CrabWebView *)gViews[tid];
         [view clearLinkInput];
         view.blockedLink = nil;
+        view.captureError = nil;
         BNKSetPageLocked(tid, YES);
     }
     [gSentSnips removeAllObjects];

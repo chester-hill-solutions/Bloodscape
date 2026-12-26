@@ -132,7 +132,7 @@
     NSProgressIndicator *_statusSpinner;
     NSImageView *_statusIcon;
     NSTextField *_statusLabel;
-    NSButton *_reviewPopup, *_dismissPopup;
+    NSButton *_reviewPopup, *_dismissNotice;
     NSArray *_approvalRows;
     NSPanel *_agentPanel;
     NSButton *_agentButton, *_agentPause, *_agentEnd, *_reviewButton;

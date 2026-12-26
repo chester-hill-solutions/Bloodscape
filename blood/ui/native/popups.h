@@ -93,6 +93,7 @@ static void RequestLink(CrabWebView *web, NSURL *url, NSString *via, NSString *m
 - (void)bnkStartedNavigation:(WKNavigation *)navigation {
     [self clearLinkInput];
     self.blockedLink = nil;
+    self.captureError = nil;
     self.failedAddress = nil;
     self.activeLoad = navigation;
     if (self.restoredLoad != navigation) self.restoredLoad = nil;
@@ -154,17 +155,19 @@ static void CompleteLink(CrabWindowController *ui, NSDictionary *source, NSStrin
 }
 
 @implementation CrabWindowController (Popups)
-- (void)dismissPopup:(id)sender {
+- (void)dismissNotice:(id)sender {
+    if (!ChosenWindow(self->_window)) return;
     CrabWebView *web = self->_activeTab ? (CrabWebView *)gViews[self->_activeTab] : nil;
-    web.blockedLink = nil;
+    if (web.blockedLink) web.blockedLink = nil;
+    else web.captureError = nil;
     UpdateNavigationBanner(self);
 }
 - (void)reviewPopup:(id)sender {
     CrabWebView *web = self->_activeTab ? (CrabWebView *)gViews[self->_activeTab] : nil;
     NSDictionary *source = web.blockedLink;
     NSString *address = source[@"destination"];
-    if (!NSApp.active || !self->_window.keyWindow || !LinkSourceActive(self,web) || !address.length) return;
-    [self dismissPopup:nil];
+    if (!BrowserWindowReady(self) || !LinkSourceActive(self,web) || !address.length) return;
+    [self dismissNotice:nil];
     NSUInteger intent = ++self->_captureIntent;
     NSAlert *sheet = [NSAlert new];
     sheet.messageText = @"Open this pop-up in a new tab?";
@@ -174,7 +177,7 @@ static void CompleteLink(CrabWindowController *ui, NSDictionary *source, NSStrin
     [sheet addButtonWithTitle:@"Open in New Tab"];
     [sheet beginSheetModalForWindow:self->_window completionHandler:^(NSModalResponse response) {
         if (response != NSAlertSecondButtonReturn) return;
-        AfterSheet(self, self->_window, sheet, ^{
+        AfterSheet(self, self->_window, sheet.window, ^{
             if (!BrowserWindowReady(self) || EditingText(self->_window) || !LinkSourceActive(self,web) ||
                 !CaptureCurrent(self,source,web,intent)) return;
             OpenManagedLink(self,address,@"tab");

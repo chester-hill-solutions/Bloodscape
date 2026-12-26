@@ -454,7 +454,7 @@ static NSURL *SiteHome(CrabWindowController *ui) {
     [sheet addButtonWithTitle:@"Open Site"];
     [sheet beginSheetModalForWindow:_window completionHandler:^(NSModalResponse result) {
         if (result != NSAlertSecondButtonReturn) return;
-        AfterSheet(self, self->_window, sheet, ^{
+        AfterSheet(self, self->_window, sheet.window, ^{
             if (!BrowserWindowReady(self) || ![scope isEqual:AccountScope(self)] || ![tid isEqual:self->_activeTab] ||
                 web != gViews[tid] || ![document isEqual:gTabDocumentVersions[tid]] || ![home isEqual:SiteHome(self)]) return;
             if (![NSWorkspace.sharedWorkspace openURL:home]) ShowError(@"Couldn’t open this site. Check the default browser in System Settings.");

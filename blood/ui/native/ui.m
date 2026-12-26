@@ -26,6 +26,7 @@ static NSString * const CrabTabType = @"com.crabscape.tab";
 @property (nonatomic) BOOL muted, changingPlayback;
 @property (nonatomic, strong) WKNavigation *activeLoad, *restoredLoad;
 @property (nonatomic, copy) NSString *failedAddress;
+@property (nonatomic, copy) NSString *captureError;
 @property (nonatomic, strong) NSEvent *linkEvent;
 @property (nonatomic, copy) NSString *activatedLink;
 @property (nonatomic, copy) NSDictionary *blockedLink;
@@ -85,7 +86,7 @@ static void ShowWithoutActivation(NSWindow *window);
 typedef BOOL (^InteractionCheck)(void);
 static InteractionCheck TrackInteraction(CrabWindowController *ui, NSWindow *host, NSTextField *submitted);
 static BOOL BrowserWindowReady(CrabWindowController *ui);
-static void AfterSheet(CrabWindowController *ui, NSWindow *host, NSAlert *sheet, void (^confirmed)(void));
+static void AfterSheet(CrabWindowController *ui, NSWindow *host, NSWindow *sheet, void (^confirmed)(void));
 static NSURL *SiteHome(CrabWindowController *ui);
 static void CloseSecurityFor(CrabWindowController *ui);
 static void CloseSiteDataFor(CrabWindowController *ui);
@@ -3274,6 +3275,7 @@ static void SyncWebViewState(CrabWindowController *ui, NSString *tabId);
             CrabWebView *page = (CrabWebView *)self.web;
             [page clearLinkInput];
             page.blockedLink = nil;
+            page.captureError = nil;
         }
         if ([key isEqualToString:@"loading"] && nowLoading) {
             PageClipsChanged(tab);
@@ -3341,14 +3343,15 @@ static void UpdateNavigationBanner(CrabWindowController *ui) {
     NSString *errorURL = web.failedAddress;
     NSDictionary *blocked = web.blockedLink;
     ui->_reviewPopup.hidden = YES;
-    ui->_dismissPopup.hidden = YES;
-    if (blocked) {
+    ui->_dismissNotice.hidden = YES;
+    if (blocked || web.captureError) {
         ui->_statusSpinner.hidden = YES;
         [ui->_statusSpinner stopAnimation:nil];
-        ui->_statusIcon.hidden = YES;
-        ui->_statusLabel.stringValue = @"Pop-up blocked";
+        ui->_statusIcon.hidden = blocked != nil;
+        ui->_statusLabel.stringValue = blocked ? @"Pop-up blocked" : web.captureError;
         ui->_reviewPopup.hidden = !blocked[@"destination"];
-        ui->_dismissPopup.hidden = NO;
+        ui->_dismissNotice.accessibilityLabel = ui->_dismissNotice.toolTip = blocked ? @"Dismiss blocked pop-up" : @"Dismiss error";
+        ui->_dismissNotice.hidden = NO;
     } else if (errorURL.length) {
         ui->_statusSpinner.hidden = YES;
         [ui->_statusSpinner stopAnimation:nil];
@@ -3369,6 +3372,14 @@ static void UpdateNavigationBanner(CrabWindowController *ui) {
     }
     ui->_statusBanner.hidden = NO;
     ui->_statusBanner.accessibilityLabel = ui->_statusLabel.stringValue;
+}
+
+// A WebKit callback can arrive while another window is being used.
+// Keep any failure on its own page, behind an outstanding pop-up review.
+static void CaptureError(CrabWindowController *ui, CrabWebView *web, NSString *message) {
+    if (!web || (web.captureError == nil && !message)) return;
+    web.captureError = message;
+    UpdateNavigationBanner(ui);
 }
 
 static void RefreshSiteRequests(CrabWindowController *ui);
@@ -4219,7 +4230,7 @@ static void ShowNextApproval(CrabWindowController *ui, id sender) {
         ui->_approvalTimer = nil;
         if (response == NSModalResponseAbort) return;
         NSString *answer = response == NSAlertFirstButtonReturn ? @"allow_once" : (remember && response == NSAlertSecondButtonReturn) ? @"allow_session" : @"deny";
-        AfterSheet(ui, host, alert, ^{
+        AfterSheet(ui, host, alert.window, ^{
             BOOL saved = DecideApproval(ui, row, answer);
             RefreshAgentMode(ui);
             if (!saved && [ui->_approvalRows containsObject:row])
@@ -4480,9 +4491,15 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     CrabWebView *web = (CrabWebView *)gViews[tid];
     if ([web isKindOfClass:CrabWebView.class]) ReadPlayback(tid,web.muted ? @NO : @YES);
 }
+- (CrabWebView *)printablePage {
+    if (!BrowserWindowReady(self) || !_activeTab.length) return nil;
+    CrabWebView *web = (id)gViews[_activeTab];
+    if (web.window != _window || web.loading || !WebOrigin(web.URL).length || TransientAddress(web.URL.absoluteString)) return nil;
+    return web;
+}
 - (void)printPage:(id)sender {
-    WKWebView *web = self->_activeTab.length ? gViews[self->_activeTab] : nil;
-    if (!web || web.loading || self->_window.attachedSheet || self->_markup || !WebOrigin(web.URL).length) { NSBeep(); return; }
+    WKWebView *web = [self printablePage];
+    if (!web) return;
     NSPrintInfo *info = NSPrintInfo.sharedPrintInfo.copy;
     info.horizontalPagination = NSPrintingPaginationModeFit;
     NSPrintOperation *operation = [web printOperationWithPrintInfo:info];
@@ -4491,10 +4508,12 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     [operation runOperationModalForWindow:self->_window delegate:nil didRunSelector:NULL contextInfo:NULL];
 }
 - (void)exportPDF:(id)sender {
-    WKWebView *web = self->_activeTab.length ? gViews[self->_activeTab] : nil;
-    if (!web || web.loading || self->_window.attachedSheet || self->_markup || !WebOrigin(web.URL).length) { NSBeep(); return; }
+    CrabWebView *web = [self printablePage];
+    if (!web) return;
     NSDictionary *source = PageSource(self,web);
     NSUInteger intent = ++self->_captureIntent;
+    NSWindow *host = _window;
+    InteractionCheck sameTab = TrackTab(self);
     NSSavePanel *save = NSSavePanel.savePanel;
     save.title = @"Export Page as PDF";
     save.allowedFileTypes = @[@"pdf"];
@@ -4502,21 +4521,21 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     NSString *directory = SettingsString(@"downloadDir",@"");
     if (directory.isAbsolutePath) save.directoryURL = [NSURL fileURLWithPath:directory isDirectory:YES];
     save.message = ActiveProfileIncognito(self) ? @"This saves a copy of the private page on disk." : @"Save a copy of this page.";
-    [save beginSheetModalForWindow:self->_window completionHandler:^(NSModalResponse response) {
-        if (response != NSModalResponseOK || self->_retired) return;
+    [save beginSheetModalForWindow:host completionHandler:^(NSModalResponse response) {
+        if (response != NSModalResponseOK) return;
         NSURL *destination = save.URL;
-        if (!destination.isFileURL || !CaptureCurrent(self,source,web,intent)) {
-            ShowError(@"The page changed before export. Review it and try again."); return;
-        }
-        [web createPDFWithConfiguration:nil completionHandler:^(NSData *data,NSError *error) {
-            if (self->_retired) return;
-            if (!CaptureCurrent(self,source,web,intent)) {
-                ShowError(@"The page changed during export. No PDF was saved."); return;
-            }
-            if (error || !data.length || !BNKWritePrivateData(destination.path,data)) {
-                ShowError(@"The PDF couldn’t be saved. Check the destination and try again.");
-            }
-        }];
+        AfterSheet(self, host, save, ^{
+            if (!sameTab() || web != [self printablePage] || !CaptureCurrent(self,source,web,intent)) return;
+            if (!destination.isFileURL) { CaptureError(self,web,@"Choose a folder on this Mac to save the PDF."); return; }
+            CaptureError(self,web,nil);
+            [web createPDFWithConfiguration:nil completionHandler:^(NSData *data,NSError *error) {
+                // The person already confirmed this save. A different key
+                // window may keep working while the same document finishes.
+                if (!sameTab() || !CaptureCurrent(self,source,web,intent) || web.window != host) return;
+                if (error || !data.length || !BNKWritePrivateData(destination.path,data))
+                    CaptureError(self,web,@"Couldn’t save PDF. Try another location.");
+            }];
+        });
     }];
 }
 - (BOOL)control:(NSControl *)control textView:(NSTextView *)editor doCommandBySelector:(SEL)command {
@@ -4596,7 +4615,7 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     [alert addButtonWithTitle:@"End Sessions"].hasDestructiveAction = YES;
     [alert beginSheetModalForWindow:host completionHandler:^(NSModalResponse choice) {
         if (choice != NSAlertSecondButtonReturn) return;
-        AfterSheet(self, host, alert, ^{
+        AfterSheet(self, host, alert.window, ^{
             // A lock or another window can already have ended this launch.
             if (![epoch isEqual:ConversationNumber(gCooperation, @"agentEpoch")]) return;
             if (!SetAgentControl(NO, YES)) ShowError(@"Could not end the sessions. Try again.");
@@ -4904,7 +4923,7 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     if (action == @selector(keepAgentTab:)) return !ActiveProfileIncognito(self);
     if (action == @selector(openSiteExternally:)) return SiteHome(self) != nil;
     if (action == @selector(printPage:) || action == @selector(exportPDF:))
-        return web && !web.loading && WebOrigin(web.URL).length && !TransientAddress(web.URL.absoluteString) && !self->_window.attachedSheet && !self->_markup;
+        return [self printablePage] != nil;
     if (action == @selector(back:)) return web.canGoBack;
     if (action == @selector(forward:)) return web.canGoForward;
     if (action == @selector(stop:)) return web.loading || (_activeTab && BNKPageRequests(_activeTab).count);
@@ -5647,7 +5666,7 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
         [alert addButtonWithTitle:@"Delete Profile"].hasDestructiveAction = YES;
         [alert beginSheetModalForWindow:_window completionHandler:^(NSModalResponse response) {
             if (response != NSAlertSecondButtonReturn) return;
-            AfterSheet(self, self->_window, alert, ^{
+            AfterSheet(self, self->_window, alert.window, ^{
                 if (profile != ProfileForId(self->_space[@"profileId"]) || ![uuid isEqual:profile[@"uuid"]] ||
                     ![name isEqual:profile[@"name"]] || private != ActiveProfileIncognito(self)) return;
                 if (private) [self deleteConfirmedProfile];
@@ -6074,7 +6093,7 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
     [alert addButtonWithTitle:@"Cancel"];
     [alert beginSheetModalForWindow:host completionHandler:^(NSModalResponse result) {
         if (result != NSAlertFirstButtonReturn) return;
-        AfterSheet(self, host, alert, ^{
+        AfterSheet(self, host, alert.window, ^{
             if (intent != self->_captureIntent || ![tab isEqual:self->_activeTab] ||
                 ![tab isEqual:self->_pageThreadTabId] || private != ActiveProfileIncognito(self)) return;
             if (gUiRequest || ![turn isEqual:LatestAnswer(PageSessionRecordForTab(tab)[@"turns"])]) {
@@ -6115,7 +6134,7 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
     [sheet beginSheetModalForWindow:host completionHandler:^(NSModalResponse result) {
         self->_reviewSheet = nil;
         if (result != NSAlertFirstButtonReturn) return;
-        AfterSheet(self, host, sheet, ^{
+        AfterSheet(self, host, sheet.window, ^{
             if (intent != self->_captureIntent || private != ActiveProfileIncognito(self)) return;
             if (gUiRequest || (private && ![gPrivateWork[page] containsObject:item])) {
                 ShowError(@"The work changed. Review the current claim and try again.");
@@ -8111,10 +8130,10 @@ static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace) {
         ui->_reviewPopup = [NSButton buttonWithTitle:@"Review…" target:ui action:@selector(reviewPopup:)];
         ui->_reviewPopup.accessibilityLabel = @"Review blocked pop-up";
         ui->_reviewPopup.bezelStyle = NSBezelStyleInline;
-        ui->_dismissPopup = ShareIcon(@"xmark.circle.fill", @"Dismiss blocked pop-up", ui, @selector(dismissPopup:));
-        ui->_reviewPopup.hidden = ui->_dismissPopup.hidden = YES;
+        ui->_dismissNotice = ShareIcon(@"xmark.circle.fill", @"Dismiss blocked pop-up", ui, @selector(dismissNotice:));
+        ui->_reviewPopup.hidden = ui->_dismissNotice.hidden = YES;
         NSStackView *statusStack = [NSStackView stackViewWithViews:@[ui->_statusSpinner, ui->_statusIcon, ui->_statusLabel,
-            ui->_reviewPopup, ui->_dismissPopup]];
+            ui->_reviewPopup, ui->_dismissNotice]];
         statusStack.orientation = NSUserInterfaceLayoutOrientationHorizontal;
         statusStack.alignment = NSLayoutAttributeCenterY;
         statusStack.spacing = 6;

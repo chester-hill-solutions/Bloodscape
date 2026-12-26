@@ -210,7 +210,14 @@ static void BeginSnip(CrabWindowController *ui);
 - (BOOL)current {
     CrabWindowController *ui = _owner;
     return ui && ui->_markup == self && CaptureCurrent(ui,_source,_web,_intent) &&
-        _web.window && _web.superview == self.superview && NSEqualSizes(_web.bounds.size,_viewport);
+        _web.window == ui->_window && _web.superview == self.superview && NSEqualSizes(_web.bounds.size,_viewport);
+}
+- (BOOL)chosen {
+    return [self current] && ChosenWindow(self.window);
+}
+- (BOOL)ownsFocus {
+    NSResponder *focus = self.window.firstResponder;
+    return [focus isKindOfClass:NSView.class] && [(NSView *)focus isDescendantOf:self];
 }
 - (void)resetCursorRects {
     if (!_review && _frozen) [self addCursorRect:self.bounds cursor:NSCursor.crosshairCursor];
@@ -313,16 +320,18 @@ static void BeginSnip(CrabWindowController *ui);
     [self.window invalidateCursorRectsForView:self];
 }
 - (void)changeTool:(id)sender {
+    if (![self chosen]) return;
     [self update];
     [self.window makeFirstResponder:self];
 }
 - (void)undoMark:(id)sender {
-    if (_rendering || _review) return;
+    if (![self chosen] || _rendering || _review) return;
     if (_marks.count) [_marks removeLastObject];
     [self update];
     [self.window makeFirstResponder:self];
 }
 - (void)cancelOperation:(id)sender {
+    if (!ChosenWindow(self.window)) return;
     if (_selecting || _drawing) {
         if (_selecting) _crop = _previousCrop;
         _drawing = nil;
@@ -335,7 +344,7 @@ static void BeginSnip(CrabWindowController *ui);
     if (ui && ui->_markup == self) StopMarkup(ui);
 }
 - (void)captureDetails:(id)sender {
-    if (![self current] || _details || !_frozen || _review || _rendering) return;
+    if (![self chosen] || _details || !_frozen || _review || _rendering) return;
     NSRect r = NSIsEmptyRect(_crop) ? self.bounds : _crop;
     NSArray *values = @[@(NSMinX(r)), @(NSMinY(r)), @(NSWidth(r)), @(NSHeight(r))];
     NSArray *labels = @[@"Left",@"Top",@"Width",@"Height"];
@@ -359,31 +368,28 @@ static void BeginSnip(CrabWindowController *ui);
     [_details addButtonWithTitle:@"Cancel"];
     _details.window.initialFirstResponder = fields.firstObject;
     [_details beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse response) {
+        NSWindow *sheet = self.details.window;
         self.details = nil;
-        if (![self current]) return;
-        // The completion runs before the sheet resigns key. A custom AppKit
-        // event loop can then have no key window until the next mouse click.
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (![self current] || self.window.attachedSheet) return;
-            if (NSApp.active && !NSApp.keyWindow) [self.window makeKeyWindow];
-            [self.window makeFirstResponder:self];
+        AfterSheet(self.owner, self.window, sheet, ^{
+            if (![self current]) return;
+            if (self.window.firstResponder == self.window) [self.window makeFirstResponder:self];
+            if (response != NSAlertFirstButtonReturn) return;
+            NSInteger v[4] = {0};
+            BOOL valid = YES;
+            for (NSUInteger i=0; i<4; ++i) {
+                NSScanner *scan = [NSScanner scannerWithString:fields[i].stringValue];
+                if (![scan scanInteger:&v[i]] || !scan.isAtEnd || v[i]<0 || v[i]>100000) valid = NO;
+            }
+            NSRect area = NSMakeRect(v[0],v[1],v[2],v[3]);
+            if (!valid || v[2]<4 || v[3]<4 || !NSContainsRect(self.bounds,area)) {
+                self.hint.stringValue = @"Area must fit within the page.";
+                NSBeep();
+                return;
+            }
+            self.crop = area;
+            [self positionBar];
+            [self update];
         });
-        if (response != NSAlertFirstButtonReturn) return;
-        NSInteger v[4] = {0};
-        BOOL valid = YES;
-        for (NSUInteger i=0; i<4; ++i) {
-            NSScanner *scan = [NSScanner scannerWithString:fields[i].stringValue];
-            if (![scan scanInteger:&v[i]] || !scan.isAtEnd || v[i]<0 || v[i]>100000) valid = NO;
-        }
-        NSRect area = NSMakeRect(v[0],v[1],v[2],v[3]);
-        if (!valid || v[2]<4 || v[3]<4 || !NSContainsRect(self.bounds,area)) {
-            self.hint.stringValue = @"Area must fit within the page.";
-            NSBeep();
-            return;
-        }
-        self.crop = area;
-        [self positionBar];
-        [self update];
     }];
 }
 - (NSPoint)point:(NSEvent *)event {
@@ -433,6 +439,7 @@ static void BeginSnip(CrabWindowController *ui);
     [self update];
 }
 - (BOOL)performKeyEquivalent:(NSEvent *)event {
+    if (![self ownsFocus] || ![self chosen]) return NO;
     if ((event.modifierFlags & NSEventModifierFlagCommand) && [event.charactersIgnoringModifiers isEqual:@"z"] && !_review) {
         [self undoMark:nil];
         return YES;
@@ -440,6 +447,7 @@ static void BeginSnip(CrabWindowController *ui);
     return [super performKeyEquivalent:event];
 }
 - (void)keyDown:(NSEvent *)event {
+    if (![self ownsFocus] || ![self chosen]) return;
     if (event.keyCode==53) { [self cancelOperation:nil]; return; }
     if (!_frozen || _rendering) return;
     if (event.keyCode==36 || event.keyCode==76) {
@@ -470,6 +478,7 @@ static void BeginSnip(CrabWindowController *ui);
     [self update];
 }
 - (void)edit:(id)sender {
+    if (![self chosen]) return;
     [_card removeFromSuperview];
     _card = nil;
     _review = nil;
@@ -480,12 +489,12 @@ static void BeginSnip(CrabWindowController *ui);
 }
 - (void)retake:(id)sender {
     CrabWindowController *ui = _owner;
-    if (!ui || ui->_markup != self) return;
+    if (![self chosen]) return;
     StopMarkup(ui);
     BeginSnip(ui);
 }
 - (void)attach:(id)sender {
-    if (![self current] || !_review) return;
+    if (![self chosen] || !_review) return;
     CrabWindowController *ui = _owner;
     if (!gClipDrafts[ui->_activeTab].snip) {
         NSUInteger count = gSentSnips.count;
@@ -545,12 +554,11 @@ static void BeginSnip(CrabWindowController *ui);
     attach.keyEquivalentModifierMask = 0;
     for (NSButton *button in @[cancel,edit,retake,attach]) [_card addSubview:button];
     [self addSubview:_card];
-    [self.window makeFirstResponder:self];
     [self.window invalidateCursorRectsForView:self];
     self.needsDisplay = YES;
 }
 - (void)previewImage:(id)sender {
-    if (![self current] || !_preview.enabled || _review || _rendering) return;
+    if (![self chosen] || !_preview.enabled || _review || _rendering) return;
     _rendering = YES;
     [self update];
     // Render from this immutable image/geometry, never from a second capture.
@@ -561,7 +569,9 @@ static void BeginSnip(CrabWindowController *ui);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
         CrabSnip *snip = FlattenSnip(image,viewport,area,marks);
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (![self current]) return;
+            CrabWindowController *ui = self.owner;
+            if (!ui || ui->_markup != self) return;
+            if (![self current]) { StopMarkup(ui); return; }
             self.rendering = NO;
             if (!snip) {
                 [self update];
@@ -578,19 +588,21 @@ static void BeginSnip(CrabWindowController *ui);
 static void StopMarkup(CrabWindowController *ui) {
     if (!ui || !ui->_markup) return;
     CrabMarkup *editor = ui->_markup;
+    BOOL restore = !ui->_retired && ui->_activeTab.length && ChosenWindow(ui->_window) && [editor ownsFocus] &&
+        editor.web.window == ui->_window && editor.web == gViews[ui->_activeTab];
     ui->_markup = nil;
     if (editor.details && ui->_window.attachedSheet==editor.details.window)
         [ui->_window endSheet:editor.details.window returnCode:NSAlertSecondButtonReturn];
     [editor removeFromSuperview];
-    if (ui->_window.keyWindow && !ui->_retired) [ui->_window makeFirstResponder:editor.web];
+    if (restore) [ui->_window makeFirstResponder:editor.web];
 }
 
 static void BeginSnip(CrabWindowController *ui) {
-    if (!ui || ui->_retired || ui->_window.attachedSheet || ui->_pageConsent) return;
+    if (!ui || ui->_retired || !ChosenWindow(ui->_window) || ui->_pageConsent || ui->_chooser) return;
     if (ui->_markup) { StopMarkup(ui); return; }
-    WKWebView *web = ui->_activeTab.length ? gViews[ui->_activeTab] : nil;
+    CrabWebView *web = ui->_activeTab.length ? (id)gViews[ui->_activeTab] : nil;
     if (TransientAddress(web.URL.absoluteString)) { ShowError(@"Finish signing in before sharing this page."); return; }
-    if (!web.window || web.loading || !WebOrigin(web.URL).length) {
+    if (web.window != ui->_window || web.loading || !WebOrigin(web.URL).length) {
         ShowError(@"Open a web page and let it finish loading before using Snip.");
         return;
     }
@@ -598,6 +610,7 @@ static void BeginSnip(CrabWindowController *ui) {
         ShowError(@"Make the page pane larger to use Snip.");
         return;
     }
+    CaptureError(ui, web, nil);
     CrabMarkup *editor = [[CrabMarkup alloc] initWithFrame:web.frame];
     editor.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     editor.viewport = web.bounds.size;
@@ -618,7 +631,7 @@ static void BeginSnip(CrabWindowController *ui) {
         if (![editor current]) { StopMarkup(ui); return; }
         if (error || !shot) {
             StopMarkup(ui);
-            ShowError(@"WebKit couldn’t capture this page. Try again after it finishes loading.");
+            CaptureError(ui, web, @"Couldn’t capture the page. Try Snip again.");
             return;
         }
         editor.frozen = shot;

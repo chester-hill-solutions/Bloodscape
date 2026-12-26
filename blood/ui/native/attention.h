@@ -28,20 +28,32 @@ static BOOL EditingText(NSWindow *window) {
     return editor.hasMarkedText || (editor.editable && editor.string.length);
 }
 
+// A confirmed export may finish in the background, but never in another
+// profile or a replacement tab. Snapshot the mutable profile's identity.
+static InteractionCheck TrackTab(CrabWindowController *ui) {
+    NSDictionary *space = ui->_space;
+    NSString *pid = space[@"profileId"], *tab = ui->_activeTab;
+    NSDictionary *profile = ProfileForId(pid);
+    NSString *uuid = profile[@"uuid"] ?: @"", *storage = profile[@"storageID"] ?: @"";
+    BOOL isPrivate = [profile[@"isIncognito"] boolValue];
+    return ^BOOL{
+        return !ui->_retired && !gClosed && !gLocked && ui->_space == space &&
+            [pid isEqual:space[@"profileId"]] && profile && profile == ProfileForId(pid) &&
+            [uuid isEqual:profile[@"uuid"] ?: @""] && [storage isEqual:profile[@"storageID"] ?: @""] &&
+            isPrivate == [profile[@"isIncognito"] boolValue] && (tab == ui->_activeTab || [tab isEqual:ui->_activeTab]);
+    };
+}
+
 // A WebKit read and a Blood reply can both outlive the interaction that
 // started them, even when the same tab is frontmost again on completion.
 static InteractionCheck TrackInteraction(CrabWindowController *ui, NSWindow *host, NSTextField *submitted) {
     NSUInteger input = gInputRevision, intent = ui->_captureIntent;
-    NSDictionary *space = ui->_space;
-    NSString *profile = space[@"profileId"], *tab = ui->_activeTab;
-    BOOL isPrivate = ActiveProfileIncognito(ui);
+    InteractionCheck sameTab = TrackTab(ui);
     NSResponder *responder = host.firstResponder;
     NSTextView *editor = [responder isKindOfClass:NSTextView.class] ? (id)responder : nil;
     NSRange selection = editor.selectedRange;
     return ^BOOL{
-        if (ui->_retired || gClosed || gLocked || input != gInputRevision || intent != ui->_captureIntent ||
-            ui->_space != space || ![profile isEqual:space[@"profileId"]] || isPrivate != ActiveProfileIncognito(ui) ||
-            (tab != ui->_activeTab && ![tab isEqual:ui->_activeTab])) return NO;
+        if (input != gInputRevision || intent != ui->_captureIntent || !sameTab()) return NO;
         BOOL focus = responder == host.firstResponder &&
             (!editor || (!editor.hasMarkedText && NSEqualRanges(selection, editor.selectedRange)));
         // A field action can run between ending the edit and AppKit
@@ -65,10 +77,10 @@ static void RequestForWindow(CrabWindowController *ui, NSWindow *host, NSData *d
 
 // A completion can run before AppKit has detached its sheet and handed
 // the key window back. Allow that transition once, never a later refocus.
-static void AfterSheet(CrabWindowController *ui, NSWindow *host, NSAlert *sheet, void (^confirmed)(void)) {
+static void AfterSheet(CrabWindowController *ui, NSWindow *host, NSWindow *sheet, void (^confirmed)(void)) {
     if (!ui || !host || gLocked || gClosed || ui->_retired || !NSApp.active || ui->_window.miniaturized ||
-        (host.attachedSheet && host.attachedSheet != sheet.window) ||
-        (NSApp.keyWindow && NSApp.keyWindow != host && NSApp.keyWindow != sheet.window)) return;
+        (host.attachedSheet && host.attachedSheet != sheet) ||
+        (NSApp.keyWindow && NSApp.keyWindow != host && NSApp.keyWindow != sheet)) return;
     NSUInteger intent = ui->_captureIntent, input = gInputRevision;
     void (^finish)(void) = ^{
         if (!ui->_retired && !ui->_window.miniaturized && ChosenWindow(host) &&
