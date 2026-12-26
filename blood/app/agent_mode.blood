@@ -74,7 +74,7 @@ priv fn approval_response(result: Result<Option<crab.protocol.ToolResult>, Provi
     match result {
         .Ok(.Some(tr)) => crab.agent.success_json(tr, revision)
         .Ok(.None) => "{}"
-        .Err(e) => failure_envelope(e.message, e.code, tool, e.retryable, e.target)
+        .Err(e) => failure_envelope(e.message, e.code, tool, e.retryable, e.target, e.outcome)
     }
 }
 

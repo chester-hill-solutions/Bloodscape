@@ -127,7 +127,7 @@ priv fn fill_saved_login(mut p: LocalProvider, approval: ParkedCall, args: Map<s
     if value.is_empty() { fail provider_error("state_unavailable", "The saved credential is unreadable.") }
     check_login(mut p, approval, tab, url, handle, .Some(value))?
     let out = LoginDelivery { tab_id: tab, url: url.clone(), origin, handle, username: chosen.username.clone(), delivered: true }
-    extra_result(call, std.json.encode(out), "Saved credential entered into the field; value not returned.", .PageContent)
+    field_result(call, std.json.encode(out), crab.browser.FieldReceipt { state:.Protected, changed:false })?
 }
 
 priv fn extra_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.json.Value>, frame_id: str, shared: bool) -> Result<Option<crab.protocol.ToolResult>, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
@@ -578,6 +578,7 @@ priv fn run_steps(mut p: LocalProvider, call: CallContext, args: Map<str, std.js
                 }
                 out.push("true,\"note\":")
                 out.push(std.json.encode(tr.note.clone() ?? ""))
+                if tr.outcome.is_some() { out.push(",\"outcome\":${std.json.encode(tr.outcome)}") }
                 if !summary_only {
                     let payload = keep_json_data(tr.data, step.keep)
                     out.push(",\"data\":")
@@ -588,18 +589,7 @@ priv fn run_steps(mut p: LocalProvider, call: CallContext, args: Map<str, std.js
                 // A native failure can include a page-provided message.
                 let source: crab.protocol.ToolProvenance = if preflight.is_some() { .AppState } else { .PageContent }
                 if !sources.contains(source) { sources.push(source) }
-                out.push("false,\"error\":{\"code\":")
-                out.push(std.json.encode(e.code.clone()))
-                out.push(",\"message\":")
-                out.push(std.json.encode(e.message.clone()))
-                match e.target {
-                    .Some(t) => {
-                        out.push(",\"target\":")
-                        out.push(std.json.encode(t))
-                    }
-                    .None => {}
-                }
-                out.push("}")
+                out.push("false,\"error\":${std.json.encode(e)}")
                 failed_step = .Some(i)
                 failed_tool = .Some(tool.clone())
                 status = "failed"

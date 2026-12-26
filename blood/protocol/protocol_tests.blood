@@ -68,6 +68,12 @@ test "descriptor and result json" {
     let re = std.json.encode(r)
     assert re == "{\"tool\":\"list_tabs\",\"provenance\":\"pageContent\",\"data\":\"{}\",\"call_id\":\"call_1\"}"
     assert re.contains("call_id")
-    assert std.json.encode(ToolCallOutcome { delivered: true, changed: false, verified: .Dom, evidence: "verified" }).contains("\"verified\":\"dom\"")
+    r.outcome = .Some(ToolCallOutcome { delivered: true, changed: false, verified: .Dom, evidence: "field_matched" })
+    let encoded = std.json.encode(r)
+    assert encoded.contains("\"outcome\":{\"delivered\":true,\"changed\":false,\"verified\":\"dom\"")
+    assert std.json.decode<ToolResult>(encoded)?.outcome == r.outcome
+    assert std.json.decode<ToolResult>(re)?.outcome.is_none()
+    let schema = std.json.Cursor.new(OUTPUT_SCHEMA).field("properties")?.field("outcome")?
+    assert schema.field("type")?.as_str()? == "object"
     assert std.json.encode(InjectionSignal { level: "warn", pattern_ids: ["p1"] }) == "{\"level\":\"warn\",\"pattern_ids\":[\"p1\"]}"
 }

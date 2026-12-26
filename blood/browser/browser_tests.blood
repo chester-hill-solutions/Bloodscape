@@ -41,9 +41,9 @@ test "native WebKit page engine" {
             }
         }
         assert !link_handle.is_empty() && !input_handle.is_empty()
-        let filled = Engine.fill(mut e, "si_1", input_handle.clone(), "query")?
-        assert filled.item_id == "si_1"
-        let bad = try { let _ = Engine.fill(mut e, "si_1", link_handle.clone(), "x")?; false } catch { _ => true }
+        let filled = e.fill("si_1", input_handle, "query")?
+        assert filled.page.item_id == "si_1" && filled.receipt.state == .Matched && filled.receipt.changed
+        let bad = try { let _ = e.fill("si_1", link_handle, "x")?; false } catch { _ => true }
         assert bad
         let outline = Engine.dom_outline_json(e.clone(), "si_1")?
         assert outline.contains("Journey page")
@@ -77,13 +77,14 @@ test "select_option matches labels and supports accumulate on multi-select" {
         let els = Engine.elements(e.clone(), "si_sel", .Some("#multi"), 10)?
         assert els.len() == 1
         let h = els[0].handle.clone()
-        let _ = Engine.select_option(mut e, "si_sel", h.clone(), "one", false, false)?
+        let one = e.select_option("si_sel", h, "one", false, false)?
+        assert one.receipt.state == .Matched && one.receipt.changed
         let v1 = Engine.evaluate_value(e.clone(), "si_sel", "[...document.querySelector('#multi').selectedOptions].map(o=>o.value).join(',')")?
         assert v1.as_str() == .Some("one")
-        let _ = Engine.select_option(mut e, "si_sel", h.clone(), "Two", true, true)?
+        let _ = e.select_option("si_sel", h, "Two", true, true)?
         let v2 = Engine.evaluate_value(e.clone(), "si_sel", "[...document.querySelector('#multi').selectedOptions].map(o=>o.value).join(',')")?
         assert v2.as_str() == .Some("one,two")
-        let _ = Engine.select_option(mut e, "si_sel", h.clone(), "three", false, false)?
+        let _ = e.select_option("si_sel", h, "three", false, false)?
         let v3 = Engine.evaluate_value(e.clone(), "si_sel", "[...document.querySelector('#multi').selectedOptions].map(o=>o.value).join(',')")?
         assert v3.as_str() == .Some("three")
         assert Engine.close_tab(mut e, "si_sel")

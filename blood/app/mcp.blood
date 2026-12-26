@@ -63,7 +63,7 @@ priv fn base_detail(code: str, message: str, retryable: bool, target: Option<str
     out
 }
 
-priv fn failure_envelope(message: str, code: str, tool: str, retryable: bool, target: Option<str>) -> str {
+priv fn failure_envelope(message: str, code: str, tool: str, retryable: bool, target: Option<str>, outcome: Option<crab.protocol.ToolCallOutcome> = .None) -> str {
     let detail = base_detail(code.clone(), message.clone(), retryable, target.clone())
     let out = "{\"content\":[{\"type\":\"text\",\"text\":"
     out.push(std.json.encode(message.clone()))
@@ -82,6 +82,7 @@ priv fn failure_envelope(message: str, code: str, tool: str, retryable: bool, ta
     }
     out.push(",\"tool\":")
     out.push(std.json.encode(tool.clone()))
+    if outcome.is_some() { out.push(",\"outcome\":${std.json.encode(outcome)}") }
     out.push(",\"provenance\":\"appState\",\"data\":")
     out.push(std.json.encode(detail))
     out.push("}}")
@@ -354,7 +355,7 @@ pub fn mcp_handle_line(mut p: LocalProvider, line: str, mut state: McpState, sup
                     return ""
                 }
                 if wait_for_browser_approval(p, mut state, id_json, e) { return "" }
-                let env = failure_envelope(e.message.clone(), e.code.clone(), tool.clone(), e.retryable, e.target.clone())
+                let env = failure_envelope(e.message, e.code, tool, e.retryable, e.target, e.outcome)
                 return rpc_result(id_json, env)
             }
         }

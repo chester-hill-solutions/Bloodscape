@@ -577,7 +577,6 @@ pub fn Engine.elements(e: Engine, tab_id: str, selector: Option<str>, max_handle
             h.push(item.ref_id.clone())
             h
         } else { item.locator.clone() }
-        let editable = item.editable || item.role == "textbox" || item.role == "combobox"
         let href: Option<str> = if item.href.is_empty() { Option.None } else { Option.Some(item.href.clone()) }
         let el = PageElement {
             handle: handle.clone(),
@@ -589,7 +588,7 @@ pub fn Engine.elements(e: Engine, tab_id: str, selector: Option<str>, max_handle
             name: item.html_name.clone(),
             href,
             value: item.value.clone(),
-            editable,
+            editable: item.editable,
             enabled: !item.disabled,
             visible: true,
             in_viewport: item.in_viewport,
@@ -659,17 +658,52 @@ pub fn Engine.click(mut e: Engine, tab_id: str, handle: str, shared: bool = fals
     ClickResult { page: apply_status(mut e, meta.item_id.clone(), status, "click")?, point: reply.value }
 }
 
-pub fn Engine.fill(mut e: Engine, tab_id: str, handle: str, text: str) -> TabState needs { kit.Native } fails { EngineError } {
-    type_field(e, tab_id, handle, .Some(text.clone()), .None)?
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub enum FieldState {
+    @std.Json(rename: "matched")
+    Matched
+    @std.Json(rename: "mismatch")
+    Mismatch
+    @std.Json(rename: "protected")
+    Protected
+    @std.Json(rename: "detached")
+    Detached
+}
+
+@derive(std.Json, std.Show)
+pub struct FieldReceipt {
+    pub state: FieldState
+    pub changed: bool
+    pub after: str = ""
+    pub after_bytes: u64 = 0
+}
+
+@derive(std.Json)
+priv struct FieldReply {
+    value: FieldReceipt
+}
+
+pub struct FieldResult {
+    pub page: TabState
+    pub receipt: FieldReceipt
+}
+
+priv fn field_reply(page: TabState, response: str) -> FieldResult fails { EngineError } {
+    let reply = std.json.decode<FieldReply>(response) ?? fail .Unavailable { reason: "Invalid field receipt from WebKit. Read the field before retrying." }
+    FieldResult { page: page.clone(), receipt: reply.value }
+}
+
+pub fn Engine.fill(e: Engine, tab_id: str, handle: str, text: str, replace: bool = true) -> FieldResult needs { kit.Native } fails { EngineError } {
+    type_field(e, tab_id, handle, .Some(text.clone()), .None, replace)?
 }
 
 // Probe without a password before touching Keychain. Delivery repeats the
 // same check in the isolated world, in the same turn as the actual write.
 pub fn Engine.password_field(e: Engine, tab_id: str, handle: str, url: str, value: Option<str>) needs { kit.Native } fails { EngineError } {
-    let _ = type_field(e, tab_id, handle, value, .Some(url.clone()))?
+    let _ = type_field(e, tab_id, handle, value, .Some(url.clone()), true)?
 }
 
-priv fn type_field(e: Engine, tab_id: str, handle: str, text: Option<str>, password_url: Option<str>) -> TabState needs { kit.Native } fails { EngineError } {
+priv fn type_field(e: Engine, tab_id: str, handle: str, text: Option<str>, password_url: Option<str>, replace: bool) -> FieldResult needs { kit.Native } fails { EngineError } {
     let meta = tab_by_id(e, tab_id) ?? fail .NoSuchTab { id: tab_id.clone() }
     let args = "{\"action\":\"type\",\"tabId\":"
     args.push(quoted(meta.item_id.clone()))
@@ -678,7 +712,7 @@ priv fn type_field(e: Engine, tab_id: str, handle: str, text: Option<str>, passw
     args.push(quoted(handle.clone()))
     if password_url is .Some(url) { args.push(",\"passwordURL\":${quoted(url)}") }
     if text is .Some(value) { args.push(",\"text\":${quoted(value)}") }
-    args.push(",\"clear\":true}")
+    args.push(",\"clear\":$replace}")
     let resp = kit.call("preview_act", args)
     match map_error(resp.clone(), "type", handle.clone()) {
         .Some(err) => fail err
@@ -687,8 +721,9 @@ priv fn type_field(e: Engine, tab_id: str, handle: str, text: Option<str>, passw
     if password_url.is_some() {
         let ok = try { std.json.Cursor.new(resp).field("value")?.as_bool()? } catch { _ => false }
         if !ok { fail .Unavailable { reason: "The browser could not verify the password field." } }
+        return FieldResult { page:meta, receipt:FieldReceipt { state:.Protected, changed:false } }
     }
-    meta
+    field_reply(meta, resp)?
 }
 
 pub fn Engine.press_key(mut e: Engine, tab_id: str, handle: str, key: str, modifiers: str) -> TabState needs { kit.Native } fails { EngineError } {
@@ -718,7 +753,7 @@ pub fn Engine.press_key(mut e: Engine, tab_id: str, handle: str, key: str, modif
     meta
 }
 
-pub fn Engine.select_option(mut e: Engine, tab_id: str, handle: str, value: str, by_label: bool, accumulate: bool) -> TabState needs { kit.Native } fails { EngineError } {
+pub fn Engine.select_option(e: Engine, tab_id: str, handle: str, value: str, by_label: bool, accumulate: bool) -> FieldResult needs { kit.Native } fails { EngineError } {
     let meta = match tab_by_id(e.clone(), tab_id.clone()) {
         .Some(t) => t
         .None => fail .NoSuchTab { id: tab_id.clone() }
@@ -740,7 +775,7 @@ pub fn Engine.select_option(mut e: Engine, tab_id: str, handle: str, value: str,
         .Some(err) => fail err
         .None => {}
     }
-    meta
+    field_reply(meta, resp)?
 }
 
 pub fn Engine.scroll(mut e: Engine, tab_id: str, delta_x: f64, delta_y: f64) -> TabState needs { kit.Native } fails { EngineError } {

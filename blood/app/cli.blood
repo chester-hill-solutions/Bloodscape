@@ -250,6 +250,11 @@ pub fn record_history(support: str, url: str, title: str, profile: Option<crab.p
     crab.state.update_history(path, "", [.Visit { url: url.clone(), title: title.clone(), profile: profile.clone(), at }])
 }
 
+priv fn tool_failure(e: ProviderError) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("{\"error\":${std.json.encode(e)}}\n") ?? ()
+    1
+}
+
 pub fn cmd_tool(support: str, rest: Vec<str>) -> u8 needs { std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Env, kit.Native, std.sys.Clock, crab.ui.Ui } {
     let ask = false
     let person = false
@@ -312,46 +317,10 @@ pub fn cmd_tool(support: str, rest: Vec<str>) -> u8 needs { std.sys.Random, std.
                                 .None => 0
                             }
                         }
-                        .Err(e2) => {
-                            let out = "{\"error\":{\"code\":"
-                            out.push(std.json.encode(e2.code.clone()))
-                            out.push(",\"message\":")
-                            out.push(std.json.encode(e2.message.clone()))
-                            match e2.target.clone() {
-                                .Some(t) => {
-                                    out.push(",\"target\":")
-                                    out.push(std.json.encode(t))
-                                }
-                                .None => {}
-                            }
-                            out.push("}}")
-                            let _ = try { std.sys.Stdio.write_out(out.clone())? } catch { _ => () }
-                            let _ = try { std.sys.Stdio.write_out("\n")? } catch { _ => () }
-                            1
-                        }
+                        .Err(e2) => tool_failure(e2)
                     }
-                } else {
-                    1
-                }
-            } else {
-                let out = "{\"error\":{\"code\":"
-                out.push(std.json.encode(e.code.clone()))
-                out.push(",\"message\":")
-                out.push(std.json.encode(e.message.clone()))
-                out.push(",\"retryable\":")
-                out.push(if e.retryable { "true" } else { "false" })
-                match e.target.clone() {
-                    .Some(t) => {
-                        out.push(",\"target\":")
-                        out.push(std.json.encode(t))
-                    }
-                    .None => {}
-                }
-                out.push("}}")
-                let _ = try { std.sys.Stdio.write_out(out.clone())? } catch { _ => () }
-                let _ = try { std.sys.Stdio.write_out("\n")? } catch { _ => () }
-                1
-            }
+                } else { tool_failure(e) }
+            } else { tool_failure(e) }
         }
     }
 }

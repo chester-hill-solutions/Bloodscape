@@ -1,11 +1,14 @@
 namespace crab.app
 
-@derive(std.Show, std.Eq)
+@derive(std.Json, std.Show, std.Eq)
 pub struct ProviderError {
     pub code: str
     pub message: str
     pub retryable: bool = false
+    @std.Json(omit_empty)
     pub target: Option<str> = .None
+    @std.Json(omit_empty)
+    pub outcome: Option<crab.protocol.ToolCallOutcome> = .None
 }
 
 pub fn provider_error(code: str, message: str) -> ProviderError {
@@ -210,6 +213,28 @@ priv fn arg_bool(args: Map<str, std.json.Value>, key: str, fallback: bool) -> bo
         .Some(v) => v.as_bool() ?? fallback
         .None => fallback
     }
+}
+
+// An omitted flag can take its default. A malformed flag must never turn
+// "add one option" into "replace the selection" or skip a requested commit.
+priv fn action_flag(args: Map<str, std.json.Value>, key: str) -> bool fails { ProviderError } {
+    let value = args.lookup(key) ?? return false
+    value.as_bool() ?? fail provider_error("invalid_argument", "Send $key as true or false.")
+}
+
+priv fn wants_diff(args: Map<str, std.json.Value>) -> bool fails { ProviderError } {
+    if !args.contains("diff") { return true }
+    match arg_str(args, "diff") ?? "" {
+        "none" => false
+        "summary" | "full" => true
+        _ => fail provider_error("unknown_value", "diff must be none, summary or full")
+    }
+}
+
+priv fn character_count(text: str) -> u64 {
+    let count: u64 = 0
+    for _ in text.chars() { count += 1 }
+    count
 }
 
 priv fn arg_u64(args: Map<str, std.json.Value>, key: str, fallback: u64, min: u64, max: u64) -> Result<u64, ProviderError> {
@@ -666,6 +691,45 @@ priv fn check_page_work(p: LocalProvider, tool: str, args: Map<str, std.json.Val
     blocking_surface(canonical_tab_id(p, raw), false)
 }
 
+// Only observations from the original control count. A DOM match does not
+// establish that a site accepted or saved the change.
+priv fn field_result(call: CallContext, data: str, receipt: crab.browser.FieldReceipt) -> Result<crab.protocol.ToolResult, ProviderError> {
+    let outcome = crab.protocol.ToolCallOutcome { delivered:true, changed:receipt.changed, verified:.None, evidence:"" }
+    let note = match receipt.state {
+        .Matched => {
+            outcome.verified = .Dom
+            outcome.evidence = if receipt.changed { "field_matched" } else { "field_already_matched" }
+            if receipt.changed { "The field matched after the page handled the input." } else { "The field already matched the request." }
+        }
+        .Protected => {
+            outcome.evidence = "protected_input_delivered"
+            "Input delivered. The protected value was not read back."
+        }
+        .Mismatch => {
+            outcome.evidence = "field_mismatch"
+            let code = if receipt.changed { "value_mismatch" } else { "no_observable_effect" }
+            let message = if receipt.changed { "The resulting value differed from the request. Read the field before continuing." }
+                else { "The field kept its previous value. Check the control before retrying." }
+            return .Err(ProviderError { code, message, outcome:.Some(outcome) })
+        }
+        .Detached => {
+            outcome.evidence = "field_replaced"
+            return .Err(ProviderError { code:"outcome_unknown", message:"The original control disappeared after input. Inspect the page before retrying.", outcome:.Some(outcome) })
+        }
+    }
+    let result = extra_result(call, data, note, .PageContent)
+    result.outcome = .Some(outcome)
+    .Ok(result)
+}
+
+priv fn field_diff(receipt: crab.browser.FieldReceipt, after: str, bytes: u64, added: Option<u64>) -> str {
+    let preview = if after.len() > 120 { after[..after.floor_char_boundary(120)].clone() } else { after.clone() }
+    let out = ",\"diff\":{\"changed\":${receipt.changed},\"after\":${std.json.encode(preview)},\"after_bytes\":$bytes"
+    if added is .Some(count) { out.push(",\"added_chars\":$count,\"removed_chars\":0") }
+    out.push("}")
+    out
+}
+
 priv fn dispatch(mut p: LocalProvider, call: CallContext, args: Map<str, std.json.Value>, confirmed: Option<ParkedCall>, frame_id: str, frame_url: str, share_key: Option<str>, deferred: bool) -> Result<crab.protocol.ToolResult, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
     let grant = call.grant.clone()
     let own_pid = grant.profile_id.raw_value.clone()
@@ -922,35 +986,27 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext, args: Map<str, std.jso
         out.push("},\"click_count\":1,\"delivered\":true}")
         return .Ok(crab.protocol.ToolResult { tool: call.tool.clone(), provenance: .PageContent, data: out, note: .Some("Click delivered."), call_id: .None })
     }
-    if call.tool == "fill" {
-        let tab_id_raw = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
-        let handle = match required_str(args.clone(), "handle") { .Ok(s) => s, .Err(e) => return .Err(e) }
-        let text = match arg_str(args.clone(), "text") {
-            .Some(t) => t
-            .None => return .Err(provider_error("unknown_value", "text must be a string"))
-        }
+    if call.tool == "fill" || call.tool == "type_text" {
+        let tab = match required_str(args, "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let handle = match required_str(args, "handle") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let text = arg_str(args, "text") ?? return .Err(provider_error("unknown_value", "text must be a string"))
         if text.len() > 32768 { return .Err(provider_error("out_of_range", "text is too long")) }
-        let item_id = try { resolve_tab(p.clone(), grant.clone(), tab_id_raw.clone())? } catch { e => return .Err(e) }
-        ensure_engine_tab(mut p, item_id.clone())
-        let tmp_page: Result<crab.browser.TabState, ProviderError> = try { .Ok(crab.browser.Engine.fill(mut p.engine, item_id.clone(), handle.clone(), text.clone())?) } catch { e => .Err(map_engine_error(e)) }
-        let page = match tmp_page {
-            .Ok(pg) => pg
-            .Err(e) => return .Err(e)
+        let replace = call.tool == "fill"
+        let diff = try { wants_diff(args)? } catch { e => return .Err(e) }
+        let item = try { resolve_tab(p, grant, tab)? } catch { e => return .Err(e) }
+        ensure_engine_tab(mut p, item)
+        let write = try { p.engine.fill(item, handle, text, replace)? } catch { e => return .Err(map_engine_error(e)) }
+        let count = character_count(text)
+        let out = "{\"tab_id\":${std.json.encode(item)},\"handle\":${std.json.encode(handle)},\"character_count\":$count,\"delivered\":true"
+        if replace {
+            out.push(",\"url\":${std.json.encode(write.page.url)},\"document_version\":${write.page.document_version}")
         }
-        let out = "{\"tab_id\":"
-        out.push(std.json.encode(item_id.clone()))
-        out.push(",\"url\":")
-        out.push(std.json.encode(page.url.clone()))
-        out.push(",\"document_version\":")
-        std.text.push_u64(mut out, page.document_version)
-        out.push(",\"handle\":")
-        out.push(std.json.encode(handle.clone()))
-        out.push(",\"characters\":")
-        out.push(std.json.encode(text.clone()))
-        out.push(",\"character_count\":")
-        std.text.push_u64(mut out, text.len())
-        out.push(",\"delivered\":true}")
-        return .Ok(crab.protocol.ToolResult { tool: call.tool.clone(), provenance: .PageContent, data: out, note: .Some("Text entered."), call_id: .None })
+        if diff && write.receipt.state == .Matched && crab.protocol.grant_permits(grant, .ReadPage) {
+            if replace { out.push(",\"diff\":{\"changed\":${write.receipt.changed}}") }
+            else { out.push(field_diff(write.receipt, write.receipt.after, write.receipt.after_bytes, .Some(count))) }
+        }
+        out.push("}")
+        return field_result(call, out, write.receipt)
     }
     if call.tool == "press_key" {
         let tab_id_raw = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
@@ -979,6 +1035,8 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext, args: Map<str, std.jso
         return .Ok(crab.protocol.ToolResult { tool: call.tool.clone(), provenance: .PageContent, data: out, note: .Some("Key delivered."), call_id: .None })
     }
     if call.tool == "select_option" {
+        let accumulate = try { action_flag(args, "accumulate")? } catch { e => return .Err(e) }
+        let diff = try { wants_diff(args)? } catch { e => return .Err(e) }
         let tab_id_raw = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
         let item_id = try { resolve_tab(p, grant, tab_id_raw)? } catch { e => return .Err(e) }
         ensure_engine_tab(mut p, item_id.clone())
@@ -1009,24 +1067,13 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext, args: Map<str, std.jso
                 .None => return .Err(provider_error("missing", "supply one label or value"))
             }
         }
-        let accumulate = arg_bool(args.clone(), "accumulate", false)
-        let tmp_page: Result<crab.browser.TabState, ProviderError> = try { .Ok(crab.browser.Engine.select_option(mut p.engine, item_id.clone(), handle.clone(), choice.clone(), by_label, accumulate)?) } catch { e => .Err(map_engine_error(e)) }
-        let page = match tmp_page {
-            .Ok(pg) => pg
-            .Err(e) => return .Err(e)
-        }
-        let out = "{\"tab_id\":"
-        out.push(std.json.encode(item_id.clone()))
-        out.push(",\"url\":")
-        out.push(std.json.encode(page.url.clone()))
-        out.push(",\"handle\":")
-        out.push(std.json.encode(handle.clone()))
-        out.push(",\"selection\":")
-        out.push(std.json.encode(choice.clone()))
-        out.push(",\"accumulate\":")
-        out.push(if accumulate { "true" } else { "false" })
-        out.push(",\"delivered\":true}")
-        return .Ok(crab.protocol.ToolResult { tool: call.tool.clone(), provenance: .PageContent, data: out, note: .Some("Option selected."), call_id: .None })
+        if character_count(choice) > 4096 { return .Err(provider_error("out_of_range", "The option is too long.")) }
+        let write = try { p.engine.select_option(item_id, handle, choice, by_label, accumulate)? } catch { e => return .Err(map_engine_error(e)) }
+        let out = "{\"tab_id\":${std.json.encode(item_id)},\"url\":${std.json.encode(write.page.url)},\"handle\":${std.json.encode(handle)}"
+        out.push(",\"selection\":${std.json.encode(choice)},\"accumulate\":$accumulate,\"delivered\":true")
+        if diff && crab.protocol.grant_permits(grant, .ReadPage) { out.push(",\"diff\":{\"changed\":${write.receipt.changed}}") }
+        out.push("}")
+        return field_result(call, out, write.receipt)
     }
     if call.tool == "scroll_into_view" {
         let tab = match required_str(args, "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
@@ -1477,8 +1524,14 @@ priv fn authorize_and_dispatch(mut p: LocalProvider, call: CallContext, capabili
         }
         return result
     }
-    if result is .Err(_) && reserve && coop.writer(tab_id) is .None {
-        let _ = change_writer(p.support_dir, call.session_id, tab_id, .Rollback { unclaimed: coop.unclaimed_tabs.contains(tab_id) })
+    if result is .Err(e) {
+        // A handler may have reacted before reverting or replacing a field.
+        // Retain the writer and require a new observation on a shared page.
+        if e.outcome is .Some(receipt) && receipt.delivered {
+            if share_key is .Some(key) { let _ = p.shared_fresh.remove(key) }
+        } else if reserve && coop.writer(tab_id) is .None {
+            let _ = change_writer(p.support_dir, call.session_id, tab_id, .Rollback { unclaimed: coop.unclaimed_tabs.contains(tab_id) })
+        }
     }
     match result {
         .Ok(tr) => {

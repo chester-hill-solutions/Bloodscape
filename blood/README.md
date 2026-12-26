@@ -758,8 +758,9 @@ has a custom name.
 - `wait_for_rows` totals a table's own body rows across all `tbody` sections.
   The header, footer and any nested table are excluded.
 - `wait_for_content_quiet` watches child and text mutations for `quiet_ms`
-  (50–2,000; default 300). It starts over on a new document. A quiet DOM
-  can still change later. Use `navigate` with `wait_for: "content_quiet"`
+  (50–2,000; default 300). A new document or observed mutation restarts
+  the interval. Both the browser and WebKit must observe it in full.
+  A quiet DOM can still change later. Use `navigate` with `wait_for: "content_quiet"`
   to start this observation after WebKit finishes navigation.
 
 The last three waits accept `frame_id`. The default budget is 30 seconds
@@ -767,6 +768,27 @@ The last three waits accept `frame_id`. The default budget is 30 seconds
 a result. A client can send `notifications/cancelled` with the original
 `requestId`. Other sessions keep running between observations. A wait
 cannot satisfy the fresh page read required after handback.
+
+### Check what a form action did
+
+`fill`, `type_text`, `check`, `set_field` and `select_option` return an
+`outcome`. `delivered` tells you whether input reached WebKit. `changed`
+records an observed change to the control. `verified: "dom"` means the
+original field matched the request after its event handlers ran. A repeated
+value can match with `changed: false`. To confirm that a site saved an edit,
+check the site's response separately.
+
+If the page restores the old value (`no_observable_effect`), changes it
+to something else (`value_mismatch`) or replaces the field (`outcome_unknown`),
+the call fails with delivery evidence. Read the page before deciding what
+to do next. `diff: "none"` omits the preview and keeps verification.
+`run` includes the outcome even when step data is omitted.
+
+Protected input, including `fill_secret`, reports delivery only:
+`verified: "none"` and no observed value change. `fill` returns a Unicode
+`character_count` and omits the old `characters` echo. Selectors cannot read
+or write protected values. A multiple select accepts a JSON array of strings
+in `set_field.value`; the whole selection is validated before any change.
 
 ### Work inside an embedded page
 

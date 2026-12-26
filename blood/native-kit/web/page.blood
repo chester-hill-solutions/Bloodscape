@@ -65,8 +65,8 @@ pub fn script(name: str) -> str {
               // after a fill. Keep the original node out of field read-backs.
               const protectedFields = new WeakSet();
               const sensitive = el => {
-                if (el instanceof HTMLInputElement && (el.type==='password' ||
-                    el.matches('[autocomplete~="current-password" i],[autocomplete~="new-password" i],[autocomplete~="one-time-code" i],[autocomplete~="cc-csc" i]')))
+                if (el.type==='password' ||
+                    el.matches('[autocomplete~="current-password" i],[autocomplete~="new-password" i],[autocomplete~="one-time-code" i],[autocomplete~="cc-number" i],[autocomplete~="cc-exp" i],[autocomplete~="cc-exp-month" i],[autocomplete~="cc-exp-year" i],[autocomplete~="cc-csc" i]'))
                   protectedFields.add(el);
                 return protectedFields.has(el) || ['file','hidden'].includes(el.type);
               };
@@ -242,15 +242,16 @@ pub fn script(name: str) -> str {
                 const box = {x:r.x,y:r.y,width:r.width,height:r.height};
                 const label = (el.getAttribute('aria-labelledby') || '').split(/\s+/).slice(0,12)
                   .map(id => root.getElementById(id)?.textContent?.slice(0,256)).join(' ').trim();
+                const sensitive = frame ? frame.sensitive(el) : tag==='input' && ['password','file','hidden'].includes(el.type);
                 const name = (label || el.getAttribute('aria-label') || el.labels?.[0]?.innerText ||
-                  el.alt || el.innerText || el.placeholder || el.title || '').trim().slice(0,256);
+                  el.alt || (!sensitive && el.innerText) || el.placeholder || el.title || '').trim().slice(0,256);
                 const locator = frame ? frame.remember(el,tag==='tr',role) : 'aria-ref=e'+epoch+'-'+fallback.size;
                 const ref = locator.slice(9);
                 fallback?.set(ref,{el});
-                const editable = !el.disabled && !el.readOnly &&
-                  (el.isContentEditable || tag==='textarea' || (tag==='input' && !['button','submit','reset','checkbox','radio','file','range','color','hidden'].includes(el.type)));
-                const sensitive = frame ? frame.sensitive(el) : tag==='input' && ['password','file','hidden'].includes(el.type);
-                const node = {ref,box,role:String(role||'generic').slice(0,128),name,disabled:!!el.disabled,tag,
+                const disabled = el.matches(':disabled');
+                const editable = !disabled && !el.readOnly &&
+                  (el.isContentEditable || tag==='textarea' || (tag==='input' && !['button','submit','reset','checkbox','radio','file','range','color','hidden','image'].includes(el.type)));
+                const node = {ref,box,role:String(role||'generic').slice(0,128),name,disabled,tag,
                   id:el.id.slice(0,256),htmlName:(el.getAttribute('name')||'').slice(0,256),
                   href:tag==='a'&&typeof el.href==='string'?el.href.slice(0,2048):'',
                   className:(el.getAttribute('class')||'').slice(0,256),
@@ -280,7 +281,9 @@ pub fn script(name: str) -> str {
             }
             if (options.frameId && !globalThis.__bnkFrame?.current(options.frameId)) throw Error('BNK_FRAME_GONE');
             if (bound && (!el || !el.isConnected || el.ownerDocument!==document)) throw Error('BNK_MISSING_HANDLE');
-            if (!el || el.isConnected===false || el.disabled) throw Error('Missing, stale or disabled target');
+            if (!el || el.isConnected===false || el.matches?.(':disabled') || el.closest?.('[inert]')) throw Error('Missing, stale or disabled target');
+            const currentTarget = () => el.isConnected && el.ownerDocument===document &&
+              (!bound || resolve()===el) && (!options.frameId || globalThis.__bnkFrame?.current(options.frameId));
             const role = globalThis.__bnkFrame?.roleOf(locator) || '';
             if (['click','double_click','press_key'].includes(action) && ['iframe','frame'].includes(el.localName))
               throw Error('BNK_FRAME_TARGET');
@@ -293,20 +296,26 @@ pub fn script(name: str) -> str {
             if (action==='select_option') {
               if (el.tagName!=='SELECT') throw Error('Not a select');
               const opts = [...el.options];
-              const matches = byLabel
-                ? opts.filter(o => o.label === options.value || (o.textContent || '').trim() === options.value)
-                : opts.filter(o => o.value === options.value);
+              const requested = o => (byLabel ? o.label : o.value) === options.value;
+              const matches = opts.filter(requested);
               if (matches.length !== 1) throw Error('Missing option');
               const chosen = matches[0];
-              if (chosen.disabled || (chosen.parentElement && chosen.parentElement.tagName === 'OPTGROUP' && chosen.parentElement.disabled))
+              if (chosen.matches(':disabled') || globalThis.__bnkFrame?.sensitive(el))
                 throw Error('Missing option');
-              if (el.multiple && accumulate) {
-                chosen.selected = true;
-              } else {
-                el.value = chosen.value;
-              }
+              const before = new Set(el.selectedOptions);
+              const initial = new Map([...before].map(o=>[o,o.value]));
+              const wanted = new Set(el.multiple && accumulate ? before : []);
+              wanted.add(chosen);
+              // An exact label can distinguish options that share a value.
+              if (el.multiple && accumulate) chosen.selected = true;
+              else el.selectedIndex = chosen.index;
               for (const name of ['input','change']) el.dispatchEvent(new Event(name,{bubbles:true}));
-              return true;
+              await Promise.resolve();
+              if (!currentTarget()) return {state:'detached',changed:false};
+              const selected = [...el.selectedOptions];
+              const same = set => selected.length===set.size && selected.every(o=>set.has(o));
+              return {state:same(wanted) && requested(chosen)?'matched':'mismatch',
+                changed:!same(before) || selected.some(o=>o.value!==initial.get(o))};
             }
             if (action==='upload_file' && (el.tagName!=='INPUT' || el.type!=='file' || el.ownerDocument!==document))
               throw Error('Expected a main document file input');
@@ -378,16 +387,37 @@ pub fn script(name: str) -> str {
                 if (text===undefined) return true;
                 // No focus change or page callback between validation and write.
                 globalThis.__bnkFrame.sensitive(el);
-              } else if (!options.sharedOrigin) el.focus();
-              if (!password && el.isContentEditable) el.textContent = (clear?'':el.textContent)+text;
-              else {
-                if (el.readOnly || !['INPUT','TEXTAREA'].includes(el.tagName) || el.type==='file')
+              } else {
+                globalThis.__bnkFrame?.sensitive(el);
+                if (!options.sharedOrigin) el.focus();
+                if (!currentTarget() || el.matches(':disabled') || el.closest('[inert]') || el.readOnly || (!el.isContentEditable &&
+                    (el.tagName!=='TEXTAREA' && (el.tagName!=='INPUT' ||
+                      ['button','submit','reset','checkbox','radio','file','range','color','hidden','image'].includes(el.type)))))
                   throw Error('Expected editable target');
-                const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el),'value').set;
-                setter.call(el,(clear?'':el.value)+text);
               }
+              const editable = !password && el.isContentEditable;
+              const kind = el.type;
+              const read = () => editable ? el.textContent : el.value;
+              const hidden = password || (globalThis.__bnkFrame?.sensitive(el) ?? true);
+              const before = hidden && clear ? '' : read();
+              const intended = (clear?'':before)+text;
+              if (!editable) el.value = intended;
+              else if (clear) el.textContent = intended;
+              else if (text) el.append(document.createTextNode(text));
               el.dispatchEvent(new InputEvent('input',{bubbles:true,data:password?null:text,inputType:'insertText'}));
               el.dispatchEvent(new Event('change',{bubbles:true}));
+              if (password) return true;
+              await Promise.resolve();
+              if (!currentTarget()) return {state:'detached',changed:false};
+              if (hidden || globalThis.__bnkFrame.sensitive(el)) return {state:'protected',changed:false};
+              if (kind!==el.type || editable!==el.isContentEditable) return {state:'detached',changed:false};
+              const after = read();
+              const receipt = {state:after===intended?'matched':'mismatch',changed:after!==before};
+              if (!clear && receipt.state==='matched') {
+                receipt.after = after.slice(0,120).replace(/[\uD800-\uDBFF]$/,'');
+                receipt.after_bytes = new TextEncoder().encode(after).length;
+              }
+              return receipt;
             }
             return true;
         "#,

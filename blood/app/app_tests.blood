@@ -216,6 +216,214 @@ test "provider page tools over native WebKit" {
     }
 }
 
+test "WebKit form changes distinguish an exact match, a repeated value and a site reverting input" {
+    provide { std.sys.Host, kit.Native } {
+        let t = std.test.TempDir.with_prefix("crab-field-results")?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = LocalProvider.new(test_workspace())
+        p.support_dir = t.path()
+        let tab = "si_agent"
+        let _ = p.engine.open_tab(tab, "about:blank", .None)?
+        defer p.engine.close_tab(tab)
+        let fixture = r#"(() => {
+            document.body.innerHTML = `<input id="text" value="initial"><input id="code" autocomplete="one-time-code">
+              <input id="kept" value="stay"><input type="checkbox" id="tick">
+              <input id="gone"><input id="format"><fieldset disabled><input type="checkbox" id="off"></fieldset>`;
+            const byId = id => document.getElementById(id);
+            byId('kept').addEventListener('input', event => { event.target.value = 'stay'; });
+            byId('gone').addEventListener('change', event => event.target.remove());
+            byId('format').addEventListener('change', event => { event.target.value = event.target.value.toUpperCase(); });
+            return true;
+        })()"#
+        let _ = p.engine.evaluate_value(tab, fixture)?
+        let handle = p.engine.elements(tab, .Some("#text"), 1)?[0].handle
+        let replace = "{\"tab_id\":\"si_agent\",\"handle\":${std.json.encode(handle)},\"text\":\"value-🍎\"}"
+        let .Ok(changed) = call(mut p, "fill", replace, "f1") else { assert false; return }
+        assert !changed.data.contains("value-")
+        assert changed.data.contains("\"character_count\":7") && !changed.data.contains("\"characters\":")
+        assert std.json.encode(changed).contains("\"outcome\":{\"delivered\":true,\"changed\":true,\"verified\":\"dom\"")
+        let .Ok(same) = call(mut p, "fill", replace, "f2") else { assert false; return }
+        assert std.json.encode(same).contains("\"changed\":false,\"verified\":\"dom\"")
+        let append = "{\"tab_id\":\"si_agent\",\"handle\":${std.json.encode(handle)},\"text\":\"!\"}"
+        let .Ok(typed) = call(mut p, "type_text", append, "t1") else { assert false; return }
+        assert typed.data.contains("value-🍎!") && typed.data.contains("\"changed\":true")
+        let .Ok(prefix) = call(mut p, "get_field", r##"{"tab_id":"si_agent","selector":"#text","max_bytes":8}"##, "prefix") else { assert false; return }
+        assert prefix.data.contains("\"value\":\"value-\"") && prefix.data.contains("\"value_bytes\":11")
+        let same_field = r##"{"tab_id":"si_agent","selector":"#text","value":"value-🍎!"}"##
+        let .Ok(repeated) = call(mut p, "set_field", same_field, "s1") else { assert false; return }
+        assert repeated.data.contains("\"changed\":false")
+        let kept = p.engine.elements(tab, .Some("#kept"), 1)?[0].handle
+        for tool in ["fill","type_text"] {
+            let args = "{\"tab_id\":\"si_agent\",\"handle\":${std.json.encode(kept)},\"diff\":\"none\",\"text\":\"rejected-text\"}"
+            let .Err(refused) = call(mut p, tool, args, "r1") else { assert false; return }
+            assert refused.code == "no_observable_effect" && !refused.retryable
+        }
+        let .Err(adjusted) = call(mut p, "set_field", r##"{"tab_id":"si_agent","selector":"#format","value":"other"}"##, "s2") else { assert false; return }
+        assert adjusted.code == "value_mismatch"
+        let .Err(removed) = call(mut p, "set_field", r##"{"tab_id":"si_agent","selector":"#gone","value":"value-missing"}"##, "s3") else { assert false; return }
+        assert removed.code == "outcome_unknown"
+        let code = p.engine.elements(tab, .Some("#code"), 1)?[0].handle
+        let input = "{\"tab_id\":\"si_agent\",\"handle\":${std.json.encode(code)},\"text\":\"synthetic-passcode\"}"
+        let .Ok(protected) = call(mut p, "type_text", input, "t2") else { assert false; return }
+        assert !protected.data.contains("synthetic-passcode") && !protected.data.contains("\"after\"")
+        assert std.json.encode(protected).contains("\"verified\":\"none\"")
+        let checked = r##"{"tab_id":"si_agent","selector":"#tick","checked":true}"##
+        let .Ok(ticked) = call(mut p, "check", checked, "c1") else { assert false; return }
+        assert std.json.encode(ticked).contains("\"changed\":true,\"verified\":\"dom\"")
+        let .Ok(again) = call(mut p, "check", checked, "c2") else { assert false; return }
+        assert std.json.encode(again).contains("\"changed\":false,\"verified\":\"dom\"")
+        let wrong = r##"{"tab_id":"si_agent","selector":"#tick","checked":"false"}"##
+        assert call(mut p, "check", wrong, "c3").is_err()
+        let disabled = r##"{"tab_id":"si_agent","selector":"#off","checked":true}"##
+        assert call(mut p, "check", disabled, "c4").is_err()
+        let final = p.engine.evaluate_value(tab, "document.getElementById('tick').checked && !document.getElementById('off').checked")?
+        assert final.as_bool() == .Some(true)
+        let rows = std.sys.Fs.read_text(crab.agent.journal_path(t.path(), "test"))?
+        assert !rows.contains("synthetic-passcode") && !rows.contains("rejected-text") && !rows.contains("value-")
+    }
+}
+
+test "field receipts survive MCP and projected runs without releasing the tab after delivered input" {
+    provide { std.sys.Host, kit.Native } {
+        let t = std.test.TempDir.with_prefix("crab-field-wire")?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = LocalProvider.new(test_workspace())
+        p.support_dir = t.path()
+        assert crab.state.save_workspace(workspace_path(p.support_dir), p.workspace)?
+        let path = std.path.join(p.support_dir, "cooperation.json")
+        assert crab.state.save_cooperation(path, crab.state.CooperationFile { unclaimed_tabs: ["si_agent"] })
+        let tab = "si_agent"
+        let _ = p.engine.open_tab(tab, "about:blank", .None)?
+        defer p.engine.close_tab(tab)
+        let _ = p.engine.evaluate_value(tab, r#"(() => {
+            document.body.innerHTML = '<input id="a" value="private-original"><input id="b">';
+            const a = document.getElementById('a');
+            a.addEventListener('change', () => queueMicrotask(() => { a.value = 'private-original'; }));
+            return true;
+        })()"#)?
+        let session = mode_session(mut p, "field-wire")
+        let rpc = r##"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"set_field","arguments":{"tab_id":"si_agent","selector":"#a","value":"private-proposed"}}}"##
+        let response = mcp_handle_line(mut p, rpc, mut session, t.path())
+        assert !response.contains("private-")
+        let reply = std.json.Value.parse(response)?.get("result")?
+        assert reply.get("isError")?.as_bool() == .Some(true)
+        let error = reply.get("structuredContent")?
+        assert error.get("code")?.as_str() == .Some("no_observable_effect")
+        let outcome = error.get("outcome")?
+        assert outcome.get("delivered")?.as_bool() == .Some(true)
+        assert outcome.get("changed")?.as_bool() == .Some(false)
+        assert outcome.get("verified")?.as_str() == .Some("none")
+        assert crab.state.load_cooperation(path).writer(tab) == .Some(session.session_id.clone())
+        let steps = r##"[{"tool":"set_field","arguments":{"tab_id":"si_agent","selector":"#b","value":"private-value"}},{"tool":"set_field","arguments":{"tab_id":"si_agent","selector":"#a","value":"private-proposed"}}]"##
+        let args = "{\"summary_only\":true,\"steps\":${std.json.encode(steps)}}"
+        let .Ok(run) = p.execute(CallContext { session_id:session.session_id.clone(), grant:local_agent_grant(), call_id:"batch", tool:"run", arguments:args }) else { assert false; return }
+        let records = std.json.Value.parse(run.data)?.get("steps")?
+        assert records.at(0)?.get("outcome")?.get("verified")?.as_str() == .Some("dom")
+        assert records.at(1)?.get("error")?.get("outcome")? == outcome
+        assert !run.data.contains("private-")
+        let rows = std.sys.Fs.read_text(crab.agent.journal_path(t.path(), session.session_id))?
+        assert !rows.contains("private-")
+        detach_session_tabs(mut p, session.session_id)
+    }
+}
+
+test "WebKit refuses malformed form instructions and keeps sign-in and payment fields private" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let tab = "si_agent"
+        let _ = p.engine.open_tab(tab, "about:blank", .None)?
+        defer p.engine.close_tab(tab)
+        let _ = p.engine.evaluate_value(tab, r#"(() => {
+            document.body.innerHTML = `<input autocomplete="section-card cc-number" id="card" value="private-number">
+              <textarea id="otp" autocomplete="one-time-code">private-code</textarea>
+              <input id="after" value="start"><input id="same" value="intact">
+              <fieldset disabled><input id="locked" value="cannot-edit"></fieldset>
+              <input id="moved"><input id="unfocused">
+              <select id="menu" multiple><option selected>a</option><option>b</option></select>`;
+            const field = document.getElementById('after');
+            field.addEventListener('input', () => { field.autocomplete = 'cc-csc'; });
+            document.getElementById('moved').addEventListener('focus', event => event.target.remove());
+            const blurred = document.getElementById('unfocused');
+            blurred.addEventListener('blur', () => { blurred.value = 'formatted'; });
+            return true;
+        })()"#)?
+        let .Ok(els) = call(mut p, "get_element_handles", r#"{"tab_id":"si_agent"}"#, "fields") else { assert false; return }
+        assert !els.data.contains("private-")
+        for id in ["card","otp"] {
+            let field = "{\"tab_id\":\"si_agent\",\"selector\":\"#$id\""
+            let .Err(read) = call(mut p, "get_field", "$field}", "read") else { assert false; return }
+            assert read.code == "forbidden_field"
+            let .Err(write) = call(mut p, "set_field", "$field,\"value\":\"x\"}", "write") else { assert false; return }
+            assert write.code == "forbidden_field"
+        }
+        let .Ok(hidden) = call(mut p, "set_field", r##"{"tab_id":"si_agent","selector":"#after","value":"private-replacement"}"##, "after") else { assert false; return }
+        assert !hidden.data.contains("private-") && !hidden.data.contains("result") && !hidden.data.contains("diff")
+        let disabled = r##"{"tab_id":"si_agent","selector":"#locked"}"##
+        let .Ok(read) = call(mut p, "get_field", disabled, "locked") else { assert false; return }
+        assert read.data.contains("\"disabled\":true")
+        for id in ["locked","moved"] {
+            let el = p.engine.elements(tab, .Some("#$id"), 1)?[0]
+            if id == "locked" { assert !el.enabled && !el.editable }
+            assert call(mut p, "fill", "{\"tab_id\":\"si_agent\",\"handle\":${std.json.encode(el.handle)},\"text\":\"wrong\"}", "bad").is_err()
+        }
+        for invalid in ["\"diff\":false", "\"commit\":\"false\"", "\"commit\":null"] {
+            let args = "{\"tab_id\":\"si_agent\",\"selector\":\"#same\",\"value\":\"wrong\",$invalid}"
+            assert call(mut p, "set_field", args, "bad-flag").is_err()
+        }
+        let invalid = r##"{"tab_id":"si_agent","selector":"#menu","value":"b","accumulate":"true"}"##
+        assert call(mut p, "select_option", invalid, "bad-accumulate").is_err()
+        let js = "document.getElementById('same').value==='intact' && document.getElementById('menu').value==='a'"
+        assert p.engine.evaluate_value(tab, js)?.as_bool() == .Some(true)
+        let commit = r##"{"tab_id":"si_agent","selector":"#unfocused","value":"raw","commit":true}"##
+        let .Err(adjusted) = call(mut p, "set_field", commit, "commit") else { assert false; return }
+        assert adjusted.code == "value_mismatch"
+    }
+}
+
+test "WebKit validates the entire selection before changing any option" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let tab = "si_agent"
+        let _ = p.engine.open_tab(tab, "about:blank", .None)?
+        defer p.engine.close_tab(tab)
+        let setup = r#"(() => {
+            document.body.innerHTML = `<select id="multi" multiple>
+              <option value="first" selected>First</option><option value="second">Second</option>
+              <optgroup disabled label="disabled"><option value="third">Third</option></optgroup></select>
+              <select id="menu"><option value="1">A</option><option value="1">B</option></select>`;
+            return true;
+        })()"#
+        let _ = p.engine.evaluate_value(tab, setup)?
+        for values in [r#"["second","absent"]"#, r#"["second","third"]"#, r#"["second",1]"#] {
+            let args = "{\"tab_id\":\"si_agent\",\"selector\":\"#multi\",\"value\":${std.json.encode(values)}}"
+            assert call(mut p, "set_field", args, "invalid").is_err()
+            assert p.engine.evaluate_value(tab, "document.getElementById('multi').value")?.as_str() == .Some("first")
+        }
+        let select = r##"{"tab_id":"si_agent","selector":"#multi","label":"Second","accumulate":true}"##
+        let .Ok(added) = call(mut p, "select_option", select, "opt1") else { assert false; return }
+        assert std.json.encode(added).contains("\"changed\":true,\"verified\":\"dom\"")
+        let .Ok(same) = call(mut p, "select_option", select, "opt2") else { assert false; return }
+        assert std.json.encode(same).contains("\"changed\":false,\"verified\":\"dom\"")
+        let other = r##"{"tab_id":"si_agent","selector":"#menu","label":"B"}"##
+        let .Ok(chosen) = call(mut p, "select_option", other, "opt3") else { assert false; return }
+        assert std.json.encode(chosen).contains("\"changed\":true")
+        assert p.engine.evaluate_value(tab, "document.getElementById('menu').selectedIndex")?.as_u64() == .Some(1)
+        let _ = p.engine.evaluate_value(tab, r#"(() => {
+            const menu = document.getElementById('menu');
+            menu.addEventListener('input', () => { menu.selectedIndex = 1; });
+            const picks = document.getElementById('multi');
+            picks.addEventListener('change', () => { picks.selectedOptions[0].value = 'altered'; });
+            return true;
+        })()"#)?
+        let reverted = r##"{"tab_id":"si_agent","selector":"#menu","label":"A"}"##
+        let .Err(rejected) = call(mut p, "select_option", reverted, "opt4") else { assert false; return }
+        assert rejected.code == "no_observable_effect"
+        let edited = r##"{"tab_id":"si_agent","selector":"#multi","value":"first"}"##
+        let .Err(adjusted) = call(mut p, "select_option", edited, "opt5") else { assert false; return }
+        assert adjusted.code == "value_mismatch"
+    }
+}
+
 test "catalog tools over native WebKit" {
     provide { std.sys.Host, kit.Native } {
         let t = std.test.TempDir.with_prefix("crab-catalog")?

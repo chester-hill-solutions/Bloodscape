@@ -52,7 +52,8 @@ Fork improvements carried here:
 - `preview_wait_for(sample: true)` returns a single bounded observation and
   the tab status together. During provisional navigation or an unresponsive
   renderer the document observation is null. The host owns the overall
-  deadline. DOM readiness and mutation counters live in the isolated world.
+  deadline. Quiet samples include an isolated document ID and mutation
+  generation so the host can restart its own clock when either changes.
 - `preview_frames` registers documents in the isolated client world and
   addresses each with a WebKit frame token and a separate random ID. The
   bounded tree uses the live hierarchy of browsing contexts. Snapshots,
@@ -75,6 +76,10 @@ Fork improvements carried here:
   recheck the exact document, URL, field and visibility during delivery.
   The isolated world remembers protected nodes across Show Password changes.
   Snapshots and field reads suppress their values.
+- Ordinary `type` and `select_option` actions return a field receipt from
+  the original node after its handlers run. Selection checks compare the
+  actual option nodes. Protected fields omit value evidence. The saved-login
+  probe and delivery keep their boolean reply.
 - `preview_secret_list` optionally limits metadata to one account.
   `preview_secret_set` supports create-only writes and checks Data Protection
   Keychain availability before requiring user presence. The adapter refuses
