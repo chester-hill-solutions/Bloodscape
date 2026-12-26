@@ -36,6 +36,13 @@ pub fn Settings.validate(s: Settings) -> bool fails { SettingsError } {
     if !valid_search_template(s.search_template) {
         fail .InvalidSearchTemplate { reason: "Use an HTTP(S) URL with %s after the host, without embedded credentials." }
     }
+    if s.download_dir is .Some(dir) && !valid_download_dir(dir) { fail .InvalidDownloadDir }
+    true
+}
+
+priv fn valid_download_dir(dir: str) -> bool {
+    if !dir.starts_with("/") { return false }
+    for c in dir.chars() { if c < 32 || c == 127 { return false } }
     true
 }
 
@@ -45,7 +52,7 @@ pub fn valid_search_template(template: str) -> bool {
     let sample = template.replace("%s", "test")
     let a = std.url.parse(sample) ?? return false
     let b = std.url.parse(template.replace("%s", "other")) ?? return false
-    is_http_url(sample) && a.username().is_empty() && a.password().is_empty() && a.origin() == b.origin()
+    safe_navigation_url(sample) && a.origin() == b.origin()
 }
 
 pub fn Settings.set_search_template(mut s: Settings, t: str) -> bool fails { SettingsError } {
@@ -66,7 +73,7 @@ pub fn Settings.set_default_zoom(mut s: Settings, z: f64) -> bool fails { Settin
 pub fn Settings.set_download_dir(mut s: Settings, dir: Option<str>) -> bool fails { SettingsError } {
     match dir {
         .Some(d) => {
-            if d.is_empty() || !d.starts_with("/") { fail .InvalidDownloadDir }
+            if !valid_download_dir(d) { fail .InvalidDownloadDir }
             s.download_dir = .Some(d.clone())
         }
         .None => { s.download_dir = .None }
@@ -77,4 +84,35 @@ pub fn Settings.set_download_dir(mut s: Settings, dir: Option<str>) -> bool fail
 pub fn Settings.set_restore_session_on_launch(mut s: Settings, enabled: bool) -> bool {
     s.restore_session_on_launch = enabled
     true
+}
+
+// Only the four editable fields participate in a review. None may default
+// silently when the UI sends an incomplete form. "" selects macOS Downloads.
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct Preferences {
+    pub search_template: str
+    pub default_zoom: f64
+    pub download_dir: str
+    pub restore_session_on_launch: bool
+}
+
+pub fn Settings.preferences(s: Settings) -> Preferences {
+    Preferences {
+        search_template: s.search_template.clone(), default_zoom: s.default_zoom,
+        download_dir: s.download_dir.clone() ?? "", restore_session_on_launch: s.restore_session_on_launch
+    }
+}
+
+pub fn Settings.apply_preferences(mut s: Settings, p: Preferences) {
+    s.search_template = p.search_template.clone()
+    s.default_zoom = p.default_zoom
+    s.download_dir = if p.download_dir.is_empty() { .None } else { .Some(p.download_dir.clone()) }
+    s.restore_session_on_launch = p.restore_session_on_launch
+}
+
+@derive(std.Json)
+pub struct SettingsEdit {
+    pub previous: Preferences
+    pub next: Preferences
 }

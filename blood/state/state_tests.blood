@@ -188,6 +188,11 @@ test "bookmarks and downloads" {
 
 test "settings validation and omnibox" {
     let s = Settings.default()
+    for dir in ["", "relative", "/broken\nname"] {
+        let invalid = Settings { download_dir: .Some(dir.clone()) }
+        assert !(invalid.validate() ?? false)
+        assert !(s.set_download_dir(.Some(dir.clone())) ?? false) && s.download_dir.is_none()
+    }
     let _ = s.set_search_template("https://search.example/?q=%s")?
     let _ = s.set_default_zoom(9.0)?
     assert s.default_zoom == 5.0
@@ -196,7 +201,8 @@ test "settings validation and omnibox" {
     assert resolve_address("") is .None
     let search = resolve_with_search("boats & tides#dock", "https://example.org/find?terms=%s&lang=en") ?? ResolvedAddress { url: "", kind: .Search }
     assert search.url == "https://example.org/find?terms=boats%20%26%20tides%23dock&lang=en"
-    for bad in ["https://%s.example.org/find", "https://user:pass@example.org/?q=%s", "https://example.org/", "file:///tmp/%s"] {
+    for bad in ["https://%s.example.org/find", "https://user:pass@example.org/?q=%s", "https://example.org/", "file:///tmp/%s",
+                "https://example.org/find here?q=%s", "https://example.org/\\find?q=%s"] {
         assert resolve_with_search("boats and tides", bad) is .None
         assert resolve_with_search("example.org", bad) is .Some(_)
     }

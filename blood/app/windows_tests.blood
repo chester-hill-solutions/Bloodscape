@@ -235,6 +235,85 @@ test "Library opens only the reviewed saved conversation and distinguishes a tra
     }
 }
 
+test "settings save commits only reviewed preferences and preserves window layout and later CLI edits" {
+    provide { std.sys.Host, kit.Native, crab.ui.Ui } {
+        let t = std.test.TempDir.with_prefix("crab-preferences")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let path = std.path.join(dir, "settings.json")
+        let folder = std.path.join(dir, "Saved Files")
+        let inbox = WorkInbox {}
+        let google = GoogleLink {}
+        let read = r#"{"kind":"settings_read"}"#
+        let first = ui_response(mut inbox, mut google, dir, read)
+        assert first.contains("\"status\":\"loaded\"") && !std.sys.Fs.exists(path)?
+        let original = r#"{"searchTemplate":"https://duckduckgo.com/?q=%s","defaultZoom":1,"downloadDir":"","restoreSessionOnLaunch":true}"#
+        let edited = r#"{"searchTemplate":"https://example.test/find?q=%s","defaultZoom":1.125,"downloadDir":"FOLDER","restoreSessionOnLaunch":false}"#.replace("FOLDER", folder)
+        let save = "{\"kind\":\"settings_save\",\"previous\":$original,\"next\":$edited}"
+        for bad in [save.replace("previous", "unseen"), save.replace("defaultZoom", "missing"),
+                    save.replace("1.125", "5.01"), save.replace(folder, "relative"), save.replace(folder, "/broken\\u0000path"),
+                    save.replace("example.test/find?q=%s", "%s.example.test/find")] {
+            assert ui_response(mut inbox, mut google, dir, bad) == "{}"
+            assert !std.sys.Fs.exists(path)? && !std.sys.Fs.exists(folder)?
+        }
+        let s = crab.state.Settings { focused_window: "first", window_placements: [
+            crab.state.WindowPlacement { id: "first", frame: "private frame", sidebar_collapsed: true }
+        ] }
+        assert crab.state.save_settings(path, s)?
+        let wrong = ui_response(mut inbox, mut google, dir, save.replace("duckduckgo.com", "other.test"))
+        assert wrong.contains("\"status\":\"changed\"") && !wrong.contains("private frame") && !std.sys.Fs.exists(folder)?
+        assert crab.state.load_settings(path)? == s
+        let result = ui_response(mut inbox, mut google, dir, save)
+        assert result.contains("\"status\":\"saved\"") && !result.contains("windowPlacements")
+        let after = crab.state.load_settings(path)?
+        assert after.window_placements == s.window_placements && after.focused_window == "first"
+        assert after.download_dir == .Some(folder.clone()) && std.sys.Fs.stat(folder)?.kind == .Dir
+        assert after.default_zoom == 1.125 && !after.restore_session_on_launch
+        assert after.search_template == "https://example.test/find?q=%s"
+        assert (std.sys.Fs.stat(path)?.mode & 0o777) == 0o600
+        let reset = "{\"kind\":\"settings_save\",\"previous\":$edited,\"next\":$original}"
+        assert ui_response(mut inbox, mut google, dir, reset).contains("\"status\":\"saved\"")
+        assert crab.state.load_settings(path)? == s
+        assert cmd_settings(dir, ["set", "default-zoom", "1.75"]) == 0
+        assert ui_response(mut inbox, mut google, dir, save).contains("\"status\":\"changed\"")
+        let newer = crab.state.WindowPlacement { id: "second", frame: "another frame" }
+        assert commit_ui_stores(UiChanges {}, UiScene { focused_window: "second", window_placements: [newer.clone()] }, dir)
+        let final = crab.state.load_settings(path)?
+        assert final.default_zoom == 1.75 && final.focused_window == "second" && final.window_placements == [newer]
+    }
+}
+
+test "a settings review refuses busy, malformed and unusable stores without replacing them" {
+    provide { std.sys.Host, kit.Native, crab.ui.Ui } {
+        let t = std.test.TempDir.with_prefix("crab-settings-busy")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let path = std.path.join(dir, "settings.json")
+        let inbox = WorkInbox {}
+        let google = GoogleLink {}
+        let form = r#"{"searchTemplate":"https://duckduckgo.com/?q=%s","defaultZoom":1,"downloadDir":"","restoreSessionOnLaunch":true}"#
+        let save = "{\"kind\":\"settings_save\",\"previous\":$form,\"next\":$form}"
+        assert std.sys.Fs.with_lock("$path.lock", .Exclusive, || -> bool {
+            let local = WorkInbox {}
+            let account = GoogleLink {}
+            ui_response(mut local, mut account, dir, save) == "{}"
+        })?
+        assert !std.sys.Fs.exists(path)?
+        assert crab.state.write_text_atomic(path, "{broken")?
+        assert ui_response(mut inbox, mut google, dir, r#"{"kind":"settings_read"}"#) == "{}"
+        assert ui_response(mut inbox, mut google, dir, save) == "{}"
+        assert std.sys.Fs.read_text(path)? == "{broken"
+        assert !std.sys.Fs.exists(std.path.join(dir, "settings.recovery-1.json"))?
+        let file = std.path.join(dir, "file")
+        assert crab.state.write_text_atomic(file, "untouched")?
+        std.sys.Fs.remove(path)?
+        let target = form.replace("\"downloadDir\":\"\"", "\"downloadDir\":\"$file\"")
+        let problem = ui_response(mut inbox, mut google, dir, "{\"kind\":\"settings_save\",\"previous\":$form,\"next\":$target}")
+        assert problem.contains("\"status\":\"folder\"") && !std.sys.Fs.exists(path)?
+        assert std.sys.Fs.read_text(file)? == "untouched"
+    }
+}
+
 test "history review clears only the confirmed profile immediately and refuses intervening visits" {
     provide { std.sys.Host, kit.Native, crab.ui.Ui } {
         let t = std.test.TempDir.with_prefix("crab-review-history")?

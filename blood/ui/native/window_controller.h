@@ -83,6 +83,7 @@
     NSButton *_permissionForget, *_permissionClear;
     NSTextField *_permissionStatus;
     NSPanel *_settingsPanel;
+    NSDictionary *_settingsSnapshot;
     CrabSiteData *_siteData;
     NSTextField *_settingsSearchField;
     NSTextField *_settingsZoomField;

@@ -368,8 +368,13 @@ Call `ask_user`, `request_permission` and `fill_secret` individually, outside `r
   stopping a share or disconnecting ends access.
 - **CLI utilities**: `crab settings [get|reset|set KEY VALUE]` manages
   `settings.json` (search template, default zoom, download directory, session
-  restore); the in-app **Settings…** panel (`⌘,`) edits the same values and
-  patches them back on close. `crab setup [--client codex|claude|cursor|generic] [--questions]`
+  restore). **Settings…** (`⌘,`) reads the same file. **Save** writes the
+  four preferences immediately, preserving window positions. If another
+  window or CLI command has changed them, your draft stays open. Copy any
+  edits you want to keep, then reopen Settings to review the saved values.
+  A new download folder applies to future transfers in open tabs. The default
+  zoom applies to new pages without changing the page you’re reading.
+  `crab setup [--client codex|claude|cursor|generic] [--questions]`
   prints copy-only MCP client configuration for the current support directory.
 
 ## Connect an agent

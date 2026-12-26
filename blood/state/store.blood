@@ -376,3 +376,36 @@ pub fn save_settings(path: str, s: Settings) -> bool needs { std.sys.Fs } fails 
     write_text_atomic(path, std.json.encode(s))?
     true
 }
+
+@derive(std.Json)
+pub struct SettingsReview {
+    pub status: str
+    pub preferences: Preferences
+}
+
+// Compare under the CLI's lock. A review cannot recover a damaged file as
+// defaults or replace another window's layout with a stale copy.
+pub fn review_settings(path: str, edit: Option<SettingsEdit>) -> Option<SettingsReview> needs { std.sys.Fs } {
+    std.sys.Fs.with_lock("$path.lock", if edit.is_some() { .ExclusiveNonBlocking } else { .SharedNonBlocking }, || -> Option<SettingsReview> {
+        let text = read_optional_text(path) ?? return .None
+        let s = match text {
+            .Some(raw) => std.json.decode<Settings>(raw) ?? return .None
+            .None => Settings.default()
+        }
+        if !(s.validate() ?? false) { return .None }
+        let preferences = s.preferences()
+        let .Some(change) = edit else { return .Some(SettingsReview { status: "loaded", preferences }) }
+        if change.previous != preferences { return .Some(SettingsReview { status: "changed", preferences }) }
+        s.apply_preferences(change.next)
+        if !(s.validate() ?? false) { return .None }
+        if s.download_dir is .Some(dir) {
+            let usable = try {
+                std.sys.Fs.make_dir_all(dir)?
+                std.sys.Fs.stat(dir)?.kind == .Dir
+            } catch { _ => false }
+            if !usable { return .Some(SettingsReview { status: "folder", preferences }) }
+        }
+        if !(save_settings(path, s) ?? false) { return .None }
+        .Some(SettingsReview { status: "saved", preferences: s.preferences() })
+    }) ?? .None
+}

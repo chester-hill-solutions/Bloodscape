@@ -1,4 +1,5 @@
 #import <PDFKit/PDFKit.h>
+#import "../../native-kit/runtime/native/tab.h"
 
 @interface TestPrint : NSObject
 @property BOOL showsPrintPanel, showsProgressPanel;
@@ -181,6 +182,114 @@ static void TestSnip(CrabWindowController *ui, TestCapturePage *page) {
 }
 @end
 
+static void TestPreferences(CrabWindowController *ui, TestWorkPanel *panel, NSWindow *other) {
+    NSDictionary *initial = gSettings;
+    NSArray *ops = gOps.copy;
+    WKWebView *web = gViews[ui->_activeTab];
+    double zoom = web.pageZoom;
+    NSString *folder = [[NSURL fileURLWithPath:gSupportPath].path stringByAppendingPathComponent:@"Test Downloads"];
+    CHECK(web && web == BNKView(ui->_activeTab) && ![NSFileManager.defaultManager fileExistsAtPath:folder]);
+    BNKTab *tab = (id)web.navigationDelegate;
+    CHECK([tab isKindOfClass:BNKTab.class]);
+    ui->_settingsZoomField = [NSTextField new];
+    ui->_settingsRestoreCheckbox = [NSButton checkboxWithTitle:@"Restore" target:nil action:nil];
+    [panel.contentView addSubview:ui->_settingsSearchField];
+    DisplayPreferences(ui);
+    NSDictionary *original = ui->_settingsSnapshot;
+    NSMutableDictionary *latest = original.mutableCopy;
+    latest[@"defaultZoom"] = @1.125;
+    Choose(panel, ^{
+        [ui refreshPreferences];
+        PendingCommand(@"settings_read");
+        CompleteCommand(@{@"status":@"loaded", @"preferences":latest});
+    });
+    CHECK([ui->_settingsZoomField.stringValue isEqual:@"1.125"] && [ui->_settingsSnapshot isEqual:latest]);
+    NSString *search = @"https://search.example.test/find?q=%s";
+    ui->_settingsSearchField.stringValue = search;
+    ui->_settingsRestoreCheckbox.state = NSControlStateValueOff;
+    ui->_settingsDownloadField.stringValue = folder;
+    void (^save)(void) = ^{ [ui settingsSave:nil]; };
+    Choose(other, ^{ save(); [ui settingsCancel:nil]; });
+    minimized = ui->_window;
+    Choose(panel, save);
+    minimized = nil;
+    CHECK(!panel.dismissed && !gUiRequest);
+    Choose(panel, ^{
+        CHECK([panel makeFirstResponder:ui->_settingsSearchField]);
+        NSTextView *editor = (id)ui->_settingsSearchField.currentEditor;
+        [editor setMarkedText:@"あ" selectedRange:NSMakeRange(1,0) replacementRange:NSMakeRange(8,2)];
+        save();
+        [ui settingsCancel:nil];
+        CHECK(editor.hasMarkedText && editor == panel.firstResponder && !gUiRequest && !panel.dismissed);
+        [editor unmarkText];
+        CHECK([panel makeFirstResponder:nil]);
+    });
+    ui->_settingsSearchField.stringValue = search;
+    NSDictionary *fields = SettingsFields(ui);
+    NSDictionary *desired = @{@"searchTemplate":search, @"defaultZoom":@1.125, @"downloadDir":folder, @"restoreSessionOnLaunch":@NO};
+    Choose(panel, ^{
+        save();
+        NSDictionary *request = PendingCommand(@"settings_save");
+        CHECK([request[@"previous"] isEqual:latest] && [request[@"next"] isEqual:desired]);
+        CHECK(![NSFileManager.defaultManager fileExistsAtPath:folder]);
+        CompleteCommand(@{@"status":@"folder", @"preferences":latest});
+        CHECK([panel.subtitle containsString:@"folder"] && !panel.dismissed);
+        save();
+        CompleteCommand(@{});
+        CHECK([panel.subtitle containsString:@"Couldn’t save"] && [fields isEqual:SettingsFields(ui)]);
+        save();
+        ui->_settingsZoomField.stringValue = @"1.375";
+        CHECK(gUiMaySend && !gUiMaySend());
+        CompleteCommand(@{});
+        CHECK([ui->_settingsZoomField.stringValue isEqual:@"1.375"]);
+        save();
+        PendingCommand(@"settings_save");
+        CompleteCommand(@{@"status":@"changed", @"preferences":original});
+        CHECK([panel.subtitle containsString:@"changed elsewhere"] && !panel.dismissed);
+        CHECK([ui->_settingsSnapshot isEqual:latest] && [ui->_settingsZoomField.stringValue isEqual:@"1.375"]);
+        [ui settingsCancel:nil];
+        CHECK(panel.dismissed && !ui->_settingsSnapshot);
+    });
+    CHECK(![NSFileManager.defaultManager fileExistsAtPath:folder] && [gSettings isEqual:original]);
+    panel.dismissed = NO;
+    DisplayPreferences(ui);
+    Choose(panel, ^{
+        [ui refreshPreferences];
+        ui->_settingsSearchField.stringValue = search;
+        CompleteCommand(@{@"status":@"loaded", @"preferences":latest});
+        CHECK([ui->_settingsSearchField.stringValue isEqual:search] && [ui->_settingsSnapshot isEqual:original]);
+        DisplayPreferences(ui);
+        ui->_settingsSearchField.stringValue = search;
+        ui->_settingsRestoreCheckbox.state = NSControlStateValueOff;
+        ui->_settingsDownloadField.stringValue = folder;
+        save();
+        PendingCommand(@"settings_save");
+    });
+    // A confirmed save finishes after focus moves, without closing either
+    // panel, resetting the zoom of an existing page, or losing later input.
+    CHECK([NSFileManager.defaultManager createDirectoryAtPath:folder withIntermediateDirectories:NO attributes:nil error:nil]);
+    ui->_settingsZoomField.stringValue = @"1.375";
+    Choose(other, ^{ CompleteCommand(@{@"status":@"saved", @"preferences":desired}); });
+    CHECK(!panel.dismissed && [ui->_settingsZoomField.stringValue isEqual:@"1.375"]);
+    CHECK([gSettings isEqual:desired] && [ui->_settingsSnapshot isEqual:desired] && web.pageZoom == zoom);
+    CHECK([tab.downloadDirectory isEqual:folder]);
+    Choose(panel, ^{
+        save();
+        NSDictionary *request = PendingCommand(@"settings_save");
+        CHECK([request[@"previous"] isEqual:desired] && [request[@"next"][@"defaultZoom"] isEqual:@1.375]);
+        CompleteCommand(@{@"status":@"saved", @"preferences":request[@"next"]});
+        CHECK(panel.dismissed && [gSettings isEqual:request[@"next"]]);
+    });
+    CHECK([gOps isEqual:ops] && ApplyPreferences(original));
+    CHECK(![tab.downloadDirectory isEqual:folder]);
+    CHECK([NSFileManager.defaultManager removeItemAtPath:folder error:nil]);
+    gSettings = initial;
+    ui->_settingsZoomField = nil;
+    ui->_settingsRestoreCheckbox = nil;
+    ui->_settingsSnapshot = nil;
+    puts("Preferences: exact save, CLI conflict, failure, IME, delayed editing and live download destination passed.");
+}
+
 static void TestSettingsPanels(void) {
     CrabWindowController *ui = WindowWithID(@"one"), *other = WindowWithID(@"two");
     NSWindow *window = ui->_window;
@@ -216,6 +325,7 @@ static void TestSettingsPanels(void) {
     CHECK([ui->_settingsDownloadField.stringValue isEqual:@"/chosen"]);
     method_setImplementation(open, original);
     imp_removeBlock(fixture);
+    TestPreferences(ui,settings,other->_window);
     ui->_settingsDownloadField = ui->_settingsSearchField = nil;
     ui->_settingsPanel = nil;
 

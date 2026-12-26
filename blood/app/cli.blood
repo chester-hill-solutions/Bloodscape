@@ -570,7 +570,8 @@ priv struct UiChanges {
     history: Vec<crab.state.HistoryEdit> = []
     bookmarks: Vec<LibraryEdit> = []
     downloads: Vec<LibraryEdit> = []
-    settings: Option<crab.state.Settings> = .None
+    // Only older builds put preferences in a pending quit patch.
+    legacy_preferences: Option<crab.state.Preferences> = .None
 }
 
 priv fn edit_profile(edit: LibraryEdit) -> Option<crab.protocol.StableId> {
@@ -613,16 +614,11 @@ priv fn commit_ui_stores(changes: UiChanges, scene: UiScene, support: str) -> bo
         }
         if crab.state.update_download(path, e.id, row).is_none() { return false }
     }
-    if changes.settings.is_some() || (!scene.window_placements.is_empty() && !support.is_empty()) {
+    if changes.legacy_preferences.is_some() || (!scene.window_placements.is_empty() && !support.is_empty()) {
         let path = std.path.join(support, "settings.json")
         return std.sys.Fs.with_lock("$path.lock", .Exclusive, || -> bool {
             let settings = crab.state.load_settings(path) ?? return false
-            if changes.settings is .Some(s) {
-                settings.search_template = s.search_template.clone()
-                settings.default_zoom = s.default_zoom
-                settings.download_dir = s.download_dir.clone()
-                settings.restore_session_on_launch = s.restore_session_on_launch
-            }
+            if changes.legacy_preferences is .Some(p) { settings.apply_preferences(p) }
             if !scene.window_placements.is_empty() {
                 settings.window_placements = scene.window_placements.clone()
                 settings.focused_window = scene.focused_window.clone()
@@ -748,7 +744,7 @@ priv fn apply_ui_ops(mut w: crab.state.Workspace, root: std.json.Value, support:
         if kind == "settings_update" {
             let s = std.json.decode<crab.state.Settings>(std.json.encode(entry)) ?? return false
             if !(crab.state.Settings.validate(s) ?? false) { return false }
-            changes.settings = .Some(s)
+            changes.legacy_preferences = .Some(s.preferences())
         }
         if kind == "bookmark_add" || kind == "bookmark_remove" || kind == "history_add" ||
            kind == "history_remove" || kind == "history_clear" || kind == "download_record" || kind == "downloads_remove" {
@@ -812,6 +808,13 @@ priv fn ui_response(mut inbox: WorkInbox, mut google: GoogleLink, support: str, 
         return agent_tab_request(support, input, kind == .Some("keep_agent_tab"))
     }
     if kind == .Some("link") { return link_response(input) }
+    if kind == .Some("settings_read") || kind == .Some("settings_save") {
+        let edit: Option<crab.state.SettingsEdit> = if kind == .Some("settings_save") {
+            .Some(std.json.decode<crab.state.SettingsEdit>(input) ?? return "{}")
+        } else { .None }
+        let result = crab.state.review_settings(std.path.join(support, "settings.json"), edit) ?? return "{}"
+        return std.json.encode(result)
+    }
     if kind == .Some("conversation_open") {
         let review = std.json.decode<crab.state.ConversationOpen>(input) ?? return "{}"
         return if review.open(support, now_seconds()) { r#"{"opened":true}"# } else { "{}" }

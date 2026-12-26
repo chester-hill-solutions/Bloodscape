@@ -1136,7 +1136,7 @@ test "setup config formats and settings persist" {
     }
 }
 
-test "ui ops persist settings updates" {
+test "a pending patch from an older browser can still recover settings updates" {
     provide { std.sys.Host, kit.Native } {
         let t = std.test.TempDir.with_prefix("crab-ui-settings")?
         defer std.test.TempDir.close_quiet(move t)

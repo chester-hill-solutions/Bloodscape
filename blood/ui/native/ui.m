@@ -5698,14 +5698,59 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     if (self->_permissionPanel.visible) [self closePermissions:nil];
     RefreshProfileMenus();
 }
+static BOOL SettingsReady(CrabWindowController *ui) {
+    NSPanel *panel = ui->_settingsPanel;
+    return PanelReady(ui, panel) && !([panel.firstResponder isKindOfClass:NSTextView.class] &&
+        [(NSTextView *)panel.firstResponder hasMarkedText]);
+}
+
+static NSDictionary *SettingsFields(CrabWindowController *ui) {
+    return @{@"searchTemplate":ui->_settingsSearchField.stringValue ?: @"",
+             @"downloadDir":ui->_settingsDownloadField.stringValue ?: @"",
+             @"defaultZoom":ui->_settingsZoomField.stringValue ?: @"",
+             @"restoreSessionOnLaunch":@(ui->_settingsRestoreCheckbox.state == NSControlStateValueOn)};
+}
+
+static void DisplayPreferences(CrabWindowController *ui) {
+    // A fresh object identifies this presentation, including a close and
+    // reopen with exactly the same values. Keep the full zoom precision.
+    NSDictionary *p = @{@"searchTemplate":SettingsString(@"searchTemplate", @"https://duckduckgo.com/?q=%s"),
+        @"defaultZoom":@(SettingsDefaultZoom()), @"downloadDir":SettingsString(@"downloadDir", @""),
+        @"restoreSessionOnLaunch":gSettings[@"restoreSessionOnLaunch"] ?: @YES};
+    ui->_settingsSnapshot = p;
+    ui->_settingsSearchField.stringValue = p[@"searchTemplate"];
+    ui->_settingsZoomField.stringValue = [p[@"defaultZoom"] stringValue];
+    ui->_settingsDownloadField.stringValue = p[@"downloadDir"];
+    ui->_settingsRestoreCheckbox.state = [p[@"restoreSessionOnLaunch"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
+}
+
+static BOOL ApplyPreferences(NSDictionary *p) {
+    if (![p isKindOfClass:NSDictionary.class] || ![p[@"searchTemplate"] isKindOfClass:NSString.class] ||
+        ![p[@"defaultZoom"] isKindOfClass:NSNumber.class] || ![p[@"downloadDir"] isKindOfClass:NSString.class] ||
+        ![p[@"restoreSessionOnLaunch"] isKindOfClass:NSNumber.class]) return NO;
+    BOOL changed = ![SettingsString(@"downloadDir", @"") isEqual:p[@"downloadDir"]];
+    gSettings = p;
+    if (!changed) return YES;
+    // Each embedded tab holds its own destination. Active transfers keep
+    // the path WebKit already chose. Zoom applies to new views only.
+    gDownloadsDirectory = nil;
+    NSString *dir = DownloadsDirectory();
+    for (NSString *tid in gViews.allKeys) {
+        WebCall(@"preview_set_downloads", @{@"tabId":tid, @"downloadDirectory":dir}, @"", ^(Object result) { (void)result; });
+    }
+    return YES;
+}
+
 - (void)settingsCancel:(id)sender {
-    if (self->_settingsPanel) [self->_settingsPanel orderOut:nil];
+    if (!SettingsReady(self)) return;
+    _settingsSnapshot = nil;
+    [_settingsPanel orderOut:nil];
 }
 - (void)settingsChooseDownload:(id)sender {
     NSPanel *host = _settingsPanel;
-    if (!PanelReady(self, host)) return;
+    if (!SettingsReady(self)) return;
     NSTextField *field = _settingsDownloadField;
-    if ([(NSTextView *)field.currentEditor hasMarkedText]) return;
+    NSDictionary *snapshot = _settingsSnapshot;
     NSUInteger intent = _captureIntent;
     NSOpenPanel *panel = [NSOpenPanel openPanel];
     panel.canChooseFiles = NO;
@@ -5718,57 +5763,60 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
         if (result != NSModalResponseOK) return;
         NSURL *choice = panel.URL;
         AfterSheet(self, host, panel, ^{
-            if (!choice.isFileURL || !choice.path.isAbsolutePath || !PanelReady(self, host) ||
+            if (!choice.isFileURL || !choice.path.isAbsolutePath || !SettingsReady(self) || snapshot != self->_settingsSnapshot ||
                 host != self->_settingsPanel || intent != self->_captureIntent || field != self->_settingsDownloadField ||
-                ![current isEqual:field.stringValue] || [(NSTextView *)field.currentEditor hasMarkedText]) return;
+                ![current isEqual:field.stringValue]) return;
             field.stringValue = choice.path;
         });
     }];
 }
 - (void)settingsSave:(id)sender {
-    if (!PanelReady(self, _settingsPanel)) return;
-    if ([_settingsPanel.firstResponder isKindOfClass:NSTextView.class] && [(NSTextView *)_settingsPanel.firstResponder hasMarkedText]) return;
-    NSString *search = [self->_settingsSearchField.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    NSURL *example = [NSURL URLWithString:[search stringByReplacingOccurrencesOfString:@"%s" withString:@"test"]];
-    NSURL *other = [NSURL URLWithString:[search stringByReplacingOccurrencesOfString:@"%s" withString:@"other"]];
-    if (![search containsString:@"%s"] || !WebOrigin(example).length || example.user || example.password ||
-        ![WebOrigin(example) isEqual:WebOrigin(other)]) {
+    if (!SettingsReady(self)) return;
+    NSDictionary *fields = SettingsFields(self);
+    NSString *search = [fields[@"searchTemplate"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSURL *example = WebDestination([search stringByReplacingOccurrencesOfString:@"%s" withString:@"test"]);
+    NSURL *other = WebDestination([search stringByReplacingOccurrencesOfString:@"%s" withString:@"other"]);
+    if (![search containsString:@"%s"] || !example || ![WebOrigin(example) isEqual:WebOrigin(other)] ||
+        [search rangeOfCharacterFromSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].location != NSNotFound) {
         PanelNotice(_settingsPanel, @"Use an HTTP or HTTPS address with %s after the host. Leave out usernames and passwords.");
         return;
     }
-    NSString *zoomText = [self->_settingsZoomField.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSString *zoomText = [fields[@"defaultZoom"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     NSScanner *scanner = [NSScanner scannerWithString:zoomText];
     double zoom = 0;
     if (![scanner scanDouble:&zoom] || !scanner.isAtEnd || !(zoom >= 0.25 && zoom <= 5.0)) {
         PanelNotice(_settingsPanel, @"Default zoom must be a number between 0.25 and 5.0.");
         return;
     }
-    NSString *dir = [self->_settingsDownloadField.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    if (dir.length) {
-        if (!dir.isAbsolutePath) { PanelNotice(_settingsPanel, @"Download directory must be an absolute path."); return; }
-        NSError *error = nil;
-        if (![NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:&error]) {
-            PanelNotice(_settingsPanel, [NSString stringWithFormat:@"Could not use download directory: %@", error.localizedDescription ?: dir]);
-            return;
-        }
+    NSString *dir = fields[@"downloadDir"];
+    if (dir.length && (![dir hasPrefix:@"/"] || [dir rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound)) {
+        PanelNotice(_settingsPanel, @"Choose a download folder or enter its full path.");
+        return;
     }
-    BOOL restore = self->_settingsRestoreCheckbox.state == NSControlStateValueOn;
-    NSMutableDictionary *next = [NSMutableDictionary dictionaryWithDictionary:@{
-        @"searchTemplate": search,
-        @"defaultZoom": @(zoom),
-        @"restoreSessionOnLaunch": @(restore)
-    }];
-    NSMutableDictionary *op = [NSMutableDictionary dictionaryWithDictionary:@{
-        @"kind": @"settings_update",
-        @"searchTemplate": search,
-        @"defaultZoom": @(zoom),
-        @"restoreSessionOnLaunch": @(restore)
-    }];
-    if (dir.length) { next[@"downloadDir"] = dir; op[@"downloadDir"] = dir; }
-    gSettings = next;
-    gDownloadsDirectory = nil;
-    AppendOp(op);
-    if (self->_settingsPanel) [self->_settingsPanel orderOut:nil];
+    NSPanel *host = _settingsPanel;
+    NSDictionary *previous = _settingsSnapshot;
+    if (!previous) { PanelNotice(host, @"Reopen Settings to review the saved values."); return; }
+    NSDictionary *next = @{@"searchTemplate":search, @"defaultZoom":@(zoom), @"downloadDir":dir,
+        @"restoreSessionOnLaunch":fields[@"restoreSessionOnLaunch"]};
+    NSData *request = Encoded(@{@"kind":@"settings_save", @"previous":previous, @"next":next});
+    InteractionCheck current = TrackInteraction(self, host, nil);
+    InteractionCheck unchanged = ^BOOL{
+        return self->_settingsPanel == host && self->_settingsSnapshot == previous &&
+            SettingsReady(self) && current() && [fields isEqual:SettingsFields(self)];
+    };
+    if (QueueUIRequest(request, ^(NSDictionary *reply) {
+        NSDictionary *p = reply[@"preferences"];
+        BOOL saved = [reply[@"status"] isEqual:@"saved"] && [next isEqual:p] && ApplyPreferences(p);
+        BOOL changed = [reply[@"status"] isEqual:@"changed"] && ApplyPreferences(p);
+        BOOL present = unchanged();
+        if (saved && self->_settingsSnapshot == previous) self->_settingsSnapshot = p;
+        if (!present) return;
+        if (saved) [host orderOut:nil];
+        else if (changed) PanelNotice(host, @"Settings changed elsewhere. Reopen to review the saved values.");
+        else if ([reply[@"status"] isEqual:@"folder"]) PanelNotice(host, @"Can’t use this download folder. Choose another location.");
+        else PanelNotice(host, @"Couldn’t save settings. Check the fields and try again.");
+    })) gUiMaySend = unchanged;
+    else PanelNotice(host, @"Another browser update is in progress. Try again.");
 }
 static NSString *SitePermissionPath(void) {
     return [gSupportPath stringByAppendingPathComponent:@"web-permissions.json"];
@@ -5963,6 +6011,9 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
         self->_settingsZoomField.placeholderString = @"1.0";
         self->_settingsDownloadField = [[NSTextField alloc] initWithFrame:NSZeroRect];
         self->_settingsDownloadField.placeholderString = @"Default Downloads folder";
+        self->_settingsSearchField.accessibilityLabel = labels[0];
+        self->_settingsZoomField.accessibilityLabel = labels[1];
+        self->_settingsDownloadField.accessibilityLabel = labels[2];
         NSButton *chooseButton = [NSButton buttonWithTitle:@"Choose…" target:self action:@selector(settingsChooseDownload:)];
         chooseButton.bezelStyle = NSBezelStyleTexturedRounded;
         for (NSView *field in @[self->_settingsSearchField, self->_settingsZoomField, self->_settingsDownloadField, chooseButton]) {
@@ -6024,17 +6075,27 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
         ]];
     }
     _settingsPanel.subtitle = @"";
-    self->_settingsSearchField.stringValue = SettingsString(@"searchTemplate", @"https://duckduckgo.com/?q=%s");
-    self->_settingsZoomField.stringValue = [NSString stringWithFormat:@"%.2f", SettingsDefaultZoom()];
-    id d = gSettings[@"downloadDir"];
-    self->_settingsDownloadField.stringValue = [d isKindOfClass:NSString.class] ? d : @"";
-    BOOL restore = YES;
-    id r = gSettings[@"restoreSessionOnLaunch"];
-    if ([r isKindOfClass:NSNumber.class]) restore = [r boolValue];
-    self->_settingsRestoreCheckbox.state = restore ? NSControlStateValueOn : NSControlStateValueOff;
+    DisplayPreferences(self);
     [self->_settingsPanel center];
     ShowWithoutActivation(self->_settingsPanel);
-    [self->_settingsPanel makeFirstResponder:self->_settingsSearchField];
+    if (!SettingsReady(self)) return;
+    [_settingsPanel makeFirstResponder:_settingsSearchField];
+    [self refreshPreferences];
+}
+- (void)refreshPreferences {
+    if (!SettingsReady(self) || !_settingsSnapshot) return;
+    NSPanel *host = _settingsPanel;
+    NSDictionary *previous = _settingsSnapshot, *fields = SettingsFields(self);
+    InteractionCheck current = TrackInteraction(self, host, nil);
+    QueueUIRequest(Encoded(@{@"kind":@"settings_read"}), ^(NSDictionary *reply) {
+        if (self->_settingsSnapshot != previous || self->_settingsPanel != host || !SettingsReady(self)) return;
+        if (![reply[@"status"] isEqual:@"loaded"] || !ApplyPreferences(reply[@"preferences"])) {
+            PanelNotice(host, @"Couldn’t refresh settings. Save will check again.");
+        } else if (![previous isEqual:gSettings]) {
+            if (current() && [fields isEqual:SettingsFields(self)]) DisplayPreferences(self);
+            else PanelNotice(host, @"Settings changed elsewhere. Reopen to review the saved values.");
+        }
+    });
 }
 - (void)showLibrary:(id)sender {
     if (!BrowserWindowReady(self)) return;
