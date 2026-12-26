@@ -20,16 +20,6 @@ test "document-scoped tools reject malformed frames and mismatched handles" {
     assert frame_approval("https://example.com", .ActPage).is_none()
 }
 
-// Both WebKit tests use a loopback server. Bound every listener wait.
-priv fn fixture_ready(fd: i32, deadline: u64) -> bool needs { std.sys.Poll, std.sys.Clock } {
-    let poll = std.sys.Poll.open() ?? return false
-    defer std.sys.Poll.close(mut poll) ?? ()
-    if !poll_watch_token(mut poll, fd, 1, std.sys.Interest.of(.Readable)) { return false }
-    let ready = Vec.with_capacity(std.sys.POLL_BATCH)
-    let now = std.sys.Clock.now()
-    now < deadline && (std.sys.Poll.wait(mut poll, mut ready, .Some(deadline - now)) ?? 0) > 0
-}
-
 priv struct FixturePage {
     path: str
     html: str = ""
@@ -60,38 +50,114 @@ priv fn fixture_response(rx: [u8], req: http.WireRequest, page: FixturePage) -> 
     .Some(tx)
 }
 
+priv struct FixtureConnection {
+    fd: i32
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    scan: u64 = 0
+}
+
+// WebKit may abandon a speculative connection or send the request on a
+// second socket. Wait for the HTTP request, not the first accepted client.
 priv fn serve_fixture(raw: i32, pages: Vec<FixturePage>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let listener = std.os.from_raw(raw)
     defer std.sys.Net.close_quiet(move listener)
-    // Include cold WebKit startup and abandoned connections in one budget.
+    std.sys.Net.set_nonblocking(listener, true) ?? return "configuring listener"
+    let poll = std.sys.Poll.open() ?? return "opening poller"
+    defer std.sys.Poll.close(mut poll) ?? ()
+    let read = std.sys.Interest.of(.Readable)
+    if !poll_watch_token(mut poll, raw, POLL_LISTENER, read) { return "watching listener" }
+    let clients: Map<u64, FixtureConnection> = Map.new()
+    defer {
+        for key in clients.keys_view() {
+            let client = clients.get_view(key) ?? continue
+            poll_close_fd(client.fd)
+        }
+    }
+    let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+    let serial: u64 = 0
     let deadline = std.sys.Clock.now() + 15_000_000_000
     let page: u64 = 0
     while page < pages.len() {
-        if !fixture_ready(raw, deadline) { return "waiting for connection $page" }
-        let client = std.sys.Net.accept_nonblocking(listener) ?? return "accepting connection $page"
-        let fd = std.os.into_raw(move client)
-        let conn = std.os.from_raw(fd)
-        defer std.sys.Net.close_quiet(move conn)
-        let rx = std.bytes.Bytes.new()
-        let scan: u64 = 0
-        loop {
-            if !fixture_ready(fd, deadline) { return "waiting for request $page" }
-            if (std.sys.Net.recv_upto(conn, mut rx, 8192) ?? return "reading request $page") == 0 {
-                if rx.is_empty() { break }
+        let now = std.sys.Clock.now()
+        if now >= deadline { return "waiting for request $page" }
+        let count = std.sys.Poll.wait(mut poll, mut ready, .Some(deadline - now)) ?? return "polling request $page"
+        for i in 0..count {
+            let key = ready[i].token.raw
+            if key == POLL_LISTENER {
+                let client = try { std.sys.Net.accept_nonblocking(listener)? } catch {
+                    e => {
+                        if e.kind == .WouldBlock || e.kind == std.sys.io_of(std.os.ECONNABORTED, "").kind { continue }
+                        return "accepting connection $page: ${e.kind}"
+                    }
+                }
+                let fd = std.os.into_raw(move client)
+                serial += 1
+                if clients.len() >= 8 || !poll_watch_token(mut poll, fd, serial, read) {
+                    poll_close_fd(fd)
+                    return "watching connection $page"
+                }
+                clients.insert(serial, FixtureConnection { fd })
+                continue
+            }
+            let c = clients.remove(key) ?? continue
+            let fd = c.fd
+            let conn = std.os.from_raw(fd)
+            defer {
+                if clients.contains(key) { let _ = std.os.into_raw(move conn) }
+                else {
+                    std.sys.Poll.deregister(mut poll, fd) ?? ()
+                    std.sys.Net.close_quiet(move conn)
+                }
+            }
+            let received = try { std.sys.Net.recv_upto(conn, mut c.rx, 8192)? } catch {
+                e => {
+                    if e.kind == .WouldBlock { clients.insert(key, c); continue }
+                    if c.rx.is_empty() && (e.kind == std.sys.io_of(std.os.ECONNRESET, "").kind ||
+                        e.kind == std.sys.io_of(std.os.ENOTCONN, "").kind) { continue }
+                    return "reading request $page: ${e.kind}"
+                }
+            }
+            if received == 0 {
+                if c.rx.is_empty() { continue }
                 return "truncated request $page"
             }
-            let req = match http.next_request_with_limits(rx.view_of(), mut scan, http.ConnLimits { max_head: 16384, max_headers: 64, max_body: 4096 }) {
-                .More => continue
+            let req = match http.next_request_with_limits(c.rx.view_of(), mut c.scan, http.ConnLimits { max_head: 16384, max_headers: 64, max_body: 4096 }) {
+                .More => { clients.insert(key, c); continue }
                 .Refused { .. } => return "invalid HTTP request $page"
                 .Whole { req } => req
             }
-            let bytes = fixture_response(rx.view_of(), req, pages[page]) ?? return "unexpected method, path, form or cookie on request $page"
+            let bytes = fixture_response(c.rx.view_of(), req, pages[page]) ?? return "unexpected method, path, form or cookie on request $page"
             if (std.sys.Net.send_from(conn, bytes, 0) ?? 0) != bytes.len() { return "writing response $page" }
             page += 1
-            break
+            if page == pages.len() { break }
         }
     }
     ""
+}
+
+priv fn fixture_with_idle_peer(wire: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    errdefer std.sys.Net.close_quiet(move listener)
+    let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+    let idle = std.sys.Net.connect(addr, .None)?
+    defer std.sys.Net.close_quiet(move idle)
+    let abandoned = std.sys.Net.connect(addr, .None)?
+    std.sys.Net.close_quiet(move abandoned)
+    let client = std.sys.Net.connect(addr, .None)?
+    defer std.sys.Net.close_quiet(move client)
+    std.sys.Net.send(client, std.bytes.of_str(wire))?
+    std.sys.Net.shutdown_write(client)?
+    serve_fixture(std.os.into_raw(move listener), [FixturePage { path: "/ready", html: "ready" }])
+}
+
+test "the WebKit fixture skips idle sockets but rejects incomplete requests and leaked cookies" {
+    provide { std.sys.Host } {
+        let get = "GET /ready HTTP/1.1\r\nHost: localhost\r\n"
+        assert fixture_with_idle_peer("$get\r\n")?.is_empty()
+        assert fixture_with_idle_peer(get)? == "truncated request 0"
+        let issue = fixture_with_idle_peer("${get}Cookie: session=unexpected\r\n\r\n")?
+        assert issue == "unexpected method, path, form or cookie on request 0"
+    }
 }
 
 priv fn frame_call(mut p: LocalProvider, tool: str, args: str) -> str needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } fails { ProviderError } {
