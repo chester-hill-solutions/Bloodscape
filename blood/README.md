@@ -38,6 +38,10 @@ support folder, simulated Keychain entries and real AppKit field editors.
 They intercept window ordering in the test process, so testing a background
 request never requires bringing a browser window forward.
 
+Use `BLOOD_JOBS=1 blood test` to match macOS CI. Blood 0.0.22 then runs
+native cases one at a time, keeping concurrent WebKit launches from competing
+with short observation deadlines. The tests and product time limits are unchanged.
+
 `blood check/test/lint` compile the vendored native WebKit runtime, the native
 window host and run real background-tab tests against `about:blank` pages.
 

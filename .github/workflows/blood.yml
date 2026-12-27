@@ -41,6 +41,10 @@ jobs:
       - run: blood pkg fetch
       - run: blood check
       - run: blood test
+        # Blood 0.0.22 uses this width for concurrent native test dispatch.
+        # Keep independent WebKit processes from competing for sample deadlines.
+        env:
+          BLOOD_JOBS: "1"
       - run: blood lint
       - run: blood build crab.app.main -o "$RUNNER_TEMP/crab"
       - name: Attention, authentication, website data, permissions and Keychain regressions
