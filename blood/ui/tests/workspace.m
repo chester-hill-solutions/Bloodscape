@@ -472,6 +472,16 @@ static void CheckSmallIcons(NSString *source) {
     }
 }
 
+static BOOL QuietLaunchReady(void) {
+    NSRunningApplication *process = NSRunningApplication.currentApplication;
+    NSApplicationActivationPolicy appKit = NSApp.activationPolicy;
+    NSApplicationActivationPolicy system = process.activationPolicy;
+    CHECK(!NSApp.active && !process.active);
+    CHECK(NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != getpid());
+    CHECK(appKit != NSApplicationActivationPolicyRegular && system != NSApplicationActivationPolicyRegular);
+    return appKit == NSApplicationActivationPolicyAccessory && system == NSApplicationActivationPolicyAccessory;
+}
+
 static void TestQuietLaunch(void) {
     CrabWindowController *one = WindowWithID(@"one"), *two = WindowWithID(@"two");
     CHECK(one && two && FrontWindow() == one && orders == 2);
@@ -481,7 +491,7 @@ static void TestQuietLaunch(void) {
     NSString *original = NSProcessInfo.processInfo.environment[@"CRAB_TEST_MARK"];
     if (original) CHECK([[[NSImage alloc] initWithContentsOfFile:original].TIFFRepresentation isEqual:start.mark.image.TIFFRepresentation]);
     if (getenv("CRAB_TEST_ICONSET")) CheckSmallIcons(original.stringByDeletingLastPathComponent);
-    CHECK(!NSApp.active && NSApp.activationPolicy != NSApplicationActivationPolicyRegular);
+    QuietLaunchReady();
     TestPaneCommands(one,two);
     ShowWithoutActivation(one->_window);
     CHECK(orders == 3 && !one->_window.visible && !two->_window.visible);
@@ -1553,10 +1563,17 @@ int main(int argc, char **argv) {
         CHECK([restored->_activeTab isEqual:@"one"] && restored->_table.selectedRow == 0);
         CHECK(!restored->_snipButton.enabled);
         TestQuietLaunch();
-        Until(^BOOL{ return ActiveBrowserPage(FrontWindow()) && !ActiveBrowserPage(FrontWindow()).loading; });
-        // An unbundled process can still report its old background-only policy
-        // until AppKit handles launch events. It must now accept window clicks.
-        CHECK(NSApp.activationPolicy == NSApplicationActivationPolicyAccessory && !NSApp.active);
+        Until(^BOOL{
+            QuietLaunchReady();
+            return ActiveBrowserPage(FrontWindow()) && !ActiveBrowserPage(FrontWindow()).loading;
+        });
+        // AppKit can still report Prohibited after WebKit finishes loading.
+        // Keep the successful post-load sample for WaitFor's final predicate call.
+        __block BOOL accessory = NO;
+        Until(^BOOL{
+            if (!accessory) accessory = QuietLaunchReady();
+            return accessory;
+        });
         TestChatTranscript(FrontWindow());
         TestChatRecovery(FrontWindow());
         TestApprovalBridge([NSString stringWithUTF8String:argv[2]]);
