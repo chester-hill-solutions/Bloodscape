@@ -1014,8 +1014,7 @@ static void TestPageActions(void) {
         NSString *longNote = [@"First line\n" stringByPaddingToLength:650 withString:@"second line wraps " startingAtIndex:0];
         [field insertText:longNote replacementRange:NSMakeRange(0,field.string.length)];
         CHECK([staged.note isEqual:longNote] && [ui->_chatInput.stringValue isEqual:longNote]);
-        CHECK(NSHeight(field.visibleRect) >= 3 * [field.layoutManager defaultLineHeightForFont:field.font]);
-        CHECK(NSMinY(field.visibleRect) > 0 && NSMaxY(field.visibleRect) == NSHeight(field.bounds));
+        CheckDraftLines(clipReview.note,76,3);
         [field doCommandBySelector:@selector(insertNewline:)];
         CHECK([field.string hasSuffix:@"\n"] && !clipReview.sending);
         [clipReview.recipientMenu selectItemAtIndex:1];

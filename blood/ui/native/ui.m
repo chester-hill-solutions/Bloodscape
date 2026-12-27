@@ -636,31 +636,61 @@ static void AppendChatLine(CrabWindowController *ui, NSDictionary *event) {
     if (AppendPrivateLine(ChatLogPath(), event)) ui->_chatRaw = nil;
 }
 
-// The standard bordered field editor has four points of inset at each
-// edge. Keep the viewport a whole number of lines when it scrolls.
-static CGFloat DraftViewport(NSTextField *field, CGFloat limit) {
+// Field editor insets vary by SDK and can change when AppKit resizes the
+// clip. Measure the laid-out text, including a trailing empty caret line.
+static CGFloat DraftViewport(NSTextField *field, CGFloat limit, BOOL grow) {
     NSTextView *editor = (id)field.currentEditor;
-    NSLayoutManager *layout = editor.layoutManager ?: [NSLayoutManager new];
-    CGFloat line = [layout defaultLineHeightForFont:field.font];
-    return 8 + floor((limit - 8) / line) * line;
+    NSLayoutManager *layout = editor.layoutManager;
+    [layout ensureLayoutForTextContainer:editor.textContainer];
+    CGFloat inset = NSHeight(field.bounds) - NSHeight(editor.superview.bounds) + 2 * editor.textContainerInset.height;
+    CGFloat used = MAX(NSMaxY([layout usedRectForTextContainer:editor.textContainer]), NSMaxY(layout.extraLineFragmentRect));
+    if (grow && used + inset <= limit) return MAX(30,ceil(used + inset));
+
+    // Count complete fragments back from the end. A fallback font can
+    // make individual rows taller than the default font's line height.
+    CGFloat height = NSHeight(layout.extraLineFragmentRect);
+    for (NSUInteger glyph = layout.numberOfGlyphs; glyph;) {
+        NSRange range;
+        NSRect row = [layout lineFragmentRectForGlyphAtIndex:glyph-1 effectiveRange:&range];
+        if (height + NSHeight(row) + inset > limit) break;
+        height += NSHeight(row);
+        glyph = range.location;
+    }
+    if (!grow && used + inset <= limit) {
+        CGFloat line = layout.numberOfGlyphs ? NSHeight([layout lineFragmentRectForGlyphAtIndex:0 effectiveRange:nil])
+                                            : [layout defaultLineHeightForFont:field.font];
+        if (line > 0) height += floor((limit - inset - height) / line) * line;
+    }
+    return height > 0 ? MIN(limit,height + inset) : limit;
+}
+
+static void FitDraftEditor(NSTextField *field, CGFloat limit, NSLayoutConstraint *constraint) {
+    NSTextView *editor = (id)field.currentEditor;
+    if (!editor || editor.hasMarkedText) return;
+    for (int pass = 0; pass < 2; pass++) {
+        CGFloat height = DraftViewport(field,limit,constraint != nil);
+        if (constraint) {
+            constraint.constant = height;
+            [field.superview layoutSubtreeIfNeeded];
+        } else {
+            if (height == NSHeight(field.frame)) break;
+            [field setFrameSize:NSMakeSize(NSWidth(field.frame),height)];
+        }
+    }
+    [editor scrollRangeToVisible:editor.selectedRange];
 }
 
 static void FitChatDraft(CrabWindowController *ui) {
     NSTextField *field = ui->_chatInput;
     if (!field || !ui->_draftHeight) return;
-    // AppKit hasn't committed the field editor's new value to the cell yet.
-    // Measure a detached copy so marked text and selection stay in place.
-    NSTextView *editor = (id)field.currentEditor;
-    NSTextFieldCell *cell = [field.cell copy];
-    cell.stringValue = editor.string ?: field.stringValue;
-    CGFloat width = field.bounds.size.width > 40 ? field.bounds.size.width : 276;
-    NSSize size = [cell cellSizeForBounds:NSMakeRect(0, 0, width, CGFLOAT_MAX)];
-    CGFloat limit = DraftViewport(field,112);
-    ui->_draftHeight.constant = MIN(limit, MAX(30, ceil(size.height) + 6));
-    if (editor && !editor.hasMarkedText && ui->_draftHeight.constant == limit) {
-        [field.superview layoutSubtreeIfNeeded];
-        [editor scrollRangeToVisible:editor.selectedRange];
+    if (field.currentEditor) {
+        FitDraftEditor(field,112,ui->_draftHeight);
+        return;
     }
+    // Before focus only the cell is available. Refit when editing begins.
+    CGFloat width = NSWidth(field.bounds) > 40 ? NSWidth(field.bounds) : 276;
+    NSSize size = [field.cell cellSizeForBounds:NSMakeRect(0,0,width,CGFLOAT_MAX)];
+    ui->_draftHeight.constant = MIN(112,MAX(30,ceil(size.height) + 6));
 }
 
 static CrabWebView *ActiveBrowserPage(CrabWindowController *ui) {
@@ -738,7 +768,9 @@ static void AppendChatBlock(NSMutableAttributedString *out, NSString *label, NSS
 // Only a conversation already at the end should follow incoming text.
 static void RefreshReadingText(NSTextView *view, NSAttributedString *body, BOOL same, BOOL conversation) {
     if (!view || (same && [view.string isEqual:body.string])) return;
-    NSRect visible = view.visibleRect;
+    // A hidden transcript has an empty visibleRect, but its clip retains
+    // the reading position while Work or the page is frontmost.
+    NSRect visible = view.enclosingScrollView.documentVisibleRect;
     NSRange selection = view.selectedRange;
     BOOL follow = conversation && (!same || (!selection.length && NSMaxY(visible) >= NSHeight(view.bounds)-2));
     BOOL selected = same && selection.length && NSMaxRange(selection) <= body.length &&
@@ -959,14 +991,51 @@ static void RecordPersonAudit(NSString *tool, NSArray<NSString *> *targetIds, NS
 
 // Store the selection with the live page, never with persisted chat history.
 @interface CrabReplyField : NSTextField
+@property(nonatomic,weak) CrabWebView *editingPage;
 @end
 @implementation CrabReplyField
+- (void)rememberSelection:(NSTextView *)editor {
+    CrabWindowController *ui = (id)self.delegate;
+    CrabWebView *page = self.editingPage;
+    if (ui && page && page == ActiveBrowserPage(ui) && !editor.hasMarkedText &&
+        editor.string.length && [editor.string isEqual:gChatDrafts[ui->_activeTab]])
+        page.replySelection = [NSValue valueWithRange:editor.selectedRange];
+}
+- (void)textDidEndEditing:(NSNotification *)notification {
+    // Selection-only moves don't trigger control:textShouldEndEditing:.
+    [self rememberSelection:notification.object];
+    self.editingPage = nil;
+    [super textDidEndEditing:notification];
+}
 - (BOOL)becomeFirstResponder {
     if (![super becomeFirstResponder]) return NO;
     CrabWindowController *ui = (id)self.delegate;
-    NSValue *saved = ActiveBrowserPage(ui).replySelection;
-    if (saved && NSMaxRange(saved.rangeValue) <= self.stringValue.length && ![(NSTextView *)self.currentEditor hasMarkedText])
-        self.currentEditor.selectedRange = saved.rangeValue;
+    CrabWebView *page = ActiveBrowserPage(ui);
+    self.editingPage = page;
+    NSValue *saved = page.replySelection;
+    NSTextView *editor = (id)self.currentEditor;
+    if (editor && !editor.hasMarkedText) page.replySelection = nil;
+    BOOL restore = saved && editor && !editor.hasMarkedText && NSMaxRange(saved.rangeValue) <= editor.string.length &&
+        [editor.string isEqual:gChatDrafts[ui->_activeTab]];
+    if (restore) editor.selectedRange = saved.rangeValue;
+    FitChatDraft(ui);
+    // AppKit can center a restored line between two half-visible rows.
+    // Start at the first complete row if the selection still fits.
+    NSRect visible = editor.visibleRect;
+    if (restore && NSMinY(visible) > 0 && NSMaxY(visible) < NSHeight(editor.bounds) &&
+        NSMaxRange(saved.rangeValue) < editor.string.length) {
+        NSLayoutManager *layout = editor.layoutManager;
+        CGFloat origin = editor.textContainerOrigin.y;
+        CGFloat top = NSMinY(visible) - origin;
+        NSUInteger first = [layout glyphIndexForPoint:NSMakePoint(0,top) inTextContainer:editor.textContainer];
+        NSUInteger selected = [layout glyphIndexForCharacterAtIndex:saved.rangeValue.location];
+        if (first < selected) {
+            NSRange glyphs;
+            NSRect row = [layout lineFragmentRectForGlyphAtIndex:first effectiveRange:&glyphs];
+            if (NSMinY(row) < top && selected >= NSMaxRange(glyphs))
+                [editor scrollPoint:NSMakePoint(NSMinX(visible),origin + NSMaxY(row))];
+        }
+    }
     return YES;
 }
 @end
@@ -2431,12 +2500,12 @@ static void OpenPageThreadPanel(CrabWindowController *ui) {
         ui->_pageThreadStatus.textColor = NSColor.secondaryLabelColor;
         ui->_pageThreadStatus.lineBreakMode = NSLineBreakByTruncatingTail;
         [root addSubview:ui->_pageThreadStatus];
-        NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSZeroRect];
+        NSScrollView *scroll = [NSTextView scrollableTextView];
         scroll.translatesAutoresizingMaskIntoConstraints = NO;
         scroll.hasVerticalScroller = YES;
         scroll.autohidesScrollers = YES;
         scroll.borderType = NSBezelBorder;
-        ui->_pageThreadText = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 528, 340)];
+        ui->_pageThreadText = scroll.documentView;
         ui->_pageThreadText.editable = NO;
         ui->_pageThreadText.selectable = YES;
         ui->_pageThreadText.richText = NO;
@@ -2444,12 +2513,7 @@ static void OpenPageThreadPanel(CrabWindowController *ui) {
         ui->_pageThreadText.textColor = NSColor.labelColor;
         ui->_pageThreadText.backgroundColor = NSColor.textBackgroundColor;
         ui->_pageThreadText.textContainerInset = NSMakeSize(8, 8);
-        ui->_pageThreadText.autoresizingMask = NSViewWidthSizable;
-        ui->_pageThreadText.verticallyResizable = YES;
-        ui->_pageThreadText.horizontallyResizable = NO;
-        ui->_pageThreadText.textContainer.widthTracksTextView = YES;
         [ui->_pageThreadText setAccessibilityLabel:@"Page thread conversation"];
-        scroll.documentView = ui->_pageThreadText;
         [root addSubview:scroll];
         ui->_pageThreadCancelButton = [NSButton buttonWithTitle:@"Cancel Request…" target:ui action:@selector(showCancelTurnMenu:)];
         ui->_pageThreadCancelButton.bezelStyle = NSBezelStyleTexturedRounded;
@@ -4418,6 +4482,7 @@ static ChatAction UpdateChatAction(CrabWindowController *ui) {
 static void RecordChatEdit(CrabWindowController *ui, NSString *target) {
     NSString *tab = ui->_activeTab;
     if (!tab.length || !ui->_chatInput) return;
+    ActiveBrowserPage(ui).replySelection = nil;
     FitChatDraft(ui);
     if (!gChatDrafts) gChatDrafts = [NSMutableDictionary dictionary];
     if (!gChatDraftEdited) gChatDraftEdited = [NSMutableSet set];
@@ -4847,19 +4912,15 @@ static NSPanel *AgentPanel(CrabWindowController *ui) {
         ui->_agentPause = [NSButton buttonWithTitle:@"Pause Agents" target:ui action:@selector(pauseAgents:)];
         ui->_agentEnd = [NSButton buttonWithTitle:@"End Sessions…" target:ui action:@selector(endAgents:)];
         ui->_agentEnd.hasDestructiveAction = YES;
-        NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSZeroRect];
+        NSScrollView *scroll = [NSTextView scrollableTextView];
         scroll.hasVerticalScroller = YES;
         scroll.autohidesScrollers = YES;
         scroll.borderType = NSBezelBorder;
-        ui->_agentFeed = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 470, 280)];
+        ui->_agentFeed = scroll.documentView;
         ui->_agentFeed.accessibilityLabel = @"Recent activity, newest first";
         ui->_agentFeed.textContainerInset = NSMakeSize(8, 8);
         ui->_agentFeed.editable = NO;
         ui->_agentFeed.selectable = YES;
-        ui->_agentFeed.verticallyResizable = YES;
-        ui->_agentFeed.autoresizingMask = NSViewWidthSizable;
-        ui->_agentFeed.textContainer.widthTracksTextView = YES;
-        scroll.documentView = ui->_agentFeed;
         for (NSView *v in @[ui->_agentPicker, ui->_reviewButton, ui->_agentPause, ui->_agentEnd, ui->_latestActivity, scroll]) {
             v.translatesAutoresizingMaskIntoConstraints = NO;
             [view addSubview:v];
@@ -5144,6 +5205,7 @@ static void OpenSavedThread(CrabWindowController *ui, NSDictionary *thread) {
         }
         if (!restore) { ShowSavedConversationTranscript(host, thread, conflict); return; }
         if (fill) {
+            if ([page isKindOfClass:CrabWebView.class]) ((CrabWebView *)page).replySelection = nil;
             gChatDrafts[tab] = draft;
             gDraftQuestions[tab] = @"";
             if ([ui->_activeTab isEqual:tab]) {
@@ -5329,23 +5391,22 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     [_address.currentEditor selectAll:nil];
 }
 - (BOOL)leaveComposer {
-    NSText *editor = _chatInput.currentEditor;
-    if (!editor) return YES;
-    ActiveBrowserPage(self).replySelection = [NSValue valueWithRange:editor.selectedRange];
-    return [_window makeFirstResponder:nil];
+    return !_chatInput.currentEditor || [_window makeFirstResponder:nil];
 }
 - (void)toggleSidebar:(id)sender {
-    if (!BrowserWindowReady(self) || ComposingText(_window)) return;
+    if (!CanUseTabCommands(self)) return;
     if (_sidebarView.hidden && _window.contentView.bounds.size.width < 1150 && ![self leaveComposer]) return;
     SetSidebarCollapsedState(self, !_sidebarView.hidden);
+    [_chooser relayout];
 }
 - (void)toggleAgent:(id)sender {
-    if (!BrowserWindowReady(self) || ComposingText(_window)) return;
+    if (!CanUseTabCommands(self)) return;
     if (!_chatPane.hidden && ![self leaveComposer]) return;
     _agentHidden = !_chatPane.hidden;
     if (!_agentHidden) _agentFirst = YES;
     WorkspaceChanged();
     UpdateChatVisibility(self);
+    [_chooser relayout];
 }
 - (void)actualSize:(id)sender {
     if (!self->_activeTab.length) return;
@@ -6510,7 +6571,7 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
 - (void)splitRight:(id)sender { SplitTab(self,TabForAction(self,sender),YES); }
 - (void)splitDown:(id)sender { SplitTab(self,TabForAction(self,sender),NO); }
 - (void)toggleOtherPanes:(id)sender {
-    if (!BrowserWindowReady(self) || ComposingText(_window)) return;
+    if (!CanUseTabCommands(self)) return;
     if (_paneViews.count < 2 || !_activePane.length || !_paneViews[_activePane]) return;
     _otherPanesHidden = !_otherPanesHidden;
     LayoutPanes(self);
@@ -7309,12 +7370,12 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
         self->_observationStatus.textColor = NSColor.secondaryLabelColor;
         self->_observationStatus.lineBreakMode = NSLineBreakByTruncatingTail;
         [root addSubview:self->_observationStatus];
-        NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSZeroRect];
+        NSScrollView *scroll = [NSTextView scrollableTextView];
         scroll.translatesAutoresizingMaskIntoConstraints = NO;
         scroll.hasVerticalScroller = YES;
         scroll.autohidesScrollers = YES;
         scroll.borderType = NSBezelBorder;
-        self->_observationText = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 548, 320)];
+        self->_observationText = scroll.documentView;
         self->_observationText.editable = NO;
         self->_observationText.selectable = YES;
         self->_observationText.richText = NO;
@@ -7322,12 +7383,7 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
         self->_observationText.textColor = NSColor.labelColor;
         self->_observationText.backgroundColor = NSColor.textBackgroundColor;
         self->_observationText.textContainerInset = NSMakeSize(8, 8);
-        self->_observationText.autoresizingMask = NSViewWidthSizable;
-        self->_observationText.verticallyResizable = YES;
-        self->_observationText.horizontallyResizable = NO;
-        self->_observationText.textContainer.widthTracksTextView = YES;
         [self->_observationText setAccessibilityLabel:@"Check result observations"];
-        scroll.documentView = self->_observationText;
         [root addSubview:scroll];
         NSButton *closeButton = [NSButton buttonWithTitle:@"Close" target:self action:@selector(closeObservation:)];
         closeButton.bezelStyle = NSBezelStyleTexturedRounded;
@@ -7635,6 +7691,10 @@ static void SelectTab(CrabWindowController *ui, NSString *tabId) {
         if (ui->_activeTab.length) {
             if (!gChatDrafts) gChatDrafts = [NSMutableDictionary dictionary];
             gChatDrafts[ui->_activeTab] = ui->_chatInput.stringValue ?: @"";
+            // Tab shortcuts focus the destination page only after this field
+            // has been filled with the destination draft.
+            CrabReplyField *field = (id)ui->_chatInput;
+            if (field.currentEditor) [field rememberSelection:(id)field.currentEditor];
         }
         NSString *draft = gChatDrafts ? gChatDrafts[tabId] : nil;
         ui->_chatInput.stringValue = [draft isKindOfClass:NSString.class] ? draft : @"";
@@ -9028,24 +9088,19 @@ static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace) {
         contexts.documentView = ui->_chatContextStack;
         ui->_contextHeight = [contexts.heightAnchor constraintEqualToConstant:0];
         [ui->_chatPane addSubview:contexts];
-        NSScrollView *chatScroll = [[NSScrollView alloc] initWithFrame:NSZeroRect];
+        // Let AppKit size the transcript with its clip from the first layout.
+        NSScrollView *chatScroll = [NSTextView scrollableTextView];
         chatScroll.translatesAutoresizingMaskIntoConstraints = NO;
         chatScroll.hasVerticalScroller = YES;
         chatScroll.autohidesScrollers = YES;
         chatScroll.drawsBackground = NO;
         chatScroll.borderType = NSNoBorder;
-        ui->_chatText = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 276, 400)];
+        ui->_chatText = chatScroll.documentView;
         ui->_chatText.editable = NO;
         ui->_chatText.selectable = YES;
         ui->_chatText.drawsBackground = NO;
         ui->_chatText.richText = YES;
         ui->_chatText.textContainerInset = NSMakeSize(6, 8);
-        ui->_chatText.verticallyResizable = YES;
-        ui->_chatText.horizontallyResizable = NO;
-        ui->_chatText.autoresizingMask = NSViewWidthSizable;
-        ui->_chatText.textContainer.widthTracksTextView = YES;
-        ui->_chatText.textContainer.containerSize = NSMakeSize(276, CGFLOAT_MAX);
-        chatScroll.documentView = ui->_chatText;
         [ui->_chatPane addSubview:chatScroll];
         ui->_chatScroll = chatScroll;
         ui->_workSwitcher = [NSSegmentedControl segmentedControlWithLabels:@[@"Chat", @"Work"]

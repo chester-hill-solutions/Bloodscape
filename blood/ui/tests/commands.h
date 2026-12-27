@@ -1039,6 +1039,7 @@ static void TestAgentActivity(void) {
     [content layoutSubtreeIfNeeded];
     NSTextView *feed = ui->_agentFeed;
     RefreshAgentMode(ui);
+    CHECK(NSWidth(feed.frame) == NSWidth(feed.enclosingScrollView.documentVisibleRect));
     [feed.layoutManager ensureLayoutForTextContainer:feed.textContainer];
     NSString *before = feed.string.copy;
     CHECK([before componentsSeparatedByString:@"\n"].count == 21 && ![before containsString:@"private-fixture"]);

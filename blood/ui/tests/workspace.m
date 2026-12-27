@@ -271,6 +271,34 @@ static void TestPaneCommands(CrabWindowController *ui, CrabWindowController *oth
     [window setFrame:frame display:NO];
     [ui windowDidResize:[NSNotification notificationWithName:NSWindowDidResizeNotification object:window]];
 }
+static void CheckVisibleDraftLines(NSTextField *field, CGFloat cap, NSUInteger minimum, BOOL atEnd) {
+    NSTextView *editor = (id)field.currentEditor;
+    NSLayoutManager *layout = editor.layoutManager;
+    [layout ensureLayoutForTextContainer:editor.textContainer];
+    NSRect visible = editor.visibleRect;
+    CGFloat top = NSMinY(visible) - editor.textContainerOrigin.y, bottom = top + NSHeight(visible);
+    NSUInteger whole = 0, partial = 0;
+    NSRect last = NSZeroRect;
+    for (NSUInteger glyph = 0; glyph < layout.numberOfGlyphs;) {
+        NSRange range;
+        last = [layout lineFragmentRectForGlyphAtIndex:glyph effectiveRange:&range];
+        glyph = NSMaxRange(range);
+        if (NSMaxY(last) <= top || NSMinY(last) >= bottom) continue;
+        if (NSMinY(last) >= top && NSMaxY(last) <= bottom) whole++;
+        else partial++;
+    }
+    NSLog(@"Draft lines: field %@ clip %@ visible %@ origin %@ font %@ default %.3f last %@ whole %lu partial %lu caret %lu/%lu",
+        NSStringFromRect(field.bounds), NSStringFromRect(editor.superview.frame), NSStringFromRect(visible),
+        NSStringFromPoint(editor.textContainerOrigin), editor.font, [layout defaultLineHeightForFont:editor.font],
+        NSStringFromRect(last), whole, partial, editor.selectedRange.location, editor.string.length);
+    CHECK(NSHeight(field.frame) <= cap && whole >= minimum && !partial);
+    if (atEnd) CHECK(top > 0 && NSMinY(last) >= top && NSMaxY(last) <= bottom && editor.selectedRange.location == editor.string.length);
+}
+
+static void CheckDraftLines(NSTextField *field, CGFloat cap, NSUInteger minimum) {
+    CheckVisibleDraftLines(field,cap,minimum,YES);
+}
+
 static void TestChatRecovery(CrabWindowController *ui) {
     NSString *path = [gSupportPath stringByAppendingPathComponent:@"agent-sessions.json"];
     NSDictionary *saved = ReadJSONFile(path);
@@ -304,17 +332,75 @@ static void TestChatRecovery(CrabWindowController *ui) {
     ui->_chatInput.stringValue = draft;
     RecordChatEdit(ui,nil);
     checkAction(@"Connect…");
+    NSFont *originalFont = ui->_chatInput.font;
+    for (NSNumber *points in @[@11,@15,@16]) {
+        ui->_chatInput.font = [NSFont systemFontOfSize:points.doubleValue];
+        CHECK([window makeFirstResponder:ui->_chatInput]);
+        NSTextView *live = (id)ui->_chatInput.currentEditor;
+        Choose(window, ^{
+            NSString *lines = [@"" stringByPaddingToLength:600 withString:@"draft line\n" startingAtIndex:0];
+            [live insertText:lines replacementRange:NSMakeRange(0,live.string.length)];
+            [window.contentView layoutSubtreeIfNeeded];
+            CheckDraftLines(ui->_chatInput,112,5);
+            [live insertText:draft replacementRange:NSMakeRange(0,live.string.length)];
+        });
+        CHECK([window makeFirstResponder:nil]);
+    }
+    ui->_chatInput.font = originalFont;
     CHECK([window makeFirstResponder:ui->_chatInput]);
+    Choose(window, ^{
+        NSString *lines = [@"" stringByPaddingToLength:359 withString:@"line text\n" startingAtIndex:0];
+        NSTextView *live = (id)ui->_chatInput.currentEditor;
+        [live insertText:lines replacementRange:NSMakeRange(0,live.string.length)];
+        for (NSValue *value in @[[NSValue valueWithRange:NSMakeRange(160,4)], [NSValue valueWithRange:NSMakeRange(164,0)],
+                                 [NSValue valueWithRange:NSMakeRange(lines.length,0)],
+                                 [NSValue valueWithRange:NSMakeRange(7,7)]]) {
+            NSRange range = value.rangeValue;
+            live.selectedRange = range;
+            [live scrollRangeToVisible:range];
+            [ui toggleAgent:nil];
+            CHECK(ui->_chatPane.hidden && !ui->_chatInput.currentEditor);
+            CrabWebView *page = ActiveBrowserPage(ui);
+            CHECK([window makeFirstResponder:page]);
+            [ui toggleAgent:nil];
+            CHECK(!ui->_chatPane.hidden && window.firstResponder == page);
+            CHECK([window makeFirstResponder:ui->_chatInput]);
+            [window.contentView layoutSubtreeIfNeeded];
+            live = (id)ui->_chatInput.currentEditor;
+            CHECK(live == window.firstResponder && [live.string isEqual:lines] && NSEqualRanges(live.selectedRange,range));
+            NSUInteger glyph = [live.layoutManager glyphIndexForCharacterAtIndex:MIN(range.location,lines.length-1)];
+            NSRect row = [live.layoutManager lineFragmentRectForGlyphAtIndex:glyph effectiveRange:nil];
+            row.origin.y += live.textContainerOrigin.y;
+            CHECK(NSMinY(row) >= NSMinY(live.visibleRect) && NSMaxY(row) <= NSMaxY(live.visibleRect));
+            CheckVisibleDraftLines(ui->_chatInput,112,5,NO);
+        }
+        NSString *revised = @"Question 2: do all trips include the train connection?";
+        [live insertText:revised replacementRange:NSMakeRange(0,live.string.length)];
+        NSRange caret = live.selectedRange;
+        CHECK(NSEqualRanges(caret,NSMakeRange(revised.length,0)));
+        CHECK([window makeFirstResponder:ActiveBrowserPage(ui)]);
+        [ui toggleAgent:nil];
+        [ui toggleAgent:nil];
+        CHECK([window makeFirstResponder:ui->_chatInput]);
+        CHECK([ui->_chatInput.stringValue isEqual:revised] && NSEqualRanges(ui->_chatInput.currentEditor.selectedRange,caret));
+        NSRange moved = [revised rangeOfString:@"train"];
+        ui->_chatInput.currentEditor.selectedRange = moved;
+        CHECK([window makeFirstResponder:ActiveBrowserPage(ui)]);
+        CHECK([window makeFirstResponder:ui->_chatInput]);
+        CHECK(NSEqualRanges(ui->_chatInput.currentEditor.selectedRange,moved));
+    });
     NSTextView *editor = (id)ui->_chatInput.currentEditor;
     Choose(window, ^{
+        NSString *shortWrap = @"x 7 bikes arriving by noon  7 bikes arriving by";
+        [editor insertText:shortWrap replacementRange:NSMakeRange(0,editor.string.length)];
+        [window.contentView layoutSubtreeIfNeeded];
+        NSRect used = [editor.layoutManager usedRectForTextContainer:editor.textContainer];
+        CHECK(NSHeight(used) > 30 && NSHeight(editor.visibleRect) >= NSHeight(used) && NSMinY(editor.visibleRect) == 0);
         NSString *paste = [@"One long question " stringByPaddingToLength:600 withString:@"about this page " startingAtIndex:0];
         [editor insertText:paste replacementRange:NSMakeRange(0,editor.string.length)];
         [window.contentView layoutSubtreeIfNeeded];
-        CGFloat line = [editor.layoutManager defaultLineHeightForFont:editor.font];
-        CHECK(NSHeight(editor.visibleRect) >= 5 * line && fmod(NSHeight(editor.visibleRect),line) == 0);
-        CHECK(fmod(NSMinY(editor.visibleRect),line) == 0 && NSMaxY(editor.visibleRect) == NSHeight(editor.bounds));
-        CHECK(NSHeight(ui->_chatInput.frame) <= 112 && [gChatDrafts[ui->_activeTab] isEqual:paste]);
-        CHECK(editor.selectedRange.location == paste.length && NSMinY(editor.visibleRect) > 0);
+        CheckDraftLines(ui->_chatInput,112,5);
+        CHECK([gChatDrafts[ui->_activeTab] isEqual:paste]);
         [editor insertText:@"" replacementRange:NSMakeRange(0,editor.string.length)];
         CHECK(ui->_draftHeight.constant == 30);
         [editor insertText:draft replacementRange:NSMakeRange(0,editor.string.length)];
@@ -757,6 +843,64 @@ static void ShowCookies(CrabSiteData *panel, BOOL cookies) {
         CHECK([panel.table tableColumnWithIdentifier:@"Expires"].width >= 150);
     }
     CHECK(panel.initialFirstResponder == panel.search && panel.section.enabled);
+}
+
+static void TestChatTranscript(CrabWindowController *ui) {
+    NSTextView *view = ui->_chatText;
+    NSScrollView *scroll = ui->_chatScroll;
+    NSAttributedString *saved = view.attributedString.copy;
+    NSMutableAttributedString *body = [NSMutableAttributedString new];
+    AppendChatBlock(body,@"You",@"Snip\nWhich ferry has room for two bikes?",NSColor.systemBlueColor);
+    AppendChatBlock(body,@"Answer · Atlas",@"Take the 2:15 pm ferry. It has four bicycle spaces left and arrives at 2:50 pm.",NSColor.labelColor);
+    RefreshReadingText(view,body,NO,YES);
+    [ui->_window.contentView layoutSubtreeIfNeeded];
+    NSTextLayoutManager *layout = view.textLayoutManager;
+    [layout ensureLayoutForRange:layout.textContentManager.documentRange];
+    NSRect clip = scroll.documentVisibleRect;
+    NSLog(@"Transcript: clip %@ document %@ container %@",NSStringFromRect(clip),NSStringFromRect(view.frame),
+          NSStringFromSize(view.textContainer.size));
+    CHECK(!scroll.hasHorizontalScroller && NSMinX(clip) == 0 && NSWidth(view.frame) == NSWidth(clip));
+    CHECK(view.textContainer.size.width == NSWidth(clip) - 2 * view.textContainerInset.width);
+    __block NSUInteger lines = 0;
+    [layout enumerateTextLayoutFragmentsFromLocation:nil options:0 usingBlock:^BOOL(NSTextLayoutFragment *fragment) {
+        for (NSTextLineFragment *line in fragment.textLineFragments) {
+            if (!NSWidth(line.typographicBounds)) continue;
+            CGFloat x = view.textContainerOrigin.x + NSMinX(fragment.layoutFragmentFrame) + NSMinX(line.typographicBounds);
+            CHECK(x >= view.textContainerInset.width && x + NSWidth(line.typographicBounds) <= NSWidth(clip));
+            lines++;
+        }
+        return YES;
+    }];
+    CHECK(lines >= 6 && [view.string containsString:@"2:50 pm."]);
+
+    for (int i = 0; i < 50; i++) AppendChatBlock(body,@"Atlas",@"Later departure",NSColor.labelColor);
+    RefreshReadingText(view,body,YES,YES);
+    [layout ensureLayoutForRange:layout.textContentManager.documentRange];
+    [ui->_window.contentView layoutSubtreeIfNeeded];
+    NSRange selected = [view.string rangeOfString:@"Later departure"];
+    view.selectedRange = selected;
+    [view scrollPoint:NSMakePoint(0,60)];
+    NSPoint reading = scroll.documentVisibleRect.origin;
+    CHECK(reading.y > 0 && NSWidth(view.frame) == NSWidth(scroll.documentVisibleRect));
+    ui->_workSwitcher.selectedSegment = 1;
+    [ui switchAgentView:nil];
+    PendingCommand(@"work_sync");
+    CompleteCommand(@{@"items":@[], @"attention":@0});
+    AppendChatBlock(body,@"Atlas",@"New arrival",NSColor.labelColor);
+    RefreshReadingText(view,body,YES,YES);
+    CHECK(scroll.hidden && !ui->_sideWork.hidden);
+    ui->_workSwitcher.selectedSegment = 0;
+    [ui switchAgentView:nil];
+    [ui->_window.contentView layoutSubtreeIfNeeded];
+    ui->_chatInput.stringValue = [@"" stringByPaddingToLength:600 withString:@"more text " startingAtIndex:0];
+    FitChatDraft(ui);
+    [ui->_window.contentView layoutSubtreeIfNeeded];
+    CHECK(!scroll.hidden && NSEqualPoints(scroll.documentVisibleRect.origin,reading) && NSEqualRanges(view.selectedRange,selected));
+    ui->_chatInput.stringValue = @"";
+    FitChatDraft(ui);
+    [ui->_window.contentView layoutSubtreeIfNeeded];
+    CHECK(NSEqualPoints(scroll.documentVisibleRect.origin,reading) && NSEqualRanges(view.selectedRange,selected));
+    RefreshReadingText(view,saved,NO,YES);
 }
 
 static void TestCookieList(CrabSiteData *panel) {
@@ -1410,6 +1554,7 @@ int main(int argc, char **argv) {
         CHECK(!restored->_snipButton.enabled);
         TestQuietLaunch();
         Until(^BOOL{ return ActiveBrowserPage(FrontWindow()) && !ActiveBrowserPage(FrontWindow()).loading; });
+        TestChatTranscript(FrontWindow());
         TestChatRecovery(FrontWindow());
         TestApprovalBridge([NSString stringWithUTF8String:argv[2]]);
         TestAttention();

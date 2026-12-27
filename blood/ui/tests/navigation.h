@@ -332,6 +332,8 @@ static void TestWebsiteSignIn(CrabWindowController *ui) {
     puts("Website sign-in: challenge, composition, close, Cancel, Stop, navigation, stale reply, wrong window and retry passed.");
 }
 
+static BOOL TabKey(NSWindow *window, NSString *key, NSEventModifierFlags flags);
+
 static void TestShellTabs(CrabWindowController *ui) {
     NSString *initial = ui->_activeTab, *window = ui->_windowId;
     CHECK(ShellMayEdit() && !ActiveProfileIncognito(ui));
@@ -438,6 +440,37 @@ static void TestShellTabs(CrabWindowController *ui) {
     CHECK(ui->_window.firstResponder == responder && ui->_captureIntent == intent);
     NewBrowserTab(ui,nil,YES);
     lazy = ui->_tabs.lastObject[@"id"];
+    Choose(ui->_window, ^{
+        [ui focusLocation:nil];
+        NSTextView *editor = (id)ui->_address.currentEditor;
+        [editor insertText:@"next 😀 destination" replacementRange:editor.selectedRange];
+        editor.selectedRange = NSMakeRange(5,2);
+        CrabChooser *choices = ui->_chooser;
+        CHECK(choices && choices.mode == ChoiceAddress);
+        NSInteger row = choices.table.selectedRow;
+        NSEventModifierFlags flags = NSEventModifierFlagCommand | NSEventModifierFlagOption;
+        for (NSString *key in @[@"\\",@"s",@"a"]) {
+            NSView *target = [key isEqual:@"s"] ? ui->_sidebarView : [key isEqual:@"a"] ? ui->_chatPane : otherPane;
+            BOOL hidden = target.hidden;
+            for (int i = 0; i < 2; i++) {
+                CHECK(TabKey(ui->_window,key,flags) && target.hidden != hidden);
+                hidden = target.hidden;
+                CHECK(ui->_chooser == choices && choices.table.selectedRow == row && ui->_window.firstResponder == editor);
+                CHECK([editor.string isEqual:@"next 😀 destination"] && NSEqualRanges(editor.selectedRange,NSMakeRange(5,2)));
+            }
+        }
+        [editor setMarkedText:@"東京" selectedRange:NSMakeRange(1,0) replacementRange:editor.selectedRange];
+        NSRange marked = editor.markedRange;
+        BOOL sidebar = ui->_sidebarView.hidden, agent = ui->_chatPane.hidden;
+        for (NSString *key in @[@"\\",@"s",@"a"]) TabKey(ui->_window,key,flags);
+        CHECK(editor.hasMarkedText && NSEqualRanges(editor.markedRange,marked) && !otherPane.hidden);
+        CHECK(ui->_sidebarView.hidden == sidebar && ui->_chatPane.hidden == agent);
+        [editor unmarkText];
+        [editor doCommandBySelector:@selector(cancelOperation:)];
+        if (ui->_address.currentEditor) [editor doCommandBySelector:@selector(cancelOperation:)];
+        CHECK([ui->_window makeFirstResponder:responder]);
+    });
+    intent = ui->_captureIntent;
     CHECK([ShellTab(@"close_tab",window,split)[@"ok"] boolValue]);
     CHECK(ui->_paneItems.count == 1 && ui->_paneViews.count == 1 && [ui->_layout[@"kind"] isEqual:@"pane"]);
     CHECK(!gViews[lazy] && [ui->_activeTab isEqual:initial] && gViews[initial].superview == container);
@@ -717,6 +750,26 @@ static void TestTabKeys(CrabWindowController *ui) {
     Choose(window,^{
         CHECK([window makeFirstResponder:ui->_chatInput]);
         NSTextView *chat = (id)ui->_chatInput.currentEditor;
+        // Switch directly from the field editor. WebKit takes focus before
+        // the person deliberately returns to each tab's draft.
+        NSArray<NSString *> *drafts = @[@"First 🚲: we need a bicycle ticket and an accessible cabin.",
+                                        @"Second trip: how long does the harbour crossing take?"];
+        for (NSUInteger turn = 0; turn < 4; turn++) {
+            NSUInteger index = turn % 2;
+            NSString *draft = drafts[index];
+            NSRange range = [draft rangeOfString:index ? @"harbour" : @"🚲"];
+            if (turn < 2) {
+                [chat insertText:draft replacementRange:chat.selectedRange];
+                chat.selectedRange = range;
+            } else {
+                CHECK([chat.string isEqual:draft] && NSEqualRanges(chat.selectedRange,range));
+                [chat insertText:@"" replacementRange:NSMakeRange(0,chat.string.length)];
+            }
+            CHECK(TabKey(window,index ? @"1" : @"9",command));
+            CHECK([ui->_activeTab isEqual:index ? initial : unread] && window.firstResponder == ActiveBrowserPage(ui));
+            CHECK([window makeFirstResponder:ui->_chatInput]);
+            chat = (id)ui->_chatInput.currentEditor;
+        }
         [chat insertText:@"Before switching" replacementRange:chat.selectedRange];
         minimized = window;
         TabKey(window,@"2",command);

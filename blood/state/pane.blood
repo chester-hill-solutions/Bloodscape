@@ -108,7 +108,8 @@ priv fn build_balanced(ids: [str], weights: [f64], lo: u64, hi: u64, arrangement
     let frac = if total > 0.0 { leading / total } else { (mid - lo).to_f64() / (hi - lo).to_f64() }
     frac = clamp_fraction(frac)
     .Split {
-        id: "legacy_${hi - lo}",
+        // Each split owns a distinct boundary between consecutive panes.
+        id: "legacy_$mid",
         arrangement,
         fraction: frac,
         first: build_balanced(ids, weights, lo, mid, arrangement),
@@ -318,33 +319,22 @@ priv fn resizing_walk(l: PaneLayout, split_id: str, fraction: f64, mut changed: 
 
 pub fn PaneLayout.equalized(l: PaneLayout) -> Option<PaneLayout> {
     if !PaneLayout.is_valid(l.clone()) { return .None }
-    let total = PaneLayout.pane_ids(l.clone()).len()
-    if total <= 1 { return .None }
     let changed = false
-    let out = match equalize_walk(l, total, mut changed) {
-        .Some(x) => x
-        .None => return .None
-    }
-    if changed { .Some(out) } else { .None }
+    let out = equalize_walk(l, mut changed)
+    if changed { .Some(out.0) } else { .None }
 }
 
-priv fn equalize_walk(l: PaneLayout, total: u64, mut changed: bool) -> Option<PaneLayout> {
+priv fn equalize_walk(l: PaneLayout, mut changed: bool) -> (PaneLayout, u64) {
     match l {
-        .Pane { .. } => .Some(l.clone())
+        .Pane { .. } => (l.clone(), 1)
         .Split { id, arrangement, fraction, first, second } => {
-            let lead = PaneLayout.pane_ids(first.clone()).len()
-            let want = clamp_fraction(lead.to_f64() / total.to_f64())
+            let a = equalize_walk(first, mut changed)
+            let b = equalize_walk(second, mut changed)
+            let total = a.1 + b.1
+            let want = clamp_fraction(a.1.to_f64() / total.to_f64())
             let delta = want - fraction
             if delta > 0.000001 || delta < -0.000001 { changed = true }
-            let a = match equalize_walk(first, total, mut changed) {
-                .Some(x) => x
-                .None => return .None
-            }
-            let b = match equalize_walk(second, total, mut changed) {
-                .Some(x) => x
-                .None => return .None
-            }
-            .Some(.Split { id: id.clone(), arrangement, fraction: want, first: a.clone(), second: b.clone() })
+            (.Split { id: id.clone(), arrangement, fraction: want, first: a.0, second: b.0 }, total)
         }
     }
 }

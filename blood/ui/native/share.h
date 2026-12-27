@@ -399,6 +399,7 @@ static NSScrollView *ReadOnlyPreview(NSString *text, NSString *label, NSRect fra
     if (notification.object != _note || !ui || !_popover || ui->_pageConsent != _popover) return;
     if (_clip && !_draft.composerNote && ![_draft.note isEqual:_note.stringValue]) _draft.noteEdited = YES;
     _draft.note = _note.stringValue;
+    FitDraftEditor(_note,76,nil);
     // A first question has one composer. Keep committed edits there if
     // the transient review closes, without replacing a newer draft or
     // turning this question into a reply to a newly arrived prompt.
@@ -678,7 +679,7 @@ static NSScrollView *ReadOnlyPreview(NSString *text, NSString *label, NSRect fra
     _note.delegate = self;
     _note.cell.wraps = YES;
     _note.cell.scrollable = NO;
-    _note.frame = NSMakeRect(inset,49,line,DraftViewport(_note,76));
+    _note.frame = NSMakeRect(inset,49,line,76);
     [view addSubview:_note];
     _recipientMenu = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(inset-3, 10, 165, 28) pullsDown:NO];
     _recipientMenu.accessibilityLabel = _clip ? @"Send attachments to" : @"Recipient for this page request";
@@ -741,6 +742,7 @@ static NSScrollView *ReadOnlyPreview(NSString *text, NSString *label, NSRect fra
     }
     [pop showRelativeToRect:region ofView:anchor preferredEdge:NSRectEdgeMaxY];
     [self.view.window makeFirstResponder:_clip ? (NSView *)_note : _recipientMenu.enabled ? (NSView *)_recipientMenu : _note];
+    FitDraftEditor(_note,76,nil);
 }
 @end
 

@@ -22,6 +22,69 @@ test "open window and tab invariants" {
     assert dup
 }
 
+test "pane fallback keeps flat splits distinct through rotation, split and reload" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("crab-panes")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "workspace.json")
+        let doc = sample_doc()?
+        let w = sid("ws_1")
+        let s = sid("sp_1")
+        let order: Vec<str> = ["pn_1"]
+        for i in 2..=13 {
+            assert open_tab(mut doc, w, s, sid("pn_$i"), sid("si_$i"), .None, .None, true)?
+            order.push("pn_$i")
+            let space = doc.windows[0].spaces[0].clone()
+            assert space.pane_layout.is_none()
+            let .Some(flat) = space.effective_pane_layout() else { assert false; return }
+            assert flat.is_valid() && flat.pane_ids() == order
+            assert space.effective_pane_layout() == .Some(flat.clone())
+            if i < 4 { continue }
+            let rotated = doc.clone()
+            assert toggle_pane_orientation(mut rotated, w, s, sid("pn_$i"))?
+            let .Some(raw) = rotated.windows[0].spaces[0].pane_layout else { assert false; return }
+            let .Some(tree) = layout_from_value(raw) else { assert false; return }
+            assert tree.is_valid() && tree.pane_ids() == order && tree.group_arrangement("pn_$i") == .Some(.Column)
+            let split = doc.clone()
+            assert split_pane(mut split, w, s, sid("pn_$i"), sid("pn_extra"), sid("si_extra"), .None, .None, .Column, false)?
+            let .Some(layout) = split.windows[0].spaces[0].effective_pane_layout() else { assert false; return }
+            let expected = order.clone()
+            expected.push("pn_extra")
+            assert layout.is_valid() && layout.pane_ids() == expected
+            assert layout.removing("pn_extra") == .Some(flat)
+            if i == 4 {
+                assert save_workspace(path, split)?
+                let .Some(reloaded) = load_workspace(path)? else { assert false; return }
+                assert reloaded.windows[0].spaces[0].effective_pane_layout() == .Some(layout)
+            }
+        }
+    }
+}
+
+test "pane equalization uses local leaf counts and preserves saved split IDs" {
+    let doc = sample_doc()?
+    let w = sid("ws_1")
+    let s = sid("sp_1")
+    assert open_tab(mut doc, w, s, sid("pn_2"), sid("si_2"), .None, .None, true)?
+    let saved: PaneLayout = .Split { id: "legacy_2", arrangement: .Row, fraction: 0.5,
+        first: PaneLayout.leaf("pn_1"), second: PaneLayout.leaf("pn_2") }
+    doc.windows[0].spaces[0].pane_layout = .Some(saved.to_value())
+    assert split_pane(mut doc, w, s, sid("pn_2"), sid("pn_3"), sid("si_3"), .None, .None, .Column, false)?
+    assert equalize_panes(mut doc, w, s)?
+    let .Some(three) = doc.windows[0].spaces[0].effective_pane_layout() else { assert false; return }
+    let pair: PaneLayout = .Split { id: "split_pn_3", arrangement: .Column, fraction: 0.5,
+        first: PaneLayout.leaf("pn_2"), second: PaneLayout.leaf("pn_3") }
+    assert three == .Split { id: "legacy_2", arrangement: .Row, fraction: 1.0 / 3.0, first: PaneLayout.leaf("pn_1"), second: pair }
+    assert three.equalized().is_none()
+    assert split_pane(mut doc, w, s, sid("pn_3"), sid("pn_4"), sid("si_4"), .None, .None, .Row, false)?
+    assert equalize_panes(mut doc, w, s)?
+    let .Some(four) = doc.windows[0].spaces[0].effective_pane_layout() else { assert false; return }
+    assert four == .Split { id: "legacy_2", arrangement: .Row, fraction: 0.25, first: PaneLayout.leaf("pn_1"),
+        second: .Split { id: "split_pn_3", arrangement: .Column, fraction: 1.0 / 3.0, first: PaneLayout.leaf("pn_2"),
+            second: .Split { id: "split_pn_4", arrangement: .Row, fraction: 0.5, first: PaneLayout.leaf("pn_3"), second: PaneLayout.leaf("pn_4") } } }
+    assert four.equalized().is_none()
+}
+
 test "split, resize, equalize, move, remove" {
     let doc = sample_doc()?
     let _ = open_tab(mut doc, sid("ws_1"), sid("sp_1"), sid("pn_2"), sid("si_2"), .Some("Two"), .Some("https://two.example"), false)?
