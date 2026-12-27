@@ -2188,6 +2188,13 @@ test "page delivery routes content-free notices to live recipients only" {
         let unbound = mcp_handle_line(mut p, pull, mut a, support)
         assert unbound.contains("no_page_session") && unbound.contains("pt_1") && !unbound.contains("Identify")
         assert mcp_handle_line(mut p, select, mut a, support).contains("Shared excerpt")
+        // A projected or interrupted run cannot acknowledge delivery to
+        // the person when their request or image never reached the agent.
+        let steps = r#"[{"tool":"pin_tab","arguments":{"tab_id":"si_agent","pinned":true}},{"tool":"get_person_turns"}]"#
+        let refused = mcp_handle_line(mut p, run_rpc(steps), mut a, support)
+        assert refused.contains("get_person_turns") && refused.contains("separately") && !refused.contains("Identify")
+        assert p.workspace.windows[0].spaces[1].pinned.is_empty()
+        assert crab.state.load_page_sessions(path,100)?.sessions[0].turns[0].state == "pending"
         let response = mcp_handle_line(mut p, pull, mut a, support)
         assert response.contains("Private field notes") && response.contains("Identify this bird") && response.contains("context_authorized_by")
         assert !response.contains("Legacy") && !response.contains("Expired")

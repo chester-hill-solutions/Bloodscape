@@ -36,7 +36,7 @@ priv fn rpc_error(id_json: str, code: i32, message: str) -> str {
 // for escaped strings at both nesting levels before mutating a batch.
 priv fn nested_result_cost(row: str) -> u64 {
     let encoded = std.json.encode(row)
-    encoded.len() + std.json.encode(encoded).len() + 4
+    encoded.len() + std.json.str_encoded_len(encoded) + 4
 }
 
 priv fn rpc_result(id_json: str, result_json: str) -> str {

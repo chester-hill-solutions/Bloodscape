@@ -479,6 +479,7 @@ priv struct RunStep {
 
 priv fn keep_json_data(data: str, keep: Option<Vec<str>>) -> str {
     let .Some(keys) = keep else { return data.clone() }
+    if keys.is_empty() { return "{}" }
     let fields = std.json.decode<Map<str, std.json.Value>>(data) ?? return "{}"
     let out: Map<str, std.json.Value> = Map.new()
     for key in keys {
@@ -504,6 +505,11 @@ priv fn run_steps(mut p: LocalProvider, call: CallContext, args: Map<str, std.js
         steps[i].tool = tool.clone()
         if tool.is_empty() { return .Err(provider_error("unknown_value", "Each step needs a tool name.")) }
         if tool == "run" { return .Err(provider_error("unknown_value", "run cannot call itself")) }
+        if tool == "get_person_turns" {
+            // A run can omit a payload or stop before returning it. Only a
+            // direct call can deliver a reviewed image alongside the request.
+            return .Err(provider_error("unknown_value", "Call get_person_turns separately to receive the request and any reviewed image together."))
+        }
         if tool == "ask_user" || tool == "request_permission" || tool == "fill_secret" {
             return .Err(provider_error("unknown_value", "Ask the person in a separate call so they can reply or cancel."))
         }
@@ -527,7 +533,7 @@ priv fn run_steps(mut p: LocalProvider, call: CallContext, args: Map<str, std.js
     }
     let started = std.sys.Clock.now()
     let run = RunProgress { call:call.clone(), steps, summary_only, started, deadline:started + timeout_ms * 1000000,
-        private_batch:call.private_at_start, index:first, preflight }
+        private_batch:call.private_at_start, index:first, preflight, remaining:MAX_OUTBOX - 1024 * 1024 }
     advance_run(mut p, move run, deferred)
 }
 
@@ -546,6 +552,29 @@ priv struct RunProgress {
     attempts: Vec<crab.agent.JournalStep> = []
     sources: Vec<crab.protocol.ToolProvenance> = []
     patterns: Vec<str> = []
+    // Leave room for all 50 receipts, the RPC envelope and notices.
+    remaining: u64
+    omitted: u64 = 0
+}
+
+// Charge the projected data at its full cost on the wire. One large
+// result must not disconnect the caller after a later action succeeded.
+priv fn RunProgress.append_data(mut run: RunProgress, data: str, keep: Option<Vec<str>>) {
+    if run.summary_only { return }
+    if keep.is_some() || data.len() <= run.remaining / 2 {
+        let payload = keep_json_data(data,keep)
+        if std.json.str_encoded_len(payload) <= run.remaining / 2 {
+            let field = ",\"data\":${std.json.encode(payload)}"
+            let cost = nested_result_cost(field)
+            if cost <= run.remaining {
+                run.remaining -= cost
+                run.out.push(field)
+                return
+            }
+        }
+    }
+    run.omitted += 1
+    run.out.push(",\"data_omitted\":\"response_limit\"")
 }
 
 priv fn record_run(mut p: LocalProvider, run: RunProgress, status: str) -> u64 needs { std.sys.Fs, std.sys.Clock } {
@@ -619,16 +648,18 @@ priv fn advance_run(mut p: LocalProvider, move run: RunProgress, deferred: bool,
                 }
                 run.out.push("true,\"note\":${std.json.encode(tr.note.clone() ?? "")}")
                 if tr.outcome.is_some() { run.out.push(",\"outcome\":${std.json.encode(tr.outcome)}") }
-                if !run.summary_only {
-                    let payload = keep_json_data(tr.data, step.keep)
-                    run.out.push(",\"data\":${std.json.encode(payload)}")
-                }
+                run.append_data(tr.data,step.keep)
             }
             .Err(e) => {
                 // A native failure can include a page-provided message.
                 let source: crab.protocol.ToolProvenance = if run.preflight.is_some() { .AppState } else { .PageContent }
                 if !run.sources.contains(source) { run.sources.push(source) }
-                run.out.push("false,\"error\":${std.json.encode(e)}")
+                // A rejected target or page error can itself be enormous.
+                let error = if e.message.len()>8192 || (e.target is .Some(t) && t.len()>4096) {
+                    ProviderError { code:e.code.clone(), retryable:e.retryable, outcome:e.outcome.clone(),
+                        message:"The step failed. Its full error detail exceeded the reply limit." }
+                } else { e.clone() }
+                run.out.push("false,\"error\":${std.json.encode(error)}")
                 failed_step = .Some(i)
                 failed_tool = .Some(step.tool.clone())
                 status = if e.code == "run_timeout" { "timed_out" } else { "failed" }
@@ -644,11 +675,13 @@ priv fn advance_run(mut p: LocalProvider, move run: RunProgress, deferred: bool,
     if failed_tool is .Some(tool) { run.out.push(",\"failed_tool\":${std.json.encode(tool)}") }
     if status == "timed_out" { run.out.push(",\"timed_out\":true") }
     if run.preflight.is_some() { run.out.push(",\"preflight\":true") }
+    if run.omitted > 0 { run.out.push(",\"omitted_payloads\":${run.omitted}") }
     run.out.push("}")
     let note = if run.preflight.is_some() { "No steps ran. Check the refused step before retrying." }
         else if status == "ok" { "Steps executed in order." }
         else if status == "timed_out" { "Run stopped when its time budget ran out." }
         else { "Run stopped at the first failed step." }
+    if run.omitted > 0 { note.push(" Some data exceeded the reply limit. Read missing data separately without repeating actions.") }
     if run.sources.is_empty() { run.sources.push(.AppState) }
     let provenance: crab.protocol.ToolProvenance = if run.sources.contains(.PageContent) { .PageContent }
         else if run.sources.contains(.AgentAuthored) { .AgentAuthored }

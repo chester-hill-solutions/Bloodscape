@@ -262,7 +262,9 @@ session, tool, origin, title when available, reason and time remaining.
   The separate `crab cooperate pause` only pauses shared-tab access.
 
 A client with `--person` can ask a question while other clients keep working.
-Call `ask_user`, `request_permission` and `fill_secret` individually, outside `run`.
+Call `ask_user`, `request_permission`, `get_person_turns` and `fill_secret`
+individually, outside `run`. Reading a person's request directly keeps the
+reviewed text and any attached image together in the same reply.
 
 ## What was ported
 
@@ -508,6 +510,12 @@ live document and authority again when reached. A failure stops the batch.
 If a step needs a person’s approval, request it separately. A stopped run
 leaves no action queued for later approval. `keep` and `summary_only`
 preserve the original results’ provenance and page warnings.
+
+Use `keep` to request just the fields you need. Step data shares a 7 MiB
+budget, measured after JSON escaping for both MCP response formats. If
+a step's data cannot fit, its receipt says `data_omitted: "response_limit"`.
+The run reports `omitted_payloads` and still returns outcomes, errors and
+smaller results that fit. Request missing data with a separate read.
 
 **A batch can stop after an action was delivered.** Check `status` and
 each step's `outcome` or `error.outcome` before deciding what to do next.
