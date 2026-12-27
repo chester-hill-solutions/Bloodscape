@@ -2,6 +2,8 @@
 // Blood. Connections can update the status but never choose a recipient.
 @interface CrabAgentSetup : NSPanel <NSTextFieldDelegate>
 @property(nonatomic,weak) CrabWindowController *owner;
+@property(nonatomic,weak) CrabClipDraft *stagedClip;
+@property(nonatomic,strong) NSTextField *stepTitle;
 @property(nonatomic,strong) NSPopUpButton *client, *recipient;
 @property(nonatomic,strong) NSTextField *destination, *restart, *feedback, *question, *hint;
 @property(nonatomic,strong) NSButton *configButton, *linkButton, *review;
@@ -41,7 +43,7 @@ static void ObserveSetupReply(NSDictionary *turn) {
 }
 
 static BOOL ExistingConversation(CrabWindowController *ui) {
-    return ui->_chatPendingPrompt.length || ui->_chatInput.stringValue.length ||
+    return gClipDrafts[ui->_activeTab ?: @""] || ui->_chatPendingPrompt.length || ui->_chatInput.stringValue.length ||
         [PageSessionRecordForTab(ui->_activeTab)[@"turns"] count] || ui->_pageThreadPanel.attachedSheet || ui->_pageConsent;
 }
 
@@ -94,8 +96,6 @@ static NSStackView *SetupRow(NSArray *views) {
     _steps = @[SetupLabel(@"", NO), SetupLabel(@"", NO), SetupLabel(@"", NO)];
     _hint = SetupLabel(@"", NO);
     _question = [NSTextField textFieldWithString:@""];
-    _question.placeholderString = @"Summarize this excerpt in three points. Cite a short passage.";
-    _question.accessibilityLabel = @"First question, or leave blank for a summary";
     _question.delegate = self;
     _review = [NSButton buttonWithTitle:@"Review Excerpt…" target:self action:@selector(prepareQuestion:)];
     _review.keyEquivalent = @"\r";
@@ -109,9 +109,10 @@ static NSStackView *SetupRow(NSArray *views) {
     NSStackView *buttons = SetupRow(@[close, [NSView new], _review]);
     NSStackView *steps = SetupRow(_steps);
     NSTextField *scope = SetupLabel(@"This configuration lets a client use Agent tabs and answer questions. Personal tabs require separate consent.", NO);
+    _stepTitle = SetupLabel(@"3    Ask about this page", YES);
     NSStackView *stack = [NSStackView stackViewWithViews:@[SetupLabel(@"1    Add CrabScape to your client", YES),
         controls, _destination, _restart, scope, confirmation, divider, SetupLabel(@"2    Choose a live connection", YES),
-        _recipient, steps, _hint, SetupLabel(@"3    Ask about this page", YES), _question, buttons]];
+        _recipient, steps, _hint, _stepTitle, _question, buttons]];
     stack.orientation = NSUserInterfaceLayoutOrientationVertical;
     stack.alignment = NSLayoutAttributeLeading;
     stack.spacing = 10;
@@ -286,7 +287,13 @@ static NSStackView *SetupRow(NSArray *views) {
     BOOL page = web && !web.loading && web.URL && ![web.URL.absoluteString isEqual:@"about:blank"];
     if (_reading && (_reading != ui->_captureIntent || !delivery || resume)) [self cancelRead];
     _review.enabled = !_reading && !ui->_window.attachedSheet && (resume || (page && delivery));
-    _review.title = resume ? @"Continue Conversation…" : _reading ? @"Reading Page…" : @"Review Excerpt…";
+    CrabClipDraft *clip = gClipDrafts[ui->_activeTab ?: @""];
+    _stagedClip = clip;
+    _stepTitle.stringValue = clip ? @"3    Continue your draft" : @"3    Ask about this page";
+    _review.title = clip ? [NSString stringWithFormat:@"Return to %@…", AttachmentName(clip)] :
+        resume ? @"Continue Conversation…" : _reading ? @"Reading Page…" : @"Review Excerpt…";
+    _question.placeholderString = clip ? @"Your attachment is waiting in Chat." : @"Summarize this excerpt in three points. Cite a short passage.";
+    _question.accessibilityLabel = clip ? @"Attachment draft in Chat" : @"First question, or leave blank for a summary";
     _question.enabled = web && (!resume || _question.stringValue.length || _question.currentEditor);
     _hint.stringValue = paused ? @"Resume agents in Agent Sessions to receive questions." :
         _chosen && !match ? @"That connection ended. Select the new session, even if its name is the same." :
@@ -294,6 +301,7 @@ static NSStackView *SetupRow(NSArray *views) {
         !match ? @"Select the session that should receive your question. Check the session ID with your client." :
         !eligible ? @"This session can’t answer. Use the configuration above and reconnect with questions enabled." :
         !delivery ? @"Open the client’s GET /mcp event stream to receive requests." :
+        clip ? @"Your attachment is still a draft. Choose its recipient in the attachment review." :
         resume ? @"Continue the current conversation. Your draft and earlier recipients are preserved." :
         !page ? @"Open a page with text and wait for it to load. Return here to review its excerpt." :
         answered ? @"This session has answered a reviewed request. You can ask a question on this page too." :
@@ -304,13 +312,18 @@ static NSStackView *SetupRow(NSArray *views) {
     if (!ui || ui->_retired || ui->_setupPanel != self || !ChosenWindow(self) ||
         ui->_window.miniaturized || [(NSTextView *)_question.currentEditor hasMarkedText]) return;
     (void)sender;
-    BOOL same = [_sourceTab isEqual:ui->_activeTab];
+    CrabClipDraft *clip = _stagedClip;
+    BOOL same = [_sourceTab isEqual:ui->_activeTab] && clip == gClipDrafts[ui->_activeTab ?: @""];
     [self refresh];
     if (!same || !_review.enabled) return;
     if (ExistingConversation(ui)) {
         [self orderOut:nil];
         ShowWithoutActivation(ui->_window);
-        if (ui->_chatInput.stringValue.length || ui->_chatPendingPrompt.length) {
+        if (clip) {
+            if (!BrowserWindowReady(ui) || ComposingText(ui->_window)) return;
+            if (ui->_chatPane.hidden || ui->_chatInput.hidden) ReviewClips(ui);
+            else [ui->_window makeFirstResponder:ui->_chatInput];
+        } else if (ui->_chatInput.stringValue.length || ui->_chatPendingPrompt.length) {
             if (!ui->_chatPane.hidden) [ui->_window makeFirstResponder:ui->_chatInput];
             else OpenPageThreadPanel(ui);
         } else OpenPageThreadPanel(ui);

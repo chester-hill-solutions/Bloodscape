@@ -388,6 +388,57 @@ test "window checkpoints survive interruption and refuse a different workspace o
     }
 }
 
+test "interrupted download checkpoints survive repeated launches beyond the visible list" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("crab-download-checkpoint")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let path = std.path.join(dir, "downloads.json")
+        let patch = std.path.join(dir, "ui-patch.json")
+        let profile = Option.Some(pid("pf_personal"))
+        let seed = crab.state.Downloads.new(crab.state.DEFAULT_DOWNLOAD_LIMIT)
+        for i in 0..500 {
+            seed.rows.push(crab.state.Download { id: "old-$i", profile_id: profile.clone(), state: .Completed })
+        }
+        assert crab.state.save_downloads(path, seed)?
+        for i in 0..3 {
+            let w = load_or_init_workspace(dir)?
+            let scene = project_scene(w, "https://read.test/$i")
+            scene.batch_id = "checkpoint-$i"
+            scene.library_launch = "launch-$i"
+            let done = LibraryEdit { kind: "download_record", profile_id: "pf_personal", id: "done-$i",
+                sequence: 1, started_at: .Some(1.25), state: "completed" }
+            let failed = LibraryEdit { kind: "download_record", profile_id: "pf_personal", id: "failed-$i",
+                sequence: 2, started_at: .Some(2.5), state: "failed", received_bytes: 7, total_bytes: 20 }
+            scene.pending_library = [done.clone(), failed]
+            let bytes = std.json.encode(scene)
+            assert crab.state.write_text_atomic(patch, bytes)?
+            // The live save reached disk before interruption. A later removal must
+            // survive recovery even though the checkpoint still contains both rows.
+            assert sync_library(dir, std.json.encode(LibraryBatch {
+                store: "downloads", launch: scene.library_launch.clone(), batch_id: "live-$i", ops: [done]
+            }))
+            assert crab.state.update_downloads(path, [.Remove {
+                id: "done-$i", profile: profile.clone(), started_at: .Some(1.25)
+            }]).is_some()
+            assert finish_ui_patch(dir, false)
+            let visible = crab.state.inspect_downloads(path, 500)?
+            assert visible.recovery.is_empty() && visible.value.rows.len() == 500
+            let row = visible.value.rows[0].clone()
+            assert row.id == "failed-$i" && row.profile_id == profile && row.state == .Failed
+            assert row.received_bytes == 7 && row.total_bytes == 20 && row.started_at == 2.5
+            let all = crab.state.load_downloads(path, crab.state.DEFAULT_DOWNLOAD_LIMIT)?.rows
+            assert all.len() == 501 + i && all[500 + i].id == "old-499"
+            let saved = load_or_init_workspace(dir)?
+            assert crab.state.current_url(saved, pf_id("ws_1")) == .Some("https://read.test/$i")
+            let stored = std.sys.Fs.read_text(path)?
+            assert crab.state.write_text_atomic(patch, bytes)? && finish_ui_patch(dir, false)
+            assert !std.sys.Fs.exists(patch)? && std.sys.Fs.read_text(path)? == stored
+            assert load_or_init_workspace(dir)? == saved
+        }
+    }
+}
+
 test "window agent placement settings serialize publicly and preserve legacy defaults" {
     let placement = crab.state.WindowPlacement {
         id: "ws_1", frame: "stored frame", sidebar_collapsed: true,

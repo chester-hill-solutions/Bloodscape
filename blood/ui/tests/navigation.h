@@ -760,6 +760,8 @@ static void RankInFixture(CrabWindowController *ui, NSTask *fixture) {
 
 static void TestChooserFocus(CrabWindowController *ui) {
     NSWindow *window = ui->_window;
+    NSRect originalFrame = window.frame;
+    NSNotification *resize = [NSNotification notificationWithName:NSWindowDidResizeNotification object:window];
     NSString *initial = ui->_activeTab;
     CrabWebView *page = ActiveBrowserPage(ui);
     CHECK(ui->_tabs.count == 1 && !gUiRequest && !ui->_chooser && !confirmation);
@@ -787,6 +789,10 @@ static void TestChooserFocus(CrabWindowController *ui) {
         CHECK([page.addressDraft isEqual:address] && !ui->_address.currentEditor);
         RankInFixture(ui,fixture);
         CHECK(commands.results.count && commands.table.selectedRow == 0);
+        [commands.input.currentEditor doCommandBySelector:@selector(moveUp:)];
+        NSPoint origin = commands.scroll.contentView.bounds.origin;
+        [ui windowDidResize:resize];
+        CHECK(origin.y > 0 && NSEqualPoints(origin,commands.scroll.contentView.bounds.origin));
         [commands.input.currentEditor doCommandBySelector:@selector(cancelOperation:)];
         CHECK(!ui->_chooser && ui->_address.currentEditor == window.firstResponder);
         CHECK([ui->_address.stringValue isEqual:address] && NSEqualRanges(ui->_address.currentEditor.selectedRange,selection));
@@ -798,6 +804,7 @@ static void TestChooserFocus(CrabWindowController *ui) {
         NSTextView *search = (id)tabs.input.currentEditor;
         [search setMarkedText:@"日本" selectedRange:NSMakeRange(1,0) replacementRange:search.selectedRange];
         NSRange mark = search.markedRange;
+        [ui windowDidResize:resize];
         for (NSString *selector in @[@"moveDown:",@"insertNewline:",@"cancelOperation:"]) {
             CHECK(![tabs control:tabs.input textView:search doCommandBySelector:NSSelectorFromString(selector)]);
             CHECK(ui->_chooser == tabs && search.hasMarkedText && NSEqualRanges(mark,search.markedRange));
@@ -846,6 +853,8 @@ static void TestChooserFocus(CrabWindowController *ui) {
         CrabChooser *old = ui->_chooser;
         RankChoices(ui);
         PendingCommand(@"suggestions");
+        [ui windowDidResize:resize];
+        CHECK(!old.pending && gUiRequest);
         CHECK([window makeFirstResponder:ui->_chatInput]);
         NSTextView *typing = (id)ui->_chatInput.currentEditor;
         NSEvent *click = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:NSMakePoint(-1,-1)
@@ -853,6 +862,7 @@ static void TestChooserFocus(CrabWindowController *ui) {
             context:nil eventNumber:1 clickCount:1 pressure:1];
         CHECK(!ChooserContainsClick(ui,click) && !ui->_chooser && typing == window.firstResponder);
         CompleteCommand(@{@"order":@[@0]});
+        [old relayout];
         [old accept:old.input];
         CHECK(!ui->_chooser && typing == window.firstResponder && !gUiRequest);
 
@@ -874,18 +884,35 @@ static void TestChooserFocus(CrabWindowController *ui) {
         [query doCommandBySelector:@selector(cancelOperation:)];
         CHECK(window.firstResponder == page);
 
+        // An exact match ranks above the prefix match, regardless of tab order.
+        NSString *title = row[@"title"];
+        NSNumber *renamed = row[@"renamed"];
+        row[@"title"] = @"Café";
+        row[@"renamed"] = @YES;
         CHECK(TabKey(window,@"O",command|shift));
         tabs = ui->_chooser;
+        row[@"title"] = title;
+        row[@"renamed"] = renamed;
         NSTextView *search = (id)tabs.input.currentEditor;
         [search insertText:@"CAFE" replacementRange:search.selectedRange];
         RankInFixture(ui,fixture);
-        CHECK(tabs.results.count == 1 && [tabs.results[0][@"tab"] isEqual:target[@"id"]] && !gViews[target[@"id"]]);
+        CHECK(tabs.results.count == 2 && [tabs.results[0][@"tab"] isEqual:initial] && !gViews[target[@"id"]]);
+        [search doCommandBySelector:@selector(moveDown:)];
+        CHECK(tabs.table.selectedRow == 1 && [tabs.results[1][@"tab"] isEqual:target[@"id"]]);
+        [window setContentSize:NSMakeSize(900,520)];
+        [ui windowDidResize:resize];
+        CHECK(ui->_chooser == tabs && !tabs.pending && !gUiRequest && tabs.table.selectedRow == 1);
+        CHECK(search == window.firstResponder && [search.string isEqual:@"CAFE"]);
+        CHECK(fabs(NSMidX(tabs.frame)-450) <= 1 && NSContainsRect(window.contentView.bounds,tabs.frame));
         minimized = window;
         [tabs accept:tabs.input];
         minimized = nil;
         CHECK(!gViews[target[@"id"]] && search == window.firstResponder);
         [search doCommandBySelector:@selector(insertNewline:)];
         CHECK(!ui->_chooser && [ui->_activeTab isEqual:target[@"id"]] && window.firstResponder == ActiveBrowserPage(ui));
+        [window setFrame:originalFrame display:NO];
+        [ui windowDidResize:resize];
+        CHECK(!ui->_chooser && !gUiRequest);
         CHECK(TabKey(window,@"k",command));
         palette = ui->_chooser;
         query = (id)palette.input.currentEditor;

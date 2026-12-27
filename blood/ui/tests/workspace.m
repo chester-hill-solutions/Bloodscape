@@ -221,6 +221,10 @@ static void TestPaneCommands(CrabWindowController *ui, CrabWindowController *oth
                 [child layoutSubtreeIfNeeded];
                 CHECK(fabs(NSMidX(((CrabStartView *)child).mark.frame)-NSMidX(host.bounds)) <= 1);
             }
+            BOOL resumeHidden = ui->_resumeAddress.hidden;
+            ui->_resumeAddress.hidden = NO;
+            [window.contentView layoutSubtreeIfNeeded];
+            CHECK(NSWidth(ui->_address.frame) >= 320);
             NSStackView *bar = (id)ui->_address.superview;
             CGFloat edge = 0;
             for (NSView *control in bar.arrangedSubviews) {
@@ -228,6 +232,7 @@ static void TestPaneCommands(CrabWindowController *ui, CrabWindowController *oth
                 CHECK(NSMinX(control.frame) >= edge && NSMaxX(control.frame) <= NSWidth(bar.bounds));
                 edge = NSMaxX(control.frame);
             }
+            ui->_resumeAddress.hidden = resumeHidden;
         }
     }
     CHECK([gAgentPaneMenu.title isEqual:@"Show Agent"] && [gSidebarMenu.title isEqual:@"Hide Sidebar"]);
@@ -236,7 +241,16 @@ static void TestPaneCommands(CrabWindowController *ui, CrabWindowController *oth
         CHECK(ui->_sidebarView.hidden && !ui->_chatPane.hidden && NSWidth(ui->_paneHost.bounds) == 600);
         CHECK([ui->_agentToggle.accessibilityLabel isEqual:gAgentPaneMenu.title]);
         CHECK(NSHeight(ui->_contextScroll.frame) >= 18 && NSHeight(ui->_contextScroll.frame) <= 104);
-        CHECK(NSMaxY(ui->_chatInput.frame) <= NSMinY(ui->_sharePageButton.frame));
+        CHECK(NSWidth(ui->_chatInput.frame) == 276 && NSMinY(ui->_chatInput.frame) > NSMaxY(ui->_sharePageButton.frame));
+        CHECK(NSMaxX(ui->_sharePageButton.frame) < NSMinX(ui->_chatPrimary.frame));
+        CHECK(NSMidY([ui->_sharePageButton alignmentRectForFrame:ui->_sharePageButton.frame]) == NSMidY([ui->_chatPrimary alignmentRectForFrame:ui->_chatPrimary.frame]));
+        NSString *before = ui->_chatInput.stringValue;
+        ui->_chatInput.stringValue = [@"Many lines " stringByPaddingToLength:1600 withString:@"long text " startingAtIndex:0];
+        FitChatDraft(ui);
+        [window.contentView layoutSubtreeIfNeeded];
+        CHECK(NSHeight(ui->_chatInput.frame) <= 112 && NSHeight(ui->_chatScroll.frame) > 0);
+        ui->_chatInput.stringValue = before;
+        FitChatDraft(ui);
         [ui toggleSidebar:nil];
         CHECK(!ui->_sidebarView.hidden && ui->_chatPane.hidden);
         [ui toggleSidebar:nil];
@@ -281,6 +295,8 @@ static void TestChatRecovery(CrabWindowController *ui) {
     void (^checkAction)(NSString *) = ^(NSString *title) {
         RefreshAgentMode(ui);
         CHECK(ui->_chatPrimary.enabled && [ui->_chatPrimary.title isEqual:title]);
+        CHECK(ui->_chatPrimary.bezelStyle == NSBezelStyleRounded && [ui->_chatPrimary.bezelColor isEqual:NSColor.controlAccentColor]);
+        CHECK(!ui->_chatPrimary.keyEquivalent.length);
         CHECK([ui->_chatPrimary.accessibilityLabel isEqual:title] && ui->_chatPrimary.accessibilityHelp.length);
     };
     CHECK(WritePrivateJSON(path,@{@"sessions":@[]}));
@@ -290,6 +306,20 @@ static void TestChatRecovery(CrabWindowController *ui) {
     checkAction(@"Connect…");
     CHECK([window makeFirstResponder:ui->_chatInput]);
     NSTextView *editor = (id)ui->_chatInput.currentEditor;
+    Choose(window, ^{
+        NSString *paste = [@"One long question " stringByPaddingToLength:600 withString:@"about this page " startingAtIndex:0];
+        [editor insertText:paste replacementRange:NSMakeRange(0,editor.string.length)];
+        [window.contentView layoutSubtreeIfNeeded];
+        CGFloat line = [editor.layoutManager defaultLineHeightForFont:editor.font];
+        CHECK(NSHeight(editor.visibleRect) >= 5 * line && fmod(NSHeight(editor.visibleRect),line) == 0);
+        CHECK(fmod(NSMinY(editor.visibleRect),line) == 0 && NSMaxY(editor.visibleRect) == NSHeight(editor.bounds));
+        CHECK(NSHeight(ui->_chatInput.frame) <= 112 && [gChatDrafts[ui->_activeTab] isEqual:paste]);
+        CHECK(editor.selectedRange.location == paste.length && NSMinY(editor.visibleRect) > 0);
+        [editor insertText:@"" replacementRange:NSMakeRange(0,editor.string.length)];
+        CHECK(ui->_draftHeight.constant == 30);
+        [editor insertText:draft replacementRange:NSMakeRange(0,editor.string.length)];
+        CHECK(ui->_draftHeight.constant == 30 && [editor.string isEqual:draft]);
+    });
     editor.selectedRange = NSMakeRange(2,4);
     Choose(window, ^{
         CHECK([ui control:ui->_chatInput textView:editor doCommandBySelector:@selector(insertNewline:)]);
@@ -320,7 +350,7 @@ static void TestChatRecovery(CrabWindowController *ui) {
     shown = nil;
     CHECK(SetAgentControl(NO,NO));
     CHECK(WritePrivateJSON(path,@{@"sessions":@[writer]}));
-    checkAction(@"Review…");
+    checkAction(@"Review Request…");
     CHECK(!shown && !confirmation && !ui->_pageConsent && [editor.string isEqual:draft]);
     CHECK(editor == window.firstResponder && NSEqualRanges(editor.selectedRange,NSMakeRange(2,4)));
     method_setImplementation(order,original);

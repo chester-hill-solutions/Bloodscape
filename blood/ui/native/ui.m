@@ -66,8 +66,9 @@ static void DismissChooser(CrabWindowController *ui, BOOL restore);
 static void PageClipsChanged(NSString *tab);
 static NSView *ClipDraftRow(CrabWindowController *ui);
 static void DiscardClips(NSString *tab);
-static BOOL ReviewClips(CrabWindowController *ui, NSString *note);
+static BOOL ReviewClips(CrabWindowController *ui);
 static NSString *RequestSummary(NSDictionary *turn);
+static NSString *PageTurnStateLabel(NSString *state);
 
 static NSMutableArray<CrabWindowController *> *gWindows;
 static BOOL gRestoringWindows;
@@ -635,12 +636,31 @@ static void AppendChatLine(CrabWindowController *ui, NSDictionary *event) {
     if (AppendPrivateLine(ChatLogPath(), event)) ui->_chatRaw = nil;
 }
 
+// The standard bordered field editor has four points of inset at each
+// edge. Keep the viewport a whole number of lines when it scrolls.
+static CGFloat DraftViewport(NSTextField *field, CGFloat limit) {
+    NSTextView *editor = (id)field.currentEditor;
+    NSLayoutManager *layout = editor.layoutManager ?: [NSLayoutManager new];
+    CGFloat line = [layout defaultLineHeightForFont:field.font];
+    return 8 + floor((limit - 8) / line) * line;
+}
+
 static void FitChatDraft(CrabWindowController *ui) {
     NSTextField *field = ui->_chatInput;
     if (!field || !ui->_draftHeight) return;
-    CGFloat width = field.bounds.size.width > 40 ? field.bounds.size.width : 210;
-    NSSize size = [field.cell cellSizeForBounds:NSMakeRect(0, 0, width, CGFLOAT_MAX)];
-    ui->_draftHeight.constant = MIN(112, MAX(30, ceil(size.height) + 6));
+    // AppKit hasn't committed the field editor's new value to the cell yet.
+    // Measure a detached copy so marked text and selection stay in place.
+    NSTextView *editor = (id)field.currentEditor;
+    NSTextFieldCell *cell = [field.cell copy];
+    cell.stringValue = editor.string ?: field.stringValue;
+    CGFloat width = field.bounds.size.width > 40 ? field.bounds.size.width : 276;
+    NSSize size = [cell cellSizeForBounds:NSMakeRect(0, 0, width, CGFLOAT_MAX)];
+    CGFloat limit = DraftViewport(field,112);
+    ui->_draftHeight.constant = MIN(limit, MAX(30, ceil(size.height) + 6));
+    if (editor && !editor.hasMarkedText && ui->_draftHeight.constant == limit) {
+        [field.superview layoutSubtreeIfNeeded];
+        [editor scrollRangeToVisible:editor.selectedRange];
+    }
 }
 
 static CrabWebView *ActiveBrowserPage(CrabWindowController *ui) {
@@ -748,6 +768,9 @@ static NSString *QuestionText(NSDictionary *ev) {
     return text;
 }
 
+typedef NS_ENUM(NSInteger, ChatAction) { ChatUnavailable, ChatReviewPage, ChatReviewClip, ChatRetake, ChatReviewQuestion, ChatReply, ChatConnect, ChatSessions };
+static ChatAction UpdateChatAction(CrabWindowController *ui);
+static NSString *SingleLineLabel(NSString *text, NSUInteger limit);
 static void RefreshChatPane(CrabWindowController *ui) {
     if (!ui->_chatText) return;
     BOOL private = ActiveProfileIncognito(ui);
@@ -780,12 +803,24 @@ static void RefreshChatPane(CrabWindowController *ui) {
         if ([event[@"role"] isEqual:@"person"]) [questions addObject:turn];
         if ([event[@"role"] isEqual:@"agent"]) [answers addObject:turn];
     }
-    for (NSDictionary *turn in PageSessionRecordForTab(ui->_activeTab)[@"turns"]) {
-        if (!private && ConversationString(turn, @"recipientSessionID").length) continue;
+    NSMutableDictionary *recipients = [NSMutableDictionary dictionary];
+    NSMutableDictionary *ended = [NSMutableDictionary dictionary];
+    NSArray *turns = PageSessionRecordForTab(ui->_activeTab)[@"turns"];
+    ui->_turnStatus = nil;
+    for (NSDictionary *turn in turns) {
         NSString *tid = ConversationString(turn, @"id");
-        if (![questions containsObject:tid]) [history addObject:@{@"role":@"person", @"text":RequestSummary(turn)}];
+        NSString *name = SingleLineLabel(ConversationString(turn, @"recipientName"), 64);
+        if (!name.length) name = ConversationString(turn, @"recipientSessionID");
+        if (tid.length && name.length) recipients[tid] = name;
+        NSString *state = ConversationString(turn, @"state");
+        if (tid.length && ([state isEqual:@"expired"] || [state isEqual:@"disconnected"]))
+            ended[tid] = PageTurnStateLabel(state);
+        if (WaitingTurn(turn)) ui->_turnStatus = name.length ?
+            [@"Waiting for reply · " stringByAppendingString:name] : @"Waiting for reply";
+        if (!private && ConversationString(turn, @"recipientSessionID").length) continue;
+        if (![questions containsObject:tid]) [history addObject:@{@"role":@"person", @"turn_id":tid, @"text":RequestSummary(turn)}];
         if ([turn[@"state"] isEqual:@"answered"] && ![answers containsObject:tid])
-            [history addObject:@{@"role":@"agent", @"text":ConversationString(turn, @"answer")}];
+            [history addObject:@{@"role":@"agent", @"turn_id":tid, @"text":ConversationString(turn, @"answer")}];
     }
     if (history.count) { [history addObjectsFromArray:events]; events = history; }
     if (private) {
@@ -798,15 +833,26 @@ static void RefreshChatPane(CrabWindowController *ui) {
         if (([ev[@"role"] isEqual:@"person"] || [ev[@"role"] isEqual:@"cancelled"]) && [ev[@"reply_to"] isKindOfClass:NSString.class]) [replied addObject:ev[@"reply_to"]];
     }
     NSString *pending = nil;
-    NSString *question = nil;
     NSMutableAttributedString *out = [[NSMutableAttributedString alloc] init];
     for (NSDictionary *ev in events) {
         NSString *role = [ev[@"role"] isKindOfClass:NSString.class] ? ev[@"role"] : @"";
         NSString *text = [ev[@"text"] isKindOfClass:NSString.class] ? ev[@"text"] : @"";
-        NSString *label = @"Agent";
+        NSString *tid = ConversationString(ev, @"turn_id");
+        NSString *name = recipients[tid];
+        NSString *label = name.length ? [@"Answer · " stringByAppendingString:name] : @"Agent";
         NSColor *roleColor = NSColor.secondaryLabelColor;
-        if ([role isEqual:@"person"]) { label = @"You"; roleColor = NSColor.systemBlueColor; }
-        else if ([role isEqual:@"question"]) {
+        if ([role isEqual:@"person"]) {
+            label = @"You";
+            roleColor = NSColor.systemBlueColor;
+            // Keep delivery feedback on its own request. The original text
+            // stays in place, even while someone is selecting it.
+            if (ended[tid]) {
+                AppendChatBlock(out,label,text,roleColor);
+                NSString *status = name.length ? [NSString stringWithFormat:@"%@ · %@",ended[tid],name] : ended[tid];
+                AppendChatBlock(out,status,@"",NSColor.systemOrangeColor);
+                continue;
+            }
+        } else if ([role isEqual:@"question"]) {
             NSString *session = ConversationString(ev, @"sessionID");
             BOOL permission = [ev[@"kind"] isEqual:@"permission"];
             label = [NSString stringWithFormat:@"%@ · Session %@",
@@ -817,7 +863,7 @@ static void RefreshChatPane(CrabWindowController *ui) {
             NSTimeInterval expires = [ev[@"expiresAt"] isKindOfClass:NSNumber.class] ? [ev[@"expiresAt"] doubleValue] : 0;
             if (!pending && qid.length && ![replied containsObject:qid] && expires > now && WaitingForReply(qid,private)) {
                 pending = qid;
-                question = text;
+                label = [@"Open · ⌥⌘Y · " stringByAppendingString:label];
                 ui->_chatPromptEvent = ev;
                 ui->_chatPermission = permission;
                 ui->_chatPromptExpiry = expires;
@@ -831,12 +877,8 @@ static void RefreshChatPane(CrabWindowController *ui) {
     }
     if (!events.count) {
         AppendChatBlock(out, @"",
-            @"Choose Work to review results.", NSColor.secondaryLabelColor);
+            gClipDrafts[ui->_activeTab ?: @""] ? @"Review the attachment before sending." : @"Ask about this page or attach a Snip.", NSColor.secondaryLabelColor);
     }
-    NSString *draftTarget = ui->_activeTab ? gDraftQuestions[ui->_activeTab] : nil;
-    if (pending.length)
-        AppendChatBlock(out, draftTarget && ![draftTarget isEqual:pending] ? @"Waiting question" : @"Replying to",
-            TruncateText(question, 180), NSColor.systemOrangeColor);
     if (![pending isEqual:ui->_chatPendingPrompt]) {
         ui->_questionDraft = nil;
         // Leave the editor and any marked text alone. An open review can
@@ -850,9 +892,7 @@ static void RefreshChatPane(CrabWindowController *ui) {
     }
     ui->_chatPendingPrompt = pending;
     if (!pending) ui->_chatPromptEvent = nil;
-    if (ui->_chatInput) ui->_chatInput.placeholderString = pending.length ? (ui->_chatPermission ? @"Review this permission…" : @"Answer the agent…") : @"Ask about this page…";
-    if (pending.length) ui->_chatStatus.stringValue = @"Waiting for your reply";
-    else if ([ui->_chatStatus.stringValue isEqual:@"Waiting for your reply"]) ui->_chatStatus.stringValue = @"Agent chat";
+    UpdateChatAction(ui);
     RefreshReadingText(ui->_chatText, out, [ui->_chatPage isEqual:currentPage], YES);
     ui->_chatPage = currentPage;
     if (ui->_chatRawInitialized && ui->_activeTab.length) ScheduleSavedConversationSync(ui, ui->_activeTab);
@@ -932,7 +972,6 @@ static void RecordPersonAudit(NSString *tool, NSArray<NSString *> *targetIds, NS
 @end
 
 static NSArray *SendableContexts(NSString *psid, BOOL private);
-typedef NS_ENUM(NSInteger, ChatAction) { ChatUnavailable, ChatReviewPage, ChatReviewQuestion, ChatReply, ChatConnect, ChatSessions };
 
 @interface CrabChatPrimaryButton : NSButton
 @property(nonatomic) NSInteger pressedAction;
@@ -945,61 +984,7 @@ typedef NS_ENUM(NSInteger, ChatAction) { ChatUnavailable, ChatReviewPage, ChatRe
 }
 @end
 
-static ChatAction UpdateChatAction(CrabWindowController *ui) {
-    NSString *tab = ui->_activeTab ?: @"";
-    NSString *text = [ui->_chatInput.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    NSString *target = gDraftQuestions[tab];
-    BOOL pending = ui->_chatPendingPrompt.length && (!target || target.length);
-    NSString *label, *help;
-    ChatAction action = ChatUnavailable;
-    if ([gCooperation[@"agentsPaused"] boolValue]) {
-        label = @"Sessions…"; help = @"Open Agent Sessions to resume access. Your draft stays here.";
-        action = ChatSessions;
-    } else if (target.length && ![target isEqual:ui->_chatPendingPrompt]) {
-        label = @"Closed"; help = @"This question closed. Clear your draft to start a new message.";
-    } else if (pending && !PromptControlCurrent(ui->_chatPromptEvent)) {
-        label = @"Unavailable"; help = @"This session can no longer receive replies.";
-    } else if (pending && (ui->_chatPermission || !text.length)) {
-        label = @"Review…"; help = ui->_chatPermission ? @"Review permission for this session" : @"Review the agent’s question";
-        action = ChatReviewQuestion;
-    } else if (pending) {
-        label = @"Reply"; help = @"Send this answer to the asking session without page content";
-        action = ChatReply;
-    } else if (!tab.length) {
-        label = @"No Page"; help = @"Open a page to ask about it.";
-    } else if (!ui->_hasRecipient) {
-        label = @"Connect…"; help = @"Open agent setup to connect an eligible recipient. Read-only sessions cannot receive questions.";
-        action = ChatConnect;
-    } else if (!text.length && !gClipDrafts[tab] && (!ui->_chatContextRows.count ||
-               !SendableContexts([@"ps_" stringByAppendingString:tab],ActiveProfileIncognito(ui)).count)) {
-        label = @"Review…"; help = @"Write a question or attach a current page first.";
-    } else if (!gViews[tab] || [gViews[tab] isLoading]) {
-        label = @"Loading"; help = @"Wait for this page to finish loading.";
-    } else {
-        label = @"Review…"; help = @"Review the page snapshot and choose a recipient before sending";
-        action = ChatReviewPage;
-    }
-    NSButton *button = ui->_chatPrimary;
-    if (![button.title isEqual:label]) button.title = label;
-    button.enabled = action != ChatUnavailable;
-    button.tag = action;
-    button.accessibilityLabel = label;
-    button.toolTip = button.accessibilityHelp = help;
-    return action;
-}
-static void RecordChatEdit(CrabWindowController *ui, NSString *target) {
-    NSString *tab = ui->_activeTab;
-    if (!tab.length || !ui->_chatInput) return;
-    FitChatDraft(ui);
-    if (!gChatDrafts) gChatDrafts = [NSMutableDictionary dictionary];
-    if (!gChatDraftEdited) gChatDraftEdited = [NSMutableSet set];
-    gChatDrafts[tab] = ui->_chatInput.stringValue ?: @"";
-    if (!ui->_chatInput.stringValue.length) [gDraftQuestions removeObjectForKey:tab];
-    else if (!gDraftQuestions[tab]) gDraftQuestions[tab] = target ?: @"";
-    [gChatDraftEdited addObject:tab];
-    ScheduleSavedConversationSync(ui,tab);
-    UpdateChatAction(ui);
-}
+static void RecordChatEdit(CrabWindowController *ui, NSString *target);
 
 static void ClearSentDraft(CrabWindowController *ui, NSString *tabId) {
     if (!tabId.length) return;
@@ -1082,7 +1067,7 @@ static void SendChatMessage(CrabWindowController *ui, NSString *raw) {
         PanelNotice(ui->_window, @"The question you were answering has closed. Your draft is still here. Clear it to start a new reply.");
         return;
     }
-    if (!pending.length && ReviewClips(ui, text)) return;
+    if (gClipDrafts[ui->_activeTab ?: @""]) return;
     if (!text.length && !ui->_chatContextRows.count) return;
     if (!pending.length) {
         PreparePageRequest(ui, text, nil);
@@ -1453,7 +1438,20 @@ static void RefreshChatContextStrip(CrabWindowController *ui) {
     ui->_sharePageButton.enabled = (tabId.length > 0);
     ui->_contextScroll.hidden = !tabId.length || ui->_workSwitcher.selectedSegment == 1;
     ui->_contextHeight.constant = 0;
-    if (!tabId.length) return;
+    for (NSView *old in ui->_clipHost.subviews.copy) [old removeFromSuperview];
+    NSView *clips = ClipDraftRow(ui);
+    ui->_emptyClipHeight.active = !clips;
+    if (clips) {
+        [ui->_clipHost addSubview:clips];
+        clips.translatesAutoresizingMaskIntoConstraints = NO;
+        [NSLayoutConstraint activateConstraints:@[
+            [clips.leadingAnchor constraintEqualToAnchor:ui->_clipHost.leadingAnchor],
+            [clips.trailingAnchor constraintEqualToAnchor:ui->_clipHost.trailingAnchor],
+            [clips.topAnchor constraintEqualToAnchor:ui->_clipHost.topAnchor],
+            [clips.bottomAnchor constraintEqualToAnchor:ui->_clipHost.bottomAnchor],
+        ]];
+    }
+    if (!tabId.length) { UpdateChatAction(ui); return; }
     NSMutableArray<NSView *> *rows = [NSMutableArray array];
     NSView *ownRow = [[NSView alloc] initWithFrame:NSZeroRect];
     ownRow.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1471,8 +1469,6 @@ static void RefreshChatContextStrip(CrabWindowController *ui) {
     [ownLabel.trailingAnchor constraintLessThanOrEqualToAnchor:ownRow.trailingAnchor].active = YES;
     [ownLabel.centerYAnchor constraintEqualToAnchor:ownRow.centerYAnchor].active = YES;
     [rows addObject:ownRow];
-    NSView *clips = ClipDraftRow(ui);
-    if (clips) [rows addObject:clips];
     for (NSUInteger i = 0; i < contexts.count; i++) {
         NSDictionary *ctx = contexts[i];
         BOOL stale = [ctx[@"stale"] boolValue];
@@ -3757,7 +3753,7 @@ static void UpdateSiteButton(CrabWindowController *ui) {
         if (ui->_siteButton.action != @selector(showPageRequests:)) {
             ui->_siteButton.action = @selector(showPageRequests:);
             ui->_siteButton.image = SymbolImage(@"hand.raised.fill", @"Page Requests", 14, NSFontWeightMedium, NSColor.controlAccentColor);
-            ui->_siteButton.accessibilityLabel = ui->_siteButton.toolTip = @"Review Page Requests";
+            ui->_siteButton.accessibilityLabel = ui->_siteButton.toolTip = @"Review Page Requests (⌥⌘R)";
         }
         return;
     }
@@ -3849,7 +3845,7 @@ static void UpdateReload(CrabWindowController *ui) {
     NSButton *button = ui->_reloadButton;
     if (button.action != action) {
         button.action = action;
-        button.toolTip = button.accessibilityLabel = loading ? @"Stop loading" : @"Reload page";
+        button.toolTip = button.accessibilityLabel = loading ? @"Stop loading (⌘.)" : @"Reload page (⌘R)";
         button.image = SymbolImage(loading ? @"stop.fill" : @"arrow.clockwise", button.toolTip, 14, NSFontWeightMedium, NSColor.labelColor);
     }
     button.enabled = loading || NavigationAvailable(ui,@selector(reload:));
@@ -4245,6 +4241,7 @@ static void PageRequestsChanged(void) {
     for (CrabWindowController *browser in gWindows.copy) RefreshWindowRequests(browser);
 }
 
+static NSString *AttachmentName(CrabClipDraft *clip);
 #import "agent_setup.h"
 
 // The same recipient, editor, tab and document have to survive both the
@@ -4347,6 +4344,93 @@ static BOOL EnqueueTurn(CrabWindowController *ui, NSDictionary *turn, BOOL priva
 
 #import "share.h"
 #import "markup.h"
+
+static NSString *AttachmentName(CrabClipDraft *clip) {
+    return clip.snip ? @"Snip" : @"Attachments";
+}
+
+static ChatAction UpdateChatAction(CrabWindowController *ui) {
+    NSString *tab = ui->_activeTab ?: @"";
+    NSString *text = [ui->_chatInput.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSString *target = gDraftQuestions[tab];
+    CrabClipDraft *clip = gClipDrafts[tab];
+    BOOL pending = !clip && ui->_chatPendingPrompt.length && (!target || target.length);
+    NSString *label, *help;
+    ChatAction action = ChatUnavailable;
+    if ([gCooperation[@"agentsPaused"] boolValue]) {
+        label = @"Sessions…"; help = @"Open Agent Sessions to resume access. Your draft stays here.";
+        action = ChatSessions;
+    } else if (clip && clip.stale && clip.snip) {
+        label = @"Retake Snip"; help = @"The page changed. Capture it again to keep your note.";
+        if (ui->_snipButton.enabled) action = ChatRetake;
+    } else if (clip && ui->_hasRecipient) {
+        label = [NSString stringWithFormat:@"Review %@…", AttachmentName(clip)];
+        help = target.length ? @"Review attachments separately. Answer the waiting question with ⌥⌘Y." :
+            @"Check the preview and choose who receives it. Nothing is sent until you choose Send.";
+        action = ChatReviewClip;
+    } else if (!clip && target.length && ![target isEqual:ui->_chatPendingPrompt]) {
+        label = @"Closed"; help = @"This question closed. Clear your draft to start a new message.";
+    } else if (pending && !PromptControlCurrent(ui->_chatPromptEvent)) {
+        label = @"Unavailable"; help = @"This session can no longer receive replies.";
+    } else if (pending && (ui->_chatPermission || !text.length)) {
+        label = ui->_chatPermission ? @"Review Permission…" : @"Review Question…"; help = ui->_chatPermission ? @"Review permission for this session" : @"Review the agent’s question";
+        action = ChatReviewQuestion;
+    } else if (pending) {
+        label = @"Reply"; help = @"Send this answer to the asking session without page content";
+        action = ChatReply;
+    } else if (!tab.length) {
+        label = @"No Page"; help = @"Open a page to ask about it.";
+    } else if (!ui->_hasRecipient) {
+        label = @"Connect…"; help = @"Open agent setup to connect an eligible recipient. Read-only sessions cannot receive questions.";
+        action = ChatConnect;
+    } else if (!text.length && (!ui->_chatContextRows.count ||
+               !SendableContexts([@"ps_" stringByAppendingString:tab],ActiveProfileIncognito(ui)).count)) {
+        label = @"Review Request…"; help = @"Write a question or attach a current page first.";
+    } else if (!gViews[tab] || [gViews[tab] isLoading]) {
+        label = @"Loading"; help = @"Wait for this page to finish loading.";
+    } else {
+        label = @"Review Request…"; help = @"Review the page snapshot and choose a recipient before sending";
+        action = ChatReviewPage;
+    }
+    NSString *status = ui->_turnStatus;
+    if ([gCooperation[@"agentsPaused"] boolValue]) status = @"Agents paused";
+    else if (clip && target.length)
+        status = clip.snip ? @"Reply draft · Separate from Snip" : @"Reply draft · Separate from attachments";
+    else if (!status && ui->_chatPendingPrompt.length && !clip)
+        status = ui->_chatPermission ? @"Permission waiting" : @"Question waiting";
+    else if (!status && !ui->_hasRecipient) status = @"No eligible agent connected";
+    else if (!status && clip) status = @"Draft · Choose an agent in review";
+    else if (!status) status = ui->_sessionRows.count == 1 ? AgentName(ui->_sessionRows.firstObject) : @"Choose an agent in review";
+    ui->_chatStatus.stringValue = status;
+    ui->_chatStatus.toolTip = status;
+    ui->_chatInput.accessibilityLabel = clip && target.length ? status : @"Message the agent";
+    ui->_chatInput.placeholderString = clip.snip ? @"Ask about this Snip…" : clip ? @"Add a note…" :
+        pending ? (ui->_chatPermission ? @"Review this permission…" : @"Answer the agent…") : @"Ask about this page…";
+    NSButton *button = ui->_chatPrimary;
+    if (![button.title isEqual:label]) button.title = label;
+    button.enabled = action != ChatUnavailable;
+    button.bezelColor = button.enabled ? NSColor.controlAccentColor : nil;
+    button.tag = action;
+    button.accessibilityLabel = label;
+    button.toolTip = button.accessibilityHelp = help;
+    return action;
+}
+static void RecordChatEdit(CrabWindowController *ui, NSString *target) {
+    NSString *tab = ui->_activeTab;
+    if (!tab.length || !ui->_chatInput) return;
+    FitChatDraft(ui);
+    if (!gChatDrafts) gChatDrafts = [NSMutableDictionary dictionary];
+    if (!gChatDraftEdited) gChatDraftEdited = [NSMutableSet set];
+    CrabClipDraft *clip = gClipDrafts[tab];
+    if (clip.composerNote && !gDraftQuestions[tab].length && ![(NSTextView *)ui->_chatInput.currentEditor hasMarkedText])
+        clip.note = clip.composerNote = ui->_chatInput.stringValue;
+    gChatDrafts[tab] = ui->_chatInput.stringValue ?: @"";
+    if (!ui->_chatInput.stringValue.length) [gDraftQuestions removeObjectForKey:tab];
+    else if (!gDraftQuestions[tab]) gDraftQuestions[tab] = clip ? @"" : (target ?: @"");
+    [gChatDraftEdited addObject:tab];
+    ScheduleSavedConversationSync(ui,tab);
+    UpdateChatAction(ui);
+}
 
 static BOOL PageReviewReady(CrabWindowController *ui, NSWindow *host) {
     if (host == ui->_window) return BrowserWindowReady(ui);
@@ -4597,15 +4681,18 @@ static void RefreshAgentMode(CrabWindowController *ui) {
             n ? [NSString stringWithFormat:@"%@\n%@", status, GrantLine(sessions.firstObject)] : @"Agent sessions and recent activity";
         if (question && !pending) ui->_agentButton.toolTip = @"Choose Agent → Review Question… (⌥⌘Y) to answer. Click here for Agent Sessions.";
     }
-    BOOL attention = pending || question || !ui->_requestsButton.hidden;
+    // Page requests already have their own site button.
+    BOOL attention = pending || question;
     if (ui->_sessionsButton.tag != attention) {
         ui->_sessionsButton.tag = attention;
         ui->_sessionsButton.image = SymbolImage(attention ? @"hand.raised.fill" : @"person.2", @"Agent Sessions", 14, NSFontWeightMedium, attention ? NSColor.systemOrangeColor : NSColor.labelColor);
     }
-    ui->_sessionsButton.accessibilityLabel = ui->_sessionsButton.toolTip = attention ?
-        [@"Agent Sessions · " stringByAppendingString:question ? @"Review Question (⌥⌘Y)" : pending ? @"Review Request in Agent" : @"Review Page Requests (⌥⌘R)"] : @"Agent Sessions";
+    ui->_sessionsButton.action = pending ? @selector(reviewAgent:) : question ? @selector(reviewQuestion:) : @selector(showAgents:);
+    ui->_sessionsButton.accessibilityLabel = pending ? @"Review Agent Request" : question ?
+        (ui->_chatPermission ? @"Review Permission" : @"Review Question") : @"Agent Sessions";
+    ui->_sessionsButton.toolTip = [ui->_sessionsButton.accessibilityLabel stringByAppendingString:
+        pending ? @"" : question ? @" (⌥⌘Y)" : @" (⇧⌘J)"];
     UpdateChatAction(ui);
-    if (!ui->_chatPendingPrompt.length) ui->_chatStatus.stringValue = n ? status : (paused ? @"Agents paused" : @"Agent chat");
     NSUInteger total = 0;
     for (CrabWindowController *window in gWindows) total += window->_approvalRows.count;
     NSString *badge = total ? @(total).stringValue : nil;
@@ -5352,16 +5439,21 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
 }
 - (void)shareSelection:(id)sender { ShareSelection(self, sender); }
 - (void)snip:(id)sender { BeginSnip(self); }
+- (void)retakeSnip:(NSButton *)sender {
+    if (!BrowserWindowReady(self) || ComposingText(_window) || !_activeTab || sender.window != _window ||
+        !_snipButton.enabled || !gClipDrafts[_activeTab].snip || sender.cell.representedObject != gClipDrafts[_activeTab]) return;
+    BeginSnip(self);
+}
 - (void)reviewClips:(id)sender {
     if ([sender isKindOfClass:NSButton.class] && (!_activeTab || [(NSButton *)sender window] != _window ||
         [(NSButton *)sender cell].representedObject != gClipDrafts[_activeTab])) return;
-    ReviewClips(self, nil);
+    ReviewClips(self);
 }
 - (void)removeClips:(NSButton *)sender {
     if (!BrowserWindowReady(self) || ComposingText(_window) || !_activeTab || sender.window != _window) return;
     CrabClipDraft *draft = gClipDrafts[_activeTab];
     if (!draft || sender.cell.representedObject != draft) return;
-    if (!draft.note.length || (!draft.snip && !draft.items.count)) { DiscardClips(_activeTab); return; }
+    if (!draft.note.length || [draft.composerNote isEqual:_chatInput.stringValue] || (!draft.snip && !draft.items.count)) { DiscardClips(_activeTab); return; }
     draft.snip = nil;
     [draft.items removeAllObjects];
     ClipsChanged(_activeTab);
@@ -5411,11 +5503,14 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     message.accessibilityLabel = @"Agent message";
     message.string = QuestionText(event);
     [box addSubview:scroll];
+    NSString *tab = _activeTab, *qid = _chatPendingPrompt;
+    NSUInteger intent = _captureIntent;
+    NSString *original = !permission && [gDraftQuestions[tab] isEqual:qid] ? _chatInput.stringValue.copy : nil;
     NSTextField *field = nil;
     if (!permission) {
         field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 360, 26)];
         field.placeholderString = field.accessibilityLabel = @"Your answer";
-        field.stringValue = _questionDraft ?: @"";
+        field.stringValue = _questionDraft ?: original ?: @"";
         [box addSubview:field];
     }
     sheet.accessoryView = box;
@@ -5437,7 +5532,15 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
             choice == NSAlertSecondButtonReturn ? nil : [field.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
         AfterSheet(self, self->_window, sheet.window, ^{
             if (!sameTab() || !BrowserWindowReady(self) || ComposingText(self->_window)) return;
-            DeliverPrompt(self, event, text);
+            if (!DeliverPrompt(self, event, text)) return;
+            // The sheet can send an independent answer. Consume only the
+            // unchanged composer text that was actually delivered.
+            if (original.length && intent == self->_captureIntent && [original isEqual:text] &&
+                [gDraftQuestions[tab] isEqual:qid] && [original isEqual:gChatDrafts[tab]] &&
+                [original isEqual:self->_chatInput.stringValue] && ![(NSTextView *)self->_chatInput.currentEditor hasMarkedText]) {
+                ClearSentDraft(self,tab);
+                UpdateChatAction(self);
+            }
         });
     }];
 }
@@ -5854,8 +5957,8 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
 - (void)windowDidMove:(NSNotification *)note { WorkspaceChanged(); }
 - (void)windowDidResize:(NSNotification *)note {
     WorkspaceChanged();
-    if (self->_chooser) [self->_chooser filter];
     UpdateChatVisibility(self);
+    [self->_chooser relayout];
 }
 - (void)back:(id)sender { NavigatePage(self,_cmd); }
 - (void)forward:(id)sender { NavigatePage(self,_cmd); }
@@ -6243,7 +6346,11 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
         else [self showAgents:sender];
         return;
     }
-    if (action == ChatReviewQuestion) [self reviewQuestion:sender];
+    if (action == ChatReviewClip || action == ChatRetake) {
+        BOOL answering = gDraftQuestions[_activeTab].length > 0;
+        if (sender != button && (answering || action == ChatRetake)) return;
+        ReviewClips(self);
+    } else if (action == ChatReviewQuestion) [self reviewQuestion:sender];
     else if (action == ChatReviewPage || action == ChatReply) SendChatMessage(self, _chatInput.stringValue);
     else PanelNotice(_window, _chatPrimary.toolTip);
     UpdateChatAction(self);
@@ -7002,6 +7109,7 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
         if (menu.numberOfItems) [menu addItem:NSMenuItem.separatorItem];
         for (NSString *name in group) {
             for (NSMenuItem *section in NSApp.mainMenu.itemArray) {
+                if ([name isEqual:@"showWork:"] && ![section.submenu.title isEqual:@"Library"]) continue;
                 NSInteger i = [section.submenu indexOfItemWithTarget:self andAction:NSSelectorFromString(name)];
                 if (section.submenu && i >= 0) {
                     [menu addItem:[[section.submenu itemAtIndex:i] copy]];
@@ -7034,6 +7142,7 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
     self->_chatMenuButton.hidden = work;
     self->_contextScroll.hidden = work || !_activeTab.length;
     self->_chatStatus.hidden = work;
+    self->_clipHost.hidden = work;
     self->_chatInput.hidden = work;
     self->_chatPrimary.hidden = work;
     self->_sharePageButton.hidden = work;
@@ -8986,6 +9095,11 @@ static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace) {
             [ui->_sideReview.leadingAnchor constraintEqualToAnchor:ui->_sideWork.leadingAnchor],
             [ui->_sideReview.bottomAnchor constraintEqualToAnchor:ui->_sideWork.bottomAnchor constant:-4],
         ]];
+        ui->_clipHost = [NSView new];
+        ui->_clipHost.translatesAutoresizingMaskIntoConstraints = NO;
+        ui->_emptyClipHeight = [ui->_clipHost.heightAnchor constraintEqualToConstant:0];
+        ui->_emptyClipHeight.active = YES;
+        [ui->_chatPane addSubview:ui->_clipHost];
         ui->_chatInput = [[CrabReplyField alloc] initWithFrame:NSZeroRect];
         ui->_chatInput.placeholderString = @"Ask about this page…";
         ui->_chatInput.accessibilityLabel = @"Message the agent";
@@ -8998,17 +9112,16 @@ static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace) {
         ui->_chatInput.delegate = ui;
         ui->_chatInput.translatesAutoresizingMaskIntoConstraints = NO;
         [ui->_chatPane addSubview:ui->_chatInput];
-        NSButton *chatSendButton = [CrabChatPrimaryButton buttonWithTitle:@"Review…" target:ui action:@selector(chatSend:)];
+        NSButton *chatSendButton = [CrabChatPrimaryButton buttonWithTitle:@"Review Request…" target:ui action:@selector(chatSend:)];
         ui->_chatPrimary = chatSendButton;
-        chatSendButton.contentTintColor = NSColor.labelColor;
-        chatSendButton.bezelStyle = NSBezelStyleTexturedRounded;
+        chatSendButton.bezelStyle = NSBezelStyleRounded;
         chatSendButton.translatesAutoresizingMaskIntoConstraints = NO;
         [ui->_chatPane addSubview:chatSendButton];
         [NSLayoutConstraint activateConstraints:@[
             [chatMenuButton.trailingAnchor constraintEqualToAnchor:ui->_chatPane.trailingAnchor constant:-10],
             [chatMenuButton.centerYAnchor constraintEqualToAnchor:ui->_workSwitcher.centerYAnchor],
             [ui->_sharePageButton.leadingAnchor constraintEqualToAnchor:ui->_chatPane.leadingAnchor constant:12],
-            [ui->_sharePageButton.bottomAnchor constraintEqualToAnchor:ui->_chatInput.topAnchor constant:-6],
+            [ui->_sharePageButton.bottomAnchor constraintEqualToAnchor:ui->_chatPane.bottomAnchor constant:-12],
             [ui->_sharePageButton.heightAnchor constraintEqualToConstant:30],
             [ui->_chatStatus.leadingAnchor constraintEqualToAnchor:ui->_chatPane.leadingAnchor constant:14],
             [ui->_chatStatus.topAnchor constraintEqualToAnchor:ui->_workSwitcher.bottomAnchor constant:10],
@@ -9023,13 +9136,17 @@ static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace) {
             [chatScroll.leadingAnchor constraintEqualToAnchor:ui->_chatPane.leadingAnchor],
             [chatScroll.trailingAnchor constraintEqualToAnchor:ui->_chatPane.trailingAnchor],
             [chatScroll.topAnchor constraintEqualToAnchor:contexts.bottomAnchor constant:6],
-            [chatScroll.bottomAnchor constraintEqualToAnchor:ui->_sharePageButton.topAnchor constant:-6],
+            [chatScroll.bottomAnchor constraintEqualToAnchor:ui->_clipHost.topAnchor constant:-4],
+            [ui->_clipHost.leadingAnchor constraintEqualToAnchor:ui->_chatInput.leadingAnchor],
+            [ui->_clipHost.trailingAnchor constraintEqualToAnchor:ui->_chatInput.trailingAnchor],
+            [ui->_clipHost.bottomAnchor constraintEqualToAnchor:ui->_chatInput.topAnchor constant:-4],
             [ui->_chatInput.leadingAnchor constraintEqualToAnchor:ui->_chatPane.leadingAnchor constant:12],
-            [ui->_chatInput.bottomAnchor constraintEqualToAnchor:ui->_chatPane.bottomAnchor constant:-12],
+            [ui->_chatInput.bottomAnchor constraintEqualToAnchor:ui->_sharePageButton.topAnchor constant:-6],
             ui->_draftHeight,
-            [chatSendButton.leadingAnchor constraintEqualToAnchor:ui->_chatInput.trailingAnchor constant:8],
+            [ui->_chatInput.trailingAnchor constraintEqualToAnchor:ui->_chatPane.trailingAnchor constant:-12],
+            [chatSendButton.leadingAnchor constraintGreaterThanOrEqualToAnchor:ui->_sharePageButton.trailingAnchor constant:4],
             [chatSendButton.trailingAnchor constraintEqualToAnchor:ui->_chatPane.trailingAnchor constant:-12],
-            [chatSendButton.centerYAnchor constraintEqualToAnchor:ui->_chatInput.centerYAnchor],
+            [chatSendButton.centerYAnchor constraintEqualToAnchor:ui->_sharePageButton.centerYAnchor],
             [chatSendButton.widthAnchor constraintGreaterThanOrEqualToConstant:84],
             [chatSendButton.heightAnchor constraintEqualToConstant:30],
         ]];
@@ -9147,11 +9264,11 @@ static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace) {
 
         NSView *bar = [[NSView alloc] initWithFrame:NSMakeRect(0, 816, 1030, 44)];
         bar.translatesAutoresizingMaskIntoConstraints = NO;
-        NSButton *back = ToolbarIconButton(@"chevron.left", @"Back", ui, @selector(back:));
-        NSButton *forward = ToolbarIconButton(@"chevron.right", @"Forward", ui, @selector(forward:));
-        NSButton *reload = ToolbarIconButton(@"arrow.clockwise", @"Reload page", ui, @selector(reload:));
+        NSButton *back = ToolbarIconButton(@"chevron.left", @"Back (⌘[)", ui, @selector(back:));
+        NSButton *forward = ToolbarIconButton(@"chevron.right", @"Forward (⌘])", ui, @selector(forward:));
+        NSButton *reload = ToolbarIconButton(@"arrow.clockwise", @"Reload page (⌘R)", ui, @selector(reload:));
         ui->_siteButton = ToolbarIconButton(@"slider.horizontal.3", @"Site Permissions", ui, @selector(showPermissions:));
-        ui->_resumeAddress = ToolbarIconButton(@"pencil", @"Resume Address Edit", ui, @selector(focusLocation:));
+        ui->_resumeAddress = ToolbarIconButton(@"pencil", @"Resume Address Edit (⌘L)", ui, @selector(focusLocation:));
         ui->_resumeAddress.hidden = YES;
         ui->_bookmarkButton = ToolbarIconButton(@"star", @"Bookmark", ui, @selector(toggleBookmark:));
         ui->_address = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 500, 26)];
@@ -9175,7 +9292,7 @@ static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace) {
         ui->_sidebarToggle = ToolbarIconButton(@"sidebar.left", @"Hide Sidebar", ui, @selector(toggleSidebar:));
         ui->_agentToggle = ToolbarIconButton(@"sidebar.right", @"Hide Agent", ui, @selector(toggleAgent:));
         ui->_sessionsButton = ToolbarIconButton(@"person.2", @"Agent Sessions", ui, @selector(showAgents:));
-        NSButton *more = ToolbarIconButton(@"ellipsis.circle", @"More browser commands", ui, @selector(showMoreMenu:));
+        NSButton *more = ToolbarIconButton(@"ellipsis.circle", @"More: Site Data, Zoom and Library", ui, @selector(showMoreMenu:));
         ui->_snipButton.bezelStyle = NSBezelStyleTexturedRounded;
         ui->_snipButton.translatesAutoresizingMaskIntoConstraints = NO;
         [ui->_snipButton.heightAnchor constraintEqualToConstant:32].active = YES;

@@ -159,16 +159,43 @@ tab. Open **Agent → Review Attachments…** to continue. Changing the preview
 keeps your place in the note. If the page changes, Send turns off, old
 excerpts and the recipient are cleared, and a Snip needs to be retaken.
 The attachment row’s remove button clears attachments first. If you wrote
-a note, you can remove it separately. Unsent notes stay in memory.
+a separate attachment note, you can remove it next. It stays in memory.
+For a saved conversation, Chat also saves the text in its message field.
 
 **Snip** (⇧⌘S) freezes the active web view. Drag, or press D for **Capture
 details**. Space selects the viewport, arrows move the region, Shift+arrows
 resize it, and Option changes the step to ten points. C/P/A/B/R select crop,
 pen, arrow, box and redaction. Use ⌘Z to undo a mark, Return to preview and
-Escape to cancel. Attaching only stages the image. Use **Agent → Review
-Attachments…** or the attachment row to inspect or remove it before sending.
-While you type in another field, Snip leaves Return and ⌘Z with that field.
-Locking the browser cancels an open capture.
+Escape to cancel. While you type in another field, that field keeps Return
+and ⌘Z. Locking the browser cancels an open capture.
+
+### Ask about a Snip
+
+1. Preview the crop, then choose **Attach to Chat**. In Chat, the thumbnail
+   and pixel dimensions appear above the message field. Add a question, or
+   leave it blank to send just the image. You can retake or remove it here.
+   If Chat shows **Connect…**, set up a connection and choose **Return to
+   Snip…**.
+2. Choose **Review Snip…**, click the thumbnail, or use **Agent → Review
+   Attachments…**. Check the image, site and note. Click the image to
+   enlarge it. With the Agent pane hidden or **Work** selected, attaching
+   opens the review directly and keeps your layout.
+3. Choose the live agent in the review, then **Send** (⌘Return). Only the
+   previewed attachments, note and site origin go to that connection.
+   **Close** keeps the draft. If the page changes, use **Retake Snip**.
+   If the connection ends before you send, choose a recipient again.
+
+Chat shows **Waiting for reply** with the recipient’s name, then identifies
+who answered. If the agent disconnects or the request expires, the original
+request shows what happened. CrabScape never resends the image automatically.
+
+Sending a Snip gives the agent no control over the tab. To include text
+alongside the image, add a highlight or element. Pages added with **Attach
+Page…** stay separate from this request.
+
+![An annotated ferry schedule in Chat, the recipient review, and Atlas’s answer](../docs/screenshots/snip-chat.png)
+
+*These screenshots use a sample timetable and a scripted reply.*
 
 An authenticated recipient pulls the same addressed turn through MCP.
 `image_turn_id` associates one PNG content block with a waiting turn;
@@ -440,8 +467,9 @@ selection or excerpt, attachments and recipient before **Send Request**
 (`⌘Return`). **Close** sends nothing. Edits to a first question stay in
 the field you started from. The setup question and chosen connection stay
 with their tab in memory, even when you close the panel or move the tab to
-another window. Existing conversations and drafts take precedence.
-Connecting, copying or receiving a reply never opens setup or shares a tab.
+another window. If a Snip is waiting, choose **Return to Snip…**. Select
+its recipient in the attachment review. Connecting, copying or receiving a
+reply never opens setup or shares a tab.
 
 ## Reading and working in one window
 
@@ -473,7 +501,9 @@ matching macOS icon. Private start pages use the purple hand.
 At any window width, choose **Agent → Review Question…** (⌥⌘Y) to inspect
 a waiting question for the current tab or a general question in regular chat.
 Check the session ID and any requested capability above the agent’s message.
-The review opens only when you choose it. It leaves the chat draft alone.
+Review opens with your draft answer when one is available. Sending the
+same answer clears it from Chat. Sending different text leaves the
+original draft in place.
 
 - **Send Answer** returns your text. Typing “Cancel” is still an answer.
   **Dismiss Question** returns `decision: "cancelled"`, `reason: "person_cancelled"`
@@ -489,15 +519,24 @@ when access is paused. Both keep your draft. Neither sends it or grants access.
 Pressing Return in the draft leaves these panels closed. Connecting later
 doesn't open review or send the draft.
 
-The **Chat** composer writes regular replies to local chat. A draft stays tied to the question
-it was started for, even if the next question arrives while you type.
+When you start typing an answer to a waiting question, **Reply** sends it
+directly to the asking session. It includes no page content. With an empty
+field, **Review Question…** opens the question. **Review Permission…** opens
+a separate decision about access. If a question closes, clear its draft
+to start another message.
 
-To ask about a page, type a question and choose **Review…**. Return invokes
-review or reply when available; Shift-Return inserts a line break. **Reply**
-sends a direct answer without sharing the page. In page review the browser shows
-the exact selection or rendered excerpt, any current attachments and the
-recipient picker. **Send Request** authorizes just that snapshot for one live
-connection. The popover rejects a changed document, recipient or attachment.
+If a question arrives while you’re writing about a Snip, your note stays
+with the image. If you had already started an answer when you attached the
+Snip, that answer stays separate. Use ⌥⌘Y to answer the question and
+**Review Snip…** to check the image and its own note.
+
+To ask about the page itself, type a question and choose **Review Request…**.
+Return opens the page review or sends a direct **Reply** when that’s the
+current action. Shift-Return inserts a line break. In page review you can
+check the exact selection or rendered excerpt, any attached pages and the
+recipient.
+**Send Request** authorizes just that snapshot for one live connection.
+The popover rejects a changed document, recipient or attachment.
 The recipient gets a local `notifications/crab/person_turn` carrying only
 `{turn_id}`. Call `select_page_session(turn_id: …)` before `get_person_turns`,
 then `answer_turn`. A page or tab selector requires separate tab access.

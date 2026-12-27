@@ -400,6 +400,12 @@ static NSDictionary *PromptData(NSDictionary *reply) {
     return [NSJSONSerialization JSONObjectWithData:[data dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
 }
 
+static void CheckOpenChatPrompt(CrabWindowController *ui, NSString *text, NSString *sid) {
+    NSString *chat = ui->_chatText.string;
+    CHECK([chat componentsSeparatedByString:text].count == 2);
+    CHECK([chat containsString:sid] && [chat containsString:@"⌥⌘Y"]);
+}
+
 static void TestQuestionBridge(CrabWindowController *ui, NSString *sid, NSPipe *input,
                                void (^send)(NSNumber *, NSString *, NSDictionary *), NSDictionary *(^receive)(NSNumber *)) {
     NSString *tab = ui->_activeTab;
@@ -411,6 +417,7 @@ static void TestQuestionBridge(CrabWindowController *ui, NSString *sid, NSPipe *
             RefreshChatPane(ui);
             return ui->_chatPendingPrompt.length && [ui->_chatText.string containsString:question];
         });
+        CheckOpenChatPrompt(ui, question, sid);
         CHECK(!confirmation && !ui->_window.attachedSheet && focus == ui->_window.firstResponder);
         return ui->_chatPendingPrompt;
     };
@@ -454,6 +461,22 @@ static void TestQuestionBridge(CrabWindowController *ui, NSString *sid, NSPipe *
     CHECK(![NSFileManager.defaultManager fileExistsAtPath:PromptReplyPath(next)] && !ui->_chatInput.stringValue.length);
     NSString *log = [NSString stringWithContentsOfFile:ChatLogPath() encoding:NSUTF8StringEncoding error:nil];
     CHECK([log containsString:@"My second answer"] && ![log containsString:@"Retain my reply"]);
+
+    NSString *addressed = ask(@214,@"Answer without the image?");
+    draft(@"Just this answer");
+    CrabClipDraft *clip = DraftForPage(PageSource(ui,gViews[tab]));
+    clip.snip = [CrabSnip new];
+    clip.snip.preview = [[NSImage alloc] initWithSize:NSMakeSize(24,24)];
+    clip.snip.receipt = @{@"width":@24, @"height":@24};
+    clip.note = @"Keep this note";
+    ClipsChanged(tab);
+    Choose(ui->_window, ^{ [ui reviewQuestion:nil]; });
+    CHECK([gDraftQuestions[tab] isEqual:addressed] && [((NSTextField *)confirmation.window.initialFirstResponder).stringValue isEqual:@"Just this answer"]);
+    AnswerPicker(ui->_window, NSAlertFirstButtonReturn);
+    CHECK([PromptData(receive(@214))[@"answer"] isEqual:@"Just this answer"]);
+    CHECK(!gDraftQuestions[tab] && !gChatDrafts[tab].length && !ui->_chatInput.stringValue.length);
+    CHECK(gClipDrafts[tab] == clip && clip.snip && [clip.note isEqual:@"Keep this note"] && !gSentSnips.count);
+    DiscardClips(tab);
 
     // Review owns a separate reply field. Its ordinary answer buttons must
     // never turn the literal word Cancel into a dismissal or overwrite chat.
@@ -505,14 +528,16 @@ static void TestQuestionBridge(CrabWindowController *ui, NSString *sid, NSPipe *
     [ui->_window setFrame:narrowFrame display:NO];
     UpdateChatVisibility(ui);
     CHECK(ui->_chatPane.hidden);
-    Choose(ui->_window, ^{ [ui reviewQuestion:nil]; });
+    RefreshAgentMode(ui);
+    CHECK(ui->_sessionsButton.action == @selector(reviewQuestion:));
+    Choose(ui->_window, ^{ [ui->_sessionsButton performClick:nil]; });
     CHECK(confirmation && confirmation.buttons.count == 3 &&
         [confirmation.buttons[0].title isEqual:@"Send Answer"] &&
         [confirmation.buttons[1].title isEqual:@"Dismiss Question"] &&
         [confirmation.buttons[2].title isEqual:@"Later"] && [confirmation.buttons[2].keyEquivalent isEqual:@"\e"]);
     CHECK([confirmation.informativeText containsString:sid]);
     NSTextField *reviewReply = (NSTextField *)confirmation.window.initialFirstResponder;
-    CHECK([reviewReply isKindOfClass:NSTextField.class]);
+    CHECK([reviewReply isKindOfClass:NSTextField.class] && [reviewReply.stringValue isEqual:@"Keep this composer draft"]);
     reviewReply.stringValue = @"Cancel";
     AnswerPicker(ui->_window, NSAlertThirdButtonReturn);
     CHECK(WaitingForReply(literalID, NO) && [gDraftQuestions[tab] isEqual:literalID] &&
@@ -594,7 +619,11 @@ static void TestQuestionBridge(CrabWindowController *ui, NSString *sid, NSPipe *
     NSString *page = [@"ps_" stringByAppendingString:tab];
     NSDictionary *turn = @{@"id":@"pt_private_chat", @"recipientSessionID":sid, @"question":@"Private context",
         @"createdAt":@(NSDate.date.timeIntervalSince1970), @"state":@"pending"};
-    gPrivatePageSessions = [@{page:@{@"id":page, @"tabId":tab, @"profileId":profile[@"id"], @"isPrivate":@YES, @"turns":@[turn]}} mutableCopy];
+    NSDictionary *older = @{@"id":@"pt_private_old", @"recipientSessionID":@"gone", @"recipientName":@"Earlier",
+        @"question":@"Previous request", @"state":@"disconnected"};
+    gPrivatePageSessions = [@{page:@{@"id":page, @"tabId":tab, @"profileId":profile[@"id"], @"isPrivate":@YES, @"turns":@[older,turn]}} mutableCopy];
+    RefreshWindowRequests(ui);
+    CHECK([ui->_chatText.string containsString:@"Disconnected · Earlier"] && [ui->_chatStatus.stringValue hasPrefix:@"Waiting for reply"]);
     send(@203, @"tools/call", @{@"name":@"select_page_session", @"arguments":@{@"turn_id":turn[@"id"]}});
     CHECK([receive(@203).description containsString:@"selected"]);
     NSString *privateID = ask(@204,@"First private question?");
@@ -729,6 +758,7 @@ static void TestApprovalBridge(NSString *executable) {
             RefreshChatPane(ui);
             return ui->_chatPermission && ui->_chatPendingPrompt.length && [ui->_chatText.string containsString:reason];
         });
+        CheckOpenChatPrompt(ui, reason, permissionWriter[@"id"]);
         CHECK(!confirmation && ui->_chatPermission);
         Choose(ui->_window, ^{ [ui reviewQuestion:nil]; });
         CHECK(confirmation && confirmation.buttons.count == 3 &&
@@ -760,7 +790,7 @@ static void TestApprovalBridge(NSString *executable) {
     RecordChatEdit(ui,pending);
     Choose(ui->_window,^{ [ui chatSend:ui->_chatPrimary]; });
     CHECK(WaitingForReply(pending,NO) && [ui->_chatInput.stringValue isEqual:@"Do not approve"]);
-    CHECK(confirmation && [ui->_chatPrimary.title isEqual:@"Review…"]);
+    CHECK(confirmation && [ui->_chatPrimary.title isEqual:@"Review Permission…"]);
     AnswerPicker(ui->_window, NSModalResponseAbort);
     ui->_chatInput.stringValue = @"Approve";
     RecordChatEdit(ui,pending);
@@ -813,6 +843,51 @@ static void TestApprovalBridge(NSString *executable) {
     NSDictionary *summary = receive(@6);
     CHECK(![summary[@"isError"] boolValue] && [summary.description containsString:@"Read the changes"]);
     TestSharedPage(ui,writer,send,receive);
+    // A public turn stores only the receipt. The child must fetch the reviewed
+    // pixel from AppKit through the same proxy that receive() pumps.
+    NSString *tab = ui->_activeTab, *tid = @"pt_bridge_snip", *sid = writer[@"id"];
+    NSString *page = [@"ps_" stringByAppendingString:tab];
+    NSString *png = @"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+    NSDictionary *receipt = @{@"width":@1, @"height":@1, @"bytes":@69};
+    NSDictionary *context = @{@"tabId":tab, @"url":@"https://snip.example.test", @"title":@"Snip",
+                              @"scope":@"snip", @"text":@"", @"snip":receipt};
+    NSNumber *now = @(NSDate.date.timeIntervalSince1970);
+    NSDictionary *turn = @{@"id":tid, @"recipientSessionID":sid, @"recipientName":@"Pixel reader", @"context":context, @"question":@"Which colour?",
+                           @"state":@"pending", @"createdAt":now, @"updatedAt":now};
+    id savedPages = LoadPageSessionsRoot()[@"base"];
+    NSData *savedChat = [NSData dataWithContentsOfFile:ChatLogPath()];
+    CHECK(savedPages && !gSentSnips[tid] && EnqueueTurn(ui, turn, NO, nil));
+    gSentSnips[tid] = @{@"recipient":sid, @"page":page, @"expires":@(now.doubleValue + 300), @"png":png, @"receipt":receipt};
+    RefreshWindowRequests(ui);
+    CHECK([ui->_chatStatus.stringValue isEqual:@"Waiting for reply · Pixel reader"]);
+    send(@11, @"tools/call", @{@"name":@"select_page_session", @"arguments":@{@"turn_id":tid}});
+    CHECK([PromptData(receive(@11))[@"page_session_id"] isEqual:page]);
+    send(@12, @"tools/call", @{@"name":@"get_person_turns", @"arguments":@{}});
+    NSDictionary *pull = receive(@12), *batch = PromptData(pull);
+    NSArray *content = pull[@"content"];
+    CHECK([batch[@"image_turn_id"] isEqual:tid] && [batch[@"turns"] count] == 1 && gSentSnips[tid] &&
+          [batch[@"turns"][0][@"id"] isEqual:tid] && [batch[@"turns"][0][@"state"] isEqual:@"received"] &&
+          [batch[@"turns"][0][@"question"] isEqual:turn[@"question"]]);
+    CHECK(content.count == 2 && [content[0][@"type"] isEqual:@"text"] && ![content[0][@"text"] containsString:png] &&
+          ![pull[@"structuredContent"][@"data"] containsString:png] && [content[1][@"type"] isEqual:@"image"] &&
+          [content[1][@"mimeType"] isEqual:@"image/png"] && [content[1][@"data"] isEqual:png]);
+    NSString *answerText = @"One red pixel.";
+    send(@13, @"tools/call", @{@"name":@"answer_turn", @"arguments":@{@"turn_id":tid, @"answer":answerText}});
+    CHECK([PromptData(receive(@13))[@"answer"] isEqual:answerText]);
+    RefreshAgentMode(ui);
+    RefreshChatPane(ui);
+    CHECK([ui->_chatText.string containsString:@"Answer · Pixel reader"] && [ui->_chatText.string containsString:answerText]);
+    CHECK(![ui->_chatStatus.stringValue containsString:@"Waiting for reply"]);
+    NSDictionary *answered = [PageSessionRecordForTab(tab)[@"turns"] lastObject];
+    CHECK([answered[@"id"] isEqual:tid] && [answered[@"state"] isEqual:@"answered"] &&
+          [answered[@"answer"] isEqual:answerText] && !gSentSnips[tid]);
+    CHECK(savedPages == NSNull.null ? unlink(PageSessionsPath().fileSystemRepresentation) == 0 :
+          BNKWritePrivateData(PageSessionsPath(), savedPages));
+    CHECK(savedChat ? BNKWritePrivateData(ChatLogPath(), savedChat) : unlink(ChatLogPath().fileSystemRepresentation) == 0);
+    [gSeenTurnIds removeObject:tid];
+    ui->_chatRaw = nil;
+    RefreshAgentMode(ui);
+    puts("Snip delivery: addressed child received exactly one reviewed PNG, answered once and released the image.");
     TestQuestionBridge(ui,writer[@"id"],input,send,receive);
     Until(^BOOL{ return !agent.running; });
     CHECK(agent.terminationStatus == 0 && !LiveAgentSessions(YES).count && !NSApp.active);

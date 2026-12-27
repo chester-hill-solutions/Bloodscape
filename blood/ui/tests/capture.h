@@ -521,8 +521,6 @@ static void TestFollowUp(CrabWindowController *ui, TestWorkPanel *review, NSDict
     [host.contentView addSubview:ui->_followUpButton];
     [host.contentView addSubview:ui->_reviseButton];
     NSMutableDictionary *reply = [PageSessionRecordForTab(tab)[@"turns"][0] mutableCopy];
-    reply[@"state"] = @"answered";
-    reply[@"answeredAt"] = @1;
     void (^answerWith)(NSString *) = ^(NSString *text) {
         NSMutableDictionary *root = LoadPageSessionsRoot();
         NSMutableArray *sessions = [root[@"sessions"] mutableCopy];
@@ -535,6 +533,15 @@ static void TestFollowUp(CrabWindowController *ui, TestWorkPanel *review, NSDict
         root[@"sessions"] = sessions;
         CHECK(SavePageSessionsRoot(root));
     };
+    NSData *log = [NSData dataWithContentsOfFile:ChatLogPath()];
+    reply[@"createdAt"] = @(NSDate.date.timeIntervalSince1970 - 301);
+    reply[@"state"] = @"received";
+    answerWith(@"");
+    RefreshPageRequests(YES);
+    CHECK([ui->_chatText.string containsString:@"Expired · Test writer"] && !ui->_turnStatus);
+    CHECK([log isEqual:[NSData dataWithContentsOfFile:ChatLogPath()]]);
+    reply[@"state"] = @"answered";
+    reply[@"answeredAt"] = @1;
     NSString *text = @"A 🦀 passage to review";
     answerWith(text);
     RefreshPageThreadPanel(ui);
@@ -627,6 +634,115 @@ static id ReviewControl(NSView *view, SEL action) {
     return nil;
 }
 
+static void TestClipCollision(CrabWindowController *ui, TestWorkPanel *panel, void (^dismiss)(void)) {
+    NSString *tab = ui->_activeTab, *page = [@"ps_" stringByAppendingString:tab];
+    CrabClipDraft *clip = gClipDrafts[tab];
+    CrabSnip *snip = clip.snip;
+    NSString *note = clip.note;
+    NSData *log = [NSData dataWithContentsOfFile:ChatLogPath()];
+    CrabWindowController *focused = gFocusedWindow;
+    BOOL hidden = ui->_chatPane.hidden;
+    BOOL priorPermission = ui->_chatPermission;
+    ui->_chatPane.hidden = NO;
+    CHECK(snip && note.length && !clip.composerNote.length && !gDraftQuestions[tab]);
+    for (NSString *qid in @[@"q_801", @"q_802"]) {
+        BOOL permission = [qid isEqual:@"q_802"];
+        NSString *reply = permission ? @"Approve" : @"Only for the asking agent";
+        NSString *slot = PromptReplyPath(qid);
+        CHECK(![NSFileManager.defaultManager fileExistsAtPath:slot]);
+        CHECK(BNKWritePrivateData(slot, NSData.data));
+        CHECK(AppendPrivateLine(ChatLogPath(), @{@"role":@"question", @"id":qid, @"sessionID":@"reader",
+            @"page_session_id":page, @"expiresAt":@(NSDate.date.timeIntervalSince1970 + 120),
+            @"kind":permission ? @"permission" : @"question", @"capability":@"read:page", @"text":@"Continue?"}));
+        NSData *pendingLog = [NSData dataWithContentsOfFile:ChatLogPath()];
+        RefreshChatPane(ui);
+        CHECK([ui->_chatPendingPrompt isEqual:qid] && ui->_chatPermission == permission);
+        Choose(ui->_window, ^{
+            // The reply was already addressed to this agent when the Snip arrived.
+            [gClipDrafts removeObjectForKey:tab];
+            ClipsChanged(tab);
+            CHECK([ui->_window makeFirstResponder:ui->_chatInput]);
+            NSTextView *field = (id)ui->_chatInput.currentEditor;
+            [field insertText:reply replacementRange:NSMakeRange(0,field.string.length)];
+            CHECK([gDraftQuestions[tab] isEqual:qid]);
+            gClipDrafts[tab] = clip;
+            ClipsChanged(tab);
+            CHECK([ui->_chatStatus.stringValue containsString:@"Reply draft"] && [ui->_chatStatus.stringValue containsString:@"Separate"]);
+            CHECK([gDraftQuestions[tab] isEqual:qid]);
+            if (!permission) {
+                NSDictionary *active = gCooperation;
+                NSMutableDictionary *paused = [active mutableCopy];
+                paused[@"agentsPaused"] = @YES;
+                gCooperation = paused;
+                CHECK(UpdateChatAction(ui) == ChatSessions);
+                [ui chatSend:ui->_chatInput];
+                gCooperation = active;
+                CHECK(!ui->_pageConsent && !confirmation && WaitingForReply(qid,NO));
+                NSString *path = [gSupportPath stringByAppendingPathComponent:@"agent-sessions.json"];
+                NSDictionary *connected = ReadJSONFile(path);
+                CHECK(WritePrivateJSON(path, @{@"sessions":@[]}));
+                RefreshAgentMode(ui);
+                CHECK(!ui->_hasRecipient);
+                [ui chatSend:ui->_chatInput];
+                CHECK(!ui->_pageConsent && !confirmation && WaitingForReply(qid,NO));
+                CHECK(WritePrivateJSON(path, connected));
+                RefreshAgentMode(ui);
+                CHECK(ui->_hasRecipient && [field.string isEqual:reply] && gClipDrafts[tab] == clip);
+            }
+            NSUInteger intent = ui->_captureIntent;
+            CHECK([ui control:ui->_chatInput textView:field doCommandBySelector:@selector(insertNewline:)]);
+            CHECK(ui->_captureIntent == intent && !ui->_pageConsent && !confirmation && WaitingForReply(qid,NO));
+            CHECK([field.string isEqual:reply] && ui->_chatPrimary.enabled);
+            [ui chatSend:ui->_chatPrimary];
+        });
+        CrabShareEditor *review = (id)ui->_pageConsent.contentViewController;
+        CHECK(review.clip && review.draft == clip && !review.sending && !confirmation);
+        CHECK([review.note.stringValue isEqual:note] && !clip.composerNote.length);
+        if (!permission) {
+            Choose(panel, ^{
+                CHECK([panel makeFirstResponder:review.note]);
+                NSTextView *field = (id)review.note.currentEditor;
+                [field insertText:@" once" replacementRange:NSMakeRange(field.string.length,0)];
+            });
+            note = [note stringByAppendingString:@" once"];
+            CHECK([clip.note isEqual:note]);
+        }
+        dismiss();
+        BindWindowCommands(ui);
+        CHECK(gQuestionMenu.enabled && gQuestionMenu.target == ui);
+        Choose(ui->_window, ^{ [ui reviewQuestion:gQuestionMenu]; });
+        CHECK(confirmation && confirmation == ui->_questionSheet && !ui->_pageConsent);
+        AnswerPicker(ui->_window, NSModalResponseAbort);
+        CHECK(WaitingForReply(qid,NO) && [pendingLog isEqual:[NSData dataWithContentsOfFile:ChatLogPath()]]);
+        CHECK([gDraftQuestions[tab] isEqual:qid] && [gChatDrafts[tab] isEqual:reply] && [ui->_chatInput.stringValue isEqual:reply]);
+        CHECK(gClipDrafts[tab] == clip && clip.snip == snip && [clip.note isEqual:note] && !clip.composerNote.length);
+        CHECK(![PageSessionRecordForTab(tab)[@"turns"] count] && !SharedContextsForSession(page,NO).count);
+        CHECK([ui->_window makeFirstResponder:gViews[tab]]);
+        ClearSentDraft(ui,tab);
+        // Starting a fresh draft with the Snip attached targets the clip.
+        // Leave it unsubmitted so the existing review note stays independent.
+        Choose(ui->_window, ^{
+            CHECK([ui->_window makeFirstResponder:ui->_chatInput]);
+            NSTextView *field = (id)ui->_chatInput.currentEditor;
+            [field insertText:@"A separate Snip note" replacementRange:NSMakeRange(0,field.string.length)];
+            CHECK([gDraftQuestions[tab] isEqual:@""] && [ui->_chatPendingPrompt isEqual:qid]);
+            CHECK(ui->_hasRecipient && ui->_chatPrimary.enabled && [ui->_chatPrimary.title isEqual:@"Review Snip…"]);
+            CHECK([ui->_window makeFirstResponder:gViews[tab]]);
+        });
+        ClearSentDraft(ui,tab);
+        CHECK([clip.note isEqual:note] && !clip.composerNote.length && WaitingForReply(qid,NO));
+        CHECK(!ui->_pageConsent && !confirmation);
+        CHECK([NSFileManager.defaultManager removeItemAtPath:slot error:nil]);
+    }
+    if (log) CHECK(BNKWritePrivateData(ChatLogPath(),log));
+    else CHECK([NSFileManager.defaultManager removeItemAtPath:ChatLogPath() error:nil]);
+    RefreshChatPane(ui);
+    ui->_chatPermission = priorPermission;
+    UpdateChatAction(ui);
+    BindWindowCommands(focused);
+    ui->_chatPane.hidden = hidden;
+}
+
 static void TestAttachmentNote(CrabWindowController *ui, TestWorkPanel *panel, CrabSnip *snip, void (^dismiss)(void)) {
     NSString *tab = ui->_activeTab;
     CrabShareEditor *editor = (id)ui->_pageConsent.contentViewController;
@@ -660,6 +776,24 @@ static void TestAttachmentNote(CrabWindowController *ui, TestWorkPanel *panel, C
     Choose(panel, ^{ [editor changeFormat:format]; });
     CHECK(draft.asElements && editor.note == note && field == note.currentEditor && field == panel.firstResponder);
     CHECK(NSEqualRanges(field.selectedRange,selected) && [field.string isEqual:message]);
+    draft.snip = snip;
+    while (draft.items.count < 4) [draft.items addObject:draft.items.firstObject];
+    [editor updatePreviews];
+    NSButton *zoom = ReviewControl(editor.view,@selector(toggleSnip:));
+    CHECK(editor.preferredContentSize.height <= 440 && zoom.enclosingScrollView.hasVerticalScroller);
+    // The offscreen host doesn't follow NSPopover.contentSize automatically.
+    [panel setContentSize:editor.preferredContentSize];
+    CHECK(NSContainsRect(editor.previewScroll.documentVisibleRect,
+        [zoom convertRect:zoom.bounds toView:editor.previewScroll.documentView]));
+    Choose(panel, ^{ [editor toggleSnip:zoom]; });
+    CHECK(editor.enlarged && editor.preferredContentSize.height <= 440 && field == panel.firstResponder);
+    NSView *stack = editor.previewScroll.documentView;
+    [stack scrollPoint:NSZeroPoint];
+    CHECK(NSContainsRect(editor.previewScroll.documentVisibleRect,stack.subviews.lastObject.frame));
+    CHECK(NSEqualRanges(field.selectedRange,selected) && !note.enclosingScrollView && !editor.send.enclosingScrollView);
+    [draft.items removeObjectsInRange:NSMakeRange(1,3)];
+    draft.snip = nil;
+    [editor updatePreviews];
     [editor.recipientMenu selectItemAtIndex:1];
     Choose(WindowWithID(@"one")->_window, ^{ [editor choose:editor.recipientMenu]; });
     CHECK(!draft.recipient && !editor.send.enabled && !editor.recipientMenu.selectedItem.representedObject);
@@ -687,13 +821,13 @@ static void TestAttachmentNote(CrabWindowController *ui, TestWorkPanel *panel, C
     CHECK(recovered && [recovered.note.stringValue isEqual:message] && !recovered.send.enabled);
     CHECK(recovered.draft != draft && !recovered.draft.recipient && !recovered.draft.items.count);
     dismiss();
-    NSButton *resume = ReviewControl(ui->_chatContextStack,@selector(reviewClips:));
+    NSButton *resume = ReviewControl(ui->_clipHost,@selector(reviewClips:));
     Choose(ui->_window, ^{ [ui reviewClips:resume]; });
     CHECK(ui->_pageConsent && [(CrabShareEditor *)ui->_pageConsent.contentViewController draft] == recovered.draft);
     dismiss();
     recovered.draft.snip = snip;
     ClipsChanged(tab);
-    Choose(ui->_window, ^{ [ui reviewClips:ReviewControl(ui->_chatContextStack,@selector(reviewClips:))]; });
+    Choose(ui->_window, ^{ [ui reviewClips:ReviewControl(ui->_clipHost,@selector(reviewClips:))]; });
     CrabShareEditor *image = (id)ui->_pageConsent.contentViewController;
     NSTextView *typing = (id)image.note.currentEditor;
     CHECK(typing && [typing.string isEqual:message]);
@@ -704,7 +838,9 @@ static void TestAttachmentNote(CrabWindowController *ui, TestWorkPanel *panel, C
     CHECK(image.enlarged && image.preferredContentSize.height > height);
     CHECK(typing == image.note.currentEditor && NSEqualRanges(typing.selectedRange,selected));
     dismiss();
-    NSButton *removeImage = ReviewControl(ui->_chatContextStack,@selector(removeClips:));
+    TestClipCollision(ui,panel,dismiss);
+    message = [message stringByAppendingString:@" once"];
+    NSButton *removeImage = ReviewControl(ui->_clipHost,@selector(removeClips:));
     CHECK(removeImage && [removeImage.accessibilityLabel isEqual:@"Remove attachments"]);
     Choose(WindowWithID(@"one")->_window, ^{ [ui removeClips:removeImage]; });
     CHECK(gClipDrafts[tab].snip == snip);
@@ -713,7 +849,7 @@ static void TestAttachmentNote(CrabWindowController *ui, TestWorkPanel *panel, C
         [ui removeClips:removeImage]; // A detached button cannot delete the remaining note.
     });
     CHECK(!gClipDrafts[tab].snip && [gClipDrafts[tab].note isEqual:message]);
-    NSButton *removeNote = ReviewControl(ui->_chatContextStack,@selector(removeClips:));
+    NSButton *removeNote = ReviewControl(ui->_clipHost,@selector(removeClips:));
     CHECK([removeNote.accessibilityLabel isEqual:@"Remove unsent note"]);
     Choose(ui->_window, ^{ [ui removeClips:removeNote]; });
     CHECK(!gClipDrafts[tab]);
@@ -848,6 +984,71 @@ static void TestPageActions(void) {
     TestAgentSetup *setup = [[TestAgentSetup alloc] initForWindow:ui];
     ui->_setupPanel = setup;
     setup.chosen = @"reader";
+    CrabClipDraft *staged = DraftForPage(PageSource(ui,page));
+    staged.snip = snip;
+    ClipsChanged(tid);
+    [setup refresh];
+    CHECK(ExistingConversation(ui) && [setup.review.title isEqual:@"Return to Snip…"] && !setup.question.enabled);
+    CHECK(!ui->_pageConsent && !staged.recipient && !ui->_chatInput.stringValue.length);
+    BOOL hiddenBeforeSetup = ui->_chatPane.hidden;
+    ui->_chatPane.hidden = NO;
+    expectedHandoff = window;
+    Choose(setup, ^{ [setup prepareQuestion:setup.review]; });
+    CHECK(setup.dismissed && !expectedHandoff && !setup.reading && !ui->_pageConsent && !staged.recipient);
+    CHECK(ui->_chatInput.currentEditor == window.firstResponder && !ui->_pageThreadPanel.visible);
+    [window.contentView layoutSubtreeIfNeeded];
+    NSButton *thumbnail = ReviewControl(ui->_clipHost,@selector(reviewClips:));
+    CHECK([[thumbnail.attributedTitle attribute:NSForegroundColorAttributeName atIndex:0 effectiveRange:nil] isEqual:NSColor.labelColor]);
+    for (NSButton *control in @[ReviewControl(ui->_clipHost,@selector(retakeSnip:)), ReviewControl(ui->_clipHost,@selector(removeClips:))])
+        CHECK(NSWidth(control.frame) >= 28 && NSHeight(control.frame) >= 28);
+    Choose(window, ^{
+        NSTextView *field = (id)ui->_chatInput.currentEditor;
+        [field insertText:@"Two bikes?" replacementRange:field.selectedRange];
+        [ui reviewClips:ReviewControl(ui->_clipHost,@selector(reviewClips:))];
+    });
+    CrabShareEditor *clipReview = (id)ui->_pageConsent.contentViewController;
+    CHECK(clipReview.clip && [clipReview.note.stringValue isEqual:@"Two bikes?"] && !clipReview.send.enabled);
+    Choose(review, ^{
+        NSTextView *field = (id)clipReview.note.currentEditor;
+        CHECK([clipReview.send.keyEquivalent isEqual:@"\r"] && clipReview.send.keyEquivalentModifierMask == NSEventModifierFlagCommand);
+        NSString *longNote = [@"First line\n" stringByPaddingToLength:650 withString:@"second line wraps " startingAtIndex:0];
+        [field insertText:longNote replacementRange:NSMakeRange(0,field.string.length)];
+        CHECK([staged.note isEqual:longNote] && [ui->_chatInput.stringValue isEqual:longNote]);
+        CHECK(NSHeight(field.visibleRect) >= 3 * [field.layoutManager defaultLineHeightForFont:field.font]);
+        CHECK(NSMinY(field.visibleRect) > 0 && NSMaxY(field.visibleRect) == NSHeight(field.bounds));
+        [field doCommandBySelector:@selector(insertNewline:)];
+        CHECK([field.string hasSuffix:@"\n"] && !clipReview.sending);
+        [clipReview.recipientMenu selectItemAtIndex:1];
+        [clipReview choose:clipReview.recipientMenu];
+        CHECK(clipReview.send.enabled);
+        NSString *limit = [@"" stringByPaddingToLength:4000 withString:@"é" startingAtIndex:0];
+        [field insertText:limit replacementRange:NSMakeRange(0,field.string.length)];
+        CHECK(clipReview.send.enabled);
+        [field insertText:@"x" replacementRange:field.selectedRange];
+        CHECK(!clipReview.send.enabled && [clipReview.status.stringValue isEqual:@"Note is too long"]);
+        [field insertText:@"Three bikes?" replacementRange:NSMakeRange(0,field.string.length)];
+        CHECK(clipReview.send.enabled);
+    });
+    dismiss();
+    CHECK([ui->_chatInput.stringValue isEqual:@"Three bikes?"] && [gChatDrafts[tid] isEqual:@"Three bikes?"]);
+    Choose(window, ^{
+        CHECK([window makeFirstResponder:ui->_chatInput]);
+        NSTextView *field = (id)ui->_chatInput.currentEditor;
+        [field insertText:@"Four bikes?" replacementRange:NSMakeRange(0,field.string.length)];
+        [ui chatSend:ui->_chatPrimary];
+    });
+    clipReview = (id)ui->_pageConsent.contentViewController;
+    CHECK(clipReview.draft == staged && [clipReview.note.stringValue isEqual:@"Four bikes?"]);
+    dismiss();
+    CHECK([window makeFirstResponder:page]);
+    PageClipsChanged(tid);
+    NSButton *stale = ReviewControl(ui->_clipHost,@selector(reviewClips:));
+    CHECK([stale.title isEqual:@"Page changed"] && [ui->_chatPrimary.title isEqual:@"Retake Snip"]);
+    DiscardClips(tid);
+    ClearSentDraft(ui,tid);
+    ui->_chatPane.hidden = hiddenBeforeSetup;
+    setup.dismissed = NO;
+    [setup refresh];
     setup.question.stringValue = @"My question";
     CHECK(ClosingWork(ui,tid)[@"edits"][@"unsent questions"]);
     CHECK(UnsentWork(ui,tid));
@@ -957,6 +1158,8 @@ static void TestPageActions(void) {
     Choose(review, ^{ [request submit:request.send]; });
     NSArray *turns = PageSessionRecordForTab(tid)[@"turns"];
     CHECK(request.sending && turns.count == 1);
+    CHECK([ui->_chatStatus.stringValue hasPrefix:@"Waiting for reply"] &&
+        [ui->_chatStatus.stringValue containsString:turns[0][@"recipientName"]]);
     CHECK([turns[0][@"sharedContexts"] isEqual:contexts] && [turns[0][@"recipientSessionID"] isEqual:@"reader"]);
     dismiss();
     TestFollowUp(ui, review, agent, dismiss);

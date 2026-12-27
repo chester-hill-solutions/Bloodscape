@@ -185,6 +185,7 @@ static NSArray *ChoiceRows(CrabWindowController *ui, CrabChoiceMode mode) {
 @property(nonatomic) BOOL pending;
 - (BOOL)ownsFocus;
 - (void)filter;
+- (void)relayout;
 - (void)accept:(id)sender;
 - (void)showOrder:(NSArray *)order;
 - (BOOL)handle:(SEL)command;
@@ -290,17 +291,20 @@ static BOOL ChooserContainsClick(CrabWindowController *ui, NSEvent *event) {
     key.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
     key.textColor = NSColor.secondaryLabelColor;
     key.alignment = NSTextAlignmentRight;
+    key.autoresizingMask = NSViewMinXMargin;
     key.frame = NSMakeRect(width-109,floor((height-17)/2),98,17);
     [cell addSubview:key];
     NSTextField *title = [NSTextField labelWithString:SingleLineLabel(item[@"title"],220)];
     title.font = [NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
     title.lineBreakMode = NSLineBreakByTruncatingTail;
+    title.autoresizingMask = NSViewWidthSizable;
     title.frame = NSMakeRect(39,compact ? floor((height-19)/2) : 20,width-150,19);
     title.textColor = enabled ? NSColor.labelColor : NSColor.disabledControlTextColor;
     cell.textField = title;
     [cell addSubview:title];
     if (!compact) {
         NSTextField *detail = [NSTextField labelWithString:SingleLineLabel(item[@"detail"],240)];
+        detail.autoresizingMask = NSViewWidthSizable;
         detail.frame = NSMakeRect(39,3,width-150,17);
         detail.lineBreakMode = NSLineBreakByTruncatingMiddle;
         detail.font = [NSFont systemFontOfSize:11];
@@ -376,6 +380,17 @@ static BOOL ChooserContainsClick(CrabWindowController *ui, NSEvent *event) {
     self.hidden = address && !_results.count;
     _empty.hidden = _results.count > 0;
     _scroll.hidden = !_empty.hidden;
+    [self relayout];
+    [_table reloadData];
+    [_table deselectAll:nil];
+    if (_results.count && !address) [_table selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];
+    if (_results.count) [_table scrollRowToVisible:0];
+}
+// Resizing must leave the current ranking, selection and scroll position alone.
+- (void)relayout {
+    CrabWindowController *ui = self.owner;
+    if (!ui || ui->_chooser != self) return;
+    BOOL address = _mode==ChoiceAddress;
     NSView *root = ui->_window.contentView;
     NSRect anchor = [ui->_address convertRect:ui->_address.bounds toView:root];
     CGFloat width = MIN(NSWidth(root.bounds)-36, address ? MAX(430,NSWidth(anchor)) : 556);
@@ -388,10 +403,6 @@ static BOOL ChooserContainsClick(CrabWindowController *ui, NSEvent *event) {
     _scroll.frame = NSMakeRect(7,top,width-14,height-top-8);
     _empty.frame = NSMakeRect(9,top+12,width-18,21);
     _table.tableColumns.firstObject.width = NSWidth(_scroll.contentView.bounds);
-    [_table reloadData];
-    [_table deselectAll:nil];
-    if (_results.count && !address) [_table selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];
-    if (_results.count) [_table scrollRowToVisible:0];
     self.needsDisplay=YES;
 }
 - (void)controlTextDidChange:(NSNotification *)note { (void)note; [self filter]; }

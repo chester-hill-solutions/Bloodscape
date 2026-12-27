@@ -113,6 +113,9 @@
     NSTimeInterval _chatPromptExpiry;
     BOOL _chatPermission;
     NSStackView *_chatContextStack;
+    NSView *_clipHost;
+    NSLayoutConstraint *_emptyClipHeight;
+    NSString *_turnStatus;
     NSButton *_sharePageButton;
     NSArray *_chatContextRows;
     NSString *_chatContextSignature;
@@ -203,6 +206,7 @@
 - (void)chatSend:(id)sender;
 - (void)shareSelection:(id)sender;
 - (void)snip:(id)sender;
+- (void)retakeSnip:(NSButton *)sender;
 - (void)reviewClips:(id)sender;
 - (void)removeClips:(id)sender;
 - (void)toggleSaveConversation:(id)sender;
