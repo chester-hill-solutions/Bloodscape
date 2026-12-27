@@ -31,6 +31,8 @@ static NSString * const CrabTabType = @"com.crabscape.tab";
 @property (nonatomic, copy) NSString *findQuery;
 @property (nonatomic, copy) NSString *addressDraft;
 @property (nonatomic) NSRange addressSelection;
+@property (nonatomic, strong) NSValue *replySelection;
+@property (nonatomic, copy) NSDictionary *draftRecipient;
 @property (nonatomic, copy) NSString *setupQuestion;
 @property (nonatomic, copy) NSString *setupRecipient;
 @property (nonatomic) NSRange setupSelection;
@@ -286,25 +288,16 @@ static NSColor *SidebarFillColor(void) {
 }
 @end
 
-@interface CrabSidebarView : NSView
+@interface CrabSidebarView : CrabPanelView
 @end
 @implementation CrabSidebarView
-- (instancetype)initWithFrame:(NSRect)frame {
-    self = [super initWithFrame:frame];
-    if (self) {
-        self.wantsLayer = YES;
-        self.layer.backgroundColor = SidebarFillColor().CGColor;
-    }
-    return self;
-}
-- (BOOL)isOpaque { return YES; }
-- (BOOL)wantsUpdateLayer { return YES; }
-- (void)updateLayer {
-    self.layer.backgroundColor = SidebarFillColor().CGColor;
-}
-- (void)viewDidChangeEffectiveAppearance {
-    [super viewDidChangeEffectiveAppearance];
-    self.layer.backgroundColor = SidebarFillColor().CGColor;
+- (void)refreshContrast:(NSNotification *)note {
+    [super refreshContrast:note];
+    self.material = NSVisualEffectMaterialSidebar;
+    [self.effectiveAppearance performAsCurrentDrawingAppearance:^{
+        CGFloat opacity = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceTransparency ? 1 : .72;
+        self.layer.backgroundColor = [SidebarFillColor() colorWithAlphaComponent:opacity].CGColor;
+    }];
 }
 @end
 
@@ -845,7 +838,7 @@ static void RefreshChatPane(CrabWindowController *ui) {
     }
     ui->_chatPendingPrompt = pending;
     if (!pending) ui->_chatPromptEvent = nil;
-    if (ui->_chatInput) ui->_chatInput.placeholderString = pending.length ? (ui->_chatPermission ? @"Approve, Decline or Cancel" : @"Answer the agent…") : @"Message the agent…";
+    if (ui->_chatInput) ui->_chatInput.placeholderString = pending.length ? (ui->_chatPermission ? @"Review this permission…" : @"Answer the agent…") : @"Ask about this page…";
     if (ui->_chatStatus) ui->_chatStatus.stringValue = pending.length ? @"Waiting for your reply" : (events.count ? @"Agent channel" : @"Idle");
     RefreshReadingText(ui->_chatText, out, [ui->_chatPage isEqual:currentPage], YES);
     ui->_chatPage = currentPage;
@@ -911,6 +904,61 @@ static void RecordPersonAudit(NSString *tool, NSArray<NSString *> *targetIds, NS
 }
 
 
+// Store the selection with the live page, never with persisted chat history.
+@interface CrabReplyField : NSTextField
+@end
+@implementation CrabReplyField
+- (BOOL)becomeFirstResponder {
+    if (![super becomeFirstResponder]) return NO;
+    CrabWindowController *ui = (id)self.delegate;
+    NSValue *saved = ActiveBrowserPage(ui).replySelection;
+    if (saved && NSMaxRange(saved.rangeValue) <= self.stringValue.length && ![(NSTextView *)self.currentEditor hasMarkedText])
+        self.currentEditor.selectedRange = saved.rangeValue;
+    return YES;
+}
+@end
+
+static NSArray *SendableContexts(NSString *psid, BOOL private);
+typedef NS_ENUM(NSInteger, ChatAction) { ChatUnavailable, ChatReviewPage, ChatReviewQuestion, ChatReply };
+
+static ChatAction UpdateChatAction(CrabWindowController *ui) {
+    NSString *tab = ui->_activeTab ?: @"";
+    NSString *text = [ui->_chatInput.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSString *target = gDraftQuestions[tab];
+    BOOL pending = ui->_chatPendingPrompt.length && (!target || target.length);
+    NSString *label, *help;
+    ChatAction action = ChatUnavailable;
+    if ([gCooperation[@"agentsPaused"] boolValue]) {
+        label = @"Paused"; help = @"Resume agents in Agent Sessions. Your draft stays here.";
+    } else if (target.length && ![target isEqual:ui->_chatPendingPrompt]) {
+        label = @"Closed"; help = @"This question closed. Clear your draft to start a new message.";
+    } else if (pending && !PromptControlCurrent(ui->_chatPromptEvent)) {
+        label = @"Unavailable"; help = @"This session can no longer receive replies.";
+    } else if (pending && (ui->_chatPermission || !text.length)) {
+        label = @"Review…"; help = ui->_chatPermission ? @"Review permission for this session" : @"Review the agent’s question";
+        action = ChatReviewQuestion;
+    } else if (pending) {
+        label = @"Reply"; help = @"Send this answer to the asking session without page content";
+        action = ChatReply;
+    } else if (!tab.length) {
+        label = @"No Page"; help = @"Open a page to ask about it.";
+    } else if (!ui->_hasRecipient) {
+        label = @"Offline"; help = @"Connect an agent with questions enabled in Agent Sessions.";
+    } else if (!text.length && !gClipDrafts[tab] && (!ui->_chatContextRows.count ||
+               !SendableContexts([@"ps_" stringByAppendingString:tab],ActiveProfileIncognito(ui)).count)) {
+        label = @"Review…"; help = @"Write a question or attach a current page first.";
+    } else if (!gViews[tab] || [gViews[tab] isLoading]) {
+        label = @"Loading"; help = @"Wait for this page to finish loading.";
+    } else {
+        label = @"Review…"; help = @"Review the page snapshot and choose a recipient before sending";
+        action = ChatReviewPage;
+    }
+    NSButton *button = ui->_chatPrimary;
+    if (![button.title isEqual:label]) button.title = label;
+    button.enabled = action != ChatUnavailable;
+    button.toolTip = button.accessibilityLabel = help;
+    return action;
+}
 static void RecordChatEdit(CrabWindowController *ui, NSString *target) {
     NSString *tab = ui->_activeTab;
     if (!tab.length || !ui->_chatInput) return;
@@ -922,6 +970,7 @@ static void RecordChatEdit(CrabWindowController *ui, NSString *target) {
     else if (!gDraftQuestions[tab]) gDraftQuestions[tab] = target ?: @"";
     [gChatDraftEdited addObject:tab];
     ScheduleSavedConversationSync(ui,tab);
+    UpdateChatAction(ui);
 }
 
 static void ClearSentDraft(CrabWindowController *ui, NSString *tabId) {
@@ -930,6 +979,8 @@ static void ClearSentDraft(CrabWindowController *ui, NSString *tabId) {
     [gDraftQuestions removeObjectForKey:tabId];
     [gChatDraftEdited addObject:tabId];
     if ([ui->_activeTab isEqual:tabId]) {
+        ActiveBrowserPage(ui).replySelection = nil;
+        ActiveBrowserPage(ui).draftRecipient = nil;
         ui->_chatInput.stringValue = @"";
         FitChatDraft(ui);
     }
@@ -1004,7 +1055,7 @@ static void SendChatMessage(CrabWindowController *ui, NSString *raw) {
         return;
     }
     if (!pending.length && ReviewClips(ui, text)) return;
-    if (!text.length) return;
+    if (!text.length && !ui->_chatContextRows.count) return;
     if (!pending.length) {
         PreparePageRequest(ui, text, nil);
         return;
@@ -1012,12 +1063,38 @@ static void SendChatMessage(CrabWindowController *ui, NSString *raw) {
     if (DeliverPrompt(ui, ui->_chatPromptEvent, text)) ClearSentDraft(ui, ui->_activeTab);
 }
 
+static void LayoutPanes(CrabWindowController *ui);
+static NSMenuItem *gSidebarMenu, *gAgentPaneMenu;
+
+static void UpdatePaneCommand(NSButton *button, NSMenuItem *item, NSString *title) {
+    button.toolTip = button.accessibilityLabel = title;
+    item.title = title;
+}
+
+static void UpdatePaneCommands(CrabWindowController *ui) {
+    BOOL front = ui == FrontWindow();
+    UpdatePaneCommand(ui->_sidebarToggle, front ? gSidebarMenu : nil,
+        ui->_sidebarView.hidden ? @"Show Sidebar" : @"Hide Sidebar");
+    UpdatePaneCommand(ui->_agentToggle, front ? gAgentPaneMenu : nil,
+        ui->_chatPane.hidden ? @"Show Agent" : @"Hide Agent");
+}
+
+// Keep the pane contents at their natural width, even offscreen. Collapsing
+// their children to zero would rewrap text and lose the reader's position.
 static void UpdateChatVisibility(CrabWindowController *ui) {
-    if (!ui->_chatPane || !ui->_window) return;
-    BOOL show = (ui->_window.frame.size.width >= 1180.0);
-    ui->_chatPane.hidden = !show;
-    ui->_chatDivider.hidden = !show;
-    if (ui->_chatWidthConstraint) ui->_chatWidthConstraint.constant = show ? 300.0 : 0.0;
+    if (!ui->_chatPane || !ui->_window || !ui->_sidebarInset) return;
+    BOOL sidebar = !ui->_sidebarCollapsed, agent = !ui->_agentHidden;
+    if (sidebar && agent && ui->_window.contentView.bounds.size.width < 1150) {
+        agent = ui->_agentFirst || ui->_chatInput.currentEditor != nil;
+        sidebar = !agent;
+    }
+    ui->_sidebarView.hidden = ui->_sidebarDividerView.hidden = !sidebar;
+    ui->_chatPane.hidden = ui->_chatDivider.hidden = !agent;
+    ui->_sidebarInset.constant = sidebar ? 0 : -250;
+    ui->_agentInset.constant = agent ? 0 : 300;
+    [ui->_window.contentView layoutSubtreeIfNeeded];
+    LayoutPanes(ui);
+    UpdatePaneCommands(ui);
 }
 
 static NSString *LibraryStore(NSDictionary *op) {
@@ -1346,7 +1423,8 @@ static void RefreshChatContextStrip(CrabWindowController *ui) {
         [v removeFromSuperview];
     }
     ui->_sharePageButton.enabled = (tabId.length > 0);
-    ui->_chatContextStack.hidden = (tabId.length == 0);
+    ui->_contextScroll.hidden = !tabId.length || ui->_workSwitcher.selectedSegment == 1;
+    ui->_contextHeight.constant = 0;
     if (!tabId.length) return;
     NSMutableArray<NSView *> *rows = [NSMutableArray array];
     NSView *ownRow = [[NSView alloc] initWithFrame:NSZeroRect];
@@ -1408,6 +1486,8 @@ static void RefreshChatContextStrip(CrabWindowController *ui) {
         [ui->_chatContextStack addArrangedSubview:row];
         [row.widthAnchor constraintEqualToAnchor:ui->_chatContextStack.widthAnchor].active = YES;
     }
+    ui->_contextHeight.constant = MIN(104, ui->_chatContextStack.fittingSize.height);
+    UpdateChatAction(ui);
 }
 
 static void ShareTabWithPageChat(CrabWindowController *ui, NSString *sourceTabId, NSString *targetTabId) {
@@ -1859,26 +1939,27 @@ static void SyncSavedConversationForTabIfSaved(CrabWindowController *ui, NSStrin
 }
 
 static void UpdateChatSaveButton(CrabWindowController *ui) {
-    if (!ui->_chatSaveButton) return;
+    if (!ui->_saveConversation) return;
     NSString *tabId = ui->_activeTab ?: @"";
     NSDictionary *owner = tabId.length ? FindTabOwner(tabId) : nil;
     BOOL unavailable = (!tabId.length || !owner || [owner[@"isIncognito"] boolValue]);
-    if (ui->_pageThreadButton) ui->_pageThreadButton.enabled = tabId.length > 0;
+    if (ui->_pageThread) ui->_pageThread.enabled = tabId.length > 0;
     if (unavailable) {
-        ui->_chatSaveButton.title = @"Save";
-        ui->_chatSaveButton.enabled = NO;
-        ui->_chatSaveButton.toolTip = tabId.length ? @"Private conversations are not saved" : @"Open a page to save its conversation";
-        [ui->_chatSaveButton setAccessibilityLabel:ui->_chatSaveButton.toolTip];
+        ui->_saveConversation.title = @"Save Conversation";
+        ui->_saveConversation.state = NSControlStateValueOff;
+        ui->_saveConversation.enabled = NO;
+        ui->_saveConversation.toolTip = tabId.length ? @"Private conversations are not saved" : @"Open a page to save its conversation";
+        [ui->_saveConversation setAccessibilityLabel:ui->_saveConversation.toolTip];
         return;
     }
     NSString *profileId = owner[@"profileId"] ?: @"";
     NSString *psid = [@"ps_" stringByAppendingString:tabId];
     BOOL saved = FindSavedThreadInArchive(gSavedConversations, psid, profileId) != nil;
-    ui->_chatSaveButton.enabled = YES;
-    ui->_chatSaveButton.title = saved ? @"Stop Saving" : @"Save";
-    ui->_chatSaveButton.contentTintColor = gConversationsArchiveError.length ? NSColor.systemOrangeColor : nil;
-    ui->_chatSaveButton.toolTip = gConversationsArchiveError ?: (saved ? @"Saved on this Mac — click to stop saving" : @"Save this conversation on this Mac");
-    [ui->_chatSaveButton setAccessibilityLabel:saved ? @"Stop saving conversation" : @"Save conversation"];
+    ui->_saveConversation.enabled = YES;
+    ui->_saveConversation.title = saved ? @"Stop Saving Conversation" : @"Save Conversation";
+    ui->_saveConversation.state = saved ? NSControlStateValueOn : NSControlStateValueOff;
+    ui->_saveConversation.toolTip = gConversationsArchiveError ?: (saved ? @"Saved on this Mac — click to stop saving" : @"Save this conversation on this Mac");
+    [ui->_saveConversation setAccessibilityLabel:saved ? @"Stop saving conversation" : @"Save conversation"];
 }
 
 static NSString *CooperationFilePath(void) {
@@ -2552,7 +2633,13 @@ static void UpdateSideWork(CrabWindowController *ui) {
     NSDictionary *item = ui->_sideWorkPicker.selectedItem.representedObject;
     ui->_sideWorkPicker.enabled = item != nil;
     ui->_sideReview.enabled = item != nil && !gWorkLoadError;
-    if (!item) [ui->_sideWorkPicker addItemWithTitle:@"No open work"];
+    if (!item) {
+        [ui->_sideWorkPicker addItemWithTitle:@"No open work"];
+        ui->_sideWorkText.string = gWorkLoadError ?: @"No work items are ready to review. When an agent creates work, it will appear here.";
+        ui->_sideWorkText.textColor = NSColor.secondaryLabelColor;
+        return;
+    }
+    ui->_sideWorkText.textColor = NSColor.textColor;
     RefreshReadingText(ui->_sideWorkText, WorkDetail(ui, item, YES), [previous isEqual:item[@"id"]], NO);
 }
 
@@ -3030,7 +3117,8 @@ static void SaveActiveSpaceState(CrabWindowController *ui) {
 
 static NSDictionary *WindowPlacement(CrabWindowController *ui) {
     return @{@"id":ui->_windowId, @"frame":ui->_window.stringWithSavedFrame,
-             @"sidebarCollapsed":@(ui->_sidebarCollapsed)};
+             @"sidebarCollapsed":@(ui->_sidebarCollapsed), @"agentHidden":@(ui->_agentHidden),
+             @"agentFirst":@(ui->_agentFirst)};
 }
 
 // Never modify a live tab or the undo stack while projecting a checkpoint.
@@ -3152,6 +3240,8 @@ static BOOL FinishQuit(void) {
 }
 
 static BOOL DropOnPane(CrabWindowController *ui, NSString *pid, id<NSDraggingInfo> sender) {
+    NSView *target = ui->_paneViews[pid];
+    if (!target || target.hidden) return NO;
     NSString *tid = [sender.draggingPasteboard stringForType:CrabTabType];
     CrabWindowController *from = ControllerForTab(tid);
     if (!from || sender.draggingSource != from->_table || !pid.length) return NO;
@@ -3230,7 +3320,8 @@ static void RememberLinkInput(CrabBrowserWindow *window, NSEvent *event);
         if (!hit && ui && !ui->_retired && ui->_paneViews.count > 1 && !self.attachedSheet) {
             NSPoint point = [ui->_paneHost convertPoint:event.locationInWindow fromView:nil];
             for (NSString *pid in ui->_paneViews) {
-                if (!NSPointInRect(point, ui->_paneViews[pid].frame)) continue;
+                NSView *pane = ui->_paneViews[pid];
+                if (pane.hidden || !NSPointInRect(point, pane.frame)) continue;
                 NSString *tid = ui->_paneItems[pid];
                 if (tid.length && ![tid isEqual:ui->_activeTab]) SelectTab(ui, tid);
                 break;
@@ -3285,7 +3376,17 @@ static void LayoutNode(CrabWindowController *ui, NSDictionary *node, NSRect rect
 
 static void LayoutPanes(CrabWindowController *ui) {
     if (!ui->_paneHost) return;
-    LayoutNode(ui, ui->_layout, ui->_paneHost.bounds);
+
+    // Hidden panes stay mounted, attached to their live WKWebViews, and keep
+    // their last layout frames. Only visibility and interaction change.
+    BOOL canHide = ui->_paneViews.count > 1 && ui->_activePane && ui->_paneViews[ui->_activePane];
+    if (canHide && ui->_otherPanesHidden) ui->_paneViews[ui->_activePane].frame = ui->_paneHost.bounds;
+    else LayoutNode(ui, ui->_layout, ui->_paneHost.bounds);
+    if (!canHide) ui->_otherPanesHidden = NO;
+    for (NSString *pid in ui->_paneViews) {
+        NSView *pane = ui->_paneViews[pid];
+        pane.hidden = canHide && ui->_otherPanesHidden && ![pid isEqual:ui->_activePane];
+    }
 }
 
 static void TrackWebView(CrabWindowController *ui, NSString *tid, WKWebView *web);
@@ -3442,6 +3543,7 @@ static NSArray<NSString *> *WebProperties(void) {
 }
 
 static void DocumentChanged(CrabWindowController *ui, NSString *tab) {
+    if ([gViews[tab] isKindOfClass:CrabWebView.class]) ((CrabWebView *)gViews[tab]).draftRecipient = nil;
     // Retire results from the old page without ending an edit or running
     // the previous query against the new document.
     if ([ui->_activeTab isEqual:tab]) {
@@ -3690,6 +3792,17 @@ static void NavigatePage(CrabWindowController *ui, SEL action) {
     });
 }
 
+static void UpdateReload(CrabWindowController *ui) {
+    BOOL loading = NavigationAvailable(ui,@selector(stop:));
+    SEL action = loading ? @selector(stop:) : @selector(reload:);
+    NSButton *button = ui->_reloadButton;
+    if (button.action != action) {
+        button.action = action;
+        button.toolTip = button.accessibilityLabel = loading ? @"Stop loading" : @"Reload page";
+        button.image = SymbolImage(loading ? @"stop.fill" : @"arrow.clockwise", button.toolTip, 14, NSFontWeightMedium, NSColor.labelColor);
+    }
+    button.enabled = loading || NavigationAvailable(ui,@selector(reload:));
+}
 static void UpdateControlAvailability(CrabWindowController *ui) {
     RefreshSiteRequests(ui);
     UpdateSiteButton(ui);
@@ -3699,12 +3812,7 @@ static void UpdateControlAvailability(CrabWindowController *ui) {
     if (ui->_snipButton) ui->_snipButton.enabled = hasTab && !web.loading && WebOrigin(web.URL).length > 0 && !TransientAddress(web.URL.absoluteString);
     ui->_backButton.enabled = NavigationAvailable(ui,@selector(back:));
     ui->_forwardButton.enabled = NavigationAvailable(ui,@selector(forward:));
-    ui->_reloadButton.enabled = NavigationAvailable(ui,@selector(reload:));
-    ui->_stopButton.enabled = NavigationAvailable(ui,@selector(stop:));
-    if (ui->_zoomOutButton) ui->_zoomOutButton.enabled = hasTab && web.pageZoom > 0.26;
-    if (ui->_zoomInButton) ui->_zoomInButton.enabled = hasTab && web.pageZoom < 3.99;
-    if (ui->_handoffButton) ui->_handoffButton.enabled = hasTab && RegularProfile(ui) && WebOrigin(web.URL).length;
-    if (ui->_libraryButton) ui->_libraryButton.enabled = YES;
+    UpdateReload(ui);
     UpdateBookmarkState(ui);
 }
 
@@ -3854,7 +3962,7 @@ static NSDictionary *InsertSplit(NSDictionary *node, NSString *targetPane, NSStr
     NSPoint p = [self convertPoint:sender.draggingLocation fromView:nil];
     for (NSString *pid in ui->_paneViews) {
         NSView *view = ui->_paneViews[pid];
-        BOOL inside = NSPointInRect(p, view.frame);
+        BOOL inside = !view.hidden && NSPointInRect(p, view.frame);
         view.layer.borderWidth = inside ? 2.0 : 0.0;
         view.layer.borderColor = NSColor.controlAccentColor.CGColor;
     }
@@ -3874,7 +3982,7 @@ static NSDictionary *InsertSplit(NSDictionary *node, NSString *targetPane, NSStr
     NSPoint p = [self convertPoint:sender.draggingLocation fromView:nil];
     for (NSString *pid in ui->_paneViews) {
         NSView *view = ui->_paneViews[pid];
-        if (NSPointInRect(p, view.frame)) {
+        if (!view.hidden && NSPointInRect(p, view.frame)) {
             return DropOnPane(ui, pid, sender);
         }
     }
@@ -4243,6 +4351,7 @@ static void PreparePageRequest(CrabWindowController *ui, NSString *question, NSS
         CrabShareEditor *editor = PageRequestEditor(ui, ctx, web, intent);
         editor.draft.note = question;
         editor.draft.composerNote = originalDraft;
+        if (!setup) editor.draft.recipient = ActiveBrowserPage(ui).draftRecipient;
         editor.clearChat = !setup;
         editor.fixedRecipient = writer;
         [editor present];
@@ -4405,6 +4514,15 @@ static void RefreshAgentMode(CrabWindowController *ui) {
     BOOL changed = ![ui->_sessionRows isEqual:sessions];
     gAgentRows = sessions;
     ui->_sessionRows = sessions;
+    if (changed) {
+        ui->_hasRecipient = NO;
+        for (NSDictionary *session in sessions) {
+            if (CanAnswerQuestions(session) && [session[@"eventChannel"] boolValue] && ![session[@"id"] hasPrefix:@"mcp_read_"]) {
+                ui->_hasRecipient = YES;
+                break;
+            }
+        }
+    }
     if (changed && ui->_workSwitcher.selectedSegment == 1) UpdateSideWork(ui);
     if (gPrivateQuestions.count) ExpirePrivatePrompts([NSSet setWithArray:[sessions valueForKey:@"id"]]);
     RefreshPageRequests(changed);
@@ -4428,6 +4546,14 @@ static void RefreshAgentMode(CrabWindowController *ui) {
             n ? [NSString stringWithFormat:@"%@\n%@", status, GrantLine(sessions.firstObject)] : @"Agent sessions and recent activity";
         if (question && !pending) ui->_agentButton.toolTip = @"Choose Agent → Review Question… (⌥⌘Y) to answer. Click here for Agent Sessions.";
     }
+    BOOL attention = pending || question || !ui->_requestsButton.hidden;
+    if (ui->_sessionsButton.tag != attention) {
+        ui->_sessionsButton.tag = attention;
+        ui->_sessionsButton.image = SymbolImage(attention ? @"hand.raised.fill" : @"person.2", @"Agent Sessions", 14, NSFontWeightMedium, attention ? NSColor.systemOrangeColor : NSColor.labelColor);
+    }
+    ui->_sessionsButton.accessibilityLabel = ui->_sessionsButton.toolTip = attention ?
+        [@"Agent Sessions · " stringByAppendingString:question ? @"Review Question (⌥⌘Y)" : pending ? @"Review Request in Agent" : @"Review Page Requests (⌥⌘R)"] : @"Agent Sessions";
+    UpdateChatAction(ui);
     if (!ui->_chatPendingPrompt.length) ui->_chatStatus.stringValue = status;
     NSUInteger total = 0;
     for (CrabWindowController *window in gWindows) total += window->_approvalRows.count;
@@ -5016,9 +5142,6 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
         if (!reviewed && present) {
             ui->_selectedWorkId = item[@"id"];
             [host orderOut:nil];
-            ui->_workSwitcher.selectedSegment = 1;
-            ui->_chatScroll.hidden = YES;
-            ui->_sideWork.hidden = NO;
         }
         if (current && (private || (!reviewed && present))) RefreshWorkScope(ui);
         if (!private) SyncWorkInbox(ui, NO);
@@ -5067,7 +5190,25 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     }
     [_address.currentEditor selectAll:nil];
 }
-- (void)toggleSidebar:(id)sender { SetSidebarCollapsedState(self,!self->_sidebarCollapsed); }
+- (BOOL)leaveComposer {
+    NSText *editor = _chatInput.currentEditor;
+    if (!editor) return YES;
+    ActiveBrowserPage(self).replySelection = [NSValue valueWithRange:editor.selectedRange];
+    return [_window makeFirstResponder:nil];
+}
+- (void)toggleSidebar:(id)sender {
+    if (!BrowserWindowReady(self) || ComposingText(_window)) return;
+    if (_sidebarView.hidden && _window.contentView.bounds.size.width < 1150 && ![self leaveComposer]) return;
+    SetSidebarCollapsedState(self, !_sidebarView.hidden);
+}
+- (void)toggleAgent:(id)sender {
+    if (!BrowserWindowReady(self) || ComposingText(_window)) return;
+    if (!_chatPane.hidden && ![self leaveComposer]) return;
+    _agentHidden = !_chatPane.hidden;
+    if (!_agentHidden) _agentFirst = YES;
+    WorkspaceChanged();
+    UpdateChatVisibility(self);
+}
 - (void)actualSize:(id)sender {
     if (!self->_activeTab.length) return;
     gViews[self->_activeTab].pageZoom = 1;
@@ -5122,6 +5263,13 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     }];
 }
 - (BOOL)control:(NSControl *)control textView:(NSTextView *)editor doCommandBySelector:(SEL)command {
+    if (control == _chatInput && (command == @selector(insertNewline:) || command == @selector(insertLineBreak:))) {
+        if (editor.hasMarkedText || editor != control.currentEditor) return NO;
+        if (command == @selector(insertLineBreak:) || (NSApp.currentEvent.modifierFlags & NSEventModifierFlagShift))
+            [editor insertNewlineIgnoringFieldEditor:nil];
+        else [self chatSend:control];
+        return YES;
+    }
     if (control == self->_address) {
         if (editor.hasMarkedText || editor != control.currentEditor || !ChosenWindow(_window)) return NO;
         if (self->_chooser && [self->_chooser handle:command]) return YES;
@@ -5579,6 +5727,11 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     if (self->_retired || self->_window.attachedSheet) return NO;
     SEL action = item.action;
     WKWebView *web = self->_activeTab.length ? gViews[self->_activeTab] : nil;
+    if (action == @selector(toggleOtherPanes:)) {
+        item.title = _otherPanesHidden ? @"Restore Layout" : @"Hide Other Panes";
+        return _paneViews.count > 1 && CanUseTabCommands(self);
+    }
+    if (action == @selector(toggleSidebar:) || action == @selector(toggleAgent:)) return CanUseTabCommands(self);
     if (action == @selector(showCommands:) || action == @selector(showTabs:) ||
         action == @selector(focusLocation:) || action == @selector(newTab:) ||
         action == @selector(newWindow:) || action == @selector(closeWindow:)) return CanUseTabCommands(self);
@@ -5600,7 +5753,7 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
         item.title = MediaCommand(view);
         return view && !view.changingPlayback;
     }
-    if (action == @selector(handoff:)) return self->_handoffButton.enabled;
+    if (action == @selector(handoff:)) return web && RegularProfile(self) && WebOrigin(web.URL).length;
     if (action == @selector(toggleBookmark:)) {
         item.title = ProfileHasBookmark(CommittedAddress(web),self->_space[@"profileId"]) ? @"Remove Bookmark" : @"Bookmark This Page";
         return self->_bookmarkButton.enabled;
@@ -5610,8 +5763,8 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
         return web != nil;
     }
     if (action == @selector(showPageRequests:)) return self->_pageRequests.count && CanReviewPageRequest(self);
-    if (action == @selector(zoomIn:)) return self->_zoomInButton.enabled;
-    if (action == @selector(zoomOut:)) return self->_zoomOutButton.enabled;
+    if (action == @selector(zoomIn:)) return web && web.pageZoom < 3.99;
+    if (action == @selector(zoomOut:)) return web && web.pageZoom > 0.26;
     if (action == @selector(showFind:) || action == @selector(findNext:) || action == @selector(findPrevious:))
         return web && web.window == _window && ChosenWindow(_window) && !ComposingText(_window);
     if (action == @selector(actualSize:) || action == @selector(renameTab:)) return web != nil;
@@ -5651,7 +5804,6 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
 - (void)windowDidResize:(NSNotification *)note {
     WorkspaceChanged();
     if (self->_chooser) [self->_chooser filter];
-    LayoutPanes(self);
     UpdateChatVisibility(self);
 }
 - (void)back:(id)sender { NavigatePage(self,_cmd); }
@@ -6028,7 +6180,14 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
             [self performFind:NO];
     });
 }
-- (void)chatSend:(id)sender { SendChatMessage(self, self->_chatInput.stringValue); }
+- (void)chatSend:(id)sender {
+    if (!BrowserWindowReady(self) || ComposingText(_window) || _workSwitcher.selectedSegment == 1) return;
+    ChatAction action = UpdateChatAction(self);
+    if (action == ChatReviewQuestion) [self reviewQuestion:sender];
+    else if (action != ChatUnavailable) SendChatMessage(self, _chatInput.stringValue);
+    else PanelNotice(_window, _chatPrimary.toolTip);
+    UpdateChatAction(self);
+}
 - (BOOL)control:(NSControl *)control textShouldEndEditing:(NSText *)editor {
     if (control == _address && _addressEdited) {
         CrabWebView *page = ActiveBrowserPage(self);
@@ -6100,21 +6259,21 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     if (self->_libraryPanel.visible && [self->_libraryKind isEqual:@"saved"]) RefreshLibraryTable(self);
 }
 - (void)sharePagePicker:(id)sender {
-    if (!self->_activeTab.length) return;
-    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Share Page"];
+    if (!self->_activeTab.length || !BrowserWindowReady(self) || ComposingText(_window)) return;
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Attach Page"];
     for (NSDictionary *tab in self->_tabs) {
         NSString *tid = tab[@"id"] ?: @"";
-        if (!tid.length) continue;
+        if (!tid.length || [tid isEqual:_activeTab]) continue;
         NSString *title = tab[@"title"] ?: @"";
         if (!title.length) title = tab[@"url"] ?: tid;
         NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title action:@selector(shareTabToActiveChat:) keyEquivalent:@""];
         item.target = self;
-        item.representedObject = tid;
+        item.representedObject = @{@"source":tid, @"target":_activeTab};
         item.toolTip = tab[@"url"] ?: @"";
         [menu addItem:item];
     }
     if (!menu.itemArray.count) {
-        NSMenuItem *none = [[NSMenuItem alloc] initWithTitle:@"No open pages" action:nil keyEquivalent:@""];
+        NSMenuItem *none = [[NSMenuItem alloc] initWithTitle:@"Open another page to attach it" action:nil keyEquivalent:@""];
         none.enabled = NO;
         [menu addItem:none];
     }
@@ -6126,10 +6285,8 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     }
 }
 - (void)shareTabToActiveChat:(id)sender {
-    NSString *sourceTabId = [sender isKindOfClass:NSMenuItem.class] ? ((NSMenuItem *)sender).representedObject : nil;
-    if ([sourceTabId isKindOfClass:NSString.class] && sourceTabId.length && self->_activeTab.length) {
-        ShareTabWithPageChat(self, sourceTabId, self->_activeTab);
-    }
+    NSDictionary *binding = [sender isKindOfClass:NSMenuItem.class] ? [sender representedObject] : nil;
+    if ([binding isKindOfClass:NSDictionary.class]) ShareTabWithPageChat(self,binding[@"source"],binding[@"target"]);
 }
 - (void)shareActivePageWithChat:(id)sender {
     if ([TabForAction(self,sender) isEqual:_activeTab]) ShareTabWithPageChat(self,_activeTab,_activeTab);
@@ -6185,6 +6342,14 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
 }
 - (void)splitRight:(id)sender { SplitTab(self,TabForAction(self,sender),YES); }
 - (void)splitDown:(id)sender { SplitTab(self,TabForAction(self,sender),NO); }
+- (void)toggleOtherPanes:(id)sender {
+    if (!BrowserWindowReady(self) || ComposingText(_window)) return;
+    if (_paneViews.count < 2 || !_activePane.length || !_paneViews[_activePane]) return;
+    _otherPanesHidden = !_otherPanesHidden;
+    LayoutPanes(self);
+    // Deliberately do not select/focus a WebView, alter the tree, or attach,
+    // detach, navigate, or reload a page.
+}
 - (void)profileChanged:(id)sender {
     if (self->_switching || !BrowserWindowReady(self)) return;
     NSInteger idx = self->_profilePopup.indexOfSelectedItem;
@@ -6767,24 +6932,31 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
         }
     });
 }
-- (void)showLibrary:(id)sender {
+- (void)showMoreMenu:(NSButton *)sender {
     if (!BrowserWindowReady(self)) return;
-    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Library"];
-    NSMenuItem *h = [[NSMenuItem alloc] initWithTitle:@"History" action:@selector(showHistory:) keyEquivalent:@""];
-    h.target = self;
-    [menu addItem:h];
-    NSMenuItem *b = [[NSMenuItem alloc] initWithTitle:@"Bookmarks" action:@selector(showBookmarks:) keyEquivalent:@""];
-    b.target = self;
-    [menu addItem:b];
-    NSMenuItem *d = [[NSMenuItem alloc] initWithTitle:@"Downloads" action:@selector(showDownloads:) keyEquivalent:@""];
-    d.target = self;
-    [menu addItem:d];
-    NSMenuItem *wk = [[NSMenuItem alloc] initWithTitle:@"Work…" action:@selector(showWork:) keyEquivalent:@""];
-    wk.target = self;
-    [menu addItem:wk];
-    NSMenuItem *sv = [[NSMenuItem alloc] initWithTitle:@"Saved…" action:@selector(showSaved:) keyEquivalent:@""];
-    sv.target = self;
-    [menu addItem:sv];
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"More"];
+    // Reuse command labels, validation and keyboard equivalents from the menu bar.
+    for (NSArray *group in @[@[@"showCookies:", @"showSiteData:", @"handoff:"],
+                            @[@"zoomIn:", @"zoomOut:", @"actualSize:"],
+                            @[@"showHistory:", @"showBookmarks:", @"showDownloads:", @"showWork:", @"showSaved:"]]) {
+        if (menu.numberOfItems) [menu addItem:NSMenuItem.separatorItem];
+        for (NSString *name in group) {
+            for (NSMenuItem *section in NSApp.mainMenu.itemArray) {
+                NSInteger i = [section.submenu indexOfItemWithTarget:self andAction:NSSelectorFromString(name)];
+                if (section.submenu && i >= 0) {
+                    [menu addItem:[[section.submenu itemAtIndex:i] copy]];
+                    break;
+                }
+            }
+        }
+    }
+    [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, NSHeight(sender.bounds)) inView:sender];
+}
+- (void)showChatMenu:(id)sender {
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Chat"];
+    menu.autoenablesItems = NO;
+    [menu addItem:[_pageThread copy]];
+    [menu addItem:[_saveConversation copy]];
     NSButton *button = (NSButton *)sender;
     [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, button.bounds.size.height) inView:button];
 }
@@ -6794,9 +6966,17 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
 - (void)showWork:(id)sender { [self openLibraryKind:@"work"]; }
 - (void)showSaved:(id)sender { [self openLibraryKind:@"saved"]; }
 - (void)switchAgentView:(id)sender {
+    if (ComposingText(_window)) { _workSwitcher.selectedSegment = _sideWork.hidden ? 0 : 1; return; }
     BOOL work = self->_workSwitcher.selectedSegment == 1;
+    if (work && ![self leaveComposer]) { _workSwitcher.selectedSegment = 0; return; }
     self->_chatScroll.hidden = work;
     self->_sideWork.hidden = !work;
+    self->_chatMenuButton.hidden = work;
+    self->_contextScroll.hidden = work || !_activeTab.length;
+    self->_chatStatus.hidden = work;
+    self->_chatInput.hidden = work;
+    self->_chatPrimary.hidden = work;
+    self->_sharePageButton.hidden = work;
     if (work && !ActiveProfileIncognito(self)) SyncWorkInbox(self, YES);
     UpdateSideWork(self);
 }
@@ -7359,6 +7539,8 @@ static void SplitTab(CrabWindowController *ui, NSString *tid, BOOL rowSplit) {
 }
 
 static void BuildAndSelectForSpace(CrabWindowController *ui) {
+    // Hide-other-panes is presentation state for the current space only.
+    ui->_otherPanesHidden = NO;
     BuildPaneHost(ui);
     [ui->_table reloadData];
     NSString *preferred = ui->_space[@"active"] ?: @"";
@@ -7427,12 +7609,13 @@ static NSButton *ToolbarIconButton(NSString *symbol, NSString *label, id target,
     NSImage *image = SymbolImage(symbol, label, 13, NSFontWeightMedium, NSColor.controlTextColor);
     NSButton *button = [NSButton buttonWithImage:image target:target action:action];
     button.bezelStyle = NSBezelStyleTexturedRounded;
+    button.showsBorderOnlyWhileMouseInside = YES;
     button.imagePosition = NSImageOnly;
     button.toolTip = label;
     [button setAccessibilityLabel:label];
     button.translatesAutoresizingMaskIntoConstraints = NO;
-    [button.widthAnchor constraintEqualToConstant:26].active = YES;
-    [button.heightAnchor constraintEqualToConstant:28].active = YES;
+    [button.widthAnchor constraintEqualToConstant:32].active = YES;
+    [button.heightAnchor constraintEqualToConstant:32].active = YES;
     return button;
 }
 
@@ -7999,12 +8182,10 @@ static NSDictionary *ResizeLayoutNode(NSDictionary *node, NSString *paneId, doub
 }
 
 static void SetSidebarCollapsedState(CrabWindowController *ui, BOOL collapsed) {
-    if (ui->_sidebarCollapsed != collapsed) WorkspaceChanged();
+    if (ui->_sidebarCollapsed != collapsed || (!collapsed && ui->_agentFirst)) WorkspaceChanged();
     ui->_sidebarCollapsed = collapsed;
-    if (ui->_sidebarWidthConstraint) ui->_sidebarWidthConstraint.constant = collapsed ? 0.0 : 250.0;
-    if (ui->_sidebarView) ui->_sidebarView.hidden = collapsed;
-    if (ui->_sidebarDividerView) ui->_sidebarDividerView.hidden = collapsed;
-    LayoutPanes(ui);
+    if (!collapsed) ui->_agentFirst = NO;
+    UpdateChatVisibility(ui);
 }
 
 static NSString *ShellSnapshotJSON(CrabWindowController *ui, NSString *op, BOOL ok, NSString *notice) {
@@ -8042,7 +8223,7 @@ static NSString *ShellSnapshotJSON(CrabWindowController *ui, NSString *op, BOOL 
     out[@"space_id"] = ui->_space[@"id"] ?: @"";
     out[@"space_title"] = private ? @"" : ui->_space[@"title"] ?: @"";
     out[@"profile_id"] = ui->_space[@"profileId"] ?: @"";
-    out[@"sidebar_collapsed"] = @(ui->_sidebarCollapsed);
+    out[@"sidebar_collapsed"] = @(ui->_sidebarView.hidden);
     out[@"layout"] = ui->_layout ?: @{};
     NSMutableArray *tabs = [NSMutableArray array];
     for (NSDictionary *row in ui->_tabs) {
@@ -8257,7 +8438,7 @@ static NSString *HandleShellControlRequest(CrabWindowController *ui, NSString *l
     }
     if ([op isEqualToString:@"toggle_sidebar"]) {
         double requested = 0;
-        BOOL collapsed = ShellArgNumber(req, @[@"collapsed"], &requested) ? requested != 0.0 : !ui->_sidebarCollapsed;
+        BOOL collapsed = ShellArgNumber(req, @[@"collapsed"], &requested) ? requested != 0.0 : !ui->_sidebarView.hidden;
         SetSidebarCollapsedState(ui, collapsed);
         return ShellSnapshotJSON(ui, op, YES, @"");
     }
@@ -8491,9 +8672,13 @@ static void InstallBrowserMenus(CrabWindowController *ui) {
         item.hidden = YES;
         item.allowsKeyEquivalentWhenHidden = YES;
     }
-    NSMenuItem *toggle = [viewMenu addItemWithTitle:@"Toggle Sidebar" action:@selector(toggleSidebar:) keyEquivalent:@"s"];
-    toggle.keyEquivalentModifierMask = NSEventModifierFlagOption | NSEventModifierFlagCommand;
-    toggle.target = ui;
+    gSidebarMenu = [viewMenu addItemWithTitle:@"Hide Sidebar" action:@selector(toggleSidebar:) keyEquivalent:@"s"];
+    gAgentPaneMenu = [viewMenu addItemWithTitle:@"Hide Agent" action:@selector(toggleAgent:) keyEquivalent:@"a"];
+    gSidebarMenu.keyEquivalentModifierMask = gAgentPaneMenu.keyEquivalentModifierMask = NSEventModifierFlagOption | NSEventModifierFlagCommand;
+    gSidebarMenu.target = gAgentPaneMenu.target = ui;
+    NSMenuItem *isolate = [viewMenu addItemWithTitle:@"Hide Other Panes" action:@selector(toggleOtherPanes:) keyEquivalent:@"\\"];
+    isolate.keyEquivalentModifierMask = NSEventModifierFlagOption | NSEventModifierFlagCommand;
+    isolate.target = ui;
     [viewMenu addItem:NSMenuItem.separatorItem];
     [viewMenu addItemWithTitle:@"Back" action:@selector(back:) keyEquivalent:@"["].target = ui;
     [viewMenu addItemWithTitle:@"Forward" action:@selector(forward:) keyEquivalent:@"]"].target = ui;
@@ -8515,8 +8700,8 @@ static void InstallBrowserMenus(CrabWindowController *ui) {
     NSMenuItem *requests = [viewMenu addItemWithTitle:@"Review Page Requests…" action:@selector(showPageRequests:) keyEquivalent:@"r"];
     requests.keyEquivalentModifierMask = NSEventModifierFlagOption | NSEventModifierFlagCommand;
     requests.target = ui;
-    [viewMenu addItemWithTitle:@"Cookies…" action:@selector(showCookies:) keyEquivalent:@""].target = ui;
-    [viewMenu addItemWithTitle:@"Handoff" action:@selector(handoff:) keyEquivalent:@""].target = ui;
+    [viewMenu addItemWithTitle:@"Cookies…" action:@selector(showCookies:) keyEquivalent:@"K"].target = ui;
+    [viewMenu addItemWithTitle:@"Open in Sheet…" action:@selector(handoff:) keyEquivalent:@"U"].target = ui;
     viewItem.submenu = viewMenu;
     NSMenuItem *agentItem = [NSMenuItem new];
     [main addItem:agentItem];
@@ -8630,26 +8815,18 @@ static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace) {
         ui->_chatDivider.layer.backgroundColor = [NSColor.separatorColor colorWithAlphaComponent:0.55].CGColor;
         ui->_chatDivider.translatesAutoresizingMaskIntoConstraints = NO;
         ui->_chatDivider.hidden = YES;
-        NSTextField *chatTitle = [NSTextField labelWithString:@"Agent"];
-        chatTitle.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
-        chatTitle.textColor = NSColor.labelColor;
-        chatTitle.translatesAutoresizingMaskIntoConstraints = NO;
-        [ui->_chatPane addSubview:chatTitle];
-        ui->_sharePageButton = [NSButton buttonWithTitle:@"Share Page…" target:ui action:@selector(sharePagePicker:)];
+        NSButton *chatMenuButton = ToolbarIconButton(@"ellipsis", @"Chat options", ui, @selector(showChatMenu:));
+        ui->_chatMenuButton = chatMenuButton;
+        [ui->_chatPane addSubview:chatMenuButton];
+        ui->_sharePageButton = [NSButton buttonWithTitle:@"Attach Page…" target:ui action:@selector(sharePagePicker:)];
         ui->_sharePageButton.bezelStyle = NSBezelStyleTexturedRounded;
         ui->_sharePageButton.controlSize = NSControlSizeSmall;
         ui->_sharePageButton.translatesAutoresizingMaskIntoConstraints = NO;
-        ui->_sharePageButton.toolTip = @"Attach an open page snapshot to this page's chat";
-        [ui->_sharePageButton setAccessibilityLabel:@"Share Page with Chat"];
+        ui->_sharePageButton.toolTip = @"Attach a snapshot of another open page. Nothing is sent yet.";
+        [ui->_sharePageButton setAccessibilityLabel:@"Attach Page"];
         [ui->_chatPane addSubview:ui->_sharePageButton];
-        ui->_chatSaveButton = [NSButton buttonWithTitle:@"Save" target:ui action:@selector(toggleSaveConversation:)];
-        ui->_chatSaveButton.bezelStyle = NSBezelStyleTexturedRounded;
-        ui->_chatSaveButton.controlSize = NSControlSizeSmall;
-        ui->_chatSaveButton.translatesAutoresizingMaskIntoConstraints = NO;
-        ui->_chatSaveButton.enabled = NO;
-        ui->_chatSaveButton.toolTip = @"Save this conversation on this Mac";
-        [ui->_chatSaveButton setAccessibilityLabel:@"Save conversation"];
-        [ui->_chatPane addSubview:ui->_chatSaveButton];
+        ui->_saveConversation = [[NSMenuItem alloc] initWithTitle:@"Save Conversation" action:@selector(toggleSaveConversation:) keyEquivalent:@""];
+        ui->_saveConversation.target = ui;
         ui->_chatStatus = [NSTextField labelWithString:@"Idle"];
         ui->_chatStatus.font = [NSFont systemFontOfSize:11 weight:NSFontWeightRegular];
         ui->_chatStatus.textColor = NSColor.secondaryLabelColor;
@@ -8657,20 +8834,22 @@ static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace) {
         [ui->_chatStatus setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
         ui->_chatStatus.translatesAutoresizingMaskIntoConstraints = NO;
         [ui->_chatPane addSubview:ui->_chatStatus];
-        ui->_pageThreadButton = [NSButton buttonWithTitle:@"Thread" target:ui action:@selector(showPageThread:)];
-        ui->_pageThreadButton.bezelStyle = NSBezelStyleTexturedRounded;
-        ui->_pageThreadButton.controlSize = NSControlSizeSmall;
-        ui->_pageThreadButton.translatesAutoresizingMaskIntoConstraints = NO;
-        ui->_pageThreadButton.enabled = NO;
-        ui->_pageThreadButton.toolTip = @"Open this page's thread and cancel controls";
-        [ui->_pageThreadButton setAccessibilityLabel:@"Open page thread"];
-        [ui->_chatPane addSubview:ui->_pageThreadButton];
+        ui->_pageThread = [[NSMenuItem alloc] initWithTitle:@"Page Thread…" action:@selector(showPageThread:) keyEquivalent:@""];
+        ui->_pageThread.target = ui;
         ui->_chatContextStack = [[NSStackView alloc] initWithFrame:NSZeroRect];
         ui->_chatContextStack.orientation = NSUserInterfaceLayoutOrientationVertical;
         ui->_chatContextStack.alignment = NSLayoutAttributeLeading;
         ui->_chatContextStack.spacing = 2;
         ui->_chatContextStack.translatesAutoresizingMaskIntoConstraints = NO;
-        [ui->_chatPane addSubview:ui->_chatContextStack];
+        NSScrollView *contexts = [NSScrollView new];
+        ui->_contextScroll = contexts;
+        contexts.translatesAutoresizingMaskIntoConstraints = NO;
+        contexts.hasVerticalScroller = YES;
+        contexts.autohidesScrollers = YES;
+        contexts.drawsBackground = NO;
+        contexts.documentView = ui->_chatContextStack;
+        ui->_contextHeight = [contexts.heightAnchor constraintEqualToConstant:0];
+        [ui->_chatPane addSubview:contexts];
         NSScrollView *chatScroll = [[NSScrollView alloc] initWithFrame:NSZeroRect];
         chatScroll.translatesAutoresizingMaskIntoConstraints = NO;
         chatScroll.hasVerticalScroller = YES;
@@ -8691,7 +8870,7 @@ static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace) {
         chatScroll.documentView = ui->_chatText;
         [ui->_chatPane addSubview:chatScroll];
         ui->_chatScroll = chatScroll;
-        ui->_workSwitcher = [NSSegmentedControl segmentedControlWithLabels:@[@"Conversation", @"Work"]
+        ui->_workSwitcher = [NSSegmentedControl segmentedControlWithLabels:@[@"Chat", @"Work"]
             trackingMode:NSSegmentSwitchTrackingSelectOne target:ui action:@selector(switchAgentView:)];
         ui->_workSwitcher.selectedSegment = 0;
         ui->_workSwitcher.translatesAutoresizingMaskIntoConstraints = NO;
@@ -8705,7 +8884,7 @@ static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace) {
         ui->_sideWorkPicker.target = ui;
         ui->_sideWorkPicker.action = @selector(selectSideWork:);
         [ui->_sideWorkPicker setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
-        ui->_sideReview = [NSButton buttonWithTitle:@"Review…" target:ui action:@selector(reviewSideWork:)];
+        ui->_sideReview = [NSButton buttonWithTitle:@"Review Work…" target:ui action:@selector(reviewSideWork:)];
         NSScrollView *detail = [NSTextView scrollableTextView];
         detail.borderType = NSNoBorder;
         detail.drawsBackground = NO;
@@ -8721,12 +8900,12 @@ static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace) {
         }
         [NSLayoutConstraint activateConstraints:@[
             [ui->_workSwitcher.leadingAnchor constraintEqualToAnchor:ui->_chatPane.leadingAnchor constant:12],
-            [ui->_workSwitcher.trailingAnchor constraintEqualToAnchor:ui->_chatPane.trailingAnchor constant:-12],
-            [ui->_workSwitcher.topAnchor constraintEqualToAnchor:ui->_chatContextStack.bottomAnchor constant:6],
+            [ui->_workSwitcher.trailingAnchor constraintEqualToAnchor:chatMenuButton.leadingAnchor constant:-6],
+            [ui->_workSwitcher.topAnchor constraintEqualToAnchor:ui->_chatPane.topAnchor constant:12],
             [ui->_sideWork.leadingAnchor constraintEqualToAnchor:ui->_chatPane.leadingAnchor constant:10],
             [ui->_sideWork.trailingAnchor constraintEqualToAnchor:ui->_chatPane.trailingAnchor constant:-10],
-            [ui->_sideWork.topAnchor constraintEqualToAnchor:chatScroll.topAnchor],
-            [ui->_sideWork.bottomAnchor constraintEqualToAnchor:chatScroll.bottomAnchor],
+            [ui->_sideWork.topAnchor constraintEqualToAnchor:ui->_workSwitcher.bottomAnchor constant:10],
+            [ui->_sideWork.bottomAnchor constraintEqualToAnchor:ui->_chatPane.bottomAnchor constant:-8],
             [ui->_sideWorkPicker.leadingAnchor constraintEqualToAnchor:ui->_sideWork.leadingAnchor],
             [ui->_sideWorkPicker.trailingAnchor constraintEqualToAnchor:ui->_sideWork.trailingAnchor],
             [ui->_sideWorkPicker.topAnchor constraintEqualToAnchor:ui->_sideWork.topAnchor constant:4],
@@ -8737,8 +8916,8 @@ static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace) {
             [ui->_sideReview.leadingAnchor constraintEqualToAnchor:ui->_sideWork.leadingAnchor],
             [ui->_sideReview.bottomAnchor constraintEqualToAnchor:ui->_sideWork.bottomAnchor constant:-4],
         ]];
-        ui->_chatInput = [[NSTextField alloc] initWithFrame:NSZeroRect];
-        ui->_chatInput.placeholderString = @"Message the agent…";
+        ui->_chatInput = [[CrabReplyField alloc] initWithFrame:NSZeroRect];
+        ui->_chatInput.placeholderString = @"Ask about this page…";
         ui->_chatInput.accessibilityLabel = @"Message the agent";
         ui->_chatInput.cell.wraps = YES;
         ui->_chatInput.cell.scrollable = NO;
@@ -8749,40 +8928,39 @@ static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace) {
         ui->_chatInput.delegate = ui;
         ui->_chatInput.translatesAutoresizingMaskIntoConstraints = NO;
         [ui->_chatPane addSubview:ui->_chatInput];
-        NSButton *chatSendButton = [NSButton buttonWithTitle:@"Send" target:ui action:@selector(chatSend:)];
+        NSButton *chatSendButton = [NSButton buttonWithTitle:@"Review…" target:ui action:@selector(chatSend:)];
+        ui->_chatPrimary = chatSendButton;
+        chatSendButton.contentTintColor = NSColor.controlAccentColor;
         chatSendButton.bezelStyle = NSBezelStyleTexturedRounded;
         chatSendButton.translatesAutoresizingMaskIntoConstraints = NO;
         [ui->_chatPane addSubview:chatSendButton];
         [NSLayoutConstraint activateConstraints:@[
-            [chatTitle.leadingAnchor constraintEqualToAnchor:ui->_chatPane.leadingAnchor constant:14],
-            [chatTitle.topAnchor constraintEqualToAnchor:ui->_chatPane.topAnchor constant:12],
-            [chatTitle.trailingAnchor constraintLessThanOrEqualToAnchor:ui->_chatSaveButton.leadingAnchor constant:-6],
-            [ui->_chatSaveButton.trailingAnchor constraintEqualToAnchor:ui->_sharePageButton.leadingAnchor constant:-6],
-            [ui->_chatSaveButton.centerYAnchor constraintEqualToAnchor:chatTitle.centerYAnchor],
-            [ui->_chatSaveButton.heightAnchor constraintEqualToConstant:22],
-            [ui->_sharePageButton.trailingAnchor constraintEqualToAnchor:ui->_chatPane.trailingAnchor constant:-10],
-            [ui->_sharePageButton.centerYAnchor constraintEqualToAnchor:chatTitle.centerYAnchor],
-            [ui->_sharePageButton.heightAnchor constraintEqualToConstant:22],
+            [chatMenuButton.trailingAnchor constraintEqualToAnchor:ui->_chatPane.trailingAnchor constant:-10],
+            [chatMenuButton.centerYAnchor constraintEqualToAnchor:ui->_workSwitcher.centerYAnchor],
+            [ui->_sharePageButton.leadingAnchor constraintEqualToAnchor:ui->_chatPane.leadingAnchor constant:12],
+            [ui->_sharePageButton.bottomAnchor constraintEqualToAnchor:ui->_chatInput.topAnchor constant:-6],
+            [ui->_sharePageButton.heightAnchor constraintEqualToConstant:30],
             [ui->_chatStatus.leadingAnchor constraintEqualToAnchor:ui->_chatPane.leadingAnchor constant:14],
-            [ui->_chatStatus.topAnchor constraintEqualToAnchor:chatTitle.bottomAnchor constant:2],
-            [ui->_chatStatus.trailingAnchor constraintLessThanOrEqualToAnchor:ui->_pageThreadButton.leadingAnchor constant:-6],
-            [ui->_pageThreadButton.trailingAnchor constraintEqualToAnchor:ui->_chatPane.trailingAnchor constant:-10],
-            [ui->_pageThreadButton.centerYAnchor constraintEqualToAnchor:ui->_chatStatus.centerYAnchor],
-            [ui->_pageThreadButton.heightAnchor constraintEqualToConstant:22],
-            [ui->_chatContextStack.leadingAnchor constraintEqualToAnchor:ui->_chatPane.leadingAnchor constant:12],
-            [ui->_chatContextStack.trailingAnchor constraintEqualToAnchor:ui->_chatPane.trailingAnchor constant:-12],
-            [ui->_chatContextStack.topAnchor constraintEqualToAnchor:ui->_chatStatus.bottomAnchor constant:6],
+            [ui->_chatStatus.topAnchor constraintEqualToAnchor:ui->_workSwitcher.bottomAnchor constant:10],
+            [ui->_chatStatus.trailingAnchor constraintEqualToAnchor:ui->_chatPane.trailingAnchor constant:-12],
+            [contexts.leadingAnchor constraintEqualToAnchor:ui->_chatPane.leadingAnchor constant:12],
+            [contexts.trailingAnchor constraintEqualToAnchor:ui->_chatPane.trailingAnchor constant:-12],
+            [contexts.topAnchor constraintEqualToAnchor:ui->_chatStatus.bottomAnchor constant:6],
+            ui->_contextHeight,
+            [ui->_chatContextStack.widthAnchor constraintEqualToAnchor:contexts.contentView.widthAnchor],
+            [ui->_chatContextStack.leadingAnchor constraintEqualToAnchor:contexts.contentView.leadingAnchor],
+            [ui->_chatContextStack.topAnchor constraintEqualToAnchor:contexts.contentView.topAnchor],
             [chatScroll.leadingAnchor constraintEqualToAnchor:ui->_chatPane.leadingAnchor],
             [chatScroll.trailingAnchor constraintEqualToAnchor:ui->_chatPane.trailingAnchor],
-            [chatScroll.topAnchor constraintEqualToAnchor:ui->_workSwitcher.bottomAnchor constant:6],
-            [chatScroll.bottomAnchor constraintEqualToAnchor:ui->_chatInput.topAnchor constant:-8],
+            [chatScroll.topAnchor constraintEqualToAnchor:contexts.bottomAnchor constant:6],
+            [chatScroll.bottomAnchor constraintEqualToAnchor:ui->_sharePageButton.topAnchor constant:-6],
             [ui->_chatInput.leadingAnchor constraintEqualToAnchor:ui->_chatPane.leadingAnchor constant:12],
             [ui->_chatInput.bottomAnchor constraintEqualToAnchor:ui->_chatPane.bottomAnchor constant:-12],
             ui->_draftHeight,
             [chatSendButton.leadingAnchor constraintEqualToAnchor:ui->_chatInput.trailingAnchor constant:8],
             [chatSendButton.trailingAnchor constraintEqualToAnchor:ui->_chatPane.trailingAnchor constant:-12],
             [chatSendButton.centerYAnchor constraintEqualToAnchor:ui->_chatInput.centerYAnchor],
-            [chatSendButton.widthAnchor constraintEqualToConstant:58],
+            [chatSendButton.widthAnchor constraintGreaterThanOrEqualToConstant:84],
             [chatSendButton.heightAnchor constraintEqualToConstant:30],
         ]];
         ui->_chatWidthConstraint = [ui->_chatPane.widthAnchor constraintEqualToConstant:300];
@@ -8901,14 +9079,11 @@ static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace) {
         bar.translatesAutoresizingMaskIntoConstraints = NO;
         NSButton *back = ToolbarIconButton(@"chevron.left", @"Back", ui, @selector(back:));
         NSButton *forward = ToolbarIconButton(@"chevron.right", @"Forward", ui, @selector(forward:));
-        NSButton *reload = ToolbarIconButton(@"arrow.clockwise", @"Reload", ui, @selector(reload:));
-        NSButton *stop = ToolbarIconButton(@"stop.fill", @"Stop", ui, @selector(stop:));
+        NSButton *reload = ToolbarIconButton(@"arrow.clockwise", @"Reload page", ui, @selector(reload:));
         ui->_siteButton = ToolbarIconButton(@"slider.horizontal.3", @"Site Permissions", ui, @selector(showPermissions:));
         ui->_resumeAddress = ToolbarIconButton(@"pencil", @"Resume Address Edit", ui, @selector(focusLocation:));
         ui->_resumeAddress.hidden = YES;
         ui->_bookmarkButton = ToolbarIconButton(@"star", @"Bookmark", ui, @selector(toggleBookmark:));
-        NSButton *zoomOut = ToolbarIconButton(@"minus.magnifyingglass", @"Zoom Out", ui, @selector(zoomOut:));
-        NSButton *zoomIn = ToolbarIconButton(@"plus.magnifyingglass", @"Zoom In", ui, @selector(zoomIn:));
         ui->_address = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 500, 26)];
         ui->_address.placeholderString = @"Search or enter a website";
         ui->_address.accessibilityLabel = @"Address and search";
@@ -8919,41 +9094,35 @@ static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace) {
         ui->_address.action = @selector(navigate:);
         [ui->_address setContentHuggingPriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
         [ui->_address setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
-        ui->_handoffButton = [NSButton buttonWithTitle:@"Handoff" target:ui action:@selector(handoff:)];
-        ui->_handoffButton.toolTip = @"Use this page in a separate sheet without reloading it";
         ui->_snipButton = [NSButton buttonWithTitle:@"Snip" target:ui action:@selector(snip:)];
         ui->_snipButton.image = SnipClaw();
         ui->_snipButton.imagePosition = NSImageLeading;
         ui->_snipButton.toolTip = @"Capture and draw on part of this page (⇧⌘S)";
         ui->_snipButton.accessibilityLabel = @"Snip";
-        NSButton *cookies = [NSButton buttonWithTitle:@"Cookies" target:ui action:@selector(showCookies:)];
-        cookies.toolTip = @"Review cookies for this profile without showing their values";
-        NSButton *library = [NSButton buttonWithTitle:@"Library" target:ui action:@selector(showLibrary:)];
         ui->_backButton = back;
         ui->_forwardButton = forward;
         ui->_reloadButton = reload;
-        ui->_stopButton = stop;
-        ui->_zoomOutButton = zoomOut;
-        ui->_zoomInButton = zoomIn;
-        ui->_libraryButton = library;
-        for (NSButton *b in @[ui->_snipButton, ui->_handoffButton, cookies, library]) {
-            b.bezelStyle = NSBezelStyleTexturedRounded;
-            b.translatesAutoresizingMaskIntoConstraints = NO;
-            [b.heightAnchor constraintEqualToConstant:28].active = YES;
-        }
-        [ui->_address.heightAnchor constraintEqualToConstant:28].active = YES;
-        NSStackView *stack = [NSStackView stackViewWithViews:@[back, forward, reload, stop, ui->_siteButton, ui->_address, ui->_resumeAddress, ui->_bookmarkButton, ui->_snipButton, zoomOut, zoomIn, ui->_handoffButton, cookies, library]];
+        ui->_sidebarToggle = ToolbarIconButton(@"sidebar.left", @"Hide Sidebar", ui, @selector(toggleSidebar:));
+        ui->_agentToggle = ToolbarIconButton(@"sidebar.right", @"Hide Agent", ui, @selector(toggleAgent:));
+        ui->_sessionsButton = ToolbarIconButton(@"person.2", @"Agent Sessions", ui, @selector(showAgents:));
+        NSButton *more = ToolbarIconButton(@"ellipsis.circle", @"More browser commands", ui, @selector(showMoreMenu:));
+        ui->_snipButton.bezelStyle = NSBezelStyleTexturedRounded;
+        ui->_snipButton.translatesAutoresizingMaskIntoConstraints = NO;
+        [ui->_snipButton.heightAnchor constraintEqualToConstant:32].active = YES;
+        [ui->_address.heightAnchor constraintEqualToConstant:32].active = YES;
+        NSStackView *stack = [NSStackView stackViewWithViews:@[ui->_sidebarToggle, back, forward, reload, ui->_siteButton,
+            ui->_address, ui->_resumeAddress, ui->_bookmarkButton, ui->_snipButton, more, ui->_sessionsButton, ui->_agentToggle]];
         stack.orientation = NSUserInterfaceLayoutOrientationHorizontal;
         stack.alignment = NSLayoutAttributeCenterY;
         stack.distribution = NSStackViewDistributionFill;
-        stack.spacing = 2;
+        stack.spacing = 6;
         stack.edgeInsets = NSEdgeInsetsMake(6, 8, 6, 8);
         stack.translatesAutoresizingMaskIntoConstraints = NO;
         [bar addSubview:stack];
         ui->_paneHost = [[CrabDropHostView alloc] initWithFrame:NSMakeRect(0, 0, 1030, 816)];
         ui->_paneHost.translatesAutoresizingMaskIntoConstraints = NO;
         [ui->_paneHost registerForDraggedTypes:@[CrabTabType]];
-        [content addSubview:bar];
+        [root addSubview:bar];
         [content addSubview:ui->_paneHost];
         ui->_statusBanner = [[CrabPanelView alloc] initWithFrame:NSMakeRect(0, 0, 360, 30)];
         ui->_statusBanner.layer.cornerRadius = 15;
@@ -9030,25 +9199,25 @@ static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace) {
         [root addSubview:ui->_chatDivider];
         [root addSubview:sidebarDivider];
         [NSLayoutConstraint activateConstraints:@[
-            [sidebar.leadingAnchor constraintEqualToAnchor:root.leadingAnchor],
-            [sidebar.topAnchor constraintEqualToAnchor:root.topAnchor],
+            ui->_sidebarInset = [sidebar.leadingAnchor constraintEqualToAnchor:root.leadingAnchor],
+            [sidebar.topAnchor constraintEqualToAnchor:bar.bottomAnchor],
             [sidebar.bottomAnchor constraintEqualToAnchor:root.bottomAnchor],
             ui->_sidebarWidthConstraint,
             [sidebarDivider.trailingAnchor constraintEqualToAnchor:sidebar.trailingAnchor],
-            [sidebarDivider.topAnchor constraintEqualToAnchor:root.topAnchor],
+            [sidebarDivider.topAnchor constraintEqualToAnchor:bar.bottomAnchor],
             [sidebarDivider.bottomAnchor constraintEqualToAnchor:root.bottomAnchor],
             [sidebarDivider.widthAnchor constraintEqualToConstant:1],
             ui->_chatWidthConstraint,
-            [ui->_chatPane.trailingAnchor constraintEqualToAnchor:root.trailingAnchor],
-            [ui->_chatPane.topAnchor constraintEqualToAnchor:root.topAnchor],
+            ui->_agentInset = [ui->_chatPane.trailingAnchor constraintEqualToAnchor:root.trailingAnchor],
+            [ui->_chatPane.topAnchor constraintEqualToAnchor:bar.bottomAnchor],
             [ui->_chatPane.bottomAnchor constraintEqualToAnchor:root.bottomAnchor],
             [ui->_chatDivider.trailingAnchor constraintEqualToAnchor:ui->_chatPane.leadingAnchor],
-            [ui->_chatDivider.topAnchor constraintEqualToAnchor:root.topAnchor],
+            [ui->_chatDivider.topAnchor constraintEqualToAnchor:bar.bottomAnchor],
             [ui->_chatDivider.bottomAnchor constraintEqualToAnchor:root.bottomAnchor],
             [ui->_chatDivider.widthAnchor constraintEqualToConstant:1],
             [content.leadingAnchor constraintEqualToAnchor:sidebar.trailingAnchor],
             [content.trailingAnchor constraintEqualToAnchor:ui->_chatPane.leadingAnchor],
-            [content.topAnchor constraintEqualToAnchor:root.topAnchor],
+            [content.topAnchor constraintEqualToAnchor:bar.bottomAnchor],
             [content.bottomAnchor constraintEqualToAnchor:root.bottomAnchor],
             [ui->_profilePopup.leadingAnchor constraintEqualToAnchor:sidebar.leadingAnchor constant:10],
             [ui->_profilePopup.trailingAnchor constraintEqualToAnchor:sidebar.trailingAnchor constant:-10],
@@ -9074,9 +9243,9 @@ static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace) {
             [newBtn.bottomAnchor constraintEqualToAnchor:sidebar.bottomAnchor constant:-10],
             [closeBtn.trailingAnchor constraintEqualToAnchor:sidebar.trailingAnchor constant:-10],
             [closeBtn.bottomAnchor constraintEqualToAnchor:sidebar.bottomAnchor constant:-10],
-            [bar.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
-            [bar.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
-            [bar.topAnchor constraintEqualToAnchor:content.topAnchor],
+            [bar.leadingAnchor constraintEqualToAnchor:root.leadingAnchor],
+            [bar.trailingAnchor constraintEqualToAnchor:root.trailingAnchor],
+            [bar.topAnchor constraintEqualToAnchor:root.topAnchor],
             [bar.heightAnchor constraintEqualToConstant:44],
             [stack.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor],
             [stack.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor],
@@ -9112,7 +9281,9 @@ static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace) {
             NSRect previous = gWindows[gWindows.count - 2]->_window.frame;
             [window cascadeTopLeftFromPoint:NSMakePoint(NSMinX(previous) + 24, NSMaxY(previous) - 24)];
         }
-        if ([placement[@"sidebarCollapsed"] boolValue]) SetSidebarCollapsedState(ui, YES);
+        ui->_sidebarCollapsed = [placement[@"sidebarCollapsed"] boolValue];
+        ui->_agentHidden = [placement[@"agentHidden"] boolValue];
+        ui->_agentFirst = [placement[@"agentFirst"] boolValue];
         if (gRestoringWindows) [window orderBack:nil];
         else ShowWithoutActivation(window);
         BindWindowCommands(ui);

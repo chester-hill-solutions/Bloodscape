@@ -388,6 +388,18 @@ test "window checkpoints survive interruption and refuse a different workspace o
     }
 }
 
+test "window agent placement settings serialize publicly and preserve legacy defaults" {
+    let placement = crab.state.WindowPlacement {
+        id: "ws_1", frame: "stored frame", sidebar_collapsed: true,
+        agent_hidden: true, agent_first: true
+    }
+    let encoded = std.json.encode(placement)
+    assert encoded.contains("\"agentHidden\":true") && encoded.contains("\"agentFirst\":true")
+    assert std.json.decode<crab.state.WindowPlacement>(encoded)? == placement
+    let legacy = std.json.decode<crab.state.WindowPlacement>(r#"{"id":"ws_old","frame":"old","sidebarCollapsed":false}"#)?
+    assert !legacy.agent_hidden && !legacy.agent_first
+}
+
 test "bad pending UI files stay in place and older finished saves are preserved without replay" {
     provide { std.sys.Host } {
         let t = std.test.TempDir.with_prefix("crab-previous")?

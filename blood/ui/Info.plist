@@ -8,6 +8,8 @@
     <string>crab</string>
     <key>CFBundleName</key>
     <string>CrabScape</string>
+    <key>CFBundleIconFile</key>
+    <string>crab-navigator.icns</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleVersion</key>

@@ -28,10 +28,11 @@ fi
 
 "${cc[@]}" "$kit/tests/secrets.m" -o "$scratch/secrets"
 "${cc[@]}" "$kit/tests/permissions.m" "$kit/native/files.m" -o "$scratch/permissions"
-"${cc[@]}" -Wno-deprecated-declarations ui/tests/workspace.m "$kit"/native/*.m \
+(cd ..; "${cc[@]}" -Wno-deprecated-declarations blood/ui/tests/workspace.m blood/"$kit"/native/*.m \
     -framework LocalAuthentication -framework AuthenticationServices -framework AVFoundation \
     -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreGraphics \
-    -framework CoreText -framework ImageIO -framework UniformTypeIdentifiers -framework PDFKit -lz -o "$scratch/workspace"
+    -framework CoreText -framework ImageIO -framework UniformTypeIdentifiers -framework PDFKit -lz -o "$scratch/workspace")
+export CRAB_TEST_MARK="$PWD/../output/imagegen/Crab.iconset/icon_256x256.png"
 
 export HOME="$scratch/home" CFFIXED_USER_HOME="$scratch/home"
 cd "$scratch"

@@ -21,16 +21,13 @@
     NSDictionary *_layout;
     NSString *_activeTab;
     NSString *_activePane;
+    // View-owned state only; the saved split tree and pane membership remain intact.
+    BOOL _otherPanesHidden;
     NSString *_profileUUID;
-    NSButton *_handoffButton;
     NSButton *_closeButton;
     NSButton *_backButton;
     NSButton *_forwardButton;
     NSButton *_reloadButton;
-    NSButton *_stopButton;
-    NSButton *_zoomOutButton;
-    NSButton *_zoomInButton;
-    NSButton *_libraryButton;
     CrabHandoff *_handoff;
     BOOL _updating;
     BOOL _switching;
@@ -97,6 +94,9 @@
     NSTextField *_findStatus;
     NSUInteger _findGeneration;
     NSView *_chatPane;
+    NSButton *_chatMenuButton;
+    NSScrollView *_contextScroll;
+    NSLayoutConstraint *_contextHeight;
     NSView *_chatDivider;
     NSLayoutConstraint *_chatWidthConstraint;
     NSTextView *_chatText;
@@ -117,8 +117,7 @@
     NSArray *_chatContextRows;
     NSString *_chatContextSignature;
     BOOL _chatRawInitialized;
-    NSButton *_chatSaveButton;
-    NSButton *_pageThreadButton;
+    NSMenuItem *_saveConversation, *_pageThread;
     NSPanel *_pageThreadPanel;
     NSTextField *_pageThreadHeader;
     NSTextField *_pageThreadStatus;
@@ -133,6 +132,10 @@
     NSView *_sidebarDividerView;
     NSLayoutConstraint *_sidebarWidthConstraint;
     BOOL _sidebarCollapsed;
+    BOOL _agentHidden, _agentFirst;
+    BOOL _hasRecipient;
+    NSButton *_sidebarToggle, *_agentToggle, *_sessionsButton, *_chatPrimary;
+    NSLayoutConstraint *_sidebarInset, *_agentInset;
     NSVisualEffectView *_statusBanner;
     NSMenu *_tabMenu;
     __weak NSDictionary *_menuTab;
@@ -166,6 +169,7 @@
 - (void)selectNumberedTab:(NSMenuItem *)sender;
 - (void)focusLocation:(id)sender;
 - (void)toggleSidebar:(id)sender;
+- (void)toggleAgent:(id)sender;
 - (void)actualSize:(id)sender;
 - (void)toggleMute:(id)sender;
 - (void)printPage:(id)sender;
@@ -220,7 +224,7 @@
 - (void)findPrevious:(id)sender;
 - (void)closeFind:(id)sender;
 - (void)handoff:(id)sender;
-- (void)showLibrary:(id)sender;
+- (void)showMoreMenu:(NSButton *)sender;
 - (void)showWork:(id)sender;
 - (void)workApprove:(id)sender;
 - (void)workChanges:(id)sender;
@@ -248,6 +252,7 @@
 - (void)showSaved:(id)sender;
 - (void)splitRight:(id)sender;
 - (void)splitDown:(id)sender;
+- (void)toggleOtherPanes:(id)sender;
 - (void)profileChanged:(id)sender;
 - (void)handleProfileMenuTag:(NSInteger)tag;
 - (void)deleteConfirmedProfile;

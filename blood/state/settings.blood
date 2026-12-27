@@ -13,6 +13,8 @@ pub struct WindowPlacement {
     pub id: str
     pub frame: str
     pub sidebar_collapsed: bool = false
+    pub agent_hidden: bool = false
+    pub agent_first: bool = false
 }
 
 @derive(std.Json, std.Eq, std.Show)

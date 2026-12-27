@@ -508,9 +508,7 @@ static void BeginSnip(CrabWindowController *ui);
     draft.anchor = NSZeroRect;
     StopMarkup(ui);
     ClipsChanged(ui->_activeTab);
-    if (ui->_chatPane.hidden) { ReviewClips(ui,nil); return; }
-    ui->_workSwitcher.selectedSegment = 0;
-    [ui->_workSwitcher sendAction:ui->_workSwitcher.action to:ui];
+    if (ui->_chatPane.hidden || ui->_workSwitcher.selectedSegment == 1) { ReviewClips(ui,nil); return; }
     [ui->_window makeFirstResponder:ui->_chatInput];
 }
 - (void)showReview {

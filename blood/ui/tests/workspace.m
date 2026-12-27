@@ -97,6 +97,7 @@ static void ResignApplication(void) {
 
 static NSWindow *minimized, *expectedHandoff;
 static NSUInteger orders;
+static NSImage *installedMark;
 
 // Exercise actual field editors without ever putting a window on the desktop.
 // Model only Window Server signals; leave first responder to AppKit.
@@ -107,6 +108,9 @@ static void OverrideWindow(SEL selector, id block) {
 }
 
 static void KeepOffscreen(void) {
+    Method icon = class_getInstanceMethod(NSApplication.class, @selector(setApplicationIconImage:));
+    CHECK(class_addMethod(CrabBrowserApplication.class, @selector(setApplicationIconImage:),
+        imp_implementationWithBlock(^(id app, NSImage *image) { (void)app; installedMark = image; }), method_getTypeEncoding(icon)));
     Method key = class_getInstanceMethod(NSApplication.class, @selector(keyWindow));
     CHECK(class_addMethod(CrabBrowserApplication.class, @selector(keyWindow),
         imp_implementationWithBlock(^NSWindow *(id app) { (void)app; return chosenWindow; }), method_getTypeEncoding(key)));
@@ -195,10 +199,74 @@ static void RefuseEdits(NSString *window) {
     }
 }
 
+static void TestPaneCommands(CrabWindowController *ui, CrabWindowController *other) {
+    NSWindow *window = ui->_window;
+    NSRect frame = window.frame;
+    NSAppearance *original = window.appearance;
+    WKWebView *page = gViews[ui->_activeTab];
+    NSView *host = page.superview;
+    NSDictionary *placement = WindowPlacement(other);
+    NSString *address = ui->_address.stringValue;
+    ui->_address.stringValue = [@"https://example.test/" stringByPaddingToLength:1600 withString:@"long-path/" startingAtIndex:0];
+    CHECK(window.contentMinSize.width == 900 && window.contentMinSize.height == 520);
+    for (NSString *name in @[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]) {
+        window.appearance = [NSAppearance appearanceNamed:name];
+        for (NSNumber *width in @[@1280,@1180,@1150,@1149,@900]) {
+            [window setContentSize:NSMakeSize(width.doubleValue,520)];
+            [ui windowDidResize:[NSNotification notificationWithName:NSWindowDidResizeNotification object:window]];
+            CHECK(ui->_chatPane.hidden == (width.integerValue < 1150) && !ui->_sidebarView.hidden);
+            CHECK(NSWidth(ui->_paneHost.bounds) >= 600 && NSWidth(ui->_address.frame) >= 320);
+            CHECK(NSEqualRects(host.frame,ui->_paneHost.bounds));
+            for (NSView *child in host.subviews) if ([child isKindOfClass:CrabStartView.class]) {
+                [child layoutSubtreeIfNeeded];
+                CHECK(fabs(NSMidX(((CrabStartView *)child).mark.frame)-NSMidX(host.bounds)) <= 1);
+            }
+            NSStackView *bar = (id)ui->_address.superview;
+            CGFloat edge = 0;
+            for (NSView *control in bar.arrangedSubviews) {
+                if (control.hidden) continue;
+                CHECK(NSMinX(control.frame) >= edge && NSMaxX(control.frame) <= NSWidth(bar.bounds));
+                edge = NSMaxX(control.frame);
+            }
+        }
+    }
+    CHECK([gAgentPaneMenu.title isEqual:@"Show Agent"] && [gSidebarMenu.title isEqual:@"Hide Sidebar"]);
+    Choose(window, ^{
+        [ui toggleAgent:nil];
+        CHECK(ui->_sidebarView.hidden && !ui->_chatPane.hidden && NSWidth(ui->_paneHost.bounds) == 600);
+        CHECK([ui->_agentToggle.accessibilityLabel isEqual:gAgentPaneMenu.title]);
+        CHECK(NSHeight(ui->_contextScroll.frame) >= 18 && NSHeight(ui->_contextScroll.frame) <= 104);
+        CHECK(NSMaxY(ui->_chatInput.frame) <= NSMinY(ui->_sharePageButton.frame));
+        [ui toggleSidebar:nil];
+        CHECK(!ui->_sidebarView.hidden && ui->_chatPane.hidden);
+        [ui toggleSidebar:nil];
+        CHECK(ui->_sidebarView.hidden && !ui->_chatPane.hidden);
+        [ui toggleAgent:nil];
+        CHECK(ui->_sidebarView.hidden && ui->_chatPane.hidden);
+        [window setContentSize:NSMakeSize(1300,700)];
+        [ui windowDidResize:[NSNotification notificationWithName:NSWindowDidResizeNotification object:window]];
+        RefreshAgentMode(ui);
+        CHECK(ui->_sidebarView.hidden && ui->_chatPane.hidden && ui->_sessionsButton.window == window);
+        CHECK([WindowPlacement(ui)[@"agentHidden"] boolValue]);
+        [ui toggleAgent:nil];
+        [ui toggleSidebar:nil];
+    });
+    CHECK(page == gViews[ui->_activeTab] && page.superview == host && [placement isEqual:WindowPlacement(other)]);
+    window.appearance = original;
+    ui->_address.stringValue = address;
+    [window setFrame:frame display:NO];
+    [ui windowDidResize:[NSNotification notificationWithName:NSWindowDidResizeNotification object:window]];
+}
 static void TestQuietLaunch(void) {
     CrabWindowController *one = WindowWithID(@"one"), *two = WindowWithID(@"two");
     CHECK(one && two && FrontWindow() == one && orders == 2);
+    CrabStartView *start = [[CrabStartView alloc] initWithFrame:one->_paneHost.bounds controller:one];
+    CHECK(CrabBrandImage().valid && start.mark.image == CrabBrandImage());
+    CHECK(installedMark == start.mark.image);
+    NSString *original = NSProcessInfo.processInfo.environment[@"CRAB_TEST_MARK"];
+    if (original) CHECK([[[NSImage alloc] initWithContentsOfFile:original].TIFFRepresentation isEqual:start.mark.image.TIFFRepresentation]);
     CHECK(NSApp.activationPolicy == NSApplicationActivationPolicyAccessory && !NSApp.active);
+    TestPaneCommands(one,two);
     ShowWithoutActivation(one->_window);
     CHECK(orders == 3 && !one->_window.visible && !two->_window.visible);
 }
@@ -1032,6 +1100,8 @@ static void TestInterruptedLaunch(NSString *support, BOOL recovered) {
         [first splitRight:nil];
         CHECK(first->_paneItems.count == 2);
         SetSidebarCollapsedState(first,YES);
+        Choose(first->_window, ^{ [first toggleAgent:nil]; });
+        CHECK(first->_agentHidden && first->_chatPane.hidden);
         NewBrowserTab(first,@"https://read.example.test/later",YES);
         NewBrowserTab(first,@"https://review.example.test/oauth?code=example",YES);
         [first newTab:nil];
@@ -1133,6 +1203,7 @@ static void TestInterruptedLaunch(NSString *support, BOOL recovered) {
         CHECK(!first->_address.currentEditor && !first->_address.stringValue.length && !gViews[first->_tabs[0][@"id"]]);
     });
     SwitchToSpace(first,original);
+    CHECK(first->_agentHidden && first->_chatPane.hidden);
     CHECK(first->_sidebarCollapsed && first->_tabs.count == 4 && first->_paneItems.count == 2);
     CHECK([first->_layout[@"kind"] isEqual:@"split"] && [first->_space[@"recentlyClosed"] count] == 1);
     CHECK([first->_tabs[0][@"title"] isEqual:@"Reference 📚"] && [first->_tabs[0][@"pinned"] boolValue]);

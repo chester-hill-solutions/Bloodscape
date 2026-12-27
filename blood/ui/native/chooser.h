@@ -98,7 +98,7 @@ static NSString *CommandSymbol(NSString *key, NSMenuItem *item) {
         @"splitRight:":@"rectangle.split.2x1", @"splitDown:":@"rectangle.split.1x2",
         @"printPage:":@"printer", @"exportPDF:":@"doc.richtext", @"showFind:":@"magnifyingglass",
         @"findNext:":@"chevron.down", @"findPrevious:":@"chevron.up", @"focusLocation:":@"globe",
-        @"showTabs:":@"macwindow.on.rectangle", @"toggleSidebar:":@"sidebar.leading",
+        @"showTabs:":@"macwindow.on.rectangle", @"toggleSidebar:":@"sidebar.left", @"toggleAgent:":@"sidebar.right",
         @"previousTab:":@"chevron.up", @"nextTab:":@"chevron.down",
         @"back:":@"arrow.left", @"forward:":@"arrow.right", @"reload:":@"arrow.clockwise",
         @"reloadFromOrigin:":@"arrow.clockwise.circle", @"stop:":@"xmark",

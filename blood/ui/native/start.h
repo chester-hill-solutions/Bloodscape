@@ -1,3 +1,25 @@
+// Embed the tracked source image at link time so the standalone Blood binary
+// does not depend on its launch directory or a copied runtime asset.
+__asm__(
+    ".section __DATA,__const\n"
+    ".globl _crab_brand_image_start\n"
+    "_crab_brand_image_start:\n"
+    ".incbin \"output/imagegen/Crab.iconset/icon_256x256.png\"\n"
+    ".globl _crab_brand_image_end\n"
+    "_crab_brand_image_end:\n"
+    ".previous\n"
+);
+
+extern const unsigned char crab_brand_image_start[];
+extern const unsigned char crab_brand_image_end[];
+
+static NSImage *CrabBrandImage(void) {
+    static NSImage *mark;
+    if (!mark) mark = [[NSImage alloc] initWithData:[NSData dataWithBytes:crab_brand_image_start
+        length:(uintptr_t)crab_brand_image_end - (uintptr_t)crab_brand_image_start]];
+    return mark;
+}
+
 // A native start surface over a blank view. It never navigates to a service,
 // injects browser history into page content or creates a second address field.
 @interface CrabStartView : NSView
@@ -23,7 +45,7 @@
     BOOL private = ActiveProfileIncognito(ui);
     self.accessibilityLabel = private ? @"Private start page" : @"Start page";
     _mark = [NSImageView imageViewWithImage:private ?
-        SymbolImage(@"hand.raised.fill",@"",38,NSFontWeightRegular,NSColor.systemPurpleColor) : SnipClaw()];
+        SymbolImage(@"hand.raised.fill",@"",38,NSFontWeightRegular,NSColor.systemPurpleColor) : CrabBrandImage()];
     _mark.imageScaling = NSImageScaleProportionallyUpOrDown;
     _name = [NSTextField labelWithString:private ? @"Private browsing" : @"CrabScape"];
     _name.font = [NSFont systemFontOfSize:29 weight:NSFontWeightBold];

@@ -308,7 +308,7 @@ reviewed text and any attached image together in the same reply.
   the work and verdicts. Private results, notes and ids stay off disk.
 - **Saved conversations**: opt-in local `conversations.json` schema v1
   (100 threads / 100 requests / 16 MiB encoded, 0600 atomic writes). The chat
-  **Save** button archives the active nonprivate page thread; **Stop Saving**
+  menu’s **Save Conversation** archives the active nonprivate page thread; **Stop Saving Conversation**
   removes its archive entry while keeping the live thread and draft. Draft edits
   and new replies autosave independently for each tab. In Library → **Saved**,
   **Restore** (or double-click) fills in missing history and an unused draft
@@ -439,6 +439,29 @@ with their tab in memory, even when you close the panel or move the tab to
 another window. Existing conversations and drafts take precedence.
 Connecting, copying or receiving a reply never opens setup or shares a tab.
 
+## Reading and working in one window
+
+Use the left and right sidebar icons, **View** or **Command Palette** (⌘K).
+The commands say **Show** or **Hide** according to what is on screen.
+
+- **Sidebar** (⌥⌘S) and **Agent** (⌥⌘A) remember your choices per regular
+  window. Below 1,150 pt, the last pane you opened takes the available space.
+  Widening the window restores a pane that gave way. A pane you deliberately
+  hid stays hidden. Finish composing marked text before changing panes.
+- In a split, **Hide Other Panes** (⌥⌘\) fills the page area with the current
+  document. **Restore Layout** uses the same shortcut. Both documents stay
+  open. Create splits from File or a tab’s context menu.
+- **More** offers cookies (⇧⌘K), website data, **Open in Sheet…** (⇧⌘U),
+  zoom and Library commands. **Agent Sessions** (⇧⌘J) stays available even
+  when both sides are hidden. The claw marks **Snip** (⇧⌘S).
+- In **Agent**, choose **Chat** to ask about the current page or **Work** to
+  inspect results. **Review Work…** offers actions for the selected result
+  and **Open in Library…**. Switching views keeps the draft and reading position.
+
+The standalone build embeds the crab-over-globe mark from the tracked icon set.
+Build from the repository root. See [local bundle setup](SIGN-IN.md) for the
+matching macOS icon. Private start pages use the purple hand.
+
 ## Person channel and chat pane
 
 At any window width, choose **Agent → Review Question…** (⌥⌘Y) to inspect
@@ -454,11 +477,11 @@ The review opens only when you choose it. It leaves the chat draft alone.
 - A question closed in another window, withdrawn or expired cannot receive an
   answer. Open Review Question again to inspect the next request.
 
-The right-hand **Agent** pane also appears at 1,180 pt and wider. Its composer
+The **Chat** composer
 writes regular replies to local chat. A draft stays tied to the question
 it was started for, even if the next question arrives while you type.
 
-To ask about a page, type a question and choose **Send**. The browser shows
+To ask about a page, type a question and choose **Review…**. Return follows the displayed action; Shift-Return inserts a line break. **Reply** sends a direct answer without sharing the page. The browser shows
 the exact selection or rendered excerpt, any current attachments and the
 recipient picker. **Send Request** authorizes just that snapshot for one live
 connection. The popover rejects a changed document, recipient or attachment.
@@ -473,19 +496,18 @@ The UI and provider coordinate updates to `page-sessions.json` with a sibling
 lock and private atomic writes. Private chats, their questions, attachments and
 replies use the authenticated local socket in memory. Closing the private tab
 discards the thread. The recipient can retain any content you choose to send.
-Chat **Thread** → **Follow Up…** opens an editable preview beside the reply
+Chat menu → **Page Thread…** → **Follow Up…** opens an editable preview beside the reply
 with the original excerpt and recipient. The thread stays open. A changed
 answer, document or connection invalidates the preview before sending.
 Select text in the latest reply and choose **Revise Selection…** to request an
 exact replacement; the browser preserves the rest and retains the prior reply.
-A **Thread** button (and tab
-menu **Page Thread…**) opens the active page's `ps_…` thread with each turn's
+**Page Thread…** in the Chat or tab menu opens the active page's `ps_…` thread with each turn's
 state, question, captured context, reply, source quotes and revision metadata.
 Answered turns not yet seen add a `• N` badge to the sidebar tab; opening the
 thread marks them seen. Waiting requests can be cancelled from **Cancel
 Request…**; cancellation sets state `cancelled`, rejects late `answer_turn`
 calls, appends a local chat activity event and a person-initiated `person_turn`
-audit row (digest only), and autosaves saved conversations. The chat pane's **Share Page…**
+audit row (digest only), and autosaves saved conversations. The chat pane's **Attach Page…**
 chooser (and tab menu) attaches an explicit snapshot of an open page to the
 active page chat; the context strip lists the own page and shares, marks them
 **From the previous page** after navigation or reload, and removes them on
@@ -1071,7 +1093,7 @@ the private space.
 - **Private sessions**: the private space is session-only and openly labelled in
   the switcher; there is no separate incognito window mode or command-line
   launch flag.
-- **Handoff and cookies**: **View → Handoff** moves the current regular-profile
+- **Handoff and cookies**: **View → Open in Sheet…** moves the current regular-profile
   page into a sheet on its own window. **Return to Tab** (⌘W) brings back the
   same page, including unsent form edits and history. The sheet shows the
   current website origin. Return to the tab to review any page requests.

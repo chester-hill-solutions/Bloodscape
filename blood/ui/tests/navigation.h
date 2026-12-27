@@ -427,6 +427,15 @@ static void TestShellTabs(CrabWindowController *ui) {
     CHECK([ui->_window makeFirstResponder:gViews[initial]]);
     responder = ui->_window.firstResponder;
     intent = ui->_captureIntent;
+    NSView *otherPane = gViews[split].superview;
+    NSRect beforeFrame = container.frame, otherBefore = otherPane.frame;
+    Choose(ui->_window, ^{ [ui toggleOtherPanes:nil]; });
+    CHECK(ui->_otherPanesHidden && !container.hidden && otherPane.hidden);
+    CHECK(NSEqualRects(container.frame,ui->_paneHost.bounds) && gViews[split].superview == otherPane);
+    CHECK(!DropOnPane(ui,((CrabPaneView *)otherPane).paneId,nil));
+    Choose(ui->_window, ^{ [ui toggleOtherPanes:nil]; });
+    CHECK(!otherPane.hidden && NSEqualRects(container.frame,beforeFrame) && NSEqualRects(otherPane.frame,otherBefore));
+    CHECK(ui->_window.firstResponder == responder && ui->_captureIntent == intent);
     NewBrowserTab(ui,nil,YES);
     lazy = ui->_tabs.lastObject[@"id"];
     CHECK([ShellTab(@"close_tab",window,split)[@"ok"] boolValue]);
@@ -1233,7 +1242,7 @@ static void TestNavigation(CrabWindowController *ui) {
     NSWindow *window = ui->_window;
     NSWindow *other = gWindows.firstObject->_window;
     CHECK(other != window);
-    Until(^BOOL{ return !gViews[initial].loading && !ui->_stopButton.enabled; });
+    Until(^BOOL{ return !gViews[initial].loading && ui->_reloadButton.action == @selector(reload:); });
     CHECK(!ui->_reloadButton.enabled);
     gHistory = [NSMutableArray array];
     Choose(window, ^{ NewBrowserTab(ui,[origin stringByAppendingString:@"/start"],NO); });
@@ -1244,7 +1253,7 @@ static void TestNavigation(CrabWindowController *ui) {
     CHECK(gHistory.count == 1 && [gHistory[0][@"url"] isEqual:dest] && [gHistory[0][@"visitCount"] isEqual:@1]);
     // The delegate saves the visit synchronously. The toolbar observes
     // the redirect and loading state on a later main-queue turn.
-    Until(^BOOL{ return [ui->_address.stringValue isEqual:dest] && ui->_statusBanner.hidden && !ui->_stopButton.enabled; });
+    Until(^BOOL{ return [ui->_address.stringValue isEqual:dest] && ui->_statusBanner.hidden && ui->_reloadButton.action == @selector(reload:); });
     CHECK(!page.canGoBack && !ui->_backButton.enabled && !ui->_forwardButton.enabled);
     // A new history entry need not change URL, title or loading state.
     CHECK([PageString(page,@"history.pushState({part:2}, '', location.href); String(history.state.part)") isEqual:@"2"]);
@@ -1345,7 +1354,7 @@ static void TestNavigation(CrabWindowController *ui) {
     });
     CHECK(!page.loading && !page.activeLoad);
     Choose(window, ^{ [ui openAddress:WebDestination(waiting)]; });
-    Until(^BOOL{ return page.loading && page.activeLoad && ui->_stopButton.enabled && !ui->_statusBanner.hidden; });
+    Until(^BOOL{ return page.loading && page.activeLoad && ui->_reloadButton.action == @selector(stop:) && ui->_reloadButton.enabled && !ui->_statusBanner.hidden; });
     CHECK(!ui->_statusSpinner.hidden);
     CHECK([page.backForwardList.currentItem.URL.absoluteString isEqual:dest]);
     NSDictionary *snapshot = Shell(@"state",ui->_windowId);
@@ -1355,12 +1364,12 @@ static void TestNavigation(CrabWindowController *ui) {
     CHECK([TabForId(ui,tid)[@"url"] isEqual:dest]);
     NSDictionary *saved = [NSJSONSerialization JSONObjectWithData:WorkspacePatch() options:0 error:nil];
     CHECK(![saved.description containsString:waiting] && [saved.description containsString:dest]);
-    CHECK(!ui->_bookmarkButton.enabled && !ui->_reloadButton.enabled);
+    CHECK(!ui->_bookmarkButton.enabled && ui->_reloadButton.action == @selector(stop:));
     WKNavigation *stopped = page.activeLoad;
     Choose(other, ^{ [ui stop:nil]; });
     CHECK(page.loading);
     Choose(window, ^{ [ui stop:nil]; });
-    Until(^BOOL{ return !page.loading && !ui->_stopButton.enabled && ui->_statusBanner.hidden; });
+    Until(^BOOL{ return !page.loading && ui->_reloadButton.action == @selector(reload:) && ui->_statusBanner.hidden; });
     CHECK(!page.failedAddress && !page.pageError);
     CHECK(!page.activeLoad && !((BNKTab *)page.navigationDelegate).provisional);
     [page.navigationDelegate webView:page didFinishNavigation:stopped];

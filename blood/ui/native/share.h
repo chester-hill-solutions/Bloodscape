@@ -293,7 +293,7 @@ static NSScrollView *ReadOnlyPreview(NSString *text, NSString *label, NSRect fra
     }
     BOOL valid = [self current];
     BOOL content = _clip ? _draft.items.count > 0 || _draft.snip != nil :
-        [_note.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length > 0;
+        (_clearChat && _attachments.count) || [_note.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length > 0;
     BOOL tooLong = [_note.stringValue lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 8000;
     BOOL allowed = valid && content && !tooLong && [_recipientMenu.selectedItem.representedObject isEqual:_fixedRecipient ?: _draft.recipient];
     _send.enabled = allowed;
@@ -310,6 +310,7 @@ static NSScrollView *ReadOnlyPreview(NSString *text, NSString *label, NSRect fra
     if (sender != _recipientMenu || _fixedRecipient || _sending) return;
     if (![self chosen] || ![self current]) { [self refreshRecipient:YES]; return; }
     _draft.recipient = _recipientMenu.selectedItem.representedObject;
+    if (_clearChat) ActiveBrowserPage(_owner).draftRecipient = _draft.recipient;
     _recipientMenu.toolTip = _recipientMenu.selectedItem.toolTip;
     if (_draft.recipient && [_status.stringValue isEqual:@"Agent disconnected"]) {
         _status.stringValue = ActiveProfileIncognito(_owner) ? @"Private · In memory" : @"Share with Agent";
@@ -431,7 +432,7 @@ static NSScrollView *ReadOnlyPreview(NSString *text, NSString *label, NSRect fra
             ctx[@"text"] = ctx[@"selectedText"] = [contents componentsJoinedByString:@"\n\n"];
         }
     } else {
-        if (!question.length) return;
+        if (!question.length && !(_clearChat && _attachments.count)) return;
         if (![ctx[@"scope"] length] && ![_attachments isEqual:SendableContexts([@"ps_" stringByAppendingString:tab], private)]) {
             [self showStatus:@"Attachments changed"];
             return;
@@ -650,7 +651,7 @@ static NSScrollView *ReadOnlyPreview(NSString *text, NSString *label, NSRect fra
     ui->_pageConsent = pop;
     NSRect region = _reviewedAnswer ? anchor.bounds : _draft.anchor;
     if (NSIsEmptyRect(region)) {
-        if (!ui->_chatPane.hidden) {
+        if (!ui->_chatPane.hidden && !ui->_chatInput.hidden) {
             anchor = ui->_chatInput;
             region = anchor.bounds;
         } else region = NSMakeRect(NSMidX(anchor.bounds), NSMidY(anchor.bounds), 1, 1);

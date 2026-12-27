@@ -7,6 +7,7 @@ static void StartQuietApplication(void) {
     // an ordinary Dock app only when macOS activates a person-chosen window.
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
     [NSApp finishLaunching];
+    NSApp.applicationIconImage = CrabBrandImage();
     gLaunched = YES;
 }
 
@@ -262,8 +263,7 @@ static void RefreshSiteRequests(CrabWindowController *ui) {
     button.toolTip = @"A page is waiting for a response (⌥⌘R)";
     button.hidden = !n;
     ui->_requestsHeight.constant = n ? 32 : 0;
-    if (ui->_activeTab.length)
-        ui->_stopButton.enabled = gViews[ui->_activeTab].loading || BNKPageRequests(ui->_activeTab).count;
+    UpdateReload(ui);
     // Leave the address editor, pane frames and selection alone, including
     // when the sidebar is hidden. The site icon remains the same width.
     ui->_recentPermission = @{};

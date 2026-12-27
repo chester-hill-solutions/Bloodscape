@@ -97,6 +97,7 @@ static void BindWindowCommands(CrabWindowController *ui) {
     if (!ui || ui->_retired) return;
     if (gFocusedWindow != ui) WorkspaceChanged();
     gFocusedWindow = ui;
+    UpdatePaneCommands(ui);
     for (NSMenuItem *section in NSApp.mainMenu.itemArray) {
         for (NSMenuItem *item in section.submenu.itemArray) {
             if ([item.target isKindOfClass:CrabWindowController.class]) item.target = ui;

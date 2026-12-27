@@ -443,7 +443,13 @@ static void TestQuestionBridge(CrabWindowController *ui, NSString *sid, NSPipe *
     CHECK(WaitingForReply(next,NO) && [gChatDrafts[tab] isEqual:@"Retain my reply"]);
     draft(@"");
     draft(@"My second answer");
-    Choose(ui->_window,^{ [ui chatSend:nil]; });
+    CHECK([ui->_chatPrimary.title isEqual:@"Reply"] && ui->_chatPrimary.enabled);
+    CHECK([ui->_window makeFirstResponder:ui->_chatInput]);
+    NSTextView *replyField = (id)ui->_chatInput.currentEditor;
+    Choose(ui->_window,^{
+        CHECK([ui control:ui->_chatInput textView:replyField doCommandBySelector:@selector(insertNewline:)]);
+    });
+    [ui->_window makeFirstResponder:focus];
     CHECK([receive(@202).description containsString:@"My second answer"]);
     CHECK(![NSFileManager.defaultManager fileExistsAtPath:PromptReplyPath(next)] && !ui->_chatInput.stringValue.length);
     NSString *log = [NSString stringWithContentsOfFile:ChatLogPath() encoding:NSUTF8StringEncoding error:nil];
@@ -461,14 +467,35 @@ static void TestQuestionBridge(CrabWindowController *ui, NSString *sid, NSPipe *
     CHECK([ui->_window makeFirstResponder:ui->_chatInput]);
     NSTextView *composer = (id)ui->_chatInput.currentEditor;
     CHECK(composer && composer == ui->_window.firstResponder);
+    composer.selectedRange = NSMakeRange(2,5);
+    Choose(ui->_window, ^{
+        [ui toggleAgent:nil];
+        CHECK(ui->_chatPane.hidden && !ui->_chatInput.currentEditor);
+        [ui toggleAgent:nil];
+        CHECK(!ui->_chatPane.hidden && !ui->_chatInput.currentEditor);
+    });
+    CHECK([ui->_window makeFirstResponder:ui->_chatInput]);
+    composer = (id)ui->_chatInput.currentEditor;
+    CHECK(NSEqualRanges(composer.selectedRange,NSMakeRange(2,5)));
+    ui->_agentFirst = NO;
     [composer setMarkedText:@"かな" selectedRange:NSMakeRange(1, 0) replacementRange:NSMakeRange(0, 0)];
     NSRange composerMark = composer.markedRange;
     NSString *markedComposer = composer.string.copy;
+    NSRect wideFrame = ui->_window.frame;
+    [ui->_window setContentSize:NSMakeSize(900,520)];
+    UpdateChatVisibility(ui);
     Choose(ui->_window, ^{
+        [ui toggleAgent:nil];
+        [ui toggleSidebar:nil];
+        ui->_workSwitcher.selectedSegment = 1;
+        [ui switchAgentView:nil];
+        CHECK(!ui->_chatPane.hidden && ui->_sidebarView.hidden && ui->_sideWork.hidden);
         [ui reviewQuestion:nil];
         CHECK(!confirmation && composer.hasMarkedText && NSEqualRanges(composer.markedRange, composerMark) &&
             [composer.string isEqual:markedComposer]);
     });
+    [ui->_window setFrame:wideFrame display:NO];
+    UpdateChatVisibility(ui);
     [composer unmarkText];
     [ui->_window makeFirstResponder:focus];
     draft(@"Keep this composer draft");
@@ -733,9 +760,14 @@ static void TestApprovalBridge(NSString *executable) {
     RecordChatEdit(ui,pending);
     Choose(ui->_window,^{ [ui chatSend:nil]; });
     CHECK(WaitingForReply(pending,NO) && [ui->_chatInput.stringValue isEqual:@"Do not approve"]);
+    CHECK(confirmation && [ui->_chatPrimary.title isEqual:@"Review…"]);
+    AnswerPicker(ui->_window, NSModalResponseAbort);
     ui->_chatInput.stringValue = @"Approve";
     RecordChatEdit(ui,pending);
     Choose(ui->_window,^{ [ui chatSend:nil]; });
+    CHECK(confirmation && WaitingForReply(pending,NO));
+    AnswerPicker(ui->_window, NSAlertFirstButtonReturn);
+    ClearSentDraft(ui,ui->_activeTab);
     CHECK([receive(@10).description containsString:@"approved"] && !WaitingForReply(pending,NO));
     CHECK([TabWriters().firstObject[@"grants"] containsObject:@"navigate:file"]);
     NSURL *url = [NSURL fileURLWithPath:@"only-in-arguments.html"];
@@ -1236,7 +1268,11 @@ static void TestWorkReplies(void) {
     CHECK(!ui->_workAttention.hidden && !other->_workAttention.hidden && !ui->_workSwitcher.selectedSegment);
     keep();
     Choose(host, ^{ DeliverCommand(@{@"item":item}); });
-    CHECK(host.dismissed && ui->_workSwitcher.selectedSegment == 1 && !ui->_sideWork.hidden);
+    CHECK(host.dismissed && !ui->_workSwitcher.selectedSegment && ui->_sideWork.hidden);
+    ui->_workSwitcher.selectedSegment = 1;
+    Choose(ui->_window, ^{ [ui switchAgentView:nil]; });
+    CHECK(!ui->_sideWork.hidden && ui->_chatInput.hidden && ui->_sharePageButton.hidden && ui->_chatMenuButton.hidden);
+    CHECK(NSHeight(ui->_sideWork.bounds) > NSHeight(ui->_chatScroll.bounds));
     CHECK(![PendingCommand(@"work_sync")[@"acknowledge"] boolValue]);
     CompleteCommand(@{@"items":@[item], @"attention":@1});
     CHECK([ui->_sideWorkPicker.selectedItem.representedObject isEqual:item]);
