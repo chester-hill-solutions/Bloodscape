@@ -174,3 +174,257 @@ test "MCP page waits yield to other sessions and stop on cancellation takeover a
         assert p.waits.is_empty() && page_poll_ns(p) == 200000000
     }
 }
+
+priv fn run_rpc(steps: str, timeout: u64 = 60000, summary: bool = true) -> str {
+    let args = "{\"steps\":${std.json.encode(steps)},\"summary_only\":$summary,\"timeout_ms\":$timeout}"
+    "{\"jsonrpc\":\"2.0\",\"id\":\"batch\",\"method\":\"tools/call\",\"params\":{\"name\":\"run\",\"arguments\":$args}}"
+}
+
+test "MCP resumes the same batch through two observations, publishes once and preserves provenance" {
+    provide { std.sys.Host, kit.Native } {
+        let t = std.test.TempDir.with_prefix("crab-run-continuation")?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = make_provider(t.path())?
+        defer kit.Native.transient_close()
+        let state = mode_session(mut p,"writer")
+        let reader = mode_session(mut p,"reader")
+        let tab = "si_agent"
+        let _ = p.engine.open_tab(tab,"about:blank",.None)?
+        defer p.engine.close_tab(tab)
+        let _ = p.engine.evaluate_value(tab,"document.body.innerHTML='<input oninput=\"hits++\">',window.hits=0")?
+        let steps = r#"[
+          {"tool":"pin_tab","arguments":{"tab_id":"si_agent","pinned":true}},
+          {"tool":"set_field","arguments":{"tab_id":"si_agent","selector":"input","value":"private-edit","expect":{"title_contains":"private-title","timeout_ms":2000}}},
+          {"tool":"wait_for_selector","arguments":{"tab_id":"si_agent","selector":"button","timeout_ms":2000}},
+          {"tool":"submit_work","arguments":{"title":"Reviewed","summary":"Ready"}}
+        ]"#
+        let tabs = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_tabs","arguments":{}}}"#
+        provide { std.sys.Clock.Test } {
+            assert mcp_handle_line(mut p,run_rpc(steps),mut state,t.path()).is_empty()
+            assert session_busy(state) && !timed_out(state,9000000000,1) && p.waits.len()==1
+            assert mcp_handle_line(mut p,tabs,mut state,t.path()).contains("pending request")
+            assert mcp_handle_line(mut p,tabs,mut reader,t.path()).contains("si_agent")
+            assert p.workspace.windows[0].spaces[1].pinned.len()==1 && p.workspace.work_items.is_empty()
+            assert crab.agent.read_entries(t.path(),"writer",5).is_empty()
+            let _ = p.engine.evaluate_value(tab,"document.title='private-title'")?
+            std.sys.Clock.Test.advance(std.time.nanos(150000000))
+            assert poll_page_wait(mut p,mut state,load_provider_cooperation(p)).is_none()
+            assert session_busy(state) && p.waits.len()==1 && p.workspace.work_items.is_empty()
+            assert p.waits.get_view("writer") is .Some(w) && w.call.tool=="wait_for_selector"
+            let _ = p.engine.evaluate_value(tab,"document.body.append(document.createElement('button')),true")?
+            std.sys.Clock.Test.advance(std.time.nanos(100000000))
+            let reply = poll_page_wait(mut p,mut state,load_provider_cooperation(p)) ?? ""
+            assert !session_busy(state) && p.waits.is_empty() && !reply.contains("private-")
+            let message = std.json.Value.parse(reply)?
+            assert message.get("id")?.as_str()==.Some("batch")
+            let result = message.get("result")?.get("structuredContent")?
+            assert result.get("call_id")?.as_str()==.Some("call_mcp_1") && result.get("tool")?.as_str()==.Some("run")
+            assert result.get("provenance")?.as_str()==.Some("pageContent") && result.get("provenanceClasses")?.len()>=2
+            let data = std.json.Value.parse(result.get("data")?.as_str() ?? "")?
+            assert data.get("status")?.as_str()==.Some("ok") && data.get("completed")?.as_u64()==.Some(4)
+            assert data.get("elapsed_ms")?.as_u64()==.Some(250)
+            let actions = data.get("steps")?
+            assert actions.len()==4 && actions.at(1)?.get("outcome")?.get("expectation")?.get("met")?.as_bool()==.Some(true)
+            assert poll_page_wait(mut p,mut state,load_provider_cooperation(p)).is_none()
+            assert p.engine.evaluate_value(tab,"hits")?.as_u64()==.Some(1)
+            assert refresh_workspace(mut p) && p.workspace.work_items.len()==1
+            let rows = crab.agent.read_entries(t.path(),"writer",5)
+            assert rows.len()==1 && rows[0].steps.len()==4 && rows[0].outcome=="allowed" && rows[0].duration_ms==250.0
+            assert !std.json.encode(rows).contains("private-")
+            assert p.audit.entries.filter { e => e.tool=="run" }.len()==1
+            for i in 0..4 {
+                assert p.audit.entries.filter { e => e.call_id==.Some("call_mcp_1:step$i") }.len()==1
+            }
+        }
+    }
+}
+
+test "an interrupted run stops at the delivered step and never writes after revocation" {
+    provide { std.sys.Host, kit.Native } {
+        for cause in ["cancelled","expectation_unmet","run_timeout","stale_authority","session_ended","cancel_after_lock","disconnect"] {
+            let t = std.test.TempDir.with_prefix("crab-interrupt-run")?
+            defer std.test.TempDir.close_quiet(move t)
+            let p = make_provider(t.path())?
+            defer kit.Native.transient_close()
+            let state = mode_session(mut p,"writer")
+            let steps = r#"[
+                {"tool":"pin_tab","arguments":{"tab_id":"si_agent","pinned":true}},
+                {"tool":"navigate","arguments":{"tab_id":"si_agent","url":"about:blank","expect":{"title_contains":"private-needle","timeout_ms":1000}}},
+                {"tool":"close_tab","arguments":{"tab_id":"si_agent"}}
+            ]"#
+            let request = run_rpc(steps,if cause=="run_timeout" { 15 } else { 5000 })
+            let cancel = r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"batch"}}"#
+            defer p.engine.close_tab("si_agent")
+            provide { std.sys.Clock.Test } {
+                assert mcp_handle_line(mut p,request,mut state,t.path()).is_empty()
+                assert p.waits.len()==1 && p.audit.entries.len()==1
+                assert mcp_handle_line(mut p,cancel.replace("batch","other"),mut state,t.path()).is_empty()
+                assert poll_page_wait(mut p,mut state,load_provider_cooperation(p)).is_none()
+                let control = load_provider_cooperation(p)
+                if cause=="cancelled" || cause=="cancel_after_lock" {
+                    assert mcp_handle_line(mut p,cancel,mut state,t.path()).is_empty()
+                }
+                if cause=="stale_authority" { control.person_tabs=["si_agent"] }
+                let ended = cause=="session_ended" || cause=="cancel_after_lock"
+                if ended {
+                    control.agent_epoch += 1
+                    assert crab.state.save_cooperation(std.path.join(t.path(),"cooperation.json"),control)
+                    // The event loop can still hold its pre-lock snapshot.
+                    if cause=="cancel_after_lock" { control.agent_epoch -= 1 }
+                }
+                if cause=="run_timeout" { assert page_poll_ns(p)<=15000000 }
+                std.sys.Clock.Test.advance(std.time.nanos(if cause=="expectation_unmet" { 1300000000 } else { 20000000 }))
+                if cause=="disconnect" {
+                    disconnect_client(mut p,"writer")
+                    assert !p.last_actions.contains("writer") && !p.sessions.live.contains("writer")
+                } else {
+                    let reply = poll_page_wait(mut p,mut state,control) ?? ""
+                    assert !session_busy(state) && !reply.contains("private-needle")
+                    let message = std.json.Value.parse(reply)?
+                    assert message.get("id")?.as_str()==.Some("batch")
+                    let result = message.get("result")?.get("structuredContent")?
+                    if ended {
+                        assert result.get("code")?.as_str()==.Some("session_ended") && !reply.contains("pin_tab")
+                        assert result.get("outcome")?.get("delivered")?.as_bool()==.Some(true)
+                    } else {
+                        let data = std.json.Value.parse(result.get("data")?.as_str() ?? "")?
+                        let status = if cause=="run_timeout" { "timed_out" } else { "failed" }
+                        assert data.get("status")?.as_str()==.Some(status)
+                        assert data.get("completed")?.as_u64()==.Some(2) && data.get("failed_step")?.as_u64()==.Some(1)
+                        let failure = data.get("steps")?.at(1)?.get("error")?
+                        assert failure.get("code")?.as_str()==.Some(cause.clone()) && failure.get("retryable")?.as_bool()==.Some(false)
+                        assert failure.get("outcome")?.get("delivered")?.as_bool()==.Some(true)
+                    }
+                    assert poll_page_wait(mut p,mut state,control).is_none()
+                }
+                assert p.waits.is_empty() && p.parked.is_empty() && p.workspace.windows[0].spaces[1].pinned.len()==1
+                let entries = crab.agent.read_entries(t.path(),"writer",10)
+                if ended {
+                    assert entries.is_empty() && p.audit.entries.len()==1 && p.last_actions.is_empty()
+                } else {
+                    assert entries.len()==1 && entries[0].steps.len()==2 && !std.json.encode(entries).contains("private-needle")
+                    assert p.audit.entries.len()==3 && p.audit.entries[0].tool=="run" && p.audit.entries[0].outcome==.Failed
+                    assert p.audit.entries[1].tool=="navigate" && p.audit.entries[2].tool=="pin_tab"
+                    if cause!="disconnect" { assert explanation(mut p,"writer")?.get("code")?.as_str()==.Some(cause.clone()) }
+                }
+            }
+        }
+    }
+}
+
+test "a resumed run sees a newly published workspace and retains its original privacy restrictions" {
+    provide { std.sys.Host, kit.Native } {
+        let t = std.test.TempDir.with_prefix("crab-resume-workspace")?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = make_provider(t.path())?
+        defer kit.Native.transient_close()
+        let state = mode_session(mut p,"writer")
+        let _ = p.private_selections.insert("writer")
+        let tab = "si_agent"
+        let _ = p.engine.open_tab(tab,"about:blank",.None)?
+        defer p.engine.close_tab(tab)
+        let steps = r#"[
+            {"tool":"select_page_session","arguments":{"tab_id":"si_agent"}},
+            {"tool":"wait_for_selector","arguments":{"tab_id":"si_agent","selector":"button"},"keep":["matched"]},
+            {"tool":"get_tab","arguments":{"tab_id":"si_other"},"keep":[]},
+            {"tool":"submit_work","arguments":{"title":"private-title","summary":"private-summary"}}
+        ]"#
+        provide { std.sys.Clock.Test } {
+            assert mcp_handle_line(mut p,run_rpc(steps,5000,false),mut state,t.path()).is_empty()
+            assert !p.private_selections.contains("writer") && p.waits.len()==1
+            let other = LocalProvider.new(p.workspace)
+            other.support_dir = t.path()
+            assert crab.state.open_tab(mut other.workspace,pid("ws_1"),pid("sp_agent"),pid("pn_other"),pid("si_other"),.None,.None,false)?
+            assert publish_workspace(other,p.workspace)
+            let _ = p.engine.evaluate_value(tab,"document.body.append(document.createElement('button')),true")?
+            std.sys.Clock.Test.advance(std.time.nanos(100000000))
+            let reply = poll_page_wait(mut p,mut state,load_provider_cooperation(p)) ?? ""
+            let result = std.json.Value.parse(reply)?.get("result")?.get("structuredContent")?
+            let data = std.json.Value.parse(result.get("data")?.as_str() ?? "")?
+            assert data.get("failed_step")?.as_u64()==.Some(3)
+            let list = data.get("steps")?
+            assert list.at(1)?.get("data")?.as_str()==.Some("{\"matched\":true}")
+            assert list.at(2)?.get("ok")?.as_bool()==.Some(true) && list.at(2)?.get("data")?.as_str()==.Some("{}")
+            assert list.at(3)?.get("error")?.get("code")?.as_str()==.Some("private_session")
+            assert p.workspace.work_items.is_empty() && p.last_actions.is_empty()
+            let rows = crab.agent.read_entries(t.path(),"writer",5)
+            assert rows.len()==1 && rows[0].steps.len()==4
+            for step in rows[0].steps { assert step.arguments=="{}" }
+            assert !reply.contains("private-title") && !std.json.encode(rows).contains("private-title")
+        }
+    }
+}
+
+test "a run cannot act on an observation from a retired document or an unreadable workspace" {
+    provide { std.sys.Host, kit.Native } {
+        for cause in ["retired","changed","unavailable"] {
+            let t = std.test.TempDir.with_prefix("crab-recheck-run")?
+            defer std.test.TempDir.close_quiet(move t)
+            let p = make_provider(t.path())?
+            defer kit.Native.transient_close()
+            let state = mode_session(mut p,"reader")
+            let tab = "si_agent"
+            let _ = p.engine.open_tab(tab,"about:blank",.None)?
+            defer p.engine.close_tab(tab)
+            let steps = r#"[
+                {"tool":"wait_for_selector","arguments":{"tab_id":"si_agent","selector":"button"}},
+                {"tool":"submit_work","arguments":{"title":"No longer current","summary":"Stale"}}
+            ]"#
+            provide { std.sys.Clock.Test } {
+                assert mcp_handle_line(mut p,run_rpc(steps),mut state,t.path()).is_empty()
+                if cause=="unavailable" {
+                    std.sys.write_text(workspace_path(t.path()),"incomplete")?
+                } else {
+                    let other = LocalProvider.new(p.workspace)
+                    other.support_dir = t.path()
+                    if cause=="changed" {
+                        sync_url(mut other,tab,"https://example.test/new")
+                    } else {
+                        assert crab.state.close_tab(mut other.workspace,pid("ws_1"),pid("sp_agent"),pid(tab),false,0.0)?
+                    }
+                    assert publish_workspace(other,p.workspace)
+                }
+                let _ = p.engine.evaluate_value(tab,"document.body.append(document.createElement('button')),true")?
+                std.sys.Clock.Test.advance(std.time.nanos(100000000))
+                let reply = poll_page_wait(mut p,mut state,load_provider_cooperation(p)) ?? ""
+                let result = std.json.Value.parse(reply)?.get("result")?.get("structuredContent")?
+                let data = std.json.Value.parse(result.get("data")?.as_str() ?? "")?
+                assert data.get("status")?.as_str()==.Some("failed") && data.get("completed")?.as_u64()==.Some(1)
+                let code = if cause=="unavailable" { "state_unavailable" } else { "stale_authority" }
+                assert data.get("steps")?.at(0)?.get("error")?.get("code")?.as_str()==.Some(code)
+                assert p.workspace.work_items.is_empty() && !reply.contains("submit_work")
+                let rows = crab.agent.read_entries(t.path(),"reader",10)
+                assert rows.len()==1 && rows[0].steps.len()==1 && p.audit.entries.len()==2
+                assert p.audit.entries[1].outcome!=.Allowed
+            }
+        }
+    }
+}
+
+test "a navigation waiting only for quiet stops its batch if the person removes its writer" {
+    provide { std.sys.Host, kit.Native } {
+        let t = std.test.TempDir.with_prefix("crab-quiet-writer")?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = make_provider(t.path())?
+        defer kit.Native.transient_close()
+        let state = mode_session(mut p,"writer")
+        let initial = load_provider_cooperation(p)
+        let steps = r#"[
+          {"tool":"navigate","arguments":{"tab_id":"si_agent","url":"about:blank","wait_for":"content_quiet","quiet_ms":200}},
+          {"tool":"close_tab","arguments":{"tab_id":"si_agent"}}
+        ]"#
+        defer p.engine.close_tab("si_agent")
+        provide { std.sys.Clock.Test } {
+            assert mcp_handle_line(mut p,run_rpc(steps),mut state,t.path()).is_empty()
+            assert load_provider_cooperation(p).writer("si_agent")==.Some("writer")
+            assert crab.state.save_cooperation(std.path.join(t.path(),"cooperation.json"),initial)
+            let reply = poll_page_wait(mut p,mut state,initial) ?? ""
+            let result = std.json.Value.parse(reply)?.get("result")?.get("structuredContent")?
+            let data = std.json.Value.parse(result.get("data")?.as_str() ?? "")?
+            let error = data.get("steps")?.at(0)?.get("error")?
+            assert error.get("code")?.as_str()==.Some("stale_authority") && !reply.contains("close_tab")
+            assert error.get("outcome")?.get("delivered")?.as_bool()==.Some(true) && !session_busy(state) && p.waits.is_empty()
+            assert p.audit.entries.len()==2 && p.audit.entries[1].outcome==.Denied
+        }
+    }
+}

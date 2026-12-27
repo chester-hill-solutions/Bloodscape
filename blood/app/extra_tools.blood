@@ -242,7 +242,7 @@ priv fn extra_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.j
     }
     if tool == "get_dialog" {
         let tab_id = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
-        let item = try { resolve_tab(p.clone(), grant.clone(), tab_id.clone())? } catch { e => return .Err(e) }
+        let item = try { resolve_tab(p, grant.clone(), tab_id.clone())? } catch { e => return .Err(e) }
         ensure_engine_tab(mut p, item.clone())
         let nat = "{\"tabId\":"
         nat.push(std.json.encode(item.clone()))
@@ -265,7 +265,7 @@ priv fn extra_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.j
     }
     if tool == "get_surfaces" {
         let tab_id = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
-        let item = try { resolve_tab(p.clone(), grant.clone(), tab_id.clone())? } catch { e => return .Err(e) }
+        let item = try { resolve_tab(p, grant.clone(), tab_id.clone())? } catch { e => return .Err(e) }
         ensure_engine_tab(mut p, item.clone())
         let nat = "{\"tabId\":"
         nat.push(std.json.encode(item.clone()))
@@ -290,7 +290,7 @@ priv fn extra_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.j
     }
     if tool == "handle_dialog" {
         let tab_id = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
-        let item = try { resolve_tab(p.clone(), grant.clone(), tab_id.clone())? } catch { e => return .Err(e) }
+        let item = try { resolve_tab(p, grant.clone(), tab_id.clone())? } catch { e => return .Err(e) }
         ensure_engine_tab(mut p, item.clone())
         let dialog_id = match required_str(args.clone(), "dialog_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
         let accept = try { action_flag(args, "accept", true)? } catch { e => return .Err(e) }
@@ -321,7 +321,7 @@ priv fn extra_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.j
     }
     if tool == "cancel_surface" {
         let tab_id = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
-        let item = try { resolve_tab(p.clone(), grant.clone(), tab_id.clone())? } catch { e => return .Err(e) }
+        let item = try { resolve_tab(p, grant.clone(), tab_id.clone())? } catch { e => return .Err(e) }
         ensure_engine_tab(mut p, item.clone())
         let surface_id = match required_str(args.clone(), "surface_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
         let nat = "{\"tabId\":"
@@ -347,9 +347,6 @@ priv fn extra_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.j
         .Ok(.Some(tr)) => return .Ok(.Some(tr))
         .Ok(.None) => {}
         .Err(e) => return .Err(e)
-    }
-    if tool == "run" {
-        return run_steps(mut p, call, args, grant)
     }
     return .Ok(.None)
 }
@@ -490,9 +487,9 @@ priv fn keep_json_data(data: str, keep: Option<Vec<str>>) -> str {
     std.json.encode(out)
 }
 
-priv fn run_steps(mut p: LocalProvider, call: CallContext, args: Map<str, std.json.Value>, grant: crab.protocol.SessionGrant) -> Result<Option<crab.protocol.ToolResult>, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
+priv fn run_steps(mut p: LocalProvider, call: CallContext, args: Map<str, std.json.Value>, grant: crab.protocol.SessionGrant, deferred: bool) -> Result<crab.protocol.ToolResult, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
     let raw = match required_str(args, "steps") { .Ok(value) => value, .Err(e) => return .Err(e) }
-    let summary_only = arg_bool(args, "summary_only", false)
+    let summary_only = try { action_flag(args, "summary_only")? } catch { e => return .Err(e) }
     let timeout_ms = match arg_u64(args, "timeout_ms", 60000, 1, 120000) { .Ok(x) => x, .Err(e) => return .Err(e) }
     // Decode once and validate the entire envelope before the first effect.
     // Each call then checks current authority and the current document.
@@ -528,119 +525,141 @@ priv fn run_steps(mut p: LocalProvider, call: CallContext, args: Map<str, std.js
         if preflight.is_none() && (try expectation_for(tool,params,grant)) is .Err(e) { preflight = .Some(e) }
         if preflight.is_some() { first = i }
     }
-    let timer = std.time.Timer.start()
-    let out = "{\"steps\":["
-    let attempts: Vec<crab.agent.JournalStep> = []
-    let sources: Vec<crab.protocol.ToolProvenance> = []
-    let patterns: Vec<str> = []
-    let count: u64 = 0
+    let started = std.sys.Clock.now()
+    let run = RunProgress { call:call.clone(), steps, summary_only, started, deadline:started + timeout_ms * 1000000,
+        private_batch:call.private_at_start, index:first, preflight }
+    advance_run(mut p, move run, deferred)
+}
+
+// The one pending WebKit observation owns the batch until it returns.
+// Only the current step can have an outstanding action.
+priv struct RunProgress {
+    call: CallContext
+    steps: Vec<RunStep>
+    summary_only: bool
+    started: u64
+    deadline: u64
+    private_batch: bool
+    index: u64
+    preflight: Option<ProviderError>
+    out: str = "{\"steps\":["
+    attempts: Vec<crab.agent.JournalStep> = []
+    sources: Vec<crab.protocol.ToolProvenance> = []
+    patterns: Vec<str> = []
+}
+
+priv fn record_run(mut p: LocalProvider, run: RunProgress, status: str) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let call = run.call
+    let elapsed = (std.sys.Clock.now() - run.started) / 1000000
+    let outcome = if status == "ok" { "allowed" } else { status.clone() }
+    record_audit(mut p, call, if status == "ok" { .Allowed } else { .Failed })
+    crab.agent.append_entry(p.support_dir, call.session_id, call.tool, call.call_id, "{}", outcome, elapsed.to_f64(), "", run.attempts)
+    elapsed
+}
+
+priv fn run_step(mut p: LocalProvider, mut run: RunProgress, deferred: bool) -> Result<crab.protocol.ToolResult, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
+    let step = run.steps[run.index]
+    // Switching to a regular conversation cannot remove earlier privacy restrictions.
+    run.private_batch = run.private_batch || p.private_selections.contains(run.call.session_id)
+    let call = CallContext { session_id:run.call.session_id.clone(), grant:run.call.grant.clone(),
+        call_id:"${run.call.call_id}:step${run.index}", tool:step.tool.clone(),
+        arguments:std.json.encode(step.arguments.clone() ?? Map.new()), run_deadline:.Some(run.deadline), private_at_start:run.private_batch }
+    if !p.support_dir.is_empty() {
+        let arguments = if run.private_batch || run.preflight.is_some() { "{}" } else { call.arguments.clone() }
+        run.attempts.push(crab.agent.JournalStep { tool:step.tool.clone(), arguments })
+    }
+    if run.preflight is .Some(err) {
+        record_failure(mut p, call, err, now_ms())
+        return .Err(err.clone())
+    }
+    p.execute(call,run.call.publish,deferred)
+}
+
+priv fn advance_run(mut p: LocalProvider, move run: RunProgress, deferred: bool,
+        resumed: Option<Result<crab.protocol.ToolResult, ProviderError>> = .None) -> Result<crab.protocol.ToolResult, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
+    let first = run.index
+    let status = "ok"
     let failed_step: Option<u64> = .None
     let failed_tool: Option<str> = .None
-    let status = "ok"
-    let timed_out = false
-    let private_batch = call.private_at_start
-    for i in first..steps.len() {
-        if preflight.is_none() && timer.elapsed_ms() >= timeout_ms {
-            status = "timed_out"
-            timed_out = true
-            failed_step = .Some(i)
-            break
+    for i in first..run.steps.len() {
+        // The suspended step already dispatched, published its state and
+        // recorded its terminal audit. Consume that result exactly once.
+        let res = if i == first && resumed is .Some(result) { result.clone() } else {
+            if run.preflight.is_none() && std.sys.Clock.now() >= run.deadline {
+                status = "timed_out"
+                failed_step = .Some(i)
+                break
+            }
+            run_step(mut p,mut run,deferred)
         }
-        let step = steps[i]
-        let tool = step.tool
-        // Once this batch touches a private conversation, later steps
-        // cannot publish its contents by selecting a regular tab.
-        private_batch = private_batch || p.private_selections.contains(call.session_id)
-        let step_call = CallContext { session_id: call.session_id.clone(), grant: grant.clone(), call_id: "${call.call_id}:step$i",
-            tool: tool.clone(), arguments: std.json.encode(step.arguments.clone() ?? Map.new()), batch_step: true, private_at_start: private_batch }
-        if !p.support_dir.is_empty() {
-            attempts.push(crab.agent.JournalStep { tool: tool.clone(), arguments: if private_batch || preflight.is_some() { "{}" } else { step_call.arguments.clone() } })
+        if res is .Err(e) {
+            if e.code == "session_ended" { return .Err(e.clone()) }
+            if e.code == "wait_pending" {
+                let w = p.waits.remove(run.call.session_id) ?? return .Err(provider_error("unavailable", "The pending step was withdrawn."))
+                w.run = .Some(move run)
+                p.waits.insert(w.call.session_id.clone(), move w)
+                return .Err(e.clone())
+            }
         }
-        // Report a rejected step in the usual envelope. No earlier step
-        // was dispatched, and only the refusal has an audit receipt.
-        let res: Result<crab.protocol.ToolResult, ProviderError> = if preflight is .Some(err) {
-            record_failure(mut p, step_call, err, now_ms())
-            .Err(err.clone())
-        } else { p.execute(step_call, call.publish_steps) }
-        // The former provider may no longer write even a summary or audit row.
-        if res is .Err(e) && e.code == "session_ended" { return .Err(e.clone()) }
-        if count > 0 { out.push(",") }
-        if preflight.is_none() { count += 1 }
-        out.push("{\"index\":")
-        std.text.push_u64(mut out, i)
-        out.push(",\"tool\":")
-        out.push(std.json.encode(tool.clone()))
-        out.push(",\"ok\":")
+        let step = run.steps[i]
+        if run.preflight.is_none() {
+            if i > 0 { run.out.push(",") }
+            run.index += 1
+        }
+        run.out.push("{\"index\":$i,\"tool\":${std.json.encode(step.tool)},\"ok\":")
         match res {
             .Ok(tr) => {
                 // Projection is only a presentation choice. Preserve what
                 // the browser saw even when every payload is omitted.
-                if !sources.contains(tr.provenance) { sources.push(tr.provenance) }
+                if !run.sources.contains(tr.provenance) { run.sources.push(tr.provenance) }
                 if tr.injection_signal is .Some(signal) {
                     for id in signal.pattern_ids {
-                        if !patterns.contains(id) { patterns.push(id.clone()) }
+                        if !run.patterns.contains(id) { run.patterns.push(id.clone()) }
                     }
                 }
-                out.push("true,\"note\":")
-                out.push(std.json.encode(tr.note.clone() ?? ""))
-                if tr.outcome.is_some() { out.push(",\"outcome\":${std.json.encode(tr.outcome)}") }
-                if !summary_only {
+                run.out.push("true,\"note\":${std.json.encode(tr.note.clone() ?? "")}")
+                if tr.outcome.is_some() { run.out.push(",\"outcome\":${std.json.encode(tr.outcome)}") }
+                if !run.summary_only {
                     let payload = keep_json_data(tr.data, step.keep)
-                    out.push(",\"data\":")
-                    out.push(std.json.encode(payload))
+                    run.out.push(",\"data\":${std.json.encode(payload)}")
                 }
             }
             .Err(e) => {
                 // A native failure can include a page-provided message.
-                let source: crab.protocol.ToolProvenance = if preflight.is_some() { .AppState } else { .PageContent }
-                if !sources.contains(source) { sources.push(source) }
-                out.push("false,\"error\":${std.json.encode(e)}")
+                let source: crab.protocol.ToolProvenance = if run.preflight.is_some() { .AppState } else { .PageContent }
+                if !run.sources.contains(source) { run.sources.push(source) }
+                run.out.push("false,\"error\":${std.json.encode(e)}")
                 failed_step = .Some(i)
-                failed_tool = .Some(tool.clone())
-                status = "failed"
+                failed_tool = .Some(step.tool.clone())
+                status = if e.code == "run_timeout" { "timed_out" } else { "failed" }
             }
         }
-        out.push("}")
-        if status == "failed" { break }
+        run.out.push("}")
+        if failed_step.is_some() { break }
     }
-    out.push("],\"status\":")
-    out.push(std.json.encode(status.clone()))
-    out.push(",\"completed\":")
-    std.text.push_u64(mut out, count)
-    match failed_step {
-        .Some(idx) => {
-            out.push(",\"failed_step\":")
-            std.text.push_u64(mut out, idx)
-        }
-        .None => {}
-    }
-    match failed_tool {
-        .Some(ft) => {
-            out.push(",\"failed_tool\":")
-            out.push(std.json.encode(ft))
-        }
-        .None => {}
-    }
-    if timed_out { out.push(",\"timed_out\":true") }
-    if preflight.is_some() { out.push(",\"preflight\":true") }
-    out.push("}")
-    let outcome = if status == "ok" { "allowed" } else { status.clone() }
-    record_audit(mut p, call, if status == "ok" { .Allowed } else { .Failed })
-    crab.agent.append_entry(p.support_dir, call.session_id, call.tool, call.call_id, "{}", outcome, timer.elapsed_ms().to_f64(), "", attempts)
-    let note = if preflight.is_some() { "No steps ran. Check the refused step before retrying." }
+    let completed = if run.preflight.is_some() { 0 } else { run.index }
+    let elapsed = record_run(mut p,run,status)
+    run.out.push("],\"status\":${std.json.encode(status)},\"completed\":$completed,\"elapsed_ms\":$elapsed")
+    if failed_step is .Some(i) { run.out.push(",\"failed_step\":$i") }
+    if failed_tool is .Some(tool) { run.out.push(",\"failed_tool\":${std.json.encode(tool)}") }
+    if status == "timed_out" { run.out.push(",\"timed_out\":true") }
+    if run.preflight.is_some() { run.out.push(",\"preflight\":true") }
+    run.out.push("}")
+    let note = if run.preflight.is_some() { "No steps ran. Check the refused step before retrying." }
         else if status == "ok" { "Steps executed in order." }
         else if status == "timed_out" { "Run stopped when its time budget ran out." }
         else { "Run stopped at the first failed step." }
-    if sources.is_empty() { sources.push(.AppState) }
-    let provenance: crab.protocol.ToolProvenance = if sources.contains(.PageContent) { .PageContent }
-        else if sources.contains(.AgentAuthored) { .AgentAuthored }
+    if run.sources.is_empty() { run.sources.push(.AppState) }
+    let provenance: crab.protocol.ToolProvenance = if run.sources.contains(.PageContent) { .PageContent }
+        else if run.sources.contains(.AgentAuthored) { .AgentAuthored }
         else { .AppState }
-    let result = extra_result(call, out, note, provenance)
-    result.provenance_classes = .Some(sources)
-    if !patterns.is_empty() {
-        result.injection_signal = .Some(crab.protocol.InjectionSignal { level: "signal", pattern_ids: patterns })
+    let result = extra_result(run.call, run.out, note, provenance)
+    result.call_id = .Some(run.call.call_id.clone())
+    result.provenance_classes = .Some(run.sources)
+    if !run.patterns.is_empty() {
+        result.injection_signal = .Some(crab.protocol.InjectionSignal { level:"signal", pattern_ids:run.patterns })
     }
-    .Ok(.Some(result))
+    .Ok(result)
 }
 
 priv fn obj_get_extra(v: std.json.Value, key: str) -> Option<std.json.Value> {

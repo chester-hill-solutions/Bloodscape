@@ -509,6 +509,25 @@ If a step needs a person’s approval, request it separately. A stopped run
 leaves no action queued for later approval. `keep` and `summary_only`
 preserve the original results’ provenance and page warnings.
 
+**A batch can stop after an action was delivered.** Check `status` and
+each step's `outcome` or `error.outcome` before deciding what to do next.
+`completed` counts steps with a result, including a failed step. `elapsed_ms`
+includes waiting. Earlier changes stay in place if a later step fails.
+
+During a page wait or an `expect` check, MCP keeps the original `run`
+request open. Other connections can keep working. To stop the batch, send
+`notifications/cancelled` with that request's `requestId`. Cancellation
+reports `cancelled` on the waiting step. Disconnecting also stops the batch.
+The browser checks the workspace again before continuing and never sends
+the waiting step's input a second time.
+
+The total `timeout_ms` (1–120,000; default 60,000) applies between steps and
+during page observations. Expiry reports `status: "timed_out"` and, for an
+interrupted wait, `run_timeout` on that step. A native operation already in
+progress can finish after the deadline. A shorter `wait_for_*` timeout
+returns its last observation as usual. To require a match before continuing,
+use [an action check](#check-a-result-after-an-action).
+
 The journal records one row per run with the attempted steps, including
 the refusal that stopped it. The audit keeps a separate digest for each
 decision and marks a stopped run as failed. Both include refusals when

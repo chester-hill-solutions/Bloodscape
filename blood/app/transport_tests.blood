@@ -187,3 +187,39 @@ test "transport HTTP binds SSE and DELETE to a random key distinct from every pu
         assert !std.sys.Fs.read_text(status)?.contains(session.state.session_id)
     }
 }
+
+test "HTTP cancellation answers the pending run on its original POST without delivering the next step" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let sessions: Map<str, HttpSession> = Map.new()
+        let clients: Map<u64, ServeClient> = Map.new()
+        let req = HttpRequest { method:.Post, session:"", revision:"", body:r#"{"jsonrpc":"2.0","id":"init","method":"initialize","params":{"protocolVersion":"2025-11-25"}}"# }
+        let start = test_client(1)
+        handle_http(mut p,mut sessions,mut start,req,false)
+        let key = sessions.keys()[0].clone()
+        req.session = key.clone()
+        let steps = r#"[{"tool":"navigate","arguments":{"tab_id":"si_agent","url":"about:blank","wait_for":"content_quiet","quiet_ms":2000}},{"tool":"close_tab","arguments":{"tab_id":"si_agent"}}]"#
+        req.body = run_rpc(steps)
+        let pending = test_client(2)
+        defer p.engine.close_tab("si_agent")
+        provide { std.sys.Clock.Test } {
+            handle_http(mut p,mut sessions,mut pending,req,false)
+            assert sessions.get(key)?.pending==2 && pending.outbox.is_empty() && pending.http_key==key
+            clients.insert(2,pending)
+            std.sys.Clock.Test.advance(std.time.nanos(100000000))
+            http_background(mut p,mut sessions,mut clients,crab.state.CooperationFile {},1,false)
+            assert sessions.get(key)?.pending==2 && clients.get(2)?.outbox.is_empty()
+            let cancel = test_client(3)
+            req.body = r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"batch"}}"#
+            handle_http(mut p,mut sessions,mut cancel,req,false)
+            assert cancel.outbox.to_str()?.contains("202") && sessions.get(key)?.pending==2
+            http_background(mut p,mut sessions,mut clients,crab.state.CooperationFile {},1,false)
+            let reply = clients.get(2)?
+            let wire = reply.outbox.to_str()?
+            assert reply.close_after && reply.http_key.is_empty() && sessions.get(key)?.pending==0
+            assert wire.contains("200 OK") && wire.contains("\"id\":\"batch\"") && wire.contains("cancelled")
+            assert !wire.contains("close_tab") && crab.browser.tab_index(p.engine,"si_agent").is_some()
+            assert p.audit.entries.len()==2 && p.waits.is_empty()
+        }
+    }
+}

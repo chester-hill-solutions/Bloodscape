@@ -828,7 +828,11 @@ test "run validates the whole batch before acting" {
             batch.arguments = "{\"steps\":${std.json.encode(invalid)}}"
             assert p.execute(batch).is_err()
         }
-        assert p.audit.entries.len() == 4
+        // An ill-typed summary flag must never return full payloads.
+        let steps = "[$activity]"
+        batch.arguments = "{\"steps\":${std.json.encode(steps)},\"summary_only\":\"true\"}"
+        assert p.execute(batch).is_err()
+        assert p.audit.entries.len() == 5
         let bounded = "["
         for i in 0..50 {
             if i > 0 { bounded.push(",") }

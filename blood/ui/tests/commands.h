@@ -104,7 +104,7 @@ static void TestSharedPage(CrabWindowController *ui, NSDictionary *writer,
     __block NSUInteger next = 20;
     NSDictionary *(^call)(NSString *, NSDictionary *) = ^NSDictionary *(NSString *tool, NSDictionary *args) {
         NSMutableDictionary *input = args.mutableCopy;
-        if (![tool isEqual:@"get_cooperation"]) input[@"tab_id"] = tid;
+        if (![tool isEqual:@"get_cooperation"] && ![tool isEqual:@"run"]) input[@"tab_id"] = tid;
         NSNumber *rid = @(next++);
         send(rid, @"tools/call", @{@"name":tool, @"arguments":input});
         NSDictionary *reply = receive(rid);
@@ -132,6 +132,19 @@ static void TestSharedPage(CrabWindowController *ui, NSDictionary *writer,
         [failed[@"outcome"][@"expectation"][@"met"] isEqual:@NO] && ![failed.description containsString:@"never-copy-this-query"]);
     CHECK(window.firstResponder == beforeCheck && [call(@"set_field",edit)[@"code"] isEqual:@"fresh_read_required"]);
     CHECK([call(@"get_field",field).description containsString:@"written"]);
+    // A quiet wait yields to the browser and then resumes through the
+    // shared proxy. Only the explicit read above authorized this edit.
+    NSArray *steps = @[
+        @{@"tool":@"wait_for_content_quiet", @"arguments":@{@"tab_id":tid, @"quiet_ms":@50, @"timeout_ms":@3000}},
+        @{@"tool":@"set_field", @"arguments":@{@"tab_id":tid, @"selector":@"#note", @"value":@"written",
+            @"expect":@{@"field_value":@{@"selector":@"#note", @"value":@"written"}}}}
+    ];
+    NSData *bytes = [NSJSONSerialization dataWithJSONObject:steps options:0 error:nil];
+    NSString *wire = [[NSString alloc] initWithData:bytes encoding:NSUTF8StringEncoding];
+    NSDictionary *batch = call(@"run",@{@"steps":wire, @"summary_only":@YES})[@"data"];
+    CHECK([batch[@"status"] isEqual:@"ok"] && [batch[@"completed"] isEqual:@2]);
+    CHECK([batch[@"steps"][1][@"outcome"][@"expectation"][@"met"] isEqual:@YES] && window.firstResponder == beforeCheck);
+    CHECK([PageString(web,@"note.value") isEqual:@"written"] && ![batch.description containsString:@"written"]);
     CHECK([call(@"get_console",@{}).description containsString:@"First message"]);
     load(@"Replacement");
     CHECK(!AgentMarker(web));

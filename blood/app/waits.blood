@@ -4,6 +4,7 @@ namespace crab.app
 // document or a suspended script. Only one probe runs per poll turn.
 priv struct PageWait {
     call: CallContext
+    run: Option<RunProgress> = .None
     tab: str
     frame: str
     share_key: Option<str>
@@ -140,15 +141,27 @@ priv fn PageWait.complete(mut w: PageWait, met: bool) -> Option<crab.protocol.To
     w.condition = "expect"
     if w.doc is .Some(d) { w.frame = d.document_id.clone() }
     w.doc = .None
+    w.start(check.timeout_ms * 1000000)
+    .None
+}
+
+priv fn PageWait.start(mut w: PageWait, budget: u64) needs { std.sys.Clock } {
     w.next = 0
     w.started = std.sys.Clock.now()
-    w.deadline = w.started + check.timeout_ms * 1000000
-    .None
+    w.deadline = w.started + budget
+    if w.call.run_deadline is .Some(limit) { w.deadline = std.num.min(w.deadline,limit) }
+}
+
+priv fn PageWait.expired(mut w: PageWait, now: u64) -> Option<crab.protocol.ToolResult> needs { std.sys.Clock } fails { ProviderError } {
+    if w.call.run_deadline is .Some(limit) && now >= limit {
+        fail provider_error("run_timeout", "The run budget expired during this step. Inspect the page before repeating any action.")
+    }
+    w.complete(false)?
 }
 
 priv fn PageWait.probe(mut w: PageWait, mut p: LocalProvider) -> Option<crab.protocol.ToolResult> needs { std.sys.Clock, kit.Native } fails { ProviderError } {
     let now = std.sys.Clock.now()
-    if now >= w.deadline { return w.complete(false)? }
+    if now >= w.deadline { return w.expired(now)? }
     if now < w.next { return .None }
     let remaining = w.deadline - now
     let budget = std.num.min(100, (remaining + 999999) / 1000000)
@@ -176,7 +189,7 @@ priv fn PageWait.probe(mut w: PageWait, mut p: LocalProvider) -> Option<crab.pro
         if doc is .Some(d) { record_wait_document(mut w, d.clone(), end) }
         w.observed_at = now_seconds()
     }
-    if end >= w.deadline { return w.complete(false)? }
+    if end >= w.deadline { return w.expired(end)? }
     if sampled && wait_met(w) { return w.complete(true)? }
     let delay: u64 = 35000000
     if sampled && w.condition == "content_quiet" && w.doc is .Some(d) {
@@ -209,8 +222,7 @@ priv fn checked_probe(mut w: PageWait, mut p: LocalProvider) -> Option<crab.prot
 
 priv fn run_wait(mut p: LocalProvider, request: PageWait, deferred: bool) -> Result<crab.protocol.ToolResult, ProviderError> needs { std.sys.Clock, std.sys.Fs, kit.Native } {
     let w = request.clone()
-    w.started = std.sys.Clock.now()
-    w.deadline = w.started + w.budget
+    w.start(request.budget)
     loop {
         if wait_refusal(p,w,load_provider_cooperation(p)) is .Some(e) { return .Err(e) }
         let result = try { checked_probe(mut w,mut p)? } catch { e => return .Err(e) }
@@ -231,7 +243,7 @@ priv fn wait_revoked(p: LocalProvider, w: PageWait, coop: crab.state.Cooperation
         return coop.paused || s.taken_over || s.session_id != w.call.session_id || w.share_key != .Some(s.grant_key()) ||
             (w.read_key.is_some() && w.read_key != .Some(s.read_key()))
     }
-    if w.check.is_some() {
+    if w.action.is_some() || w.check.is_some() {
         let writer = coop.writer(w.tab)
         if writer is .Some(id) && id != w.call.session_id { return true }
         if !p.support_dir.is_empty() && p.sessions.live.contains(w.call.session_id) && writer.is_none() { return true }
@@ -263,12 +275,40 @@ priv fn page_poll_ns(p: LocalProvider) -> u64 needs { std.sys.Clock } {
     interval
 }
 
-priv fn poll_page_wait(mut p: LocalProvider, mut state: McpState, coop: crab.state.CooperationFile) -> Option<str> needs { std.sys.Clock, std.sys.Fs, kit.Native } {
+priv fn abandon_page_wait(mut p: LocalProvider, session_id: str) needs { std.sys.Fs, std.sys.Clock } {
+    let w = p.waits.remove(session_id) ?? return
+    let coop = load_provider_cooperation(p)
+    if coop.schema_version != 1 || coop.agent_epoch != p.agent_epoch { return }
+    let error = wait_failure(w,provider_error("cancelled", "The client disconnected during the wait."))
+    record_failure(mut p,w.call,error,w.started_ms)
+    if w.run is .Some(run) { let _ = record_run(mut p,run,"failed") }
+}
+
+// A different process can publish a new tab address or close the tab while
+// our own WebKit view still answers. Check at completion, outside the proxy
+// scope, before confirming the observation or dispatching a following step.
+priv fn refresh_wait(mut p: LocalProvider, w: PageWait, success: bool) -> Option<ProviderError> needs { std.sys.Fs, kit.Native } {
+    if p.support_dir.is_empty() { return .None }
+    // Cancellation can arrive after the event loop sampled the workspace
+    // and bypass the probe. A lock still takes precedence over accounting.
+    if !success || !w.call.publish { return wait_refusal(p,w,load_provider_cooperation(p)) }
+    let before = agent_address(p.workspace,w.tab)
+    let loaded = refresh_workspace(mut p)
+    if wait_refusal(p,w,load_provider_cooperation(p)) is .Some(e) { return .Some(e) }
+    if !loaded { return .Some(provider_error("state_unavailable", "Could not confirm the current workspace after the wait.")) }
+    if w.share_key.is_none() && before != agent_address(p.workspace,w.tab) {
+        return .Some(tab_refusal(w.tab,"stale_authority","The tab changed during the wait. Read the current page before continuing."))
+    }
+    .None
+}
+
+priv fn poll_page_wait(mut p: LocalProvider, mut state: McpState, coop: crab.state.CooperationFile) -> Option<str> needs { std.sys.Random, std.sys.Clock, std.sys.Fs, kit.Native } {
     let id = state.wait_rpc_id.clone() ?? return .None
     let w = p.waits.remove(state.session_id) ?? {
         state.wait_rpc_id = .None
         return .Some(rpc_error(id, -32003, "The pending wait was withdrawn."))
     }
+    p.current_session_id = state.session_id.clone()
     let outcome: Result<crab.protocol.ToolResult, ProviderError> = try {
         if !p.sessions.live.contains(state.session_id) { fail provider_error("session_ended", "The client disconnected.") }
         if wait_refusal(p,w,coop) is .Some(e) { fail e }
@@ -288,16 +328,29 @@ priv fn poll_page_wait(mut p: LocalProvider, mut state: McpState, coop: crab.sta
             return .None
         }
     } catch { e => .Err(e) }
-    state.wait_rpc_id = .None
-    let body = match outcome {
-        .Ok(r) => crab.agent.success_json(finish_tool(mut p, w.call, r, w.started_ms), state.revision)
+    if !(outcome is .Err(error) && error.code == "session_ended") {
+        if refresh_wait(mut p,w,outcome.is_ok()) is .Some(e) { outcome = .Err(e) }
+    }
+    let result: Result<crab.protocol.ToolResult, ProviderError> = match outcome {
+        .Ok(r) => .Ok(finish_tool(mut p, w.call, r, w.started_ms))
         .Err(error) => {
             // Cancellation and revocation cannot undo delivery.
             let e = wait_failure(w,error)
             if w.read_key is .Some(key) { let _ = p.shared_fresh.remove(key) }
             record_failure(mut p, w.call, e, w.started_ms)
-            failure_envelope(e.message, e.code, w.call.tool, e.retryable, e.target, e.outcome)
+            .Err(e)
         }
+    }
+    let tool = w.call.tool.clone()
+    if std.mem.replace(mut w.run,.None) is .Some(run) {
+        tool = "run"
+        result = advance_run(mut p,move run,true,.Some(move result))
+        if result is .Err(e) && e.code == "wait_pending" { return .None }
+    }
+    state.wait_rpc_id = .None
+    let body = match result {
+        .Ok(r) => crab.agent.success_json(r,state.revision)
+        .Err(e) => failure_envelope(e.message, e.code, tool, e.retryable, e.target, e.outcome)
     }
     .Some(rpc_result(id, body))
 }

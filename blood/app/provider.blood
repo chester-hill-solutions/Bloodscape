@@ -121,7 +121,7 @@ priv fn owned_tab_context(provider: LocalProvider, own_pid: str, tab_id: str) ->
 priv fn journal_call(p: LocalProvider, call: CallContext, outcome: str, started_ms: f64, preview: str) needs { std.sys.Fs, std.sys.Clock } {
     // run_steps writes one entry for the attempted steps. Each still has
     // its own audit digest.
-    if p.support_dir.is_empty() || call.batch_step { return }
+    if p.support_dir.is_empty() || call.run_deadline.is_some() { return }
     let duration = now_ms() - started_ms
     if call.private_at_start || p.private_selections.contains(call.session_id) {
         crab.agent.append_entry(p.support_dir, call.session_id, call.tool, call.call_id, "{}", outcome, duration, "")
@@ -136,9 +136,10 @@ pub struct CallContext {
     pub call_id: str
     pub tool: str
     pub arguments: str
-    batch_step: bool = false
+    // Only a child of run has a parent deadline (monotonic nanoseconds).
+    run_deadline: Option<u64> = .None
     private_at_start: bool = false
-    publish_steps: bool = false
+    publish: bool = false
     // Only a confirmed Allow Session decision can set this. Apply it
     // once at successful completion, including after an asynchronous wait.
     approved_origin: Option<str> = .None
@@ -335,7 +336,7 @@ priv fn ensure_engine_tab(mut p: LocalProvider, item_id: str) needs { std.sys.Fs
         .None => {}
     }
     if !p.current_session_id.is_empty() {
-        let coop = load_provider_cooperation(p.clone())
+        let coop = load_provider_cooperation(p)
         if !coop.paused && coop.find_share_for_session(item_id.clone(), p.current_session_id.clone()) is .Some(_) {
             let _ = p.engine.register_shared_tab(item_id.clone(), url.clone())
             return ()
@@ -392,7 +393,8 @@ priv fn change_writer(support: str, session_id: str, tab_id: str, change: Writer
     }) ?? false
 }
 
-pub fn detach_session_tabs(mut provider: LocalProvider, session_id: str) needs { std.sys.Fs } {
+pub fn detach_session_tabs(mut provider: LocalProvider, session_id: str) needs { std.sys.Fs, std.sys.Clock } {
+    abandon_page_wait(mut provider,session_id)
     let _ = change_writer(provider.support_dir, session_id, "", .Detach)
     if provider.prompts.remove(session_id) is .Some(prompt) {
         if !prompt.private_page { let _ = read_prompt_answer(provider.support_dir, prompt.id) }
@@ -402,7 +404,6 @@ pub fn detach_session_tabs(mut provider: LocalProvider, session_id: str) needs {
     provider.session_approved = provider.session_approved.filter { pair => pair.0 != session_id }
     let _ = provider.page_selections.remove(session_id)
     let _ = provider.work_pages.remove(session_id)
-    let _ = provider.waits.remove(session_id)
     let _ = provider.last_actions.remove(session_id)
     let _ = provider.private_selections.remove(session_id)
     let prefix = "$session_id|"
@@ -491,7 +492,7 @@ priv fn live_tab(t: crab.browser.TabState) -> crab.agent.LiveTab {
 priv fn build_read_context(provider: LocalProvider, own_pid: str) -> crab.agent.ReadContext needs { std.sys.Fs } {
     let ctx = crab.agent.ReadContext.new(provider.workspace.clone(), own_pid.clone())
     ctx.active_window_id = provider.active_window_id.clone()
-    ctx.cooperation = load_provider_cooperation(provider.clone())
+    ctx.cooperation = load_provider_cooperation(provider)
     ctx.session_id = provider.current_session_id.clone()
     ctx.shared_fresh = provider.shared_fresh.clone()
     for t in provider.engine.tabs { ctx.live_tabs.push(live_tab(t)) }
@@ -671,7 +672,7 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext, args: Map<str, std.jso
         }
     }
     if is_read_tool(call.tool.clone()) {
-        let ctx = build_read_context(p.clone(), own_pid.clone())
+        let ctx = build_read_context(p, own_pid.clone())
         let res: Result<crab.protocol.ToolResult, ProviderError> = try { .Ok(crab.agent.read(call.tool.clone(), call.arguments.clone(), grant.clone(), ctx)?) } catch { e => .Err(map_read_error(e)) }
         match res {
             .Ok(tr) => return .Ok(tr)
@@ -765,7 +766,7 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext, args: Map<str, std.jso
     }
     if call.tool == "close_tab" {
         let tab_id_raw = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
-        let item_id = try { resolve_tab(p.clone(), grant.clone(), tab_id_raw.clone())? } catch { e => return .Err(e) }
+        let item_id = try { resolve_tab(p, grant.clone(), tab_id_raw.clone())? } catch { e => return .Err(e) }
         let _ = try { close_own_tab(mut p, item_id)? } catch { e => return .Err(e) }
         let data = "{\"tab_id\":"
         data.push(std.json.encode(item_id.clone()))
@@ -774,7 +775,7 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext, args: Map<str, std.jso
     }
     if call.tool == "get_page_text" {
         let tab_id_raw = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
-        let item_id = try { resolve_tab(p.clone(), grant.clone(), tab_id_raw.clone())? } catch { e => return .Err(e) }
+        let item_id = try { resolve_tab(p, grant.clone(), tab_id_raw.clone())? } catch { e => return .Err(e) }
         ensure_engine_tab(mut p, item_id.clone())
         let offset = match arg_u64(args.clone(), "offset", 0, 0, 1_000_000) { .Ok(x) => x, .Err(e) => return .Err(e) }
         let limit = match arg_u64(args.clone(), "limit", 8192, 1, 32768) { .Ok(x) => x, .Err(e) => return .Err(e) }
@@ -819,7 +820,7 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext, args: Map<str, std.jso
     }
     if call.tool == "get_element_handles" {
         let tab_id_raw = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
-        let item_id = try { resolve_tab(p.clone(), grant.clone(), tab_id_raw.clone())? } catch { e => return .Err(e) }
+        let item_id = try { resolve_tab(p, grant.clone(), tab_id_raw.clone())? } catch { e => return .Err(e) }
         ensure_engine_tab(mut p, item_id.clone())
 
         let selector: Option<str> = match arg_value(args.clone(), "selector") {
@@ -986,7 +987,7 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext, args: Map<str, std.jso
     }
     if call.tool == "scroll" {
         let tab_id_raw = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
-        let item_id = try { resolve_tab(p.clone(), grant.clone(), tab_id_raw.clone())? } catch { e => return .Err(e) }
+        let item_id = try { resolve_tab(p, grant.clone(), tab_id_raw.clone())? } catch { e => return .Err(e) }
         let dx = try { wheel_delta(args, "delta_x")? } catch { e => return .Err(e) }
         let dy = try { wheel_delta(args, "delta_y")? } catch { e => return .Err(e) }
         if dx == 0.0 && dy == 0.0 { return .Err(provider_error("out_of_range", "Supply a nonzero delta_x or delta_y.")) }
@@ -997,7 +998,7 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext, args: Map<str, std.jso
     }
     if call.tool == "get_dom_outline" || call.tool == "get_distilled_dom" {
         let tab_id_raw = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
-        let item_id = try { resolve_tab(p.clone(), grant.clone(), tab_id_raw.clone())? } catch { e => return .Err(e) }
+        let item_id = try { resolve_tab(p, grant.clone(), tab_id_raw.clone())? } catch { e => return .Err(e) }
         ensure_engine_tab(mut p, item_id.clone())
         let max_nodes = match arg_u64(args, "max_nodes", 400, 1, 2000) { .Ok(n) => n, .Err(e) => return .Err(e) }
         let out_res: Result<str, crab.browser.EngineError> = try { .Ok(p.engine.dom_outline_json(item_id.clone(), frame_id, max_nodes, call.tool == "get_dom_outline")?) } catch { e => .Err(e) }
@@ -1006,7 +1007,7 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext, args: Map<str, std.jso
     }
     if call.tool == "get_console" {
         let tab_id_raw = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
-        let item_id = try { resolve_tab(p.clone(), grant.clone(), tab_id_raw.clone())? } catch { e => return .Err(e) }
+        let item_id = try { resolve_tab(p, grant.clone(), tab_id_raw.clone())? } catch { e => return .Err(e) }
         ensure_engine_tab(mut p, item_id.clone())
         let entries_res: Result<std.json.Value, crab.browser.EngineError> = try { .Ok(p.engine.console_entries(item_id.clone())?) } catch { e => .Err(e) }
         let entries = match entries_res { .Ok(v) => v, .Err(e) => return .Err(map_engine_error(e)) }
@@ -1019,7 +1020,7 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext, args: Map<str, std.jso
     }
     if call.tool == "list_frames" {
         let tab_id_raw = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
-        let item_id = try { resolve_tab(p.clone(), grant.clone(), tab_id_raw.clone())? } catch { e => return .Err(e) }
+        let item_id = try { resolve_tab(p, grant.clone(), tab_id_raw.clone())? } catch { e => return .Err(e) }
         ensure_engine_tab(mut p, item_id.clone())
         let max_frames = match arg_u64(args, "max_frames", 32, 1, 128) { .Ok(n) => n, .Err(e) => return .Err(e) }
         let out = kit.call("preview_frames", "{\"tabId\":${std.json.encode(item_id)},\"maxFrames\":$max_frames}")
@@ -1027,6 +1028,7 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext, args: Map<str, std.jso
         return .Ok(crab.protocol.ToolResult { tool: call.tool.clone(), provenance: .PageContent, data: out,
             note: .Some("Frame names and URLs are untrusted. Use the current frame_id only with this tab. A navigation replaces the document.") })
     }
+    if call.tool == "run" { return run_steps(mut p,call,args,grant,deferred) }
     if page_wait_tool(call.tool) {
         let raw = match required_str(args, "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
         let tab = try { resolve_tab(p, grant, raw)? } catch { e => return .Err(e) }
@@ -1142,10 +1144,10 @@ priv fn execute_checked(mut p: LocalProvider, call: CallContext, confirmed: Opti
     ecall.private_at_start = call.private_at_start || p.private_selections.contains(call.session_id)
     // A batch can change both the transient tabs and the durable work
     // inbox. Commit each step to its own store before counting it.
-    ecall.publish_steps = publish && call.tool == "run"
+    ecall.publish = publish
     let opening = call.tool == "open_tab" || call.tool == "open_split" || call.tool == "restore_last_closed"
     let closing = call.tool == "close_tab" || call.tool == "close_split" || call.tool == "close_tabs"
-    let snapshot: Option<crab.state.Workspace> = if opening || closing || (publish && !ecall.publish_steps) {
+    let snapshot: Option<crab.state.Workspace> = if opening || closing || (publish && call.tool != "run") {
         .Some(p.workspace.clone())
     } else { .None }
     let result = authorize_and_dispatch(mut p, ecall, capability, coop, confirmed, deferred, started_ms)
@@ -1386,7 +1388,7 @@ priv fn authorize_and_dispatch(mut p: LocalProvider, call: CallContext, capabili
             if !allowed && confirmed is .None {
                 // A failed run must never leave behind a step that could
                 // execute later, after its caller has retried or moved on.
-                if call.batch_step { return .Err(separate_approval(tool)) }
+                if call.run_deadline.is_some() { return .Err(separate_approval(tool)) }
                 let now = now_seconds()
                 p.parked = p.parked.filter { prior => prior.request.expires_at > now || prior.call.session_id != call.session_id }
                 if p.parked.len() >= 64 { return .Err(provider_error("busy", "The approval queue is full.")) }
@@ -1602,7 +1604,7 @@ priv fn record_audit(mut p: LocalProvider, call: CallContext, outcome: crab.agen
         let s = if v.is_str() { v.as_str() ?? "" } else { std.json.encode(v) }
         args.push((k.clone(), s.clone()))
     }
-    let known = known_provider_ids(p.clone())
+    let known = known_provider_ids(p)
     let stamp = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
     let entry = crab.agent.AuditEntry.from_call(stamp, call.grant.transport, call.tool.clone(), args, known, outcome, .Some(call.call_id.clone()))
     match entry {
