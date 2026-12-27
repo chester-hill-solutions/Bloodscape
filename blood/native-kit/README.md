@@ -148,7 +148,10 @@ Fork improvements carried here:
 - Host-only store helpers in `runtime/native/files.m` bound reads to regular
   files, distinguish missing from unreadable data and install recovery copies
   without replacing existing files. The UI and permission store use the same
-  mode-0600 atomic writer.
+  mode-0600 atomic writer. AppKit swaps a reply into an existing empty
+  file. Once the provider removes that file, a late reply cannot recreate it.
+  Replies are capped at 262,144 UTF-8 bytes in both the composer and native
+  fill primitive; failed or stale writes leave the person's draft untouched.
 - The host's transient buffer is POSIX shared memory, mode 0600, with two
   4 MiB slots. Blood serializes access under the workspace lock. The last
   process unlinks it; the first process always discards a leftover object

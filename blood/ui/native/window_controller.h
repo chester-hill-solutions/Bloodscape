@@ -106,7 +106,7 @@
     NSString *_chatRaw;
     NSString *_chatPage;
     NSString *_chatPendingPrompt;
-    NSString *_chatPromptPage;
+    NSDictionary *_chatPromptEvent;
     NSUInteger _captureIntent;
     NSTimeInterval _chatPromptExpiry;
     BOOL _chatPermission;

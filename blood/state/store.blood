@@ -203,13 +203,13 @@ pub fn append_private_line(path: str, line: str) needs { std.sys.Fs } fails { st
 
 // Open the final component once. A broken link, directory, short read or
 // inaccessible file is a store error. Only ENOENT starts an empty store.
-pub fn read_store_bytes(path: str, private_copy: bool = false) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn read_store_bytes(path: str, private_copy: bool = false, limit: u64 = 67108864) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? } catch {
         e => { if e.kind is .NotFound { return .None }; fail e }
     }
     defer std.sys.Fs.close_quiet(move fd)
     let st = std.sys.Fs.stat_fd(fd)?
-    if st.kind != .File || st.len > 67108864 || (private_copy && !private_file(st)) {
+    if st.kind != .File || st.len > limit || (private_copy && !private_file(st)) {
         fail std.sys.IoError { kind: .Invalid, path: path.clone() }
     }
     let buf = std.bytes.Bytes.with_capacity(st.len)

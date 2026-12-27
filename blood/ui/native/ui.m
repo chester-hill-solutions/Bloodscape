@@ -191,6 +191,11 @@ static NSMutableDictionary<NSString *, NSNumber *> *gWorkObservationTokens = nil
 static NSString *gAgentPermissionScope;
 static NSMutableDictionary *gPrivateQuestions;
 static BOOL WakePrivateRecipients(void);
+static NSDictionary *gCooperation;
+static void RefreshCooperation(void);
+static NSArray *ConnectedAgentSessions(void);
+static BOOL CanAnswerQuestions(NSDictionary *session);
+static NSNumber *ConversationNumber(NSDictionary *dict, NSString *key);
 static BOOL WaitingTurn(NSDictionary *turn);
 static NSDictionary *PageSessionRecordForTab(NSString *tabId);
 static NSString *ConversationString(NSDictionary *dict, NSString *key);
@@ -592,6 +597,24 @@ static NSString *ChatLogPath(void) {
     return [gSupportPath stringByAppendingPathComponent:@"chat.jsonl"];
 }
 
+static NSString *PromptReplyPath(NSString *qid) {
+    if (!gSupportPath.length || ![qid hasPrefix:@"q_"] ||
+        [qid rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"q_0123456789"].invertedSet].location != NSNotFound) return nil;
+    return [gSupportPath stringByAppendingPathComponent:[NSString stringWithFormat:@"prompt-%@.answer", qid]];
+}
+
+static BOOL WaitingForReply(NSString *qid, BOOL private) {
+    if (private) return gPrivateQuestions[qid] && !gPrivateQuestions[qid][@"reply"];
+    NSData *empty;
+    return BNKReadStore(PromptReplyPath(qid), 0, &empty) && empty;
+}
+
+static BOOL PromptControlCurrent(NSDictionary *event) {
+    return gCooperation.count && ![gCooperation[@"agentsPaused"] boolValue] &&
+        (!event[@"controlRevision"] || [event[@"controlRevision"] isEqual:gCooperation[@"controlRevision"] ?: @0]) &&
+        (!event[@"agentEpoch"] || [event[@"agentEpoch"] isEqual:gCooperation[@"agentEpoch"] ?: @0]);
+}
+
 static BOOL AppendPrivateLine(NSString *path, NSDictionary *event) {
     if (!path.length || !event) return NO;
     NSMutableData *line = [[NSJSONSerialization dataWithJSONObject:event options:0 error:nil] mutableCopy];
@@ -649,7 +672,7 @@ static void ClearPagePresentation(CrabWindowController *ui) {
     StopMarkup(ui);
     ui->_chatRaw = nil;
     ui->_chatPendingPrompt = nil;
-    ui->_chatPromptPage = nil;
+    ui->_chatPromptEvent = nil;
     ui->_chatInput.stringValue = @"";
     FitChatDraft(ui);
     ui->_chatText.string = @"";
@@ -706,7 +729,8 @@ static void RefreshChatPane(CrabWindowController *ui) {
     NSString *path = ChatLogPath();
     NSString *raw = !private && path.length ? ([NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil] ?: @"") : @"";
     NSTimeInterval now = NSDate.date.timeIntervalSince1970;
-    if ([ui->_chatPage isEqual:currentPage] && [ui->_chatRaw isEqualToString:raw] && (!ui->_chatPendingPrompt || ui->_chatPromptExpiry > now)) return;
+    if ([ui->_chatPage isEqual:currentPage] && [ui->_chatRaw isEqualToString:raw] &&
+        (!ui->_chatPendingPrompt || (ui->_chatPromptExpiry > now && WaitingForReply(ui->_chatPendingPrompt,private)))) return;
     ui->_chatRaw = raw;
     NSArray *lines = [raw componentsSeparatedByString:@"\n"];
     NSMutableArray *events = [NSMutableArray array];
@@ -757,15 +781,19 @@ static void RefreshChatPane(CrabWindowController *ui) {
         NSColor *roleColor = NSColor.secondaryLabelColor;
         if ([role isEqual:@"person"]) { label = @"You"; roleColor = NSColor.systemBlueColor; }
         else if ([role isEqual:@"question"]) {
-            label = @"Agent asks";
+            NSString *session = ConversationString(ev, @"sessionID");
+            BOOL permission = [ev[@"kind"] isEqual:@"permission"];
+            label = [NSString stringWithFormat:@"%@ · Session %@",
+                permission ? [@"Permission: " stringByAppendingString:ConversationString(ev, @"capability")] : @"Agent question",
+                session.length ? session : @"unknown"];
             roleColor = NSColor.systemOrangeColor;
             NSString *qid = [ev[@"id"] isKindOfClass:NSString.class] ? ev[@"id"] : @"";
             NSTimeInterval expires = [ev[@"expiresAt"] isKindOfClass:NSNumber.class] ? [ev[@"expiresAt"] doubleValue] : 0;
-            if (!pending && qid.length && ![replied containsObject:qid] && expires > now) {
+            if (!pending && qid.length && ![replied containsObject:qid] && expires > now && WaitingForReply(qid,private)) {
                 pending = qid;
                 question = text;
-                ui->_chatPromptPage = ConversationString(ev, @"page_session_id");
-                ui->_chatPermission = [ev[@"kind"] isEqual:@"permission"];
+                ui->_chatPromptEvent = ev;
+                ui->_chatPermission = permission;
                 ui->_chatPromptExpiry = expires;
             }
             NSString *options = [ev[@"options"] isKindOfClass:NSString.class] ? ev[@"options"] : @"";
@@ -798,6 +826,7 @@ static void RefreshChatPane(CrabWindowController *ui) {
         AppendChatBlock(out, draftTarget && ![draftTarget isEqual:pending] ? @"Waiting question" : @"Replying to",
             TruncateText(question, 180), NSColor.systemOrangeColor);
     ui->_chatPendingPrompt = pending;
+    if (!pending) ui->_chatPromptEvent = nil;
     if (ui->_chatInput) ui->_chatInput.placeholderString = pending.length ? (ui->_chatPermission ? @"Approve, Decline or Cancel" : @"Answer the agent…") : @"Message the agent…";
     if (ui->_chatStatus) ui->_chatStatus.stringValue = pending.length ? @"Waiting for your reply" : (events.count ? @"Agent channel" : @"Idle");
     RefreshReadingText(ui->_chatText, out, [ui->_chatPage isEqual:currentPage], YES);
@@ -894,6 +923,10 @@ static void PreparePageRequest(CrabWindowController *ui, NSString *question, NSS
 static void SendChatMessage(CrabWindowController *ui, NSString *raw) {
     if (!BrowserWindowReady(ui) || [(NSTextView *)ui->_chatInput.currentEditor hasMarkedText]) return;
     NSString *text = [raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if ([text lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 262144) {
+        PanelNotice(ui->_window, @"Replies must be 262,144 UTF-8 bytes or less. Your draft is still here.");
+        return;
+    }
     NSString *pending = ui->_chatPendingPrompt;
     // Keep the target of a draft fixed through asynchronous inbox changes.
     // Only a new draft can answer a newly arrived question.
@@ -909,8 +942,10 @@ static void SendChatMessage(CrabWindowController *ui, NSString *raw) {
         PreparePageRequest(ui, text, nil);
         return;
     }
-    if (!gSupportPath.length || ui->_chatPromptExpiry <= NSDate.date.timeIntervalSince1970 ||
-        ![pending hasPrefix:@"q_"] || [pending rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"q_0123456789"].invertedSet].location != NSNotFound) {
+    RefreshCooperation();
+    NSString *page = ConversationString(ui->_chatPromptEvent, @"page_session_id");
+    if (!PromptControlCurrent(ui->_chatPromptEvent) || ui->_chatPromptExpiry <= NSDate.date.timeIntervalSince1970 ||
+        (page.length && ![page isEqual:[@"ps_" stringByAppendingString:ui->_activeTab ?: @""]])) {
         PanelNotice(ui->_window, @"This question has expired. Your draft is still here.");
         return;
     }
@@ -920,7 +955,16 @@ static void SendChatMessage(CrabWindowController *ui, NSString *raw) {
     }
     if (ActiveProfileIncognito(ui)) {
         NSDictionary *event = gPrivateQuestions[pending];
-        if (!event || event[@"reply"] || ![event[@"page_session_id"] isEqual:[@"ps_" stringByAppendingString:ui->_activeTab ?: @""]]) {
+        BOOL recipientLive = NO;
+        NSString *recipient = ConversationString(event, @"sessionID");
+        for (NSDictionary *session in ConnectedAgentSessions()) {
+            if ([ConversationString(session, @"id") isEqual:recipient] && CanAnswerQuestions(session)) {
+                recipientLive = YES;
+                break;
+            }
+        }
+        if (!recipientLive || ![event isEqual:ui->_chatPromptEvent] || event[@"reply"] ||
+            ![event[@"page_session_id"] isEqual:[@"ps_" stringByAppendingString:ui->_activeTab ?: @""]]) {
             PanelNotice(ui->_window, @"This question is no longer waiting. Your draft is still here.");
             return;
         }
@@ -937,12 +981,13 @@ static void SendChatMessage(CrabWindowController *ui, NSString *raw) {
         RefreshChatPane(ui);
         return;
     }
-    NSString *apath = [gSupportPath stringByAppendingPathComponent:[NSString stringWithFormat:@"prompt-%@.answer", pending]];
-    if (!BNKWritePrivateData(apath, [text dataUsingEncoding:NSUTF8StringEncoding])) {
-        PanelNotice(ui->_window, @"Could not send the reply. Your draft is still here.");
+    if (!BNKFillPrivateReply(PromptReplyPath(pending), [text dataUsingEncoding:NSUTF8StringEncoding])) {
+        RefreshChatPane(ui);
+        PanelNotice(ui->_window, [ui->_chatPendingPrompt isEqual:pending] ?
+            @"Could not send the reply. Your draft is still here." : @"The question has closed. Your draft is still here.");
         return;
     }
-    AppendChatLine(ui, @{@"role":@"person", @"text":text, @"reply_to":pending, @"page_session_id":ui->_chatPromptPage ?: @""});
+    AppendChatLine(ui, @{@"role":@"person", @"text":text, @"reply_to":pending, @"page_session_id":page ?: @""});
     ClearSentDraft(ui, ui->_activeTab);
     ui->_chatPendingPrompt = nil;
     ui->_chatRaw = nil;
@@ -1870,7 +1915,6 @@ static NSDictionary *LoadCooperationRoot(void) {
     return root;
 }
 
-static NSDictionary *gCooperation = nil;
 static NSDictionary *ShareInRoot(NSDictionary *root, NSString *tabId);
 
 static void RefreshCooperation(void) {
@@ -4061,15 +4105,16 @@ static BOOL WakePrivateRecipients(void) {
     });
 }
 
-static void ExpirePrivatePrompts(CrabWindowController *ui, NSSet *live) {
+static void ExpirePrivatePrompts(NSSet *live) {
+    NSUInteger count = gPrivateQuestions.count;
     for (NSString *qid in gPrivateQuestions.allKeys) {
         NSDictionary *event = gPrivateQuestions[qid];
-        if (![live containsObject:event[@"sessionID"]] || [gCooperation[@"agentsPaused"] boolValue] ||
+        if (![live containsObject:event[@"sessionID"]] || !PromptControlCurrent(event) ||
             [event[@"expiresAt"] doubleValue] <= NSDate.date.timeIntervalSince1970) {
             [gPrivateQuestions removeObjectForKey:qid];
-            ui->_chatRaw = nil;
         }
     }
+    if (count != gPrivateQuestions.count) PageRequestsChanged();
 }
 
 static BOOL EnqueueTurn(CrabWindowController *ui, NSDictionary *turn, BOOL private, NSDictionary *reviewedAnswer) {
@@ -4343,7 +4388,7 @@ static void RefreshAgentMode(CrabWindowController *ui) {
     gAgentRows = sessions;
     ui->_sessionRows = sessions;
     if (changed && ui->_workSwitcher.selectedSegment == 1) UpdateSideWork(ui);
-    if (gPrivateQuestions.count) ExpirePrivatePrompts(ui, [NSSet setWithArray:[sessions valueForKey:@"id"]]);
+    if (gPrivateQuestions.count) ExpirePrivatePrompts([NSSet setWithArray:[sessions valueForKey:@"id"]]);
     RefreshPageRequests(changed);
     if (ui->_setupPanel.visible) [ui->_setupPanel refresh];
     if (ui->_pageConsent) [(CrabShareEditor *)ui->_pageConsent.contentViewController refreshRecipient:changed];
@@ -7352,7 +7397,16 @@ static NSDictionary *PrivateRequestCommand(NSDictionary *args) {
     NSString *key = ConversationString(args, @"key");
     // A temporary SSE interruption stops new deliveries. An already addressed
     // private request still belongs to its authenticated session.
-    if (!sid.length || [LoadCooperationRoot()[@"agentsPaused"] boolValue]) return nil;
+    if (!sid.length) return nil;
+    if ([op isEqual:@"withdraw"]) {
+        // Retirement can race Pause or disconnect. It can remove only
+        // this recipient's own question and never returns the answer.
+        if (![gPrivateQuestions[key][@"sessionID"] isEqual:sid]) return nil;
+        [gPrivateQuestions removeObjectForKey:key];
+        PageRequestsChanged();
+        return @{@"cancelled":@YES};
+    }
+    if ([LoadCooperationRoot()[@"agentsPaused"] boolValue]) return nil;
     BOOL connected = NO;
     for (NSDictionary *s in ConnectedAgentSessions()) {
         if ([s[@"id"] isEqual:sid] && CanAnswerQuestions(s)) { connected = YES; break; }

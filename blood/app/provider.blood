@@ -393,12 +393,12 @@ priv fn change_writer(support: str, session_id: str, tab_id: str, change: Writer
     }) ?? false
 }
 
-pub fn detach_session_tabs(mut provider: LocalProvider, session_id: str) needs { std.sys.Fs, std.sys.Clock } {
+pub fn detach_session_tabs(mut provider: LocalProvider, session_id: str) needs { std.sys.Fs, std.sys.Clock, kit.Native } {
     abandon_page_wait(mut provider,session_id)
     let _ = change_writer(provider.support_dir, session_id, "", .Detach)
     if provider.prompts.remove(session_id) is .Some(prompt) {
-        if !prompt.private_page { let _ = read_prompt_answer(provider.support_dir, prompt.id) }
-        let _ = finish_person_prompt(mut provider, prompt, .None)
+        let control = load_provider_cooperation(provider)
+        let _ = check_person_prompt(mut provider,mut prompt,control,"disconnected")
     }
     provider.parked = provider.parked.filter { item => item.call.session_id != session_id }
     provider.session_approved = provider.session_approved.filter { pair => pair.0 != session_id }
@@ -1197,6 +1197,7 @@ priv fn execute_checked(mut p: LocalProvider, call: CallContext, confirmed: Opti
         .Err(e) => {
             if e.code == "person_pending" {
                 record_audit(mut p, ecall, .Requested)
+                if !deferred { return wait_person_prompt(mut p,ecall.session_id) }
             } else if e.code == "confirmation_required" && approval_id_from_target(e.target).is_some() {
                 remember_action(mut p, ecall, "pending_approval", started_ms)
                 record_audit(mut p, ecall, .Requested)

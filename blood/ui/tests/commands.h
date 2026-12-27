@@ -394,13 +394,155 @@ static NSDictionary *ReceiveLine(NSPipe *output, NSMutableData *buffer, void (*p
     return reply;
 }
 
+static void TestQuestionBridge(CrabWindowController *ui, NSString *sid, NSPipe *input,
+                               void (^send)(NSNumber *, NSString *, NSDictionary *), NSDictionary *(^receive)(NSNumber *)) {
+    NSString *tab = ui->_activeTab;
+    NSResponder *focus = ui->_window.firstResponder;
+    NSString *(^ask)(NSNumber *, NSString *) = ^NSString *(NSNumber *rid, NSString *question) {
+        send(rid, @"tools/call", @{@"name":@"ask_user", @"arguments":@{@"question":question}});
+        Until(^BOOL{
+            ProcessAgentProxy();
+            RefreshChatPane(ui);
+            return ui->_chatPendingPrompt.length && [ui->_chatText.string containsString:question];
+        });
+        CHECK(!confirmation && !ui->_window.attachedSheet && focus == ui->_window.firstResponder);
+        return ui->_chatPendingPrompt;
+    };
+    void (^cancel)(NSNumber *) = ^(NSNumber *rid) {
+        SendLine(input, @{@"jsonrpc":@"2.0", @"method":@"notifications/cancelled",
+            @"params":@{@"requestId":rid, @"reason":@"Discard this reason"}});
+        NSDictionary *reply = receive(rid);
+        CHECK([reply.description containsString:@"withdrawn"] && ![reply.description containsString:@"Discard this reason"]);
+    };
+    void (^draft)(NSString *) = ^(NSString *text) {
+        ui->_chatInput.stringValue = text;
+        RecordChatEdit(ui,ui->_chatPendingPrompt);
+    };
+    NSString *old = ask(@201,@"First regular question?");
+    NSString *slot = PromptReplyPath(old);
+    CHECK(WaitingForReply(old,NO));
+    draft(@"Retain my reply");
+    cancel(@201);
+    CHECK(![NSFileManager.defaultManager fileExistsAtPath:slot]);
+    // Even a stale cached pane cannot re-create the answer after withdrawal.
+    CHECK(!BNKFillPrivateReply(slot, Encoded(@{})));
+    Choose(ui->_window,^{ [ui chatSend:nil]; });
+    CHECK([gDraftQuestions[tab] isEqual:old] && [ui->_chatInput.stringValue isEqual:@"Retain my reply"]);
+    CHECK(![NSFileManager.defaultManager fileExistsAtPath:slot]);
+    RefreshChatPane(ui);
+    CHECK(!ui->_chatPendingPrompt);
+    NSString *next = ask(@202,@"Next regular question?");
+    CHECK(![next isEqual:old]);
+    Choose(ui->_window,^{ [ui chatSend:nil]; });
+    CHECK(WaitingForReply(next,NO) && [gChatDrafts[tab] isEqual:@"Retain my reply"]);
+    draft(@"");
+    draft(@"My second answer");
+    Choose(ui->_window,^{ [ui chatSend:nil]; });
+    CHECK([receive(@202).description containsString:@"My second answer"]);
+    CHECK(![NSFileManager.defaultManager fileExistsAtPath:PromptReplyPath(next)] && !ui->_chatInput.stringValue.length);
+    NSString *log = [NSString stringWithContentsOfFile:ChatLogPath() encoding:NSUTF8StringEncoding error:nil];
+    CHECK([log containsString:@"My second answer"] && ![log containsString:@"Retain my reply"]);
+
+    NSString *boundedPath = PromptReplyPath(@"q_262144");
+    CHECK(BNKWritePrivateData(boundedPath, NSData.data));
+    NSData *oversize = [[@"x" stringByPaddingToLength:262145 withString:@"x" startingAtIndex:0]
+        dataUsingEncoding:NSUTF8StringEncoding];
+    CHECK(!BNKFillPrivateReply(boundedPath, oversize));
+    NSData *stillEmpty = nil;
+    CHECK(BNKReadStore(boundedPath, 0, &stillEmpty) && stillEmpty.length == 0);
+    NSData *atLimit = [[@"x" stringByPaddingToLength:262144 withString:@"x" startingAtIndex:0]
+        dataUsingEncoding:NSUTF8StringEncoding];
+    CHECK(BNKFillPrivateReply(boundedPath, atLimit));
+    CHECK(!BNKFillPrivateReply(boundedPath, atLimit));
+    unlink(boundedPath.fileSystemRepresentation);
+
+    // Only a live, addressed turn grants access to this in-memory thread.
+    NSMutableDictionary *profile = ProfileForId(ui->_space[@"profileId"]);
+    profile[@"isIncognito"] = @YES;
+    NSString *page = [@"ps_" stringByAppendingString:tab];
+    NSDictionary *turn = @{@"id":@"pt_private_chat", @"recipientSessionID":sid, @"question":@"Private context",
+        @"createdAt":@(NSDate.date.timeIntervalSince1970), @"state":@"pending"};
+    gPrivatePageSessions = [@{page:@{@"id":page, @"tabId":tab, @"profileId":profile[@"id"], @"isPrivate":@YES, @"turns":@[turn]}} mutableCopy];
+    send(@203, @"tools/call", @{@"name":@"select_page_session", @"arguments":@{@"turn_id":turn[@"id"]}});
+    CHECK([receive(@203).description containsString:@"selected"]);
+    NSString *privateID = ask(@204,@"First private question?");
+    CHECK(![NSFileManager.defaultManager fileExistsAtPath:PromptReplyPath(privateID)]);
+    NSString *sessionLabel = [NSString stringWithFormat:@"Agent question · Session %@", sid];
+    CHECK([ui->_chatText.string containsString:sessionLabel]);
+    CHECK(!PrivateRequestCommand(@{@"operation":@"withdraw", @"sessionID":@"other", @"key":privateID}));
+    CHECK(gPrivateQuestions[privateID]);
+    draft(@"A private draft");
+    cancel(@204);
+    CHECK(!gPrivateQuestions.count && !ui->_chatPendingPrompt && ![ui->_chatText.string containsString:@"First private question?"]);
+    CHECK([ui->_chatInput.stringValue isEqual:@"A private draft"] && [gDraftQuestions[tab] isEqual:privateID]);
+    draft(@"");
+    ask(@205,@"Next private question?");
+    draft(@"A private answer");
+    NSString *tooLong = [@"é" stringByPaddingToLength:131073 withString:@"é" startingAtIndex:0];
+    CHECK([tooLong lengthOfBytesUsingEncoding:NSUTF8StringEncoding] == 262146);
+    draft(tooLong);
+    CHECK([ui->_window makeFirstResponder:ui->_chatInput]);
+    NSTextView *replyEditor = (id)ui->_chatInput.currentEditor;
+    CHECK(replyEditor && replyEditor == ui->_window.firstResponder);
+    replyEditor.selectedRange = NSMakeRange(5, 3);
+    Choose(ui->_window,^{ [ui chatSend:nil]; });
+    CHECK([ui->_chatInput.stringValue isEqual:tooLong] && !gPrivateQuestions[ui->_chatPendingPrompt][@"reply"]);
+    CHECK(replyEditor == ui->_window.firstResponder && NSEqualRanges(replyEditor.selectedRange, NSMakeRange(5, 3)));
+    [replyEditor setMarkedText:@"かな" selectedRange:NSMakeRange(1, 0) replacementRange:replyEditor.selectedRange];
+    NSRange replyMark = replyEditor.markedRange;
+    NSString *composingDraft = replyEditor.string.copy;
+    Choose(ui->_window,^{ [ui chatSend:nil]; });
+    CHECK(replyEditor == ui->_window.firstResponder && replyEditor.hasMarkedText &&
+        NSEqualRanges(replyEditor.markedRange, replyMark) && [replyEditor.string isEqual:composingDraft]);
+    [replyEditor unmarkText];
+    draft(@"A private answer");
+    Choose(ui->_window,^{ [ui chatSend:nil]; });
+    CHECK([receive(@205).description containsString:@"A private answer"] && !gPrivateQuestions.count);
+    NSString *pausedID = @"q_pause_fixture";
+    gPrivateQuestions[pausedID] = @{ @"id":pausedID, @"sessionID":sid, @"page_session_id":page,
+        @"role":@"question", @"text":@"Paused request", @"expiresAt":@(NSDate.date.timeIntervalSince1970 + 60) };
+    ui->_chatRaw = nil;
+    RefreshChatPane(ui);
+    CHECK([ui->_chatPendingPrompt isEqual:pausedID]);
+    draft(@"Keep while paused");
+    CHECK(SetAgentControl(YES, NO));
+    Choose(ui->_window,^{ [ui chatSend:nil]; });
+    CHECK([ui->_chatInput.stringValue isEqual:@"Keep while paused"] && !gPrivateQuestions[pausedID][@"reply"]);
+    CHECK(SetAgentControl(NO, NO));
+    [gPrivateQuestions removeObjectForKey:pausedID];
+    draft(@"");
+    RefreshChatPane(ui);
+    NSString *revokedID = @"q_revoked_fixture";
+    gPrivateQuestions[revokedID] = @{ @"id":revokedID, @"sessionID":sid, @"page_session_id":page,
+        @"role":@"question", @"text":@"Revoked request", @"expiresAt":@(NSDate.date.timeIntervalSince1970 + 60),
+        @"controlRevision":@(ConversationNumber(gCooperation, @"controlRevision").unsignedLongLongValue + 1),
+        @"agentEpoch":gCooperation[@"agentEpoch"] ?: @0 };
+    ui->_chatRaw = nil;
+    RefreshChatPane(ui);
+    CHECK([ui->_chatPendingPrompt isEqual:revokedID]);
+    draft(@"Keep after revocation");
+    Choose(ui->_window,^{ [ui chatSend:nil]; });
+    CHECK([ui->_chatInput.stringValue isEqual:@"Keep after revocation"] && !gPrivateQuestions[revokedID][@"reply"]);
+    ExpirePrivatePrompts([NSSet set]);
+    CHECK(!gPrivateQuestions[revokedID] && [ui->_chatInput.stringValue isEqual:@"Keep after revocation"]);
+    draft(@"");
+    RefreshChatPane(ui);
+    [ui->_window makeFirstResponder:focus];
+    CHECK([log isEqual:[NSString stringWithContentsOfFile:ChatLogPath() encoding:NSUTF8StringEncoding error:nil]]);
+    CHECK(focus == ui->_window.firstResponder && [ui->_activeTab isEqual:tab] && !ui->_chatInput.stringValue.length);
+    [gPrivatePageSessions removeObjectForKey:page];
+    profile[@"isIncognito"] = @NO;
+    PageRequestsChanged();
+    puts("Agent questions: public and private replies, withdrawal, missing reply files, focus and draft ownership passed.");
+}
+
 // Cross the real process boundary: Blood parks a call, AppKit reads and
 // decides it, and the same stdio client receives the original RPC id.
 static void TestApprovalBridge(NSString *executable) {
     CrabWindowController *ui = gWindows.firstObject;
     NSTask *agent = [NSTask new];
     agent.executableURL = [NSURL fileURLWithPath:executable];
-    agent.arguments = @[@"--support", gSupportPath, @"mcp"];
+    agent.arguments = @[@"--support", gSupportPath, @"mcp", @"--questions"];
     NSPipe *input = [NSPipe pipe], *output = [NSPipe pipe];
     agent.standardInput = input;
     agent.standardOutput = output;
@@ -419,6 +561,24 @@ static void TestApprovalBridge(NSString *executable) {
     };
     send(@1, @"initialize", @{@"protocolVersion":@"2025-11-25"});
     CHECK(receive(@1)[@"serverInfo"]);
+    // Start with the narrower conversation grant. Only an explicit reply
+    // can permit file navigation, which still requires its own review.
+    send(@7, @"tools/call", @{@"name":@"request_permission", @"arguments":@{@"capability":@"navigate:file", @"reason":@"Read a local fixture"}});
+    Until(^BOOL{
+        RefreshChatPane(ui);
+        return ui->_chatPermission && ui->_chatPendingPrompt.length;
+    });
+    CHECK(!confirmation && [ui->_chatText.string containsString:@"navigate:file"]);
+    NSString *pending = ui->_chatPendingPrompt;
+    ui->_chatInput.stringValue = @"Do not approve";
+    RecordChatEdit(ui,pending);
+    Choose(ui->_window,^{ [ui chatSend:nil]; });
+    CHECK(WaitingForReply(pending,NO) && [ui->_chatInput.stringValue isEqual:@"Do not approve"]);
+    ui->_chatInput.stringValue = @"Approve";
+    RecordChatEdit(ui,pending);
+    Choose(ui->_window,^{ [ui chatSend:nil]; });
+    CHECK([receive(@7).description containsString:@"approved"] && !WaitingForReply(pending,NO));
+    CHECK([TabWriters().firstObject[@"grants"] containsObject:@"navigate:file"]);
     NSURL *url = [NSURL fileURLWithPath:@"only-in-arguments.html"];
     CHECK([@"<title>Local approval</title>Sample" writeToURL:url atomically:YES encoding:NSUTF8StringEncoding error:nil]);
     NSDictionary *open = @{@"name":@"open_tab", @"arguments":@{@"url":url.absoluteString}};
@@ -462,6 +622,7 @@ static void TestApprovalBridge(NSString *executable) {
     NSDictionary *summary = receive(@6);
     CHECK(![summary[@"isError"] boolValue] && [summary.description containsString:@"Read the changes"]);
     TestSharedPage(ui,writer,send,receive);
+    TestQuestionBridge(ui,writer[@"id"],input,send,receive);
     [input.fileHandleForWriting closeFile];
     Until(^BOOL{ return !agent.running; });
     CHECK(agent.terminationStatus == 0 && !LiveAgentSessions(YES).count && !NSApp.active);

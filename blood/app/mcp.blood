@@ -15,6 +15,7 @@ pub struct McpState {
     waiting: Option<WaitingReply> = .None
     prompt_rpc_id: Option<str> = .None
     wait_rpc_id: Option<str> = .None
+    cancelled: bool = false
     page_stamp: i64 = 0
     page_inode: u64 = 0
     notified_turns: Set<str> = Set.new()
@@ -24,6 +25,14 @@ pub struct McpState {
 
 pub fn McpState.new() -> McpState {
     McpState { limiter: ratelimit.Limiter.new(ratelimit.Config.per_second(60, 120)), initialized: false, revision: crab.protocol.FLOOR_REVISION.clone(), counter: 0, person: false, read_only: false, session_id: "mcp" }
+}
+
+// Only one tools/call can be pending on a connection. Keep cancellation
+// with that request even when an approval leads to a page check.
+priv fn pending_rpc_id(state: McpState) -> Option<str> {
+    if state.waiting is .Some(card) { return .Some(card.rpc_id.clone()) }
+    if state.prompt_rpc_id.is_some() { return state.prompt_rpc_id.clone() }
+    state.wait_rpc_id.clone()
 }
 
 priv fn rpc_error(id_json: str, code: i32, message: str) -> str {
@@ -199,12 +208,14 @@ priv fn reap_departed(p: LocalProvider) needs { std.sys.Process, std.sys.Fs, std
 }
 
 priv fn disconnect_client(mut p: LocalProvider, session_id: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, kit.Native } {
-    if !p.sessions.disconnect(session_id) { return }
+    if !p.sessions.live.contains(session_id) { return }
+    // Private questions can only be retired by their live recipient.
+    detach_session_tabs(mut p, session_id)
+    let _ = p.sessions.disconnect(session_id)
     let _ = p.event_outboxes.remove(session_id)
     let _ = update_approval_queue(p.support_dir, session_id, .None)
     disconnect_requests(p.support_dir, session_id)
     let _ = stall_abandoned_work(p.support_dir, session_id)
-    detach_session_tabs(mut p, session_id)
     sync_agent_sessions(p, p.support_dir)
 }
 
@@ -240,13 +251,10 @@ pub fn mcp_handle_line(mut p: LocalProvider, line: str, mut state: McpState, sup
     let req = match message {
         .Request { request } => request
         .Notification { notification } => {
-            if notification.method == "notifications/cancelled" && state.wait_rpc_id is .Some(id) {
+            if notification.method == "notifications/cancelled" && pending_rpc_id(state) is .Some(id) {
                 let params = parse_args(notification.params ?? "{}") ?? return ""
                 if params.lookup("requestId") is .Some(value) && std.json.encode(value) == id {
-                    if p.waits.remove(state.session_id) is .Some(w) {
-                        w.cancelled = true
-                        p.waits.insert(state.session_id.clone(), move w)
-                    }
+                    state.cancelled = true
                 }
             }
             return ""
@@ -380,13 +388,14 @@ pub fn mcp_handle_line(mut p: LocalProvider, line: str, mut state: McpState, sup
             return rpc_error(id_json, -32003, "Only the person in the browser can approve a call. Use deny to withdraw it.")
         }
         if state.waiting is .Some(w) && w.approval_id == id {
-            state.waiting = .Some(WaitingReply { approval_id: w.approval_id, rpc_id: w.rpc_id.clone(), tool: w.tool.clone(), withdrawn: true })
+            state.cancelled = true
             let _ = update_approval_queue(p.support_dir, state.session_id, .None)
-            return rpc_result(id_json, "{\"resolved\":true,\"decision\":\"denied\"}")
+            return rpc_result(id_json, "{\"resolved\":true,\"decision\":\"cancelled\"}")
         }
-        let result = complete_approval(mut p, id, .Deny)
-        let env = approval_response(result, "approval", state.revision)
-        return rpc_result(id_json, "{\"resolved\":true,\"result\":$env}")
+        let error = provider_error("cancelled","The client withdrew this request. No input was delivered.")
+        withdraw_approval(mut p,id,error)
+        let env = approval_response(.Err(error), "approval", state.revision)
+        return rpc_result(id_json, "{\"resolved\":true,\"decision\":\"cancelled\",\"result\":$env}")
     }
     rpc_error(id_json, -32601, "Method not found")
 }

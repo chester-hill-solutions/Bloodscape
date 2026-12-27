@@ -54,7 +54,7 @@ BOOL BNKReadStore(NSString *path, NSUInteger limit, NSData **out) {
     return ReadStore(path, limit, NO, out);
 }
 
-static BOOL InstallPrivateData(NSString *path, NSData *data, BOOL exclusive) {
+static BOOL InstallPrivateData(NSString *path, NSData *data, unsigned flags) {
     if (!path.length || !data) return NO;
     NSString *tmp = [path stringByAppendingFormat:@".%@", NSUUID.UUID.UUIDString];
     int fd = open(tmp.fileSystemRepresentation, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
@@ -70,8 +70,8 @@ static BOOL InstallPrivateData(NSString *path, NSData *data, BOOL exclusive) {
     }
     BOOL ok = !left && fsync(fd) == 0;
     if (close(fd)) ok = NO;
-    if (ok) ok = renamex_np(tmp.fileSystemRepresentation, path.fileSystemRepresentation, exclusive ? RENAME_EXCL : 0) == 0;
-    if (!ok) {
+    if (ok) ok = renamex_np(tmp.fileSystemRepresentation, path.fileSystemRepresentation, flags) == 0;
+    if (!ok || flags == RENAME_SWAP) {
         int error = errno;
         unlink(tmp.fileSystemRepresentation);
         errno = error;
@@ -80,7 +80,16 @@ static BOOL InstallPrivateData(NSString *path, NSData *data, BOOL exclusive) {
 }
 
 BOOL BNKWritePrivateData(NSString *path, NSData *data) {
-    return InstallPrivateData(path, data, NO);
+    return InstallPrivateData(path, data, 0);
+}
+
+// The provider creates an empty reply file and unlinks it on completion.
+// A swap requires both names to exist at commit time, so even a withdrawal
+// during fsync cannot leave a late answer on disk. Only AppKit sends replies.
+BOOL BNKFillPrivateReply(NSString *path, NSData *data) {
+    NSData *empty;
+    return data.length && data.length <= 262144 && ReadStore(path, 0, YES, &empty) && empty &&
+        InstallPrivateData(path, data, RENAME_SWAP);
 }
 
 BOOL BNKPreserveStore(NSString *path, NSData *data) {
@@ -92,7 +101,7 @@ BOOL BNKPreserveStore(NSString *path, NSData *data) {
         if (!ReadStore(candidate, data.length, YES, &prior)) continue;
         if ([prior isEqual:data]) return YES;
         if (prior) continue;
-        if (InstallPrivateData(candidate, data, YES)) return YES;
+        if (InstallPrivateData(candidate, data, RENAME_EXCL)) return YES;
         if (errno != EEXIST) return NO;
     }
     return NO;

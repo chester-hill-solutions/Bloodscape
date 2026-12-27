@@ -2,7 +2,7 @@ namespace crab.app
 
 // The body of the call stays in the provider. Only the text needed for a
 // person to decide, and the decision, travel across the UI boundary.
-@derive(std.Json)
+@derive(std.Json, std.Eq)
 priv struct ApprovalCard {
     @std.Json(rename: "sessionID")
     session_id: str
@@ -19,29 +19,35 @@ priv struct WaitingReply {
     approval_id: u64
     rpc_id: str
     tool: str
-    withdrawn: bool = false
 }
 
 priv fn read_approval_queue(path: str) -> Option<ApprovalQueue> needs { std.sys.Fs } {
-    if !(std.sys.Fs.exists(path) ?? true) { return .Some(ApprovalQueue {}) }
-    let raw = std.sys.Fs.read_text(path) ?? return .None
+    let bytes = (crab.state.read_store_bytes(path, true) ?? return .None) ?? return .Some(ApprovalQueue {})
+    let raw = std.text.from_utf8(bytes) ?? return .None
     (try std.json.decode<ApprovalQueue>(raw)).ok()
 }
 
-priv fn update_approval_queue(support: str, session_id: str, add: Option<ApprovalRequest>) -> bool needs { std.sys.Fs, std.sys.Clock } {
+priv fn update_approval_queue(support: str, session_id: str, add: Option<ApprovalRequest>, reviewed: Option<ApprovalCard> = .None) -> bool needs { std.sys.Fs, std.sys.Clock } {
     if support.is_empty() { return false }
     let path = std.path.join(support, "agent-approvals.json")
-    if add is .None && !(std.sys.Fs.exists(path) ?? false) { return true }
+    if add is .None && !(std.sys.Fs.exists(path) ?? false) { return reviewed.is_none() }
     std.sys.Fs.with_lock("$path.lock", .Exclusive, || -> bool {
         let queue = read_approval_queue(path) ?? return false
+        // The person may have changed or withdrawn the card since polling.
+        // Consume exactly the reviewed decision under the same lock as AppKit.
+        let matched = true
+        if reviewed is .Some(card) {
+            let rows = queue.requests.filter { row => row.session_id == session_id }
+            matched = rows.len() == 1 && rows[0] == card
+        }
         let now = now_seconds()
         let count = queue.requests.len()
         queue.requests = queue.requests.filter { row => row.session_id != session_id && row.request.expires_at > now }
         if add is .Some(request) {
             if queue.requests.len() >= 32 { return false }
             queue.requests.push(ApprovalCard { session_id: session_id.clone(), request: request.clone() })
-        } else if count == queue.requests.len() { return true }
-        crab.state.write_text_atomic(path, std.json.encode(queue)) ?? false
+        } else if count == queue.requests.len() { return matched }
+        (crab.state.write_text_atomic(path, std.json.encode(queue)) ?? false) && matched
     }) ?? false
 }
 
@@ -95,12 +101,13 @@ priv fn poll_approval(mut p: LocalProvider, mut state: McpState, coop: crab.stat
     let id = waiting.approval_id
     let cancel = ""
     let choice = ""
+    let reviewed: Option<ApprovalCard> = .None
     if p.agent_epoch != coop.agent_epoch || !p.sessions.live.contains(state.session_id) {
         cancel = "session_ended"
     } else if coop.agents_paused || coop.schema_version != 1 {
         cancel = "paused"
-    } else if waiting.withdrawn {
-        choice = "deny"
+    } else if state.cancelled {
+        cancel = "cancelled"
     } else if !session_process_alive(coop.ui_pid) {
         cancel = "session_ended"
     } else if find_parked(p.parked, id) is .Some(index) {
@@ -114,18 +121,32 @@ priv fn poll_approval(mut p: LocalProvider, mut state: McpState, coop: crab.stat
             let path = std.path.join(p.support_dir, "agent-approvals.json")
             let queue = read_approval_queue(path) ?? ApprovalQueue {}
             cancel = "stale_approval"
-            for row in queue.requests {
-                if row.session_id == state.session_id && row.request == parked.request {
-                    if row.decision.is_empty() { return .None }
+            let rows = queue.requests.filter { row => row.session_id == state.session_id }
+            if rows.len() == 1 && rows[0].request == parked.request {
+                let row = rows[0]
+                if row.decision.is_empty() { return .None }
+                if row.decision == "allow_once" || row.decision == "deny" ||
+                    (row.decision == "allow_session" && parked.request.can_allow_session) {
                     choice = row.decision.clone()
+                    reviewed = .Some(row.clone())
                     cancel = ""
-                    break
                 }
             }
         }
     } else { cancel = "session_ended" }
     state.waiting = .None
-    let _ = update_approval_queue(p.support_dir, state.session_id, .None)
+    state.cancelled = false
+    if !update_approval_queue(p.support_dir, state.session_id, .None, reviewed) && reviewed.is_some() {
+        cancel = "stale_approval"
+    }
+    // A decision or cancellation may have arrived after the loop sampled
+    // authority. Never execute or record a late reply for an ended session.
+    let current = load_provider_cooperation(p)
+    if current.agent_epoch != p.agent_epoch || current.schema_version != 1 {
+        cancel = "session_ended"
+    } else if cancel.is_empty() && (current.agents_paused || current.control_revision != coop.control_revision) {
+        cancel = "stale_approval"
+    }
     if !cancel.is_empty() {
         let error = provider_error(cancel, "The approval was cancelled. No input was delivered.")
         withdraw_approval(mut p, id, error)
@@ -147,29 +168,20 @@ priv fn poll_approval(mut p: LocalProvider, mut state: McpState, coop: crab.stat
 
 priv fn poll_person_prompt(mut p: LocalProvider, mut state: McpState, coop: crab.state.CooperationFile) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, kit.Native } {
     let rpc_id = state.prompt_rpc_id.clone() ?? return .None
-    let pending = p.prompts.lookup(state.session_id) ?? return .None
-    let stopped = coop.schema_version != 1 || coop.agents_paused || p.agent_epoch != coop.agent_epoch ||
-        pending.control_revision != coop.control_revision || !p.sessions.live.contains(state.session_id)
-    let expired = now_seconds() >= pending.expires_at
-    let answer: Option<str> = .None
-    if pending.private_page {
-        if !stopped && !expired && coop.request_revision != state.request_revision {
-            let reply = private_exchange(p, state.session_id, "reply", pending.id, "")
-            if (try parse_args(reply)).ok() is .Some(fields) {
-                answer = arg_str(fields, "answer")
-                if arg_bool(fields, "cancelled", false) { stopped = true }
-            }
-        }
-    } else { answer = read_prompt_answer(p.support_dir, pending.id) }
-    if !stopped && !expired && answer is .None { return .None }
-    let prompt = p.prompts.remove(state.session_id) ?? return .None
+    let cancelled = std.mem.replace(mut state.cancelled,false)
+    let prompt = p.prompts.remove(state.session_id) ?? {
+        state.prompt_rpc_id = .None
+        return .Some(rpc_error(rpc_id,-32003,"The question was withdrawn."))
+    }
+    let stop = if !p.sessions.live.contains(state.session_id) { "session_ended" } else if cancelled { "withdrawn" } else { "" }
+    let result = check_person_prompt(mut p,mut prompt,coop,stop) ?? {
+        p.prompts.insert(state.session_id.clone(),move prompt)
+        return .None
+    }
     state.prompt_rpc_id = .None
-    let result = finish_person_prompt(mut p, prompt, if stopped || expired { .None } else { answer })
-    result.call_id = .Some(prompt.call.call_id.clone())
-    result.provenance_classes = .Some([result.provenance])
-    record_audit(mut p, prompt.call, if stopped { .Denied } else { .Allowed })
-    journal_call(p, prompt.call, if stopped { "cancelled" } else { "allowed" }, now_ms(), "")
-    if prompt.capability is .Some(_) { sync_agent_sessions(p, p.support_dir) }
+    if prompt.capability is .Some(cap) && crab.protocol.grant_permits(effective_grant(p,state.session_id,prompt.call.grant),cap) {
+        sync_agent_sessions(p, p.support_dir)
+    }
     .Some(rpc_result(rpc_id, crab.agent.success_json(result, state.revision)))
 }
 

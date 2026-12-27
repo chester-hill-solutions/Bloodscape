@@ -1184,7 +1184,8 @@ test "mcp approval methods" {
         assert list.contains("\"tool\":\"navigate\"")
         let resolved = mcp_handle_line(mut p, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"crab/approvals/resolve\",\"params\":{\"id\":1,\"decision\":\"deny\"}}", mut state, support.clone())
         assert resolved.contains("\"resolved\":true")
-        assert resolved.contains("denied")
+        assert resolved.contains("\"decision\":\"cancelled\"") && !resolved.contains("denied")
+        assert p.audit.entries[0].outcome == .Failed
         let after = mcp_handle_line(mut p, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"crab/approvals/list\"}", mut state, support.clone())
         assert after.contains("\"approvals\":[]")
     }
@@ -1231,15 +1232,22 @@ test "person channel records chat and times out ask_user" {
         let p = LocalProvider.new(test_workspace())
         p.support_dir = support.clone()
         let grant = person_grant()
+        // The one-shot CLI registers a live session for ownership, but
+        // has no event loop to resume a parked question.
+        let _ = p.sessions.connect("chat","CLI",grant)
         let ask = p.execute(CallContext { session_id: "chat", grant: grant.clone(), call_id: "q1", tool: "ask_user", arguments: "{\"question\":\"Ready?\",\"timeout_ms\":120}" })
         match ask {
             .Ok(tr) => {
                 assert tr.data.contains("\"decision\":\"cancelled\"")
                 assert tr.data.contains("\"answer\":null")
+                assert tr.data.contains("\"reason\":\"timed_out\"")
             }
             .Err(e) => fail e
         }
         let activity = p.execute(CallContext { session_id: "chat", grant: grant.clone(), call_id: "a1", tool: "report_activity", arguments: "{\"status\":\"Reading the timetable\"}" })
+        let ended = crab.agent.read_entries(support,"chat",10)[0]
+        assert ended.outcome == "cancelled" && ended.duration_ms >= 120.0
+        assert p.prompts.is_empty()
         match activity { .Ok(_) => {}, .Err(e) => fail e }
         let feedback = p.execute(CallContext { session_id: "chat", grant: grant.clone(), call_id: "f1", tool: "send_feedback", arguments: "{\"message\":\"The picker was cramped\",\"area\":\"browser\",\"severity\":\"friction\"}" })
         match feedback { .Ok(_) => {}, .Err(e) => fail e }
@@ -2022,10 +2030,11 @@ test "cooperation invalidates parked approvals, resume reads and stale reshares"
     }
 }
 
-priv fn mode_session(mut p: LocalProvider, id: str) -> McpState needs { std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Clock, kit.Native } {
+priv fn mode_session(mut p: LocalProvider, id: str, questions: bool = false) -> McpState needs { std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Clock, kit.Native } {
     let state = McpState.new()
     state.session_id = id.clone()
-    state.person = true
+    state.person = !questions
+    state.questions = questions
     let support = p.support_dir.clone()
     let response = mcp_handle_line(mut p, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}", mut state, support)
     assert response.contains("serverInfo")
@@ -2098,21 +2107,22 @@ test "agent mode revokes parked input on pause, end, disconnect or changed card"
         assert crab.state.save_cooperation(path, control)
         let state = mode_session(mut p, "writer")
         let file = "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"navigate\",\"arguments\":{\"tab_id\":\"si_agent\",\"url\":\"file:///private/demo\"}}}"
-        for phase in 0..4 {
+        for phase in 0..5 {
             assert mcp_handle_line(mut p, file, mut state, support).is_empty()
             let cards = std.json.decode<ApprovalQueue>(std.sys.Fs.read_text(queue)?)?
             cards.requests[0].decision = "allow_session"
             if phase == 0 { cards.requests[0].request.title = .Some("A different tab") }
+            if phase == 3 { cards.requests[0].decision = "unrecognized" }
             std.sys.write_text(queue, std.json.encode(cards))?
             if phase == 1 { control.agents_paused = true }
             if phase == 2 { control.control_revision += 2 }
-            if phase == 3 { control.agent_epoch += 1 }
+            if phase == 4 { control.agent_epoch += 1 }
             assert crab.state.save_cooperation(path, control)
             let responses = mcp_background(mut p, mut state, control)
-            let code = if phase == 3 { "session_ended" } else if phase == 1 { "paused" } else { "stale_approval" }
+            let code = if phase == 4 { "session_ended" } else if phase == 1 { "paused" } else { "stale_approval" }
             assert responses.len() == 1 && responses[0].contains(code)
             assert p.parked.is_empty() && p.session_allowed.is_empty() && control.writers.is_empty()
-            if phase == 3 { assert !p.last_actions.contains("writer") }
+            if phase == 4 { assert !p.last_actions.contains("writer") }
             else { assert p.last_actions.lookup("writer") is .Some(receipt) && receipt.code == .Some(code.clone()) }
             control.agents_paused = false
             assert crab.state.save_cooperation(path, control)
@@ -2125,6 +2135,72 @@ test "agent mode revokes parked input on pause, end, disconnect or changed card"
         disconnect_client(mut next, "new")
         assert next.parked.is_empty()
         assert std.json.decode<ApprovalQueue>(std.sys.Fs.read_text(queue)?)?.requests.is_empty()
+    }
+}
+
+test "client withdrawal retires only its review before a queued decision can deliver input" {
+    provide { std.sys.Host, kit.Native } {
+        let dir = std.test.TempDir.with_prefix("crab-withdraw-review")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let support = dir.path()
+        let p = make_provider(support)?
+        defer kit.Native.transient_close()
+        let control = crab.state.CooperationFile { ui_pid:std.os.current_pid().to_u64() }
+        let path = std.path.join(support,"cooperation.json")
+        let queue = std.path.join(support,"agent-approvals.json")
+        assert crab.state.save_cooperation(path,control)
+        let a = mode_session(mut p,"a")
+        let b = mode_session(mut p,"b")
+        let call = r#"{"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"navigate","arguments":{"tab_id":"si_agent","url":"file:///private/withheld.html"}}}"#
+        let cancel = r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":24,"reason":"not-for-log"}}"#
+        let wrong = cancel.replace(":24",":\"24\"")
+        provide { std.sys.Clock.Test } {
+            for mode in ["notification","withdraw","lock"] {
+                assert mcp_handle_line(mut p,call,mut a,support).is_empty()
+                assert mcp_handle_line(mut p,cancel,mut b,support).is_empty()
+                assert mcp_handle_line(mut p,wrong,mut a,support).is_empty()
+                assert poll_approval(mut p,mut a,control).is_none() && session_busy(a)
+                let cards = std.json.decode<ApprovalQueue>(std.sys.Fs.read_text(queue)?)?
+                assert cards.requests.len()==1
+                let id = cards.requests[0].request.id
+                cards.requests[0].decision = "allow_session"
+                std.sys.write_text(queue,std.json.encode(cards))?
+                std.sys.Clock.Test.advance(std.time.nanos(375000000))
+                let count = p.audit.entries.len()
+                let before = crab.agent.read_entries(support,"a",50).len()
+                if mode=="withdraw" {
+                    let stop = "{\"jsonrpc\":\"2.0\",\"id\":25,\"method\":\"crab/approvals/resolve\",\"params\":{\"id\":$id,\"decision\":\"deny\"}}"
+                    let resolved = mcp_handle_line(mut p,stop,mut a,support)
+                    assert resolved.contains("\"resolved\":true") && resolved.contains("\"decision\":\"cancelled\"") && !resolved.contains("denied")
+                } else {
+                    assert mcp_handle_line(mut p,cancel,mut a,support).is_empty()
+                    if mode=="lock" {
+                        let locked = control.clone()
+                        locked.agent_epoch += 1
+                        assert crab.state.save_cooperation(path,locked)
+                    }
+                }
+                let raw = poll_approval(mut p,mut a,control) ?? ""
+                let reply = std.json.Value.parse(raw)?
+                let error = reply.get("result")?.get("structuredContent")?
+                let code = if mode=="lock" { "session_ended" } else { "cancelled" }
+                assert reply.get("id")?.as_u64()==.Some(24) && error.get("code")?.as_str()==.Some(code.clone())
+                assert !raw.contains("person denied") && !raw.contains("withheld") && !raw.contains("not-for-log")
+                assert !session_busy(a) && p.parked.is_empty() && p.session_allowed.is_empty()
+                assert p.engine.tabs.is_empty() && load_provider_cooperation(p).writers.is_empty()
+                assert std.json.decode<ApprovalQueue>(std.sys.Fs.read_text(queue)?)?.requests.is_empty()
+                assert poll_approval(mut p,mut a,control).is_none()
+                let entries = crab.agent.read_entries(support,"a",50)
+                if mode=="lock" {
+                    assert p.audit.entries.len()==count && entries.len()==before && !p.last_actions.contains("a")
+                } else {
+                    assert p.audit.entries.len()==count+1 && p.audit.entries[0].outcome==.Failed
+                    assert entries.len()==before+1 && entries[before].duration_ms==375.0
+                    let receipt = p.last_actions.get("a")?
+                    assert receipt.code==.Some("cancelled") && receipt.elapsed_ms==375 && receipt.outcome.is_none()
+                }
+            }
+        }
     }
 }
 
@@ -2154,6 +2230,178 @@ test "agent mode keeps concurrent person questions independent and rejects ambig
         assert permission_decision("disallow") == "cancelled"
         assert permission_decision(" Approve ") == "approved"
         assert permission_decision("No") == "declined"
+    }
+}
+
+test "bad question arguments never publish a prompt, even for a capability already held" {
+    provide { std.sys.Host, kit.Native } {
+        let dir = std.test.TempDir.with_prefix("crab-question-input")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let p = make_provider(dir.path())?
+        let s = mode_session(mut p,"input")
+        let call = CallContext { session_id:"input", grant:person_grant(), call_id:"q", tool:"ask_user", arguments:"" }
+        for args in [r#"{"timeout_ms":"1"}"#,r#"{"timeout_ms":0}"#,r#"{"timeout_ms":120001}"#,
+                r#"{"options":["A","B"]}"#,r#"{"options":"[1]"}"#,r#"{"options":"[\"  \"]"}"#,r#"{"options":"[]"}"#] {
+            call.arguments = args.replace("{","{\"question\":\"Morning or afternoon?\",")
+            let .Err(e) = execute_mcp(mut p,call,true) else { assert false; return }
+            assert e.code=="out_of_range" || e.code=="unknown_value"
+        }
+        call.tool = "request_permission"
+        call.arguments = r#"{"capability":"use:secret","timeout_ms":0}"#
+        let .Err(e) = execute_mcp(mut p,call,true) else { assert false; return }
+        assert e.code=="out_of_range"
+        assert p.prompts.is_empty() && !std.sys.Fs.exists(std.path.join(dir.path(),"chat.jsonl"))?
+        disconnect_client(mut p,s.session_id)
+    }
+}
+
+test "missing, invalid and oversized replies close the question without granting or exposing contents" {
+    provide { std.sys.Host, kit.Native } {
+        let dir = std.test.TempDir.with_prefix("crab-question-files")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let support = dir.path()
+        let p = make_provider(support)?
+        let s = mode_session(mut p,"answers",true)
+        let other = std.path.join(support,"unrelated")
+        assert crab.state.write_text_atomic(other,"Approve")?
+        let req = r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"request_permission","arguments":{"capability":"upload:file"}}}"#
+        for mode in ["missing","link","utf8","large"] {
+            assert mcp_handle_line(mut p,req,mut s,support).is_empty()
+            let q = p.prompts.get("answers")?
+            let slot = std.path.join(support,"prompt-${q.id}.answer")
+            if mode=="large" { std.sys.Fs.write(slot,Vec.filled<u8>(262145,'x'))? }
+            else if mode=="utf8" { std.sys.Fs.write(slot,[255])? }
+            else {
+                std.sys.Fs.remove(slot)?
+                if mode=="link" { std.sys.Fs.symlink(other,slot)? }
+            }
+            let out = poll_person_prompt(mut p,mut s,load_provider_cooperation(p)) ?? ""
+            assert out.contains("unavailable") && !out.contains("Approve") && out.contains("cancelled")
+            assert !session_busy(s) && p.prompts.is_empty() && p.session_approved.is_empty()
+            assert !std.sys.Fs.exists(slot)? && std.sys.Fs.read_text(other)?=="Approve"
+        }
+    }
+}
+
+test "permission replies require the original live request and account for time spent waiting" {
+    provide { std.sys.Host, kit.Native } {
+        let t = std.test.TempDir.with_prefix("crab-permission-reply")?
+        defer std.test.TempDir.close_quiet(move t)
+        let support = t.path()
+        let path = std.path.join(support,"cooperation.json")
+        let chat = std.path.join(support,"chat.jsonl")
+        let p = make_provider(support)?
+        let a = mode_session(mut p,"asking",true)
+        let b = mode_session(mut p,"other",true)
+        let grant = p.sessions.live.get("asking")?.grant
+        assert !crab.protocol.grant_permits(grant,.UploadFile)
+        p.page_selections.insert("asking","ps_si_agent")
+        let request = r#"{"jsonrpc":"2.0","id":"24","method":"tools/call","params":{"name":"request_permission","arguments":{"capability":"upload:file","reason":"only-in-chat","timeout_ms":900}}}"#
+        let cancel = r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"24","reason":"never-log-this"}}"#
+        let wrong = cancel.replace("\"24\"","24")
+        provide { std.sys.Clock.Test } {
+            for mode in ["withdrawn","paused","stale_authority","timed_out","declined","person_cancelled","approved","session_ended"] {
+                let control = crab.state.CooperationFile {}
+                assert crab.state.save_cooperation(path,control)
+                let before = crab.agent.read_entries(support,"asking",50).len()
+                let count = p.audit.entries.len()
+                assert mcp_handle_line(mut p,request,mut a,support).is_empty()
+                assert session_busy(a) && p.prompts.len()==1
+                let q = p.prompts.get("asking")?
+                let slot = std.path.join(support,"prompt-${q.id}.answer")
+                assert mcp_handle_line(mut p,wrong,mut a,support).is_empty()
+                assert mcp_handle_line(mut p,cancel,mut b,support).is_empty()
+                assert poll_person_prompt(mut p,mut a,control).is_none()
+                assert p.audit.entries.len()==count+1 && p.audit.entries[0].outcome==.Requested
+                let text = match mode {
+                    "declined" => "Decline"
+                    "person_cancelled" => "Cancel"
+                    _ => "Approve"
+                }
+                assert crab.state.write_text_atomic(slot,text)?
+                let elapsed: i64 = if mode=="timed_out" { 900 } else { 375 }
+                std.sys.Clock.Test.advance(std.time.millis(elapsed))
+                let latest = control.clone()
+                if mode=="withdrawn" { assert mcp_handle_line(mut p,cancel,mut a,support).is_empty() }
+                if mode=="paused" { latest.agents_paused = true }
+                if mode=="stale_authority" { latest.control_revision += 2 }
+                if mode=="session_ended" { latest.agent_epoch += 1 }
+                assert crab.state.save_cooperation(path,latest)
+                // The loop sampled control before the queued decision.
+                let raw = poll_person_prompt(mut p,mut a,control) ?? ""
+                assert !raw.is_empty() && !raw.contains("only-in-chat") && !raw.contains("never-log-this")
+                let wire = std.json.Value.parse(raw)?
+                assert wire.get("id")?.as_str()==.Some("24")
+                let reply = std.json.Value.parse(wire.get("result")?.get("structuredContent")?.get("data")?.as_str() ?? "")?
+                let allowed = mode=="approved"
+                let decision = if allowed || mode=="declined" { mode.clone() } else { "cancelled" }
+                assert reply.get("decision")?.as_str()==.Some(decision.clone())
+                assert reply.get("granted")?.as_bool()==.Some(allowed)
+                if decision=="cancelled" { assert reply.get("reason")?.as_str()==.Some(mode.clone()) }
+                assert !session_busy(a) && p.prompts.is_empty() && !std.sys.Fs.exists(slot)?
+                assert poll_person_prompt(mut p,mut a,latest).is_none()
+                assert !crab.protocol.grant_permits(effective_grant(p,"other",grant),.UploadFile)
+                let rows = crab.agent.read_entries(support,"asking",50)
+                if mode=="session_ended" {
+                    assert rows.len()==before && p.audit.entries.len()==count+1
+                } else {
+                    assert crab.protocol.grant_permits(effective_grant(p,"asking",grant),.UploadFile)==allowed
+                    assert rows.len()==before+1 && rows[before].duration_ms==elapsed.to_f64()
+                    assert rows[before].outcome==if allowed { "allowed" } else if mode=="declined" { "denied" } else { "cancelled" }
+                    assert p.audit.entries.len()==count+2
+                    assert p.audit.entries[0].outcome==if allowed { .Allowed } else if mode=="declined" { .Denied } else { .Failed }
+                    if mode=="withdrawn" || mode=="paused" || mode=="timed_out" || mode=="stale_authority" {
+                        let lines = std.sys.Fs.read_text(chat)?.trim().lines()
+                        let last = std.json.Value.parse(lines[lines.len()-1])?
+                        assert last.get("reply_to")?.as_str()==.Some(q.id.clone()) && last.get("page_session_id")?.as_str()==.Some("ps_si_agent")
+                    }
+                }
+                if allowed {
+                    // Use a different capability for the subsequent lock race.
+                    request = request.replace("upload:file","use:secret")
+                }
+            }
+        }
+        assert !crab.protocol.grant_permits(effective_grant(p,"asking",grant),.UseSecret)
+        let journal = std.sys.Fs.read_text(crab.agent.journal_path(support,"asking"))?
+        assert !journal.contains("only-in-chat") && !journal.contains("never-log-this")
+    }
+}
+
+test "question withdrawal discards a queued answer, then the same session can answer and disconnect" {
+    provide { std.sys.Host, kit.Native } {
+        let t = std.test.TempDir.with_prefix("crab-questions")?
+        defer std.test.TempDir.close_quiet(move t)
+        let support = t.path()
+        let p = make_provider(support)?
+        let a = mode_session(mut p,"asking",true)
+        let request = r#"{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"ask_user","arguments":{"question":"Only the person sees this","timeout_ms":75}}}"#
+        let cancel = r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":17}}"#
+        provide { std.sys.Clock.Test } {
+            for mode in ["withdrawn","answered","disconnected"] {
+                assert mcp_handle_line(mut p,request,mut a,support).is_empty()
+                assert page_poll_ns(p)==75000000
+                let prompt = p.prompts.get("asking")?
+                let slot = std.path.join(support,"prompt-${prompt.id}.answer")
+                assert crab.state.private_file(std.sys.Fs.stat(slot)?) && std.sys.Fs.stat(slot)?.len==0
+                assert crab.state.write_text_atomic(slot,"reply-$mode")?
+                std.sys.Clock.Test.advance(std.time.millis(43))
+                if mode=="disconnected" {
+                    disconnect_client(mut p,"asking")
+                } else {
+                    if mode=="withdrawn" { assert mcp_handle_line(mut p,cancel,mut a,support).is_empty() }
+                    let result = poll_person_prompt(mut p,mut a,load_provider_cooperation(p)) ?? ""
+                    assert result.contains("\"id\":17") && !result.contains("reply-withdrawn")
+                    assert result.contains("reply-answered")==(mode=="answered")
+                    assert !session_busy(a)
+                    assert mcp_handle_line(mut p,cancel,mut a,support).is_empty()
+                }
+                assert p.prompts.is_empty() && !std.sys.Fs.exists(slot)?
+            }
+        }
+        let rows = crab.agent.read_entries(support,"asking",10)
+        assert rows.len()==3 && rows[0].outcome=="cancelled" && rows[1].outcome=="allowed" && rows[2].outcome=="cancelled"
+        for row in rows { assert row.duration_ms==43.0 && row.result_preview.is_empty() }
     }
 }
 

@@ -117,3 +117,15 @@ test "descriptor and result json" {
     assert schema.field("type")?.as_str()? == "object"
     assert std.json.encode(InjectionSignal { level: "warn", pattern_ids: ["p1"] }) == "{\"level\":\"warn\",\"pattern_ids\":[\"p1\"]}"
 }
+
+test "person prompt and answer contracts" {
+    for name in ["ask_user", "request_permission"] {
+        let d = descriptor(name) ?? { assert false; return }
+        let root = std.json.Cursor.new(d.input_schema)
+        let timeout = root.field("properties")?.field("timeout_ms")?
+        assert timeout.field("type")?.as_str()? == "integer"
+        assert timeout.field("minimum")?.as_u64()? == 1
+        assert timeout.field("maximum")?.as_u64()? == 120000
+        assert timeout.field("default")?.as_u64()? == 60000
+    }
+}

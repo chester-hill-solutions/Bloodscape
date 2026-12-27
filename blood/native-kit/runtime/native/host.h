@@ -32,6 +32,9 @@ BOOL BNKWithStoreLock(NSString *path, BOOL (^body)(void));
 BOOL BNKReadStore(NSString *path, NSUInteger limit, NSData **out);
 BOOL BNKPreserveStore(NSString *path, NSData *data);
 BOOL BNKWritePrivateData(NSString *path, NSData *data);
+// Atomically fill an existing provider-owned empty slot; reply payloads are
+// limited to 262,144 UTF-8 bytes and cannot recreate a withdrawn slot.
+BOOL BNKFillPrivateReply(NSString *path, NSData *data);
 
 // Embedded views receive the actual top-level navigation, including its final
 // destination after redirects. A handled action cancels the original request.

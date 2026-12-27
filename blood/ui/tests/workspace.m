@@ -211,7 +211,8 @@ static void TestAttention(void) {
     CHECK(web.UIDelegate && !web.configuration.websiteDataStore.persistent);
 
     NSNumber *expiry = @(NSDate.date.timeIntervalSince1970 + 120);
-    CHECK(AppendPrivateLine(ChatLogPath(), @{@"role":@"question", @"id":@"original", @"text":@"First?",
+    CHECK(BNKWritePrivateData(PromptReplyPath(@"q_1"), NSData.data));
+    CHECK(AppendPrivateLine(ChatLogPath(), @{@"role":@"question", @"id":@"q_1", @"text":@"First?",
         @"page_session_id":@"ps_one", @"expiresAt":expiry}));
     RefreshChatPane(one);
     NSRange reading = [one->_chatText.string rangeOfString:@"First?"];
@@ -219,7 +220,7 @@ static void TestAttention(void) {
     one->_chatText.selectedRange = reading;
     one->_chatInput.stringValue = @"Unsent reply";
     [one controlTextDidChange:[NSNotification notificationWithName:NSControlTextDidChangeNotification object:one->_chatInput]];
-    CHECK([gDraftQuestions[@"one"] isEqual:@"original"]);
+    CHECK([gDraftQuestions[@"one"] isEqual:@"q_1"]);
 
     CHECK([one->_window makeFirstResponder:one->_address]);
     NSTextView *editor = (NSTextView *)one->_address.currentEditor;
@@ -244,7 +245,8 @@ static void TestAttention(void) {
         Encoded(@{@"sessions":@[@{@"id":@"agent", @"pid":@(getpid())}]})));
     CHECK(BNKWritePrivateData(AgentApprovalPath(), Encoded(@{@"requests":@[@{@"sessionID":@"agent",
         @"request":@{@"id":@3, @"tool":@"fill_secret", @"tabId":@"two", @"expiresAt":expiry}}]})));
-    CHECK(AppendPrivateLine(ChatLogPath(), @{@"role":@"question", @"id":@"later", @"text":@"Second?",
+    CHECK(BNKWritePrivateData(PromptReplyPath(@"q_2"), NSData.data));
+    CHECK(AppendPrivateLine(ChatLogPath(), @{@"role":@"question", @"id":@"q_2", @"text":@"Second?",
         @"page_session_id":@"ps_one", @"expiresAt":expiry}));
     for (CrabWindowController *ui in gWindows) {
         RefreshSiteRequests(ui);
@@ -265,7 +267,7 @@ static void TestAttention(void) {
     NSDictionary *snapshot = Shell(@"state", @"one");
     CHECK([snapshot[@"ok"] boolValue] && [snapshot[@"address"] isEqual:@""]);
     CHECK([one->_chatInput.stringValue isEqual:@"Unsent reply"] && [gChatDrafts[@"one"] isEqual:@"Unsent reply"]);
-    CHECK([one->_chatPendingPrompt isEqual:@"original"] && [gDraftQuestions[@"one"] isEqual:@"original"]);
+    CHECK([one->_chatPendingPrompt isEqual:@"q_1"] && [gDraftQuestions[@"one"] isEqual:@"q_1"]);
     // Error feedback belongs to the chosen window. Never interrupt a
     // composition, show an alert, or move focus back to the source field.
     NSString *before = one->_window.subtitle;

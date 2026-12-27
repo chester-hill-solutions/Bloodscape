@@ -492,6 +492,27 @@ cover profile scope and builds that can enforce `--user-presence`. The default
 CLI/MCP grant omits `ask:user` and `use:secret`; `--person` opts in for
 `crab tool`, `crab mcp` and `crab serve`.
 
+Both prompts require `ask:user` and accept `timeout_ms` from 1 to 120,000
+(default 60,000). Regular questions use local chat and a one-use reply file.
+A selected private conversation uses the local browser socket and keeps the
+question and answer in memory. Replies are limited to 262,144 UTF-8 bytes.
+`ask_user` returns `decision: "answered"` with the reply, or `"cancelled"`
+with `answer: null`. `options` is a JSON-encoded array of suggested strings.
+The question and encoded options each have an 8,000-byte limit.
+
+For `request_permission`, **Approve** grants the capability on this connection,
+**Decline** returns `declined`, and **Cancel** returns `cancelled` with reason
+`person_cancelled`. Only `approved` sets `granted: true`. An existing grant
+returns `already_held: true` without prompting. Browser actions that require
+review still need a separate decision.
+
+MCP `notifications/cancelled` must match the original request ID in value
+and type on the same session. It returns `withdrawn` on the pending prompt.
+Other cancellation reasons are `timed_out`, `unavailable`, `paused`,
+`stale_authority` and `session_ended`. Disconnect retires the prompt without
+a reply. A blocked local socket can delay completion past the deadline;
+late answers cannot grant permission.
+
 Authorisations now include the sensitive-site gate (banking/government/webmail
 origins force per-action approval even with `act:page`), 120 s approval expiry and
 live tab origin/title in approval requests. `get_journal` reads a separate
@@ -1038,9 +1059,6 @@ the private space.
 - **Private sessions**: the private space is session-only and openly labelled in
   the switcher; there is no separate incognito window mode or command-line
   launch flag.
-- **Person channel details**: credentials are Keychain-backed and write-only;
-  `ask_user` and `request_permission` both return structured
-  answered/approved/declined/cancelled decisions.
 - **Handoff and cookies**: **View → Handoff** moves the current regular-profile
   page into a sheet on its own window. **Return to Tab** (⌘W) brings back the
   same page, including unsent form edits and history. The sheet shows the

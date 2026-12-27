@@ -188,6 +188,77 @@ test "transport HTTP binds SSE and DELETE to a random key distinct from every pu
     }
 }
 
+test "HTTP returns a withdrawn question or review on its original POST and drops abandoned answers" {
+    provide { std.sys.Host, kit.Native } {
+        let t = std.test.TempDir.with_prefix("crab-http-questions")?
+        defer std.test.TempDir.close_quiet(move t)
+        let support = t.path()
+        let p = make_provider(support)?
+        let control = crab.state.CooperationFile { ui_pid:std.os.current_pid().to_u64() }
+        assert crab.state.save_cooperation(std.path.join(support,"cooperation.json"),control)
+        let sessions: Map<str, HttpSession> = Map.new()
+        let clients: Map<u64, ServeClient> = Map.new()
+        let req = HttpRequest { method:.Post, session:"", revision:"", body:r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"# }
+        let start = test_client(1)
+        handle_http(mut p,mut sessions,mut start,req,true)
+        let key = sessions.keys()[0].clone()
+        let sid = sessions.get(key)?.state.session_id
+        req.session = key.clone()
+        let ask = r#"{"jsonrpc":"2.0","id":"hold","method":"tools/call","params":{"name":"ask_user","arguments":{"question":"Keep this local?"}}}"#
+        let review = r#"{"jsonrpc":"2.0","id":"hold","method":"tools/call","params":{"name":"navigate","arguments":{"tab_id":"si_agent","url":"file:///private/never-open"}}}"#
+        let cancel = r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"hold"}}"#
+        let queue = std.path.join(support,"agent-approvals.json")
+        for mode in ["question","review","duplicate","missing","answered","lost"] {
+            let post = test_client(2)
+            let action = mode=="review" || mode=="duplicate" || mode=="missing"
+            req.body = if action { review.clone() } else { ask.clone() }
+            handle_http(mut p,mut sessions,mut post,req,true)
+            assert sessions.get(key)?.pending==2 && post.http_key==key && post.outbox.is_empty()
+            clients.insert(2,post)
+            let slot = ""
+            if action {
+                let cards = std.json.decode<ApprovalQueue>(std.sys.Fs.read_text(queue)?)?
+                cards.requests[0].decision = "allow_session"
+                if mode=="duplicate" {
+                    let copy = cards.requests[0].clone()
+                    copy.decision = "deny"
+                    cards.requests.push(move copy)
+                }
+                if mode=="missing" { cards.requests.clear() }
+                std.sys.write_text(queue,std.json.encode(cards))?
+            } else {
+                let q = p.prompts.get(sid)?
+                slot = std.path.join(support,"prompt-${q.id}.answer")
+                assert crab.state.write_text_atomic(slot,"Only if answered")?
+            }
+            if mode=="lost" {
+                let _ = clients.remove(2)
+            } else if mode=="question" || mode=="review" {
+                let notice = test_client(3)
+                req.body = cancel.clone()
+                handle_http(mut p,mut sessions,mut notice,req,true)
+                assert notice.outbox.to_str()?.contains("202") && sessions.get(key)?.pending==2
+            }
+            http_background(mut p,mut sessions,mut clients,control,1,false)
+            assert p.prompts.is_empty() && p.parked.is_empty() && p.session_allowed.is_empty() && p.engine.tabs.is_empty()
+            if action { assert std.json.decode<ApprovalQueue>(std.sys.Fs.read_text(queue)?)?.requests.is_empty() }
+            else { assert !std.sys.Fs.exists(slot)? }
+            if mode=="lost" {
+                assert sessions.is_empty() && p.sessions.is_empty()
+                break
+            }
+            let reply = clients.remove(2) ?? { assert false; return }
+            let wire = reply.outbox.to_str()?
+            assert reply.close_after && reply.http_key.is_empty() && sessions.get(key)?.pending==0
+            assert wire.contains("200 OK") && wire.contains("\"id\":\"hold\"") && !wire.contains("denied")
+            assert wire.contains("Only if answered")==(mode=="answered")
+            if mode=="question" { assert wire.contains("withdrawn") }
+            if mode=="review" { assert wire.contains("\"code\":\"cancelled\"") }
+            if mode=="duplicate" || mode=="missing" { assert wire.contains("\"code\":\"stale_approval\"") }
+        }
+    }
+}
+
 test "HTTP cancellation answers the pending run on its original POST without delivering the next step" {
     provide { std.sys.Host, kit.Native } {
         let p = LocalProvider.new(test_workspace())

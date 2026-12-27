@@ -374,12 +374,41 @@ priv struct PersonPrompt {
     id: str
     call: CallContext
     capability: Option<crab.protocol.Capability>
+    page: str
+    started: u64
+    deadline: u64
     expires_at: f64
     control_revision: u64
-    private_page: bool = false
+    request_revision: u64
+}
+
+priv fn prompt_args(args: Map<str, std.json.Value>, tool: str) -> Option<str> {
+    for key in args.keys_view() {
+        let allowed = if tool == "ask_user" {
+            key == "question" || key == "options" || key == "timeout_ms"
+        } else {
+            key == "capability" || key == "reason" || key == "timeout_ms"
+        }
+        if !allowed { return .Some("Unknown argument: $key") }
+    }
+    .None
+}
+
+priv fn valid_prompt_options(raw: str) -> bool {
+    let items: Vec<str> = std.json.decode<Vec<str>>(raw) ?? return false
+    if items.is_empty() { return false }
+    for item in items { if item.trim().is_empty() { return false } }
+    true
 }
 
 priv fn begin_person_prompt(mut p: LocalProvider, call: CallContext, args: Map<str, std.json.Value>) -> Result<Option<crab.protocol.ToolResult>, ProviderError> needs { std.sys.Fs, std.sys.Clock, kit.Native } {
+    if prompt_args(args, call.tool) is .Some(message) {
+        return .Err(provider_error("unknown_value", message))
+    }
+    if call.tool == "request_permission" && args.contains("reason") && arg_str(args,"reason").is_none() {
+        return .Err(provider_error("unknown_value","reason must be a string."))
+    }
+    let timeout_ms = match arg_u64(args, "timeout_ms", 60000, 1, 120000) { .Ok(x) => x, .Err(e) => return .Err(e) }
     let cap: Option<crab.protocol.Capability> = .None
     let question = ""
     let options = arg_str(args, "options") ?? ""
@@ -388,10 +417,6 @@ priv fn begin_person_prompt(mut p: LocalProvider, call: CallContext, args: Map<s
         let raw = match required_str(args, "capability") { .Ok(s) => s.trim().clone(), .Err(e) => return .Err(e) }
         let requested = requestable_capability(raw) ?? return .Err(provider_error("unknown_value", "That capability is not offered by request_permission."))
         let wire = crab.protocol.capability_wire(requested)
-        if crab.protocol.grant_permits(call.grant, requested) {
-            let out = "{\"capability\":${std.json.encode(wire)},\"decision\":\"approved\",\"granted\":true,\"already_held\":true}"
-            return .Ok(.Some(extra_result(call, out, "The session already holds '$wire'.", .AppState)))
-        }
         cap = .Some(requested)
         question = "Permission requested: $wire"
         let reason = arg_str(args, "reason") ?? ""
@@ -402,66 +427,155 @@ priv fn begin_person_prompt(mut p: LocalProvider, call: CallContext, args: Map<s
         question = match required_str(args, "question") { .Ok(s) => s, .Err(e) => return .Err(e) }
     }
     if question.len() > 8000 || options.len() > 8000 { return .Err(provider_error("out_of_range", "The question or options are too long.")) }
+    if cap is .Some(requested) && crab.protocol.grant_permits(call.grant, requested) {
+        let wire = crab.protocol.capability_wire(requested)
+        let out = "{\"capability\":${std.json.encode(wire)},\"decision\":\"approved\",\"granted\":true,\"already_held\":true}"
+        return .Ok(.Some(extra_result(call, out, "The session already holds '$wire'.", .AppState)))
+    }
+    if call.tool == "ask_user" && args.contains("options") && !valid_prompt_options(options) {
+        return .Err(provider_error("unknown_value", "Options must be a non-empty JSON array of non-empty strings."))
+    }
     if p.support_dir.is_empty() { return .Err(provider_error("state_unavailable", "No person channel is attached to this provider.")) }
-    let timeout_ms = match arg_u64(args, "timeout_ms", 60000, 1, 120000) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    if p.prompts.contains(call.session_id) { return .Err(provider_error("busy", "This connection already has a question.")) }
     let control = load_provider_cooperation(p)
+    if control.agent_epoch != p.agent_epoch || control.schema_version != 1 { return .Err(provider_error("session_ended","The session ended before posting the question.")) }
+    if control.agents_paused { return .Err(provider_error("paused","The person paused agents.")) }
     let id = "q_${std.os.current_pid()}_${std.time.wall_ns()}"
+    let started = std.sys.Clock.now()
     let expires_at = now_seconds() + timeout_ms.to_f64() / 1000.0
-    let prompt = PersonPrompt { id: id.clone(), call: call.clone(), capability: cap, expires_at, control_revision: control.control_revision }
-    if p.page_selections.lookup(call.session_id) is .Some(selected) {
-        extra.push(",\"page_session_id\":${std.json.encode(selected)}")
+    let page = p.page_selections.lookup(call.session_id) ?? ""
+    let prompt = PersonPrompt {
+        id: id.clone(), call: call.clone(), capability: cap, page, started,
+        deadline: started + timeout_ms * 1000000, expires_at,
+        control_revision: control.control_revision, request_revision: control.request_revision
     }
+    if !prompt.page.is_empty() { extra.push(",\"page_session_id\":${std.json.encode(prompt.page)}") }
     extra.push(",\"id\":${std.json.encode(id)},\"sessionID\":${std.json.encode(call.session_id)},\"expiresAt\":$expires_at")
+    extra.push(",\"controlRevision\":${control.control_revision},\"agentEpoch\":${control.agent_epoch}")
     if !options.is_empty() { extra.push(",\"options\":${std.json.encode(options)}") }
-    if p.private_selections.contains(call.session_id) {
-        let selected = p.page_selections.lookup(call.session_id) ?? return .Err(no_turn())
+    if call.private_at_start {
+        if prompt.page.is_empty() { return .Err(no_turn()) }
         let body = "{\"role\":\"question\",\"text\":${std.json.encode(question)}$extra}"
-        let reply = private_exchange(p, call.session_id, "prompt", selected, body)
-        let result = parse_args(reply) ?? return .Err(no_turn())
-        if !arg_bool(result, "accepted", false) { return .Err(no_turn()) }
-        prompt.private_page = true
-    } else if !append_chat_event(p.support_dir, "question", question, extra) {
-        return .Err(provider_error("state_unavailable", "The question could not be posted to chat."))
-    }
-    if p.sessions.live.contains(call.session_id) {
-        p.prompts.insert(call.session_id.clone(), prompt)
-        return .Err(provider_error("person_pending", "Waiting for the person."))
-    }
-    let timer = std.time.Timer.start()
-    while timer.elapsed_ms() < timeout_ms {
-        let current = load_provider_cooperation(p)
-        if current.schema_version != 1 || current.agents_paused || current.agent_epoch != p.agent_epoch || current.control_revision != prompt.control_revision { break }
-        if read_prompt_answer(p.support_dir, id) is .Some(answer) {
-            return .Ok(.Some(finish_person_prompt(mut p, prompt, .Some(answer.clone()))))
+        let reply = private_exchange(p, call.session_id, "prompt", prompt.page, body)
+        let accepted = try { arg_bool(parse_args(reply)?, "accepted", false) } catch { _ => false }
+        if !accepted {
+            // A lost/invalid acknowledgement may arrive after the caller has
+            // stopped waiting. Withdraw by authenticated prompt ID either way.
+            let _ = private_exchange(p,call.session_id,"withdraw",prompt.id,"")
+            return .Err(no_turn())
         }
-        std.time.sleep(std.time.millis(100))
+    } else {
+        // AppKit can only swap a reply into this existing, empty file.
+        // Removing it closes the question even if chat has not refreshed.
+        let path = std.path.join(p.support_dir,"prompt-$id.answer")
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.CreateNew,0o600) ?? {
+            return .Err(provider_error("state_unavailable","Could not open a private reply file."))
+        }
+        std.sys.Fs.close_quiet(move fd)
+        if !append_chat_event(p.support_dir, "question", question, extra) {
+            std.sys.Fs.remove(path) ?? ()
+            return .Err(provider_error("state_unavailable", "The question could not be posted to chat."))
+        }
     }
-    .Ok(.Some(finish_person_prompt(mut p, prompt, .None)))
+    p.prompts.insert(call.session_id.clone(), move prompt)
+    .Err(provider_error("person_pending", "Waiting for the person."))
 }
 
-priv fn read_prompt_answer(support: str, id: str) -> Option<str> needs { std.sys.Fs } {
-    let path = std.path.join(support, "prompt-$id.answer")
-    let answer = std.sys.Fs.read_text(path) ?? return .None
-    std.sys.Fs.remove(path) ?? ()
-    .Some(answer)
+priv fn prompt_stop(p: LocalProvider, prompt: PersonPrompt, control: crab.state.CooperationFile) -> str needs { std.sys.Clock } {
+    if control.schema_version != 1 || control.agent_epoch != p.agent_epoch { return "session_ended" }
+    if control.agents_paused { return "paused" }
+    let sid = prompt.call.session_id
+    if control.control_revision != prompt.control_revision || p.private_selections.contains(sid) != prompt.call.private_at_start ||
+        (p.page_selections.lookup(sid) ?? "") != prompt.page { return "stale_authority" }
+    if std.sys.Clock.now() >= prompt.deadline || now_seconds() >= prompt.expires_at { return "timed_out" }
+    ""
 }
 
-priv fn finish_person_prompt(mut p: LocalProvider, prompt: PersonPrompt, answer: Option<str>) -> crab.protocol.ToolResult needs { std.sys.Fs } {
+// Both transports must check for cancellation before consuming an answer
+// and recheck browser control after crossing the file or private socket.
+priv fn check_person_prompt(mut p: LocalProvider, mut prompt: PersonPrompt, control: crab.state.CooperationFile,
+        stop: str = "") -> Option<crab.protocol.ToolResult> needs { std.sys.Fs, std.sys.Clock, kit.Native } {
     let call = prompt.call
-    if answer is .None && !prompt.private_page {
-        let _ = append_chat_event(p.support_dir, "cancelled", "The question was cancelled.", ",\"reply_to\":${std.json.encode(prompt.id)}")
+    let reason = prompt_stop(p,prompt,control)
+    if reason.is_empty() { reason = stop.clone() }
+    let answer: Option<str> = .None
+    if call.private_at_start {
+        if reason.is_empty() {
+            if control.request_revision == prompt.request_revision { return .None }
+            let raw = private_exchange(p,call.session_id,"reply",prompt.id,"")
+            if (try parse_args(raw)).ok() is .Some(fields) {
+                if fields.is_empty() && !raw.trim().is_empty() {
+                    prompt.request_revision = control.request_revision
+                    return .None
+                }
+                if fields.len() == 1 && arg_str(fields,"answer") is .Some(text) && !text.is_empty() && text.len() <= 262144 {
+                    answer = .Some(text.clone())
+                }
+            }
+            if answer.is_none() { reason = "unavailable" }
+        }
+        if !reason.is_empty() { let _ = private_exchange(p,call.session_id,"withdraw",prompt.id,"") }
+    } else {
+        let path = std.path.join(p.support_dir,"prompt-${prompt.id}.answer")
+        if reason.is_empty() {
+            if (crab.state.read_store_bytes(path,true,262144) ?? .None) is .Some(bytes) {
+                if bytes.is_empty() { return .None }
+                answer = (try std.text.from_utf8(bytes)).ok()
+            }
+            if answer.is_none() { reason = "unavailable" }
+        }
+        std.sys.Fs.remove(path) ?? ()
     }
+    let current = prompt_stop(p,prompt,load_provider_cooperation(p))
+    if current == "session_ended" || reason.is_empty() { reason = current }
+    if !reason.is_empty() {
+        answer = .None
+        if !call.private_at_start && reason != "session_ended" {
+            let scope = ",\"reply_to\":${std.json.encode(prompt.id)}"
+            if !prompt.page.is_empty() { scope.push(",\"page_session_id\":${std.json.encode(prompt.page)}") }
+            let _ = append_chat_event(p.support_dir,"cancelled","The question was cancelled.",scope)
+        }
+    }
+    let decision = if answer.is_some() { "answered" } else { "cancelled" }
+    let out = "{"
+    let note = ""
     if prompt.capability is .Some(cap) {
         let wire = crab.protocol.capability_wire(cap)
-        let decision = permission_decision(answer ?? "")
+        decision = permission_decision(answer ?? "")
+        if decision=="cancelled" && reason.is_empty() { reason = "person_cancelled" }
         let granted = decision == "approved"
         if granted { grant_session_capability(mut p, call.session_id, cap) }
-        let out = "{\"capability\":${std.json.encode(wire)},\"decision\":\"$decision\",\"granted\":$granted}"
-        return extra_result(call, out, "Permission for '$wire': $decision.", .AppState)
+        out.push("\"capability\":${std.json.encode(wire)},\"granted\":$granted")
+        note = "Permission for '$wire': $decision."
+    } else {
+        out.push("\"prompt_id\":${std.json.encode(prompt.id)},\"answer\":${std.json.encode(answer)}")
+        note = "Question $decision."
     }
-    let decision = if answer is .Some(_) { "answered" } else { "cancelled" }
-    let out = "{\"prompt_id\":${std.json.encode(prompt.id)},\"answer\":${std.json.encode(answer)},\"decision\":\"$decision\"}"
-    extra_result(call, out, "Question $decision.", .AppState)
+    if !reason.is_empty() { out.push(",\"reason\":${std.json.encode(reason)}") }
+    out.push(",\"decision\":\"$decision\"}")
+    let result = extra_result(call,out,note,.AppState)
+    result.call_id = .Some(call.call_id.clone())
+    result.provenance_classes = .Some([result.provenance])
+    if reason != "session_ended" {
+        let status = match decision {
+            "declined" => "denied"
+            "cancelled" => "cancelled"
+            _ => "allowed"
+        }
+        record_audit(mut p,call,if status=="allowed" { .Allowed } else if status=="denied" { .Denied } else { .Failed })
+        journal_call(p,call,status,prompt.started.to_f64()/1000000.0,"")
+    }
+    .Some(result)
+}
+
+priv fn wait_person_prompt(mut p: LocalProvider, sid: str) -> Result<crab.protocol.ToolResult,ProviderError> needs { std.sys.Fs, std.sys.Clock, kit.Native } {
+    let prompt = p.prompts.remove(sid) ?? return .Err(provider_error("session_ended","The question was withdrawn."))
+    loop {
+        let control = load_provider_cooperation(p)
+        if check_person_prompt(mut p,mut prompt,control) is .Some(reply) { return .Ok(reply) }
+        let now = std.sys.Clock.now()
+        if now < prompt.deadline { std.time.sleep(std.time.nanos(std.num.min(prompt.deadline-now,100000000))) }
+    }
 }
 
 priv fn append_chat_event(support: str, role: str, text: str, extra_json: str) -> bool needs { std.sys.Fs } {

@@ -27,7 +27,6 @@ priv struct PageWait {
     loading: bool = false
     url: str = ""
     title: str = ""
-    cancelled: bool = false
 }
 
 priv fn page_wait_tool(tool: str) -> bool {
@@ -266,6 +265,12 @@ priv fn wait_refusal(p: LocalProvider, w: PageWait, coop: crab.state.Cooperation
 priv fn page_poll_ns(p: LocalProvider) -> u64 needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
     let interval: u64 = 200000000
+    for key in p.prompts.keys_view() {
+        if p.prompts.get_view(key) is .Some(q) {
+            if q.deadline <= now { return 0 }
+            interval = std.num.min(interval, q.deadline - now)
+        }
+    }
     for key in p.waits.keys_view() {
         if p.waits.get_view(key) is .Some(w) {
             if w.next <= now { return 0 }
@@ -304,6 +309,7 @@ priv fn refresh_wait(mut p: LocalProvider, w: PageWait, success: bool) -> Option
 
 priv fn poll_page_wait(mut p: LocalProvider, mut state: McpState, coop: crab.state.CooperationFile) -> Option<str> needs { std.sys.Random, std.sys.Clock, std.sys.Fs, kit.Native } {
     let id = state.wait_rpc_id.clone() ?? return .None
+    let cancelled = std.mem.replace(mut state.cancelled,false)
     let w = p.waits.remove(state.session_id) ?? {
         state.wait_rpc_id = .None
         return .Some(rpc_error(id, -32003, "The pending wait was withdrawn."))
@@ -312,7 +318,7 @@ priv fn poll_page_wait(mut p: LocalProvider, mut state: McpState, coop: crab.sta
     let outcome: Result<crab.protocol.ToolResult, ProviderError> = try {
         if !p.sessions.live.contains(state.session_id) { fail provider_error("session_ended", "The client disconnected.") }
         if wait_refusal(p,w,coop) is .Some(e) { fail e }
-        if w.cancelled { fail provider_error("cancelled", "The client cancelled its wait.") }
+        if cancelled { fail provider_error("cancelled", "The client cancelled its wait.") }
         if std.sys.Clock.now() < w.next {
             p.waits.insert(state.session_id.clone(), move w)
             return .None
