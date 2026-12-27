@@ -78,6 +78,26 @@ static void DeliverRead(TestCapturePage *page, NSWindow *host) {
 
 static CrabSnip *TestSnip(CrabWindowController *ui, TestCapturePage *page) {
     NSWindow *window = ui->_window, *other = WindowWithID(@"one")->_window;
+    UpdateControlAvailability(ui);
+    NSButton *button = ui->_snipButton;
+    CHECK(button.enabled && [button.title isEqual:@"Snip"] && [button.accessibilityLabel isEqual:button.title]);
+    CHECK(button.image.valid && NSEqualSizes(button.image.size,NSMakeSize(16,16)));
+    CrabPointRead *read = [CrabPointRead new];
+    read.clicked = NSProcessInfo.processInfo.systemUptime;
+    read.finished = YES;
+    page.contextRead = read;
+    NSMenu *menu = [NSMenu new];
+    NSEvent *click = [NSEvent mouseEventWithType:NSEventTypeRightMouseDown location:NSZeroPoint modifierFlags:0
+        timestamp:read.clicked windowNumber:window.windowNumber context:nil eventNumber:1 clickCount:1 pressure:1];
+    // The synthetic launch omits the point hook. Supply an inert one for
+    // menu construction; the completed read above needs no page script.
+    NSString *hook = gSharePoint;
+    gSharePoint = @"return null;";
+    [page willOpenMenu:menu withEvent:click];
+    gSharePoint = hook;
+    NSMenuItem *snipItem = [menu itemWithTitle:button.title];
+    CHECK(snipItem.target == ui && snipItem.action == button.action && button.action == @selector(snip:));
+    CHECK(snipItem.image.valid && NSEqualSizes(snipItem.image.size,button.image.size));
     Choose(other, ^{ [ui snip:nil]; });
     CHECK(!ui->_markup && !page.deliver);
     Choose(window, ^{ [ui snip:nil]; });

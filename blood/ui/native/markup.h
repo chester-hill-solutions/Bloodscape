@@ -3,17 +3,43 @@
 static NSImage *SnipClaw(void) {
     return [NSImage imageWithSize:NSMakeSize(16,16) flipped:YES drawingHandler:^BOOL(NSRect bounds) {
         (void)bounds;
-        NSBezierPath *claw = [NSBezierPath bezierPath];
-        [claw moveToPoint:NSMakePoint(3,15)];
-        [claw lineToPoint:NSMakePoint(1,13)];
-        [claw lineToPoint:NSMakePoint(4.4,10.2)];
-        [claw curveToPoint:NSMakePoint(8,1) controlPoint1:NSMakePoint(1.7,6) controlPoint2:NSMakePoint(4,2)];
-        [claw lineToPoint:NSMakePoint(7.4,7.5)];
-        [claw lineToPoint:NSMakePoint(14,2.3)];
-        [claw curveToPoint:NSMakePoint(6,12) controlPoint1:NSMakePoint(16.6,9) controlPoint2:NSMakePoint(11,14)];
-        [claw closePath];
-        [[NSColor colorWithSRGBRed:1 green:.38 blue:.31 alpha:1] setFill];
-        [claw fill];
+        NSBezierPath *shell = [NSBezierPath bezierPath];
+        [shell moveToPoint:NSMakePoint(3.3,10.3)];
+        [shell curveToPoint:NSMakePoint(11.6,.8) controlPoint1:NSMakePoint(.9,6) controlPoint2:NSMakePoint(4.6,.5)];
+        [shell curveToPoint:NSMakePoint(11.7,1.8) controlPoint1:NSMakePoint(12.3,.8) controlPoint2:NSMakePoint(12.5,1.4)];
+        [shell curveToPoint:NSMakePoint(8.5,4.4) controlPoint1:NSMakePoint(10.3,2.4) controlPoint2:NSMakePoint(9.2,3.5)];
+        [shell lineToPoint:NSMakePoint(7.2,4.6)];
+        [shell lineToPoint:NSMakePoint(7.6,5.8)];
+        [shell curveToPoint:NSMakePoint(7,8.4) controlPoint1:NSMakePoint(7.2,6.5) controlPoint2:NSMakePoint(7,7.5)];
+        [shell curveToPoint:NSMakePoint(9.8,6.7) controlPoint1:NSMakePoint(8.1,8) controlPoint2:NSMakePoint(9,7.5)];
+        [shell lineToPoint:NSMakePoint(11,7)];
+        [shell lineToPoint:NSMakePoint(11,5.6)];
+        [shell curveToPoint:NSMakePoint(13.7,2.7) controlPoint1:NSMakePoint(12.2,4.8) controlPoint2:NSMakePoint(13,3.7)];
+        [shell curveToPoint:NSMakePoint(14.7,2.9) controlPoint1:NSMakePoint(14.1,2.2) controlPoint2:NSMakePoint(14.5,2.3)];
+        [shell curveToPoint:NSMakePoint(5.7,12.3) controlPoint1:NSMakePoint(16.1,9) controlPoint2:NSMakePoint(11.1,14.4)];
+        [shell lineToPoint:NSMakePoint(4.1,14.7)];
+        [shell curveToPoint:NSMakePoint(1.2,12.6) controlPoint1:NSMakePoint(3.4,16.1) controlPoint2:NSMakePoint(.1,13.9)];
+        [shell closePath];
+        [[[NSGradient alloc] initWithStartingColor:[NSColor colorWithSRGBRed:1 green:0.502 blue:0.216 alpha:1]
+            endingColor:[NSColor colorWithSRGBRed:0.863 green:0.133 blue:0.137 alpha:1]] drawInBezierPath:shell angle:78];
+
+        NSBezierPath *wrist = [NSBezierPath bezierPath];
+        [wrist moveToPoint:NSMakePoint(3.3,10.3)];
+        [wrist curveToPoint:NSMakePoint(5.7,12.3) controlPoint1:NSMakePoint(3.8,11.3) controlPoint2:NSMakePoint(4.7,12.1)];
+        [wrist lineToPoint:NSMakePoint(5,13.4)];
+        [wrist curveToPoint:NSMakePoint(3.3,10.3) controlPoint1:NSMakePoint(4,12.9) controlPoint2:NSMakePoint(3.3,11.8)];
+        [wrist closePath];
+        [[NSColor colorWithSRGBRed:0.718 green:0.137 blue:0.114 alpha:1] setFill];
+        [wrist fill];
+
+        NSBezierPath *glint = [NSBezierPath bezierPath];
+        [glint moveToPoint:NSMakePoint(3.9,7)];
+        [glint curveToPoint:NSMakePoint(9.2,2.1) controlPoint1:NSMakePoint(3.9,4.8) controlPoint2:NSMakePoint(6.2,2.6)];
+        [glint curveToPoint:NSMakePoint(4.9,7) controlPoint1:NSMakePoint(7,3) controlPoint2:NSMakePoint(5.5,4.6)];
+        [glint curveToPoint:NSMakePoint(3.9,7) controlPoint1:NSMakePoint(4.7,7.9) controlPoint2:NSMakePoint(3.9,7.8)];
+        [glint closePath];
+        [[NSColor colorWithSRGBRed:1 green:0.714 blue:0.431 alpha:1] setFill];
+        [glint fill];
         return YES;
     }];
 }

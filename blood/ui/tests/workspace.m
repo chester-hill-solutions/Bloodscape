@@ -383,6 +383,7 @@ static void TestAttention(void) {
     CHECK(AppendPrivateLine(ChatLogPath(), @{@"role":@"question", @"id":@"q_1", @"text":@"First?",
         @"page_session_id":@"ps_one", @"expiresAt":expiry}));
     RefreshChatPane(one);
+    CHECK(one->_table.selectedRow == 0 && [one->_activeTab isEqual:@"one"]);
     NSRange reading = [one->_chatText.string rangeOfString:@"First?"];
     CHECK(reading.location != NSNotFound);
     one->_chatText.selectedRange = reading;
@@ -401,6 +402,16 @@ static void TestAttention(void) {
     NSRange mark = editor.markedRange, selection = editor.selectedRange;
     NSString *text = [editor.string copy];
     CHECK(editor.hasMarkedText && mark.length == 2);
+    NSResponder *inactiveFocus = two->_window.firstResponder;
+    NSPoint origin = one->_table.visibleRect.origin;
+    PageRequestsChanged();
+    CHECK(one->_table.selectedRow == 0 && two->_table.selectedRow == 0);
+    CHECK(two->_window.firstResponder == inactiveFocus && NSEqualPoints(origin,one->_table.visibleRect.origin));
+    [one menuWillOpen:one->_profilePopup.menu];
+    PageRequestsChanged();
+    CHECK(one->_table.selectedRow == -1 && [one->_activeTab isEqual:@"one"]);
+    [one menuDidClose:one->_profilePopup.menu];
+    CHECK(one->_table.selectedRow == 0 && !gViews[@"one-other"]);
     TestWindowCheckpoints();
     CHECK(editor == one->_window.firstResponder && [editor.string isEqual:text]);
     CHECK(editor.hasMarkedText && NSEqualRanges(mark, editor.markedRange) && NSEqualRanges(selection, editor.selectedRange));
@@ -1157,6 +1168,16 @@ static void TestBrowserTabCapacity(CrabWindowController *ui) {
         NSDictionary *row = ui->_tabs.lastObject;
         CHECK(!gViews[row[@"id"]] && EmbeddedView(ui,row,nil));
     }
+    SetSidebarCollapsedState(ui,NO);
+    [ui->_window.contentView layoutSubtreeIfNeeded];
+    NSClipView *clip = ui->_table.enclosingScrollView.contentView;
+    [ui->_table scrollRowToVisible:ui->_table.numberOfRows-1];
+    NSPoint scrolled = clip.bounds.origin;
+    CHECK(scrolled.y > 0);
+    RefreshWindowRequests(ui);
+    CHECK(NSEqualPoints(scrolled,clip.bounds.origin));
+    SetSidebarCollapsedState(ui,YES);
+    CHECK(ui->_table.selectedRow == (NSInteger)TabIndex(ui,initial));
     __block NSDictionary *result;
     WebCall(@"preview_open", @{@"tabId":@"agent-overflow", @"url":@"about:blank"}, @"", ^(Object reply) { result = reply; });
     CHECK(result[@"error"] && !BNKView(@"agent-overflow") && gViews.count == 32);
@@ -1280,6 +1301,7 @@ static void TestInterruptedLaunch(NSString *support, BOOL recovered) {
     CHECK([shelf[@"tabs"][0][@"url"] isEqual:gHistory[0][@"url"]]);
     shelf[@"tabs"][0][@"url"] = @"about:blank";
     SwitchToSpace(first,shelf);
+    RefreshWindowRequests(first);
     CHECK(!first->_activeTab && !gViews[first->_tabs[0][@"id"]] && first->_table.selectedRow == -1);
     NewBrowserTab(first,nil,YES);
     NSString *unused = first->_tabs.lastObject[@"id"];
@@ -1353,6 +1375,9 @@ int main(int argc, char **argv) {
         NSString *marker = [[NSString stringWithUTF8String:argv[1]] stringByAppendingPathComponent:@"browser-lock"];
         CHECK(crab_ui_begin_access(marker.UTF8String, [marker lengthOfBytesUsingEncoding:NSUTF8StringEncoding], 0));
         CHECK(crab_ui_open_workspace(scene.bytes, scene.length, Remember));
+        CrabWindowController *restored = FrontWindow();
+        CHECK([restored->_activeTab isEqual:@"one"] && restored->_table.selectedRow == 0);
+        CHECK(!restored->_snipButton.enabled);
         TestQuietLaunch();
         Until(^BOOL{ return ActiveBrowserPage(FrontWindow()) && !ActiveBrowserPage(FrontWindow()).loading; });
         TestChatRecovery(FrontWindow());

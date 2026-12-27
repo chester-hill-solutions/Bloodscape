@@ -307,6 +307,16 @@ static NSUInteger TabIndex(CrabWindowController *ui, NSString *tid) {
     return NSNotFound;
 }
 
+// Metadata can change while the profile menu suppresses selection or a
+// different window owns the editor. Only structural changes rebuild the table.
+static void RefreshTabRows(CrabWindowController *ui, NSString *tabID) {
+    NSUInteger count = MIN(ui->_tabs.count, (NSUInteger)ui->_table.numberOfRows);
+    NSUInteger first = tabID ? TabIndex(ui,tabID) : 0;
+    if (first >= count) return;
+    NSIndexSet *rows = [NSIndexSet indexSetWithIndexesInRange:NSMakeRange(first,tabID ? 1 : count)];
+    [ui->_table reloadDataForRowIndexes:rows columnIndexes:[NSIndexSet indexSetWithIndex:0]];
+}
+
 static NSDictionary *TabForId(CrabWindowController *ui, NSString *tabId) {
     NSUInteger index = TabIndex(ui,tabId);
     return index == NSNotFound ? nil : ui->_tabs[index];
@@ -848,7 +858,7 @@ static void RefreshChatPane(CrabWindowController *ui) {
     if (ui->_chatRawInitialized && ui->_activeTab.length) ScheduleSavedConversationSync(ui, ui->_activeTab);
     ui->_chatRawInitialized = YES;
     if (ui->_pageThreadPanel.visible) RefreshPageThreadPanel(ui);
-    else if (ui->_table) [ui->_table reloadData];
+    else RefreshTabRows(ui,ui->_activeTab);
 }
 
 static NSString *AuditHexDigest(NSData *data) {
@@ -2044,7 +2054,7 @@ static void RefreshCooperation(void) {
             BNKClearAgentMarker(tid);
     }
     gCooperation = latest;
-    for (CrabWindowController *browser in gWindows) [browser->_table reloadData];
+    for (CrabWindowController *browser in gWindows) RefreshTabRows(browser,nil);
 }
 
 static BOOL UpdateCooperation(BOOL (^change)(NSMutableDictionary *, NSMutableArray *)) {
@@ -2394,7 +2404,7 @@ static void RefreshPageThreadPanel(CrabWindowController *ui) {
         RefreshReadingText(ui->_pageThreadText, body, YES, NO);
     }
     BOOL changed = ChosenWindow(ui->_pageThreadPanel) && MarkAnsweredTurnsSeenForTab(tabId);
-    if (changed && ui->_table) [ui->_table reloadData];
+    if (changed) RefreshTabRows(ui,tabId);
 }
 
 static void OpenPageThreadPanel(CrabWindowController *ui) {
@@ -3675,7 +3685,7 @@ static void SyncWebViewState(CrabWindowController *ui, NSString *tabId) {
     NSString *title = WebTitle(web, row[@"title"]);
     if (![row[@"renamed"] boolValue] && title.length && ![title isEqual:row[@"title"]]) {
         row[@"title"] = title;
-        if (TabForId(ui, tabId)) [ui->_table reloadData];
+        RefreshTabRows(ui,tabId);
     }
     if ([ui->_activeTab isEqual:tabId]) {
         [ui->_handoff refresh];
@@ -4088,9 +4098,7 @@ static void ReadPlayback(NSString *tid, NSNumber *setMuted) {
         web.playback = state;
         CrabWindowController *ui = ControllerForTab(tid);
         if (!ui || !TabForId(ui,tid)) return;
-        NSUInteger index = TabIndex(ui,tid);
-        if (index!=NSNotFound && index < (NSUInteger)ui->_table.numberOfRows)
-            [ui->_table reloadDataForRowIndexes:[NSIndexSet indexSetWithIndex:index] columnIndexes:[NSIndexSet indexSetWithIndex:0]];
+        RefreshTabRows(ui,tid);
     });
 }
 
@@ -4230,7 +4238,7 @@ static void RefreshWindowRequests(CrabWindowController *ui) {
     RefreshChatPane(ui);
     RefreshChatContextStrip(ui);
     if (ui->_pageThreadPanel.visible) RefreshPageThreadPanel(ui);
-    [ui->_table reloadData];
+    RefreshTabRows(ui,nil);
 }
 
 static void PageRequestsChanged(void) {
@@ -7497,7 +7505,7 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
     NSString *error = CancelPersonTurn(self, reviewed);
     if (error.length) PanelNotice(_pageThreadPanel, error);
     else _pageThreadPanel.subtitle = @"";
-    if (self->_table) [self->_table reloadData];
+    RefreshTabRows(self,_activeTab);
     RefreshPageThreadPanel(self);
 }
 - (void)workApprove:(id)sender { [self submitWorkReview:@"approved" label:@"Approve"]; }
