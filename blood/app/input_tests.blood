@@ -124,16 +124,53 @@ test "scroll outcomes distinguish viewport movement, an edge and an already visi
         defer p.engine.close_tab(tab)
         let _ = p.engine.evaluate_value(tab, "(() => { document.body.innerHTML='<div style=\"height:3200px\"></div><button>End</button>';return true; })()")?
         let handle = input_target(p, "button")?
-        let down = call(mut p,"scroll",r#"{"tab_id":"si_agent","delta_y":300}"#,"wheel")?
+        let down = match call(mut p,"scroll",r#"{"tab_id":"si_agent","delta_y":300}"#,"wheel") {
+            .Ok(r) => r
+            .Err(e) => {
+                let state = p.engine.evaluate_value(tab, "[scrollY,innerHeight,document.scrollingElement.scrollHeight,document.visibilityState]")?
+                std.sys.Stdio.eprintln("Initial wheel: ${e.code}, viewport ${std.json.encode(state)}")
+                fail e
+            }
+        }
         assert down.outcome is .Some(o) && o.changed && o.evidence == "scrolled"
         assert p.engine.evaluate_value(tab, "scrollY>0")?.as_bool() == .Some(true)
         let args = "{\"tab_id\":\"si_agent\",\"handle\":${std.json.encode(handle)}}"
-        let end = call(mut p,"scroll_into_view",args,"end")?
+        let end = try { call(mut p,"scroll_into_view",args,"end")? } catch { e => {
+            std.sys.Stdio.eprintln("Scroll to end: ${e.code}")
+            fail e
+        } }
         assert end.outcome is .Some(o) && o.changed && o.verified == .Dom
-        let again = call(mut p,"scroll_into_view",args,"again")?
+        let again = try { call(mut p,"scroll_into_view",args,"again")? } catch { e => {
+            std.sys.Stdio.eprintln("Scroll already visible: ${e.code}")
+            fail e
+        } }
         assert again.outcome is .Some(o) && !o.changed && o.evidence == "already_in_view"
         let .Err(edge) = call(mut p,"scroll",r#"{"tab_id":"si_agent","delta_y":300}"#,"edge") else { assert false; return }
         assert edge.code == "no_observable_effect" && edge.outcome is .Some(o) && o.delivered && !o.changed
+    }
+}
+
+test "a delayed wheel effect is observed once without repeating the input" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let tab = "si_agent"
+        let _ = p.engine.open_tab(tab, "about:blank", .None)?
+        defer p.engine.close_tab(tab)
+        let _ = p.engine.evaluate_value(tab, r#"(() => {
+            document.body.style.height = '3000px';
+            window.wheels = 0;
+            addEventListener('wheel', event => {
+                if (!event.isTrusted) return;
+                event.preventDefault();
+                wheels++;
+                setTimeout(() => scrollTo(0,160), 510);
+            }, {passive:false});
+            return true;
+        })()"#)?
+        let result = call(mut p,"scroll",r#"{"tab_id":"si_agent","delta_y":300}"#,"slow")
+        if result is .Err(e) { std.sys.Stdio.eprintln("Delayed wheel: ${e.code}") }
+        assert result is .Ok(r) && r.outcome is .Some(o) && o.changed && o.evidence == "scrolled"
+        assert p.engine.evaluate_value(tab,"wheels===1 && scrollY===160")?.as_bool() == .Some(true)
     }
 }
 

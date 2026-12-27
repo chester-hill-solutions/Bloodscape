@@ -457,7 +457,11 @@ pub fn script(name: str) -> str {
               if (root && root!==document) observe(root);
               const events = new AbortController();
               const listen = (type, handler) => addEventListener(type,handler,{capture:true,signal:events.signal});
-              listen('scroll', event => { if (event.isTrusted) scrolled = true; });
+              // A scroll at the old position may still be queued from a
+              // previous scrollIntoView. Measure the viewport directly.
+              listen('scroll', event => {
+                if (event.isTrusted && event.target!==document && seen) scrolled = true;
+              });
               const effect = () => {
                 if (missed) return 'target_missed';
                 if (location.href!==address) return 'url_changed';
@@ -492,6 +496,9 @@ pub fn script(name: str) -> str {
               const completed = new Promise(resolve => {
                 let timer;
                 const stop = () => { clearTimeout(timer); resolve(finish(effect())); };
+                if (scrolling) listen('scroll', event => {
+                  if (event.isTrusted && effect()==='scrolled') stop();
+                });
                 const type = scrolling ? 'wheel' : key ? 'keydown' : 'click';
                 listen(type, event => {
                   if (!event.isTrusted || seen) return;
@@ -502,11 +509,11 @@ pub fn script(name: str) -> str {
                   // A handler can queue rendering after the native reply.
                   // Give a negative observation a longer, bounded window.
                   timer = setTimeout(() => {
-                    if (effect()==='unchanged') timer = setTimeout(stop, 220);
+                    if (effect()==='unchanged') timer = setTimeout(stop, scrolling ? 750 : 220);
                     else stop();
                   }, 80);
                 });
-                timer = setTimeout(stop, 350);
+                timer = setTimeout(stop, scrolling ? 1000 : 350);
               });
               globalThis.bnkInput = {id:options.inputId,completed};
             };
@@ -514,7 +521,9 @@ pub fn script(name: str) -> str {
             if (options.native || pointer || action==='scroll') {
               if (options.native && action==='scroll') await new Promise(resolve=>{
                 requestAnimationFrame(()=>requestAnimationFrame(resolve));
-                setTimeout(resolve,85);
+                // Give a newly laid-out document two rendering turns before
+                // its first wheel. A hidden view may suppress animation frames.
+                setTimeout(resolve,250);
               });
               if (locator && x==null) el.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'});
               const r = el===window ? {left:0,top:0,width:innerWidth,height:innerHeight} : el.getBoundingClientRect();

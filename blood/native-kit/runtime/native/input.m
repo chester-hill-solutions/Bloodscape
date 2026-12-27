@@ -164,7 +164,11 @@ static void ObserveInput(BNKTab *tab, Object options, Object point, Object leaf,
     if (result[@"error"]) return done(result);
     Object location = @{@"x":point[@"x"],@"y":point[@"y"],@"role":leaf[@"role"] ?: @"",@"coordinates":@"tab_viewport"};
     double deadline = MIN(expiry-0.05, NSProcessInfo.processInfo.systemUptime+2);
-    Reply finish = Deadline(0.85, ^(Object ack) {
+    // A wheel can wait on a blocking handler and then on the scrolling
+    // thread. Keep the native deadline outside the document's sampling
+    // window. The responder has already run and must never be invoked again.
+    BOOL wheel = [options[@"action"] isEqual:@"scroll"];
+    Reply finish = Deadline(wheel ? 2.0 : 0.85, ^(Object ack) {
         NSString *effect = [ack[@"value"] isKindOfClass:NSString.class] ? ack[@"value"] : @"unobserved";
         InputReceipt(tab,prior,location,effect,deadline,^(Object receipt) {
             done(@{@"dispatch":@"responder",@"status":receipt[@"status"],@"value":receipt[@"value"]});
