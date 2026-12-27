@@ -1512,8 +1512,17 @@ test "native page dialogs are readable, answerable and not cancellable" {
         let p = LocalProvider.new(ws)
         p.support_dir = t.path()
         let _ = p.engine.open_tab("si_dlg", "about:blank", .None)?
+        defer p.engine.close_tab("si_dlg")
         let _ = p.engine.evaluate_value("si_dlg", "(() => { setTimeout(() => { window.__dialogsAnswer = window.prompt('Name?', 'prompt-prefill'); }, 30); return 1; })()")?
-        let _pump1 = p.execute(CallContext { session_id: "dlg", grant: local_agent_grant(), call_id: "dp1", tool: "wait_for_selector", arguments: "{\"tab_id\":\"si_dlg\",\"selector\":\"#never\",\"timeout_ms\":180}" })
+        // Hidden WebKit timers can be coalesced. Service the native delegate
+        // until the prompt actually exists; get_dialog itself is synchronous.
+        let deadline = std.sys.Clock.now() + 3_000_000_000
+        loop {
+            kit.Native.pump()
+            let snapshot = std.json.Value.parse(kit.call("preview_dialog", r#"{"tabId":"si_dlg"}"#))?
+            if !(snapshot.get("dialog")? is .Null) { break }
+            assert std.sys.Clock.now() < deadline
+        }
         let got = p.execute(CallContext { session_id: "dlg", grant: local_agent_grant(), call_id: "d1", tool: "get_dialog", arguments: "{\"tab_id\":\"si_dlg\"}" })
         let dialog_id = ""
         match got {
@@ -1570,7 +1579,6 @@ test "native page dialogs are readable, answerable and not cancellable" {
         }
         let handled = p.execute(CallContext { session_id: "dlg", grant: local_agent_grant(), call_id: "d4", tool: "handle_dialog", arguments: ans.clone() })
         match handled { .Ok(tr) => assert tr.data.contains("\"resolved\":true") && tr.outcome is .Some(o) && o.changed, .Err(e) => fail e }
-        let _pump2 = p.execute(CallContext { session_id: "dlg", grant: local_agent_grant(), call_id: "dp2", tool: "wait_for_selector", arguments: "{\"tab_id\":\"si_dlg\",\"selector\":\"#never\",\"timeout_ms\":120}" })
         let after = p.execute(CallContext { session_id: "dlg", grant: local_agent_grant(), call_id: "d5", tool: "get_dialog", arguments: "{\"tab_id\":\"si_dlg\"}" })
         match after { .Ok(tr) => assert tr.data.contains("\"dialog\":null"), .Err(e) => fail e }
         let answer = p.engine.evaluate_value("si_dlg", "window.__dialogsAnswer")?
