@@ -802,6 +802,7 @@ static NSString *QuestionText(NSDictionary *ev) {
 
 typedef NS_ENUM(NSInteger, ChatAction) { ChatUnavailable, ChatReviewPage, ChatReviewClip, ChatRetake, ChatReviewQuestion, ChatReply, ChatConnect, ChatSessions };
 static ChatAction UpdateChatAction(CrabWindowController *ui);
+static BOOL StaleSnip(CrabClipDraft *draft);
 static NSString *SingleLineLabel(NSString *text, NSUInteger limit);
 static void RefreshChatPane(CrabWindowController *ui) {
     if (!ui->_chatText) return;
@@ -908,8 +909,10 @@ static void RefreshChatPane(CrabWindowController *ui) {
         AppendChatBlock(out, label, text, roleColor);
     }
     if (!events.count) {
-        AppendChatBlock(out, @"",
-            gClipDrafts[ui->_activeTab ?: @""] ? @"Review the attachment before sending." : @"Ask about this page or attach a Snip.", NSColor.secondaryLabelColor);
+        CrabClipDraft *clip = gClipDrafts[ui->_activeTab ?: @""];
+        NSString *hint = StaleSnip(clip) ? @"Retake or remove the old snip. You can keep any note." :
+            clip ? @"Review the attachment before sending." : @"Ask about this page or attach a Snip.";
+        AppendChatBlock(out, @"", hint, NSColor.secondaryLabelColor);
     }
     if (![pending isEqual:ui->_chatPendingPrompt]) {
         ui->_questionDraft = nil;
@@ -3921,6 +3924,8 @@ static void UpdateControlAvailability(CrabWindowController *ui) {
     BOOL hasTab = (ui->_activeTab.length > 0 && web != nil);
     if (ui->_closeButton) ui->_closeButton.enabled = ui->_activeTab.length > 0;
     if (ui->_snipButton) ui->_snipButton.enabled = hasTab && !web.loading && WebOrigin(web.URL).length > 0 && !TransientAddress(web.URL.absoluteString);
+    // Loading can change while the URL, title and cached context stay identical.
+    if (ui->_activeTab && StaleSnip(gClipDrafts[ui->_activeTab])) UpdateChatAction(ui);
     ui->_backButton.enabled = NavigationAvailable(ui,@selector(back:));
     ui->_forwardButton.enabled = NavigationAvailable(ui,@selector(forward:));
     UpdateReload(ui);
@@ -4424,8 +4429,8 @@ static ChatAction UpdateChatAction(CrabWindowController *ui) {
     if ([gCooperation[@"agentsPaused"] boolValue]) {
         label = @"Sessions…"; help = @"Open Agent Sessions to resume access. Your draft stays here.";
         action = ChatSessions;
-    } else if (clip && clip.stale && clip.snip) {
-        label = @"Retake Snip"; help = @"The page changed. Capture it again to keep your note.";
+    } else if (StaleSnip(clip)) {
+        label = @"Retake Snip"; help = @"Capture a new snip from the current page.";
         if (ui->_snipButton.enabled) action = ChatRetake;
     } else if (clip && ui->_hasRecipient) {
         label = [NSString stringWithFormat:@"Review %@…", AttachmentName(clip)];
@@ -4462,6 +4467,9 @@ static ChatAction UpdateChatAction(CrabWindowController *ui) {
         status = clip.snip ? @"Reply draft · Separate from Snip" : @"Reply draft · Separate from attachments";
     else if (!status && ui->_chatPendingPrompt.length && !clip)
         status = ui->_chatPermission ? @"Permission waiting" : @"Question waiting";
+    else if (!status && StaleSnip(clip))
+        status = ui->_snipButton.enabled ? @"Page changed · Retake needed" :
+            [gViews[tab] isLoading] ? @"Page changed · Loading…" : @"Page changed · Snip unavailable";
     else if (!status && !ui->_hasRecipient) status = @"No eligible agent connected";
     else if (!status && clip) status = @"Draft · Choose an agent in review";
     else if (!status) status = ui->_sessionRows.count == 1 ? AgentName(ui->_sessionRows.firstObject) : @"Choose an agent in review";

@@ -123,6 +123,10 @@ static NSButton *ShareIcon(NSString *symbol, NSString *label, id target, SEL act
     return button;
 }
 
+static BOOL StaleSnip(CrabClipDraft *draft) {
+    return draft.stale && draft.snip;
+}
+
 static NSView *ClipDraftRow(CrabWindowController *ui) {
     CrabClipDraft *draft = ui->_activeTab.length ? gClipDrafts[ui->_activeTab] : nil;
     if (!draft) return nil;
@@ -154,14 +158,15 @@ static NSView *ClipDraftRow(CrabWindowController *ui) {
     }];
     if (!draft.snip) review.bezelStyle = NSBezelStyleInline;
     review.cell.lineBreakMode = NSLineBreakByTruncatingTail;
-    review.toolTip = draft.stale && draft.snip ? @"Page changed. Retake the snip to share it." :
+    review.enabled = !StaleSnip(draft);
+    review.toolTip = StaleSnip(draft) ? @"Page changed. Retake or remove this snip." :
         [@"Review before sending: " stringByAppendingString:title];
     review.accessibilityLabel = review.toolTip;
     [review setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
     NSButton *remove = ShareIcon(@"xmark.circle.fill", draft.items.count || draft.snip ? @"Remove attachments" : @"Remove unsent note", ui, @selector(removeClips:));
     review.cell.representedObject = remove.cell.representedObject = draft;
     NSMutableArray *controls = [NSMutableArray arrayWithObject:review];
-    if (draft.snip) {
+    if (draft.snip && !draft.stale) {
         NSButton *retake = ShareIcon(@"camera.rotate", @"Retake snip", ui, @selector(retakeSnip:));
         retake.cell.representedObject = draft;
         retake.image = SymbolImage(@"camera.rotate", retake.toolTip, 16, NSFontWeightMedium, NSColor.labelColor);
@@ -769,7 +774,7 @@ static BOOL ReviewClips(CrabWindowController *ui) {
     if (!BrowserWindowReady(ui) || ComposingText(ui->_window)) return YES;
     WKWebView *page = gViews[tab];
     if (!page || page.loading) { PanelNotice(ui->_window, @"Wait for the page to load before reviewing attachments."); return YES; }
-    if (draft.stale && draft.snip) { [ui snip:nil]; return YES; }
+    if (StaleSnip(draft)) { [ui snip:nil]; return YES; }
     if (draft.stale) {
         draft = DraftForPage(PageSource(ui,page));
         ClipsChanged(tab);
@@ -941,7 +946,7 @@ static void ShareSelection(CrabWindowController *ui, id sender) {
     InteractionCheck current = TrackInteraction(ui, ui->_window, nil);
     void (^review)(NSDictionary *) = ^(NSDictionary *value) {
         if (!current() || !BrowserWindowReady(ui) || !CaptureCurrent(ui, source, web, intent)) return;
-        if (gClipDrafts[ui->_activeTab].stale && gClipDrafts[ui->_activeTab].snip) {
+        if (StaleSnip(gClipDrafts[ui->_activeTab])) {
             PanelNotice(ui->_window, @"The attached snip is from a previous page. Remove it or retake it before sharing.");
             return;
         }

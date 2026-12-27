@@ -17,11 +17,13 @@
 @interface TestCapturePage : CrabWebView
 @property(copy) void (^deliver)(void);
 @property BOOL failSnapshot;
+@property BOOL simulateLoading;
 @property NSUInteger exports;
 @property(strong) TestPrint *print;
 @end
 
 @implementation TestCapturePage
+- (BOOL)isLoading { return _simulateLoading || super.isLoading; }
 - (void)evaluateJavaScript:(NSString *)script inFrame:(WKFrameInfo *)frame inContentWorld:(WKContentWorld *)world
         completionHandler:(void (^)(id, NSError *))reply {
     CHECK(world == WKContentWorld.defaultClientWorld && !frame && reply);
@@ -1038,11 +1040,47 @@ static void TestPageActions(void) {
     });
     clipReview = (id)ui->_pageConsent.contentViewController;
     CHECK(clipReview.draft == staged && [clipReview.note.stringValue isEqual:@"Four bikes?"]);
+    page.simulateLoading = YES;
+    SyncWebViewState(ui,tid);
+    DocumentChanged(ui,tid);
+    CHECK(!clipReview.send.enabled && !staged.recipient);
     dismiss();
     CHECK([window makeFirstResponder:page]);
-    PageClipsChanged(tid);
     NSButton *stale = ReviewControl(ui->_clipHost,@selector(reviewClips:));
     CHECK([stale.title isEqual:@"Page changed"] && [ui->_chatPrimary.title isEqual:@"Retake Snip"]);
+    CHECK(!ui->_snipButton.enabled && !ui->_chatPrimary.enabled);
+    NSString *signature = ui->_chatContextSignature;
+    NSString *loadingStatus = ui->_chatStatus.stringValue;
+    page.simulateLoading = NO;
+    SyncWebViewState(ui,tid);
+    CHECK(signature && signature == ui->_chatContextSignature && window.firstResponder == page);
+    CHECK(ui->_snipButton.enabled && ui->_chatPrimary.enabled && ui->_chatPrimary.tag == ChatRetake);
+    CHECK([loadingStatus isEqual:@"Page changed · Loading…"]);
+    CHECK([ui->_chatStatus.stringValue isEqual:@"Page changed · Retake needed"]);
+    CHECK(!stale.enabled && !ReviewControl(ui->_clipHost,@selector(retakeSnip:)));
+    CHECK([ReviewControl(ui->_clipHost,@selector(removeClips:)) isEnabled]);
+    page.simulateLoading = YES;
+    SyncWebViewState(ui,tid);
+    CHECK(!ui->_snipButton.enabled && !ui->_chatPrimary.enabled && [ui->_chatStatus.stringValue isEqual:loadingStatus]);
+    page.simulateLoading = NO;
+    SyncWebViewState(ui,tid);
+    CHECK(ui->_chatPrimary.enabled && window.firstResponder == page);
+    Choose(window, ^{ [ui chatSend:ui->_chatPrimary]; });
+    CHECK(ui->_markup && !ui->_pageConsent);
+    DeliverRead(page,window);
+    CrabMarkup *retake = ui->_markup;
+    Choose(window, ^{
+        retake.crop = retake.bounds;
+        [retake update];
+        [retake previewImage:nil];
+        Until(^BOOL{ return !retake.rendering; });
+        [retake attach:nil];
+    });
+    CrabClipDraft *fresh = gClipDrafts[tid];
+    CHECK(fresh != staged && fresh.snip && fresh.snip == retake.review && !fresh.stale && !fresh.recipient);
+    CHECK([fresh.note isEqual:@"Four bikes?"] && ui->_chatPrimary.tag == ChatReviewClip && !ui->_pageConsent);
+    CHECK(![PageSessionRecordForTab(tid)[@"turns"] count]);
+    CHECK([window makeFirstResponder:page]);
     DiscardClips(tid);
     ClearSentDraft(ui,tid);
     ui->_chatPane.hidden = hiddenBeforeSetup;

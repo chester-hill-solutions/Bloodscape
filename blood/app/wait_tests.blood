@@ -207,14 +207,38 @@ test "MCP resumes the same batch through two observations, publishes once and pr
             assert p.workspace.windows[0].spaces[1].pinned.len()==1 && p.workspace.work_items.is_empty()
             assert crab.agent.read_entries(t.path(),"writer",5).is_empty()
             let _ = p.engine.evaluate_value(tab,"document.title='private-title'")?
+            // WebKit can omit a bounded sample. Poll only the parked RPC,
+            // never the original input, and stay inside each step's deadline.
             std.sys.Clock.Test.advance(std.time.nanos(150000000))
+            loop {
+                assert poll_page_wait(mut p,mut state,load_provider_cooperation(p)).is_none()
+                assert session_busy(state) && p.waits.len()==1 && p.workspace.work_items.is_empty()
+                if p.waits.get_view("writer") is .Some(w) && w.call.tool=="wait_for_selector" { break }
+                assert p.waits.get_view("writer") is .Some(w) && w.call.tool=="set_field"
+                let delay = page_poll_ns(p)
+                assert delay>0 && std.sys.Clock.now()+delay<2000000000
+                std.sys.Clock.Test.advance(std.time.nanos(delay))
+            }
+            // Keep the button absent at the old single-poll completion point.
+            // A negative probe must leave the same writer parked and unpublished.
+            let deadline = std.sys.Clock.now()+2000000000
+            std.sys.Clock.Test.advance(std.time.nanos(100000000))
             assert poll_page_wait(mut p,mut state,load_provider_cooperation(p)).is_none()
             assert session_busy(state) && p.waits.len()==1 && p.workspace.work_items.is_empty()
-            assert p.waits.get_view("writer") is .Some(w) && w.call.tool=="wait_for_selector"
+            assert crab.agent.read_entries(t.path(),"writer",5).is_empty()
             let _ = p.engine.evaluate_value(tab,"document.body.append(document.createElement('button')),true")?
-            std.sys.Clock.Test.advance(std.time.nanos(100000000))
-            let reply = poll_page_wait(mut p,mut state,load_provider_cooperation(p)) ?? ""
-            assert !session_busy(state) && p.waits.is_empty() && !reply.contains("private-")
+            let reply = loop {
+                assert p.waits.get_view("writer") is .Some(w) && w.call.tool=="wait_for_selector" && w.deadline==deadline
+                let delay = page_poll_ns(p)
+                assert delay>0 && std.sys.Clock.now()+delay<deadline
+                std.sys.Clock.Test.advance(std.time.nanos(delay))
+                if poll_page_wait(mut p,mut state,load_provider_cooperation(p)) is .Some(raw) { break raw }
+                assert session_busy(state) && p.waits.len()==1 && p.workspace.work_items.is_empty()
+            }
+            let elapsed = std.sys.Clock.now()/1000000
+            assert !session_busy(state)
+            assert p.waits.is_empty()
+            assert !reply.contains("private-")
             let message = std.json.Value.parse(reply)?
             assert message.get("id")?.as_str()==.Some("batch")
             let result = message.get("result")?.get("structuredContent")?
@@ -222,14 +246,15 @@ test "MCP resumes the same batch through two observations, publishes once and pr
             assert result.get("provenance")?.as_str()==.Some("pageContent") && result.get("provenanceClasses")?.len()>=2
             let data = std.json.Value.parse(result.get("data")?.as_str() ?? "")?
             assert data.get("status")?.as_str()==.Some("ok") && data.get("completed")?.as_u64()==.Some(4)
-            assert data.get("elapsed_ms")?.as_u64()==.Some(250)
+            assert data.get("elapsed_ms")?.as_u64()==.Some(elapsed)
             let actions = data.get("steps")?
             assert actions.len()==4 && actions.at(1)?.get("outcome")?.get("expectation")?.get("met")?.as_bool()==.Some(true)
+            assert actions.at(2)?.get("note")?.as_str()==.Some("The requested condition was observed.")
             assert poll_page_wait(mut p,mut state,load_provider_cooperation(p)).is_none()
             assert p.engine.evaluate_value(tab,"hits")?.as_u64()==.Some(1)
             assert refresh_workspace(mut p) && p.workspace.work_items.len()==1
             let rows = crab.agent.read_entries(t.path(),"writer",5)
-            assert rows.len()==1 && rows[0].steps.len()==4 && rows[0].outcome=="allowed" && rows[0].duration_ms==250.0
+            assert rows.len()==1 && rows[0].steps.len()==4 && rows[0].outcome=="allowed" && rows[0].duration_ms==elapsed.to_f64()
             assert !std.json.encode(rows).contains("private-")
             assert p.audit.entries.filter { e => e.tool=="run" }.len()==1
             for i in 0..4 {

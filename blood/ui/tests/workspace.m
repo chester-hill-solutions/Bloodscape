@@ -481,7 +481,7 @@ static void TestQuietLaunch(void) {
     NSString *original = NSProcessInfo.processInfo.environment[@"CRAB_TEST_MARK"];
     if (original) CHECK([[[NSImage alloc] initWithContentsOfFile:original].TIFFRepresentation isEqual:start.mark.image.TIFFRepresentation]);
     if (getenv("CRAB_TEST_ICONSET")) CheckSmallIcons(original.stringByDeletingLastPathComponent);
-    CHECK(NSApp.activationPolicy == NSApplicationActivationPolicyAccessory && !NSApp.active);
+    CHECK(!NSApp.active && NSApp.activationPolicy != NSApplicationActivationPolicyRegular);
     TestPaneCommands(one,two);
     ShowWithoutActivation(one->_window);
     CHECK(orders == 3 && !one->_window.visible && !two->_window.visible);
@@ -1554,6 +1554,9 @@ int main(int argc, char **argv) {
         CHECK(!restored->_snipButton.enabled);
         TestQuietLaunch();
         Until(^BOOL{ return ActiveBrowserPage(FrontWindow()) && !ActiveBrowserPage(FrontWindow()).loading; });
+        // An unbundled process can still report its old background-only policy
+        // until AppKit handles launch events. It must now accept window clicks.
+        CHECK(NSApp.activationPolicy == NSApplicationActivationPolicyAccessory && !NSApp.active);
         TestChatTranscript(FrontWindow());
         TestChatRecovery(FrontWindow());
         TestApprovalBridge([NSString stringWithUTF8String:argv[2]]);
