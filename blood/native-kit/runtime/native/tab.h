@@ -21,6 +21,8 @@ extern id<WKURLSchemeHandler> Assets(NSString *path);
 @property BOOL persistent, offscreen, handoff, popups;
 @property BOOL muted, changingPlayback;
 @property BOOL pageLocked;
+@property(strong) NSView *agentMarker;
+@property(copy) NSString *markerTicket;
 @property(copy) NSString *playback;
 @property(strong) NSMutableArray *events;
 @property(copy) Reply navigation, uploadReply;
@@ -50,6 +52,11 @@ extern id<WKURLSchemeHandler> Assets(NSString *path);
 - (void)dispose;
 - (void)event:(NSString *)type data:(Object)data;
 @end
+static inline void ClearAgentMarker(BNKTab *tab) {
+    tab.markerTicket = nil;
+    [tab.agentMarker removeFromSuperview];
+    tab.agentMarker = nil;
+}
 @interface BNKTab (Network) <WKNavigationDelegate>
 - (void)cookies:(id)values done:(Reply)done;
 - (void)navigate:(NSString *)name url:(NSURL *)url fromOrigin:(BOOL)fromOrigin timeout:(double)timeout done:(Reply)done;

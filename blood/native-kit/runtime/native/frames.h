@@ -5,6 +5,8 @@ static Object MissingFrame(void) {
 }
 
 static void ForgetFrame(BNKTab *tab, NSString *key) {
+    if ([tab.mainDocument isEqual:key] || [tab.markerTicket hasPrefix:key] || [tab.agentMarker.identifier hasPrefix:key])
+        ClearAgentMarker(tab);
     if ([tab.mainDocument isEqual:key]) {
         [tab.documents removeAllObjects];
         tab.editedDocuments = nil;
@@ -21,6 +23,12 @@ static void RegisterFrame(BNKTab *tab, WKScriptMessage *message) {
     if (![key isKindOfClass:NSString.class] || key.length != 35 || ![key hasPrefix:@"fr_"]) return;
     if ([message.body[@"gone"] boolValue]) {
         ForgetFrame(tab,key);
+        return;
+    }
+    if (message.body[@"moved"]) {
+        // A late scroll from an old document must not erase a newer point.
+        if (tab.documents[key] && ([tab.markerTicket isEqual:message.body[@"moved"]] ||
+            [tab.agentMarker.identifier isEqual:message.body[@"moved"]])) ClearAgentMarker(tab);
         return;
     }
     if (message.body[@"edited"]) {

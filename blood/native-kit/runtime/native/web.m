@@ -18,6 +18,7 @@ uint64_t bnk_host_has_events(const void *bytes, size_t len) {
 static NSString *ProxySocketPath;
 static NSDictionary *ProxyScope;
 NSView *BNKView(NSString *tab) { return tabs[tab ?: @"default"].web; }
+void BNKClearAgentMarker(NSString *tab) { ClearAgentMarker(tabs[tab]); }
 NSDictionary *BNKEditedDocuments(NSString *key) {
     NSDictionary *edits = tabs[key].editedDocuments;
     return edits.count ? edits.copy : nil;
@@ -37,6 +38,7 @@ void BNKSetPageLocked(NSString *key, BOOL locked) {
     tab.pageLocked = locked;
     WKWebView *view = tab.web;
     if (locked) {
+        ClearAgentMarker(tab);
         [tab resetPageRequests];
         [view pauseAllMediaPlaybackWithCompletionHandler:nil];
         if (view.cameraCaptureState != WKMediaCaptureStateNone)
@@ -134,6 +136,7 @@ static Object ProxyForward(NSString *name, Object args, NSString *script, Object
         @"visible":@((BOOL)(_window.visible && !_offscreen)),@"offscreen":@(_offscreen),@"handoff":@(_handoff)};
 }
 - (void)dispose {
+    ClearAgentMarker(self);
     if (_web && _web.navigationDelegate == self) [_web removeObserver:self forKeyPath:@"title" context:&titleContext];
     BNKCancelTransfers(self);
     [_web stopLoading];

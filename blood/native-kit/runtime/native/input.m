@@ -1,4 +1,5 @@
 #import "tab.h"
+#import "marker.h"
 
 static Object Key(BNKTab *tab, Object args) {
     NSDictionary *keys = @{@"Enter":@[@36,@"\r"], @"Tab":@[@48,@"\t"], @"Escape":@[@53,@"\033"],
@@ -109,7 +110,9 @@ static void FramePoint(BNKTab *tab, NSDictionary *routes, NSString *key, Object 
         return done(Problem(@"no_such_frame",@"The frame path changed. Read the frame tree again."));
     NSMutableDictionary *step = [@{@"frameId":parent, @"point":point, @"index":index} mutableCopy];
     if (options[@"sharedOrigin"]) step[@"sharedOrigin"] = options[@"sharedOrigin"];
-    PageScript(tab,@"return globalThis.__bnkFrame.translate(options.frameId,options.index,options.point)",step,YES,^(Object result) {
+    if (options[@"markerTicket"]) step[@"markerTicket"] = options[@"markerTicket"];
+    if (options[@"stationary"]) step[@"stationary"] = @YES;
+    PageScript(tab,@"return globalThis.__bnkFrame.translate(options.frameId,options.index,options.point,options.markerTicket,options.stationary)",step,YES,^(Object result) {
         if (result[@"error"]) return done(result);
         if (![result[@"value"] isKindOfClass:NSDictionary.class])
             return done(Problem(@"not_actionable",@"The frame is covered, transformed or outside the viewport."));
@@ -171,13 +174,58 @@ static void ObserveInput(BNKTab *tab, Object options, Object point, Object leaf,
          "delete globalThis.bnkInput;return await input.completed;",options,YES,finish);
 }
 
+// Only native code chooses the label. A missing marker never converts a
+// delivered action into a failure or asks the caller to send input twice.
+static Reply MarkInput(BNKTab *tab, NSMutableDictionary *options, double expiry, Reply done) {
+    NSString *action = options[@"action"];
+    BOOL point = [action isEqual:@"point"];
+    BOOL click = [action isEqual:@"click"] || [action isEqual:@"double_click"];
+    NSDictionary *labels = @{@"point":@"Agent pointed", @"click":@"Agent clicked", @"double_click":@"Agent clicked",
+        @"type":@"Agent typed", @"select_option":@"Agent selected", @"check":@"Agent changed", @"set_field":@"Agent filled"};
+    NSString *label = labels[action];
+    if (!label || options[@"passwordURL"]) return done;
+    NSString *frame = options[@"frameId"] ?: tab.mainDocument;
+    NSString *ticket = [frame stringByAppendingString:NSUUID.UUID.UUIDString];
+    if (!ticket) return done;
+    tab.markerTicket = ticket;
+    options[@"markerTicket"] = ticket;
+    NSURL *address = tab.web.URL;
+    return ^(Object result) {
+        Object value = result[@"value"];
+        if (result[@"error"] || ![value isKindOfClass:NSDictionary.class] || value[@"error"]) {
+            if ([ticket isEqual:tab.markerTicket]) tab.markerTicket = tab.agentMarker.identifier;
+            return done(result);
+        }
+        Object target = click || point ? value : value[@"marker"];
+        if (![target isKindOfClass:NSDictionary.class] || ![ticket isEqual:tab.markerTicket] ||
+            ![address isEqual:tab.web.URL] || [value[@"effect"] isEqual:@"target_missed"] ||
+            [value[@"effect"] isEqual:@"interrupted"] || [value[@"effect"] isEqual:@"unobserved"]) {
+            if ([ticket isEqual:tab.markerTicket]) ClearAgentMarker(tab);
+            return done(point ? Problem(@"not_actionable",@"The marker target changed.") : result);
+        }
+        Reply draw = ^(Object translated) {
+            if (NSProcessInfo.processInfo.systemUptime >= expiry) return done(point ? Problem(@"timeout",@"The marker timed out.") : result);
+            Object mark = translated[@"error"] ? translated : PlaceMarker(tab,ticket,label,translated);
+            if (mark[@"error"] && [tab.markerTicket isEqual:ticket]) ClearAgentMarker(tab);
+            done(point ? mark : result);
+        };
+        if ([target[@"coordinates"] isEqual:@"tab_viewport"] || [frame isEqual:tab.mainDocument]) return draw(target);
+        // A shared click or field write reports a frame-local position.
+        // Translating a marker may never move the parent page.
+        options[@"stationary"] = @YES;
+        // If the child just opened a dialog its parent may no longer be
+        // answering. Bound the presentation work independently of delivery.
+        FramePoint(tab,tab.frameRoutes,frame,options,target,Deadline(point ? 1.5 : 0.25,draw));
+    };
+}
+
 void Input(BNKTab *tab, Object args, NSString *script, Reply done) {
     NSString *action = args[@"action"];
     BOOL upload = [action isEqual:@"upload_file"];
     BOOL key = [action isEqual:@"press_key"];
     BOOL scrollTo = [action isEqual:@"scroll_into_view"];
     BOOL native = key || upload || [args[@"native"] boolValue] || (tab.offscreen && !args[@"native"]);
-    if (scrollTo || [@[@"right_click",@"select_option",@"type"] containsObject:action]) native = NO;
+    if (scrollTo || [@[@"right_click",@"select_option",@"type",@"point",@"set_field",@"check"] containsObject:action]) native = NO;
     if ([action isEqual:@"hover"] && !args[@"native"]) native = NO;
     // A shared tab can be detached while another tab is on screen. Never
     // reparent it to an input window or make it first responder.
@@ -191,6 +239,7 @@ void Input(BNKTab *tab, Object args, NSString *script, Reply done) {
     options[@"native"] = @(native);
     if (native) options[@"inputId"] = NSUUID.UUID.UUIDString;
     double expiry = NSProcessInfo.processInfo.systemUptime + [args[@"timeoutMs"] ?: @15000 doubleValue]/1000;
+    done = MarkInput(tab,options,expiry,done);
     Object prior = tab.events.lastObject;
     PageScript(tab,script,options,YES,^(Object result) {
         if (!native && !result[@"error"] && [@[@"click",@"double_click",@"scroll"] containsObject:action]) {

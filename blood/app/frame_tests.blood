@@ -288,6 +288,14 @@ test "WebKit frame tree reads and trusted actions bind the exact tab document an
         assert quiet.get("frame_id")?.as_str() == .Some(id.clone())
         assert quiet.get("settled")?.as_bool() == .Some(true) && (quiet.get("quiet_for_ms")?.as_u64() ?? 0) >= 60
         let click = "{\"tab_id\":\"$tab\",\"handle\":\"$button\"}"
+        // An overlay can point into another origin without clicking or
+        // scrolling either document to expose a hidden frame.
+        assert frame_call(mut p,"agent_cursor",click)?.contains("\"marked\":true")
+        let _ = p.engine.evaluate_value(tab, "(document.querySelector('iframe').style.marginTop='2000px', true)")?
+        let .Err(offscreen) = call(mut p,"agent_cursor",click,"hidden") else { assert false; return }
+        assert offscreen.code == "not_actionable" && p.engine.evaluate_value(tab,"scrollY")?.as_u64() == .Some(0)
+        let _ = p.engine.evaluate_value(tab, "(document.querySelector('iframe').style.marginTop='', true)")?
+        assert frame_call(mut p,"get_page_text","$args}")?.contains("Press")
         let _ = frame_call(mut p, "click", click)?
         assert frame_call(mut p, "get_page_text", "$args}")?.contains("true")
         let _ = p.engine.evaluate_value(tab, "document.querySelector('iframe').remove(),true")?

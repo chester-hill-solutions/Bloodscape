@@ -487,57 +487,12 @@ pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.
         let diff = try { wants_diff(args)? } catch { e => return .Err(e) }
         let item = try { resolve_tab(p, grant, tab_id)? } catch { e => return .Err(e) }
         ensure_engine_tab(mut p, item)
-        // Validate the complete selection before the first write. Keep
-        // before-values in the isolated world, including on a failed match.
-        let js = r#"(async (selector, raw, check, commit) => {
-          let all;
-          try { all = document.querySelectorAll(selector); } catch { return {error:'invalid_selector'}; }
-          if (!all.length) return {error:'no_such_handle'};
-          if (all.length!==1) return {error:'selector_not_unique'};
-          const el = all[0], tag = el.localName, kind = el.type;
-          const toggle = tag==='input' && (kind==='checkbox' || kind==='radio');
-          if (check && !toggle) return {error:'not_checkable'};
-          if (!['input','textarea','select'].includes(tag)) return {error:'not_a_field'};
-          if (tag==='input' && ['button','submit','reset','image'].includes(kind)) return {error:'not_a_field'};
-          if (el.matches(':disabled') || el.readOnly || el.closest('[inert]')) return {error:'not_editable'};
-          if (globalThis.__bnkFrame?.sensitive(el) ?? true) return {error:'forbidden_field'};
-          const multi = tag==='select' && el.multiple;
-          const read = () => multi ? JSON.stringify([...el.selectedOptions].map(o=>o.value)) :
-            toggle ? String(el.checked) : el.value;
-          const before = read();
-          let wanted = raw;
-          if (toggle) {
-            if (raw!=='true' && raw!=='false') return {error:'bad_boolean'};
-            el.checked = raw==='true';
-          } else if (tag==='select') {
-            let values;
-            try { values = multi ? JSON.parse(raw) : [raw]; } catch { return {error:'bad_value'}; }
-            if (!Array.isArray(values) || values.some(v=>typeof v!=='string')) return {error:'bad_value'};
-            const requested = new Set(values);
-            const choices = [...el.options].filter(o=>requested.has(o.value));
-            if (choices.length!==requested.size || new Set(choices.map(o=>o.value)).size!==requested.size ||
-                choices.some(o=>o.matches(':disabled'))) return {error:'missing_option'};
-            if (multi) {
-              wanted = JSON.stringify(choices.map(o=>o.value));
-              for (const o of el.options) o.selected = requested.has(o.value);
-            } else el.value = raw;
-          } else el.value = raw;
-          el.dispatchEvent(new Event('input',{bubbles:true}));
-          el.dispatchEvent(new Event('change',{bubbles:true}));
-          if (commit && el.isConnected) el.dispatchEvent(new FocusEvent('blur'));
-          await Promise.resolve();
-          if (!el.isConnected || el.ownerDocument!==document) return {state:'detached',changed:false};
-          if (globalThis.__bnkFrame.sensitive(el)) return {state:'protected',changed:false};
-          if (kind!==el.type) return {state:'detached',changed:false};
-          const after = read();
-          const changed = before!==after;
-          if (after!==wanted) return {state:'mismatch',changed};
-          const result = check ? {ok:true,checked:el.checked,tag,type:kind,id:el.id,name:el.name} :
-            {ok:true,tag,type:kind,value:after,value_bytes:new TextEncoder().encode(after).length};
-          return {state:'matched',changed,result};
-        })("#
-        js.push("${std.json.encode(selector)},${std.json.encode(value)},$check,$commit)")
-        let res = match ct_eval_obj(p, item, js, frame_id) { .Ok(v) => v, .Err(e) => return .Err(ct_map_js_error(e)) }
+        // Send the selector and value as typed data. The isolated action
+        // validates the whole selection before the first write.
+        let act = "{\"action\":\"$tool\",\"tabId\":${std.json.encode(item)}${crab.browser.frame_args(frame_id)}"
+        act.push(",\"locator\":${std.json.encode(selector)},\"value\":${std.json.encode(value)},\"commit\":$commit}")
+        let raw = match ct_native_json(kit.call("preview_act",act)) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let res = obj_get_extra(raw, "value") ?? return .Err(provider_error("outcome_unknown", "WebKit returned no field receipt."))
         if ct_json_error_field(res, "error") is .Some(code) {
             let issue = match code {
                 "no_such_handle" => provider_error("no_such_handle", "No form field matches that selector.")

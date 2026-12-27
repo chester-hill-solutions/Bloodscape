@@ -3,16 +3,21 @@
 static void RememberLinkInput(CrabBrowserWindow *window, NSEvent *event) {
     BOOL keyboard = event.type == NSEventTypeKeyDown;
     BOOL middle = event.type == NSEventTypeOtherMouseUp && event.buttonNumber == 2;
-    if (!keyboard && !middle && event.type != NSEventTypeLeftMouseUp) return;
+    BOOL interaction = event.type == NSEventTypeScrollWheel || event.type == NSEventTypeLeftMouseDown ||
+        event.type == NSEventTypeRightMouseDown || event.type == NSEventTypeOtherMouseDown;
+    if (!keyboard && !middle && !interaction && event.type != NSEventTypeLeftMouseUp) return;
     CrabWindowController *ui = (id)window.delegate;
     if (!ui || ui->_retired || window.attachedSheet || !ui->_activeTab) return;
     CrabWebView *web = (CrabWebView *)gViews[ui->_activeTab];
     if (!web || web.window != window) return;
-    [web clearLinkInput];
-    if (keyboard && (event.isARepeat || (event.keyCode != 36 && event.keyCode != 76))) return;
     NSView *hit = keyboard ? (id)window.firstResponder :
         [window.contentView hitTest:[window.contentView.superview convertPoint:event.locationInWindow fromView:nil]];
-    if ([hit isKindOfClass:NSView.class] && (hit == web || [hit isDescendantOf:web])) web.linkEvent = event;
+    while ([hit isKindOfClass:NSView.class] && ![hit isKindOfClass:CrabWebView.class]) hit = hit.superview;
+    if ((interaction || keyboard) && [hit isKindOfClass:CrabWebView.class]) BNKClearAgentMarker(((CrabWebView *)hit).tabID);
+    if (interaction) return;
+    [web clearLinkInput];
+    if (keyboard && (event.isARepeat || (event.keyCode != 36 && event.keyCode != 76))) return;
+    if (hit == web) web.linkEvent = event;
 }
 
 static BOOL LinkSourceActive(CrabWindowController *ui, CrabWebView *web) {

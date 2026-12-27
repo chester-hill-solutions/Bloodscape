@@ -103,6 +103,24 @@ pub fn script(name: str) -> str {
                 if (!id || document !== initialDocument) return;
                 channel.postMessage({id, edited});
               };
+              // One listener group per marked frame, retired on movement or
+              // replacement. No page nodes, events or text cross the channel.
+              let marker;
+              const trackMarker = ticket => {
+                if (!ticket) return;
+                marker?.abort();
+                marker = new AbortController();
+                const x = scrollX, y = scrollY, width = innerWidth, height = innerHeight;
+                const moved = e => {
+                  if (!e.isTrusted || !id) return;
+                  if (e.type==='scroll' && e.target===document && x===scrollX && y===scrollY) return;
+                  if (e.type==='resize' && width===innerWidth && height===innerHeight) return;
+                  marker.abort();
+                  channel.postMessage({id, moved:ticket});
+                };
+                for (const type of ['scroll','resize'])
+                  addEventListener(type,moved,{capture:true,passive:true,signal:marker.signal});
+              };
               const start = () => {
                 id = 'fr_' + randomId();
                 channel.postMessage({id});
@@ -111,7 +129,7 @@ pub fn script(name: str) -> str {
               addEventListener('pagehide', e => {
                 if (!e.isTrusted || !id) return;
                 channel.postMessage({id, gone:true});
-                id = ''; refs.clear();
+                id = ''; refs.clear(); marker?.abort();
               }, true);
               addEventListener('pageshow', e => { if (e.isTrusted && !id) start(); }, true);
               const current = wanted => !!id && id === wanted && document === initialDocument;
@@ -184,14 +202,14 @@ pub fn script(name: str) -> str {
               // Resolve the actual embedding element of the child at this
               // index. Reject covered or transformed embeddings; guessing at
               // the target could deliver native input to another document.
-              const translate = (wanted, index, point) => {
+              const translate = (wanted, index, point, ticket, stationary) => {
                 if (!current(wanted)) return null;
                 const child = window[index];
                 if (!child) return null;
                 const owner = Array.from(document.querySelectorAll('iframe,frame')).find(el => el.contentWindow === child);
                 if (!owner || !owner.isConnected) return null;
                 const prior = owner.getBoundingClientRect();
-                owner.scrollIntoView({block:'nearest', inline:'nearest', behavior:'instant'});
+                if (!stationary) owner.scrollIntoView({block:'nearest', inline:'nearest', behavior:'instant'});
                 const box = owner.getBoundingClientRect();
                 if (!box.width || !box.height || !owner.offsetWidth || !owner.offsetHeight) return null;
                 for (let el = owner; el; el = el.parentElement) {
@@ -203,9 +221,11 @@ pub fn script(name: str) -> str {
                 const x = box.x + owner.clientLeft + parseFloat(style.paddingLeft) + point.x;
                 const y = box.y + owner.clientTop + parseFloat(style.paddingTop) + point.y;
                 const scrolled = !!point.scrolled || prior.x!==box.x || prior.y!==box.y;
-                return document.elementFromPoint(x,y) === owner ? {x,y,scrolled} : null;
+                if (document.elementFromPoint(x,y) !== owner) return null;
+                trackMarker(ticket);
+                return {x,y,scrolled};
               };
-              Object.defineProperty(globalThis,'__bnkFrame',{value:Object.freeze({current, describe, translate, remember, lookup, hit, matches, roleOf, observe, sensitive, editing, setEdited})});
+              Object.defineProperty(globalThis,'__bnkFrame',{value:Object.freeze({current, describe, translate, remember, lookup, hit, matches, roleOf, observe, sensitive, editing, setEdited, trackMarker})});
               start();
             })();
         "#,
@@ -287,12 +307,81 @@ pub fn script(name: str) -> str {
               locator ? document.querySelector(locator) : x!=null ? globalThis.__bnkFrame.hit(x,y) :
               action==='scroll' ? window : document.activeElement;
             const end = performance.now()+Math.max(0,(options.timeoutMs??15000)-150);
+            const frame = globalThis.__bnkFrame;
+            const markerPoint = el => {
+              if (!options.markerTicket || !frame || !el?.isConnected ||
+                  !el.checkVisibility({opacityProperty:true,visibilityProperty:true})) return null;
+              const r = el.getBoundingClientRect();
+              const x = r.left+r.width/2, y = r.top+r.height/2;
+              const hit = frame.hit(x,y);
+              if (!r.width || !r.height || !hit || (hit!==el && !el.contains(hit))) return null;
+              frame.trackMarker(options.markerTicket);
+              return {x,y};
+            };
+            if (action==='set_field' || action==='check') {
+              const {locator:selector,value:raw,commit} = options, check = action==='check';
+              let all;
+              try { all = document.querySelectorAll(selector); } catch { return {error:'invalid_selector'}; }
+              if (!all.length) return {error:'no_such_handle'};
+              if (all.length!==1) return {error:'selector_not_unique'};
+              const el = all[0], tag = el.localName, kind = el.type;
+              const toggle = tag==='input' && (kind==='checkbox' || kind==='radio');
+              if (check && !toggle) return {error:'not_checkable'};
+              if (!['input','textarea','select'].includes(tag)) return {error:'not_a_field'};
+              if (tag==='input' && ['button','submit','reset','image'].includes(kind)) return {error:'not_a_field'};
+              if (el.matches(':disabled') || el.readOnly || el.closest('[inert]')) return {error:'not_editable'};
+              if (globalThis.__bnkFrame?.sensitive(el) ?? true) return {error:'forbidden_field'};
+              const multi = tag==='select' && el.multiple;
+              const read = () => multi ? JSON.stringify([...el.selectedOptions].map(o=>o.value)) :
+                toggle ? String(el.checked) : el.value;
+              const before = read();
+              let wanted = raw;
+              if (toggle) {
+                if (raw!=='true' && raw!=='false') return {error:'bad_boolean'};
+                el.checked = raw==='true';
+              } else if (tag==='select') {
+                let values;
+                try { values = multi ? JSON.parse(raw) : [raw]; } catch { return {error:'bad_value'}; }
+                if (!Array.isArray(values) || values.some(v=>typeof v!=='string')) return {error:'bad_value'};
+                const requested = new Set(values);
+                const choices = [...el.options].filter(o=>requested.has(o.value));
+                if (choices.length!==requested.size || new Set(choices.map(o=>o.value)).size!==requested.size ||
+                    choices.some(o=>o.matches(':disabled'))) return {error:'missing_option'};
+                if (multi) {
+                  wanted = JSON.stringify(choices.map(o=>o.value));
+                  for (const o of el.options) o.selected = requested.has(o.value);
+                } else el.value = raw;
+              } else el.value = raw;
+              el.dispatchEvent(new Event('input',{bubbles:true}));
+              el.dispatchEvent(new Event('change',{bubbles:true}));
+              if (commit && el.isConnected) el.dispatchEvent(new FocusEvent('blur'));
+              await Promise.resolve();
+              if (!el.isConnected || el.ownerDocument!==document) return {state:'detached',changed:false};
+              if (globalThis.__bnkFrame.sensitive(el)) return {state:'protected',changed:false};
+              if (kind!==el.type) return {state:'detached',changed:false};
+              const after = read();
+              const changed = before!==after;
+              if (after!==wanted) return {state:'mismatch',changed};
+              const result = check ? {ok:true,checked:el.checked,tag,type:kind,id:el.id,name:el.name} :
+                {ok:true,tag,type:kind,value:after,value_bytes:new TextEncoder().encode(after).length};
+              return {state:'matched',changed,result,marker:markerPoint(el)};
+            }
             let el = resolve();
             while (!el && x==null && !options.sharedOrigin && !bound && performance.now()<end) {
               await new Promise(done=>setTimeout(done,30)); el = resolve();
             }
             if (options.frameId && !globalThis.__bnkFrame?.current(options.frameId)) throw Error('BNK_FRAME_GONE');
             if (bound && (!el || !el.isConnected || el.ownerDocument!==document)) throw Error('BNK_MISSING_HANDLE');
+            if (action==='point') {
+              if (bound) {
+                const point = markerPoint(el);
+                if (!point) throw Error('BNK_COVERED');
+                return point;
+              }
+              if (!(x>=0 && y>=0 && x<innerWidth && y<innerHeight)) throw Error('BNK_COVERED');
+              frame.trackMarker(options.markerTicket);
+              return {x,y};
+            }
             if (!el || el.isConnected===false) throw Error('BNK_COVERED');
             if (el.matches?.(':disabled') || el.closest?.('[inert]')) throw Error('BNK_DISABLED');
             const currentTarget = () => el.isConnected && el.ownerDocument===document &&
@@ -329,7 +418,7 @@ pub fn script(name: str) -> str {
               if (!currentTarget()) return {state:'detached',changed:false};
               const selected = [...el.selectedOptions];
               const same = set => selected.length===set.size && selected.every(o=>set.has(o));
-              return {state:same(wanted) && requested(chosen)?'matched':'mismatch',
+              return {state:same(wanted) && requested(chosen)?'matched':'mismatch',marker:markerPoint(el),
                 changed:!same(before) || selected.some(o=>o.value!==initial.get(o))};
             }
             if (action==='upload_file' && (el.tagName!=='INPUT' || el.type!=='file' || el.ownerDocument!==document))
@@ -443,6 +532,7 @@ pub fn script(name: str) -> str {
                   if (hit.closest('[inert],[aria-disabled=true i],:disabled')) throw Error('BNK_DISABLED');
                 }
                 if (!el.checkVisibility({opacityProperty:true,visibilityProperty:true})) throw Error('BNK_COVERED');
+                frame?.trackMarker(options.markerTicket);
               }
               if (options.native && (pointer || action==='press_key' || action==='scroll')) {
                 if (action==='press_key' && locator) {
@@ -516,7 +606,7 @@ pub fn script(name: str) -> str {
               if (hidden || globalThis.__bnkFrame.sensitive(el)) return {state:'protected',changed:false};
               if (kind!==el.type || editable!==el.isContentEditable) return {state:'detached',changed:false};
               const after = read();
-              const receipt = {state:after===intended?'matched':'mismatch',changed:after!==before};
+              const receipt = {state:after===intended?'matched':'mismatch',changed:after!==before,marker:markerPoint(el)};
               if (!clear && receipt.state==='matched') {
                 receipt.after = after.slice(0,120).replace(/[\uD800-\uDBFF]$/,'');
                 receipt.after_bytes = new TextEncoder().encode(after).length;
@@ -584,8 +674,13 @@ pub fn validate(a: std.json.Cursor) -> str fails { std.json.Bad } {
     match action {
         "none" => if a.get_field("action")?.is_some() { "Invalid action" } else { "" },
         "press_key" => if a.get_field("key")?.is_none() { "Missing key" } else { "" },
+        "point" => {
+            let frame = a.str_or("frameId", "")?
+            if point && frame.is_empty() || locator && !frame.is_empty() && a.str_or("locator","")?.starts_with("aria-ref=$frame:") { "" }
+            else { "Point to a tab viewport position or a bound handle" }
+        }
         "scroll_into_view" => if !locator { "Expected handle" } else { "" },
-        "select_option" => if !locator || a.get_field("value")?.is_none() { "Pass locator and value" } else { "" },
+        "set_field" | "check" | "select_option" => if !locator || a.get_field("value")?.is_none() { "Pass locator and value" } else { "" },
         "upload_file" => if !locator || a.get_field("path")?.is_none() { "Pass locator and path" } else { "" },
         "click" | "double_click" | "right_click" | "hover" => if !point && !locator { "Click requires a target" } else { "" },
         "type" => if a.get_field("text")?.is_none() { "Type requires text" } else { "" },

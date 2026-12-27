@@ -11,6 +11,16 @@ test "only matching document handles can guard coordinate clicks" {
     }
 }
 
+test "presentation takes only a complete viewport point or a bound handle" {
+    for target in [r#"{"action":"point","x":0,"y":0}"#,r#"{"action":"point","locator":"aria-ref=fr_a:eh_1","frameId":"fr_a"}"#] {
+        assert web.validate(std.json.Cursor.new(target))?.is_empty()
+    }
+    for bad in [r#"{"action":"point"}"#,r#"{"action":"point","locator":"button"}"#,
+        r#"{"action":"point","x":1,"y":1,"frameId":"fr_a"}"#,r#"{"action":"point","x":1}"#] {
+        assert !web.validate(std.json.Cursor.new(bad))?.is_empty()
+    }
+}
+
 test "Keychain creation and presence flags are booleans, never strings" {
     for tool in web.tools() {
         if tool.name != "preview_secret_set" { continue }
@@ -18,6 +28,26 @@ test "Keychain creation and presence flags are booleans, never strings" {
         assert tool.validate(std.json.Cursor.new(args))?.is_empty()
         assert !tool.validate(std.json.Cursor.new(args.replace("true", "\"true\"")))?.is_empty()
         assert !tool.validate(std.json.Cursor.new(args.replace("false", "1")))?.is_empty()
+        return
+    }
+    assert false
+}
+
+test "typed field delivery validates commit, selector, value and its UTF-8 byte cap" {
+    for tool in web.tools() {
+        if tool.name != "preview_act" { continue }
+        let value = "❄"
+        for _ in 0..16 { value.push(value.clone()) }
+        let full = "{\"action\":\"set_field\",\"locator\":\"#draft\",\"value\":${std.json.encode(value)},\"commit\":true}"
+        assert tool.validate(std.json.Cursor.new(full))?.is_empty()
+        assert !tool.validate(std.json.Cursor.new(full.replace("set_field","select_option")))?.is_empty()
+        assert !tool.validate(std.json.Cursor.new(full.replace("true","\"yes\"")))?.is_empty()
+        value.push(value.clone())
+        let over = "{\"action\":\"set_field\",\"locator\":\"#draft\",\"value\":${std.json.encode(value)}}"
+        assert !tool.validate(std.json.Cursor.new(over))?.is_empty()
+        for target in [r#"{"action":"check","value":"true"}"#, r#"{"action":"set_field","locator":"textarea"}"#] {
+            assert !web.validate(std.json.Cursor.new(target))?.is_empty()
+        }
         return
     }
     assert false

@@ -193,7 +193,7 @@ priv fn journal_content(tool: str) -> JournalContent {
         "type_text" | "set_field" | "fill" => .TextInput
         "get_field" | "check" | "select_option" | "press_key" | "handle_dialog" | "get_dialog" | "upload_file" |
         "element_at_point" | "click" | "click_at" | "scroll" | "scroll_into_view" => .Target
-        "run" | "get_journal" | "explain_last_action" | "answer_turn" | "get_person_turns" | "select_page_session" |
+        "run" | "get_journal" | "explain_last_action" | "agent_cursor" | "answer_turn" | "get_person_turns" | "select_page_session" |
         "ask_user" | "request_permission" | "report_activity" | "send_feedback" | "submit_work" |
         "list_work" | "fill_secret" | "unknown_tool" => .Metadata
         _ => .Preview

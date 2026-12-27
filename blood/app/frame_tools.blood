@@ -10,12 +10,12 @@ priv fn requested_frame(tool: str, args: Map<str, std.json.Value>) -> str fails 
         _ => false
     }
     let by_handle = match tool {
-        "click" | "click_at" | "type_text" | "fill" | "fill_secret" | "press_key" | "scroll_into_view" | "select_option" => true
+        "click" | "click_at" | "agent_cursor" | "type_text" | "fill" | "fill_secret" | "press_key" | "scroll_into_view" | "select_option" => true
         _ => false
     }
     let frame = ""
     if args.contains("frame_id") {
-        if !by_selector && !by_handle || tool == "click_at" { fail provider_error("unknown_value", "This tool addresses the whole tab.") }
+        if !by_selector && !by_handle || tool == "click_at" || tool == "agent_cursor" { fail provider_error("unknown_value", "This tool addresses the whole tab.") }
         frame = arg_str(args, "frame_id") ?? ""
         if !crab.browser.valid_frame_id(frame) { fail provider_error("no_such_frame", "Use a current frame_id from list_frames.") }
     }

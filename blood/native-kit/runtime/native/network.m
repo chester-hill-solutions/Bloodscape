@@ -120,6 +120,7 @@ static void ObserveTraversal(BNKTab *tab, WKNavigation *request, WKBackForwardLi
     if (target) ObserveTraversal(self,self.pending,target,revision);
 }
 - (void)webView:(WKWebView *)view didStartProvisionalNavigation:(WKNavigation *)nav {
+    ClearAgentMarker(self);
     self.provisional = nav;
     self.navigationRevision++;
     if (self.pending && self.pending != nav) {
@@ -169,6 +170,7 @@ static void ObserveTraversal(BNKTab *tab, WKNavigation *request, WKBackForwardLi
     [self.documents removeAllObjects];
     self.editedDocuments = nil;
     self.frameRoutes = nil;
+    ClearAgentMarker(self);
     self.mainDocument = nil;
     [NavigationHost(view) bnkContentProcessEnded];
     [self event:@"process.terminated" data:@{}];

@@ -9,7 +9,7 @@ pub struct Tool {
 
 priv fn kind(key: str) -> str {
     match key {
-        "userPresence" | "createOnly" | "fromOrigin" => "boolean",
+        "userPresence" | "createOnly" | "fromOrigin" | "commit" => "boolean",
         "sample" | "isolated" | "compact" | "includeImage" | "open" | "clear" | "lockOrigin" | "save" | "preferSpeed" | "offscreen" | "marks" | "show" | "media" | "muted" | "blockAssets" | "popups" | "safari" | "native" | "byLabel" | "accumulate" | "accept" => "boolean",
         "width" | "height" | "count" | "maxSize" | "columns" | "bitrate" | "timeoutMs" | "maxBytes" | "maxFrames" | "maxHandles" => "integer",
         "x" | "y" | "deltaX" | "deltaY" | "level" => "number",
@@ -25,7 +25,7 @@ priv fn property(key: str) -> str {
         "message" => "{}",
         "cookies" => r#"{"type":"object","additionalProperties":{"type":"string"}}"#,
         "condition" => r#"{"type":"string","enum":["selector","text","url","network_idle","load_state","content_quiet","rows"]}"#,
-        "action" => r#"{"type":"string","enum":["click","type","scroll","scroll_into_view","double_click","right_click","hover","press_key","select_option","upload_file"]}"#,
+        "action" => r#"{"type":"string","enum":["point","click","type","set_field","check","scroll","scroll_into_view","double_click","right_click","hover","press_key","select_option","upload_file"]}"#,
         "codec" => r#"{"type":"string","enum":["h264","hevc"]}"#,
         "count" => r#"{"type":"integer","minimum":1,"maximum":24}"#,
         "paths" => r#"{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":256}"#,
@@ -50,7 +50,7 @@ pub fn Tool.schema_for(tool: Tool, domain: str) -> str {
     "{\"_meta\":{\"version\":2,\"capability\":\"$domain\"},\"name\":\"${tool.name}\",\"description\":$desc,\"inputSchema\":{\"type\":\"object\",\"properties\":{$fields},\"required\":$req,\"additionalProperties\":false}}"
 }
 
-priv fn valid(key: str, v: std.json.Cursor) -> bool fails { std.json.Bad } {
+priv fn valid(key: str, v: std.json.Cursor, string_limit: u64 = 65536) -> bool fails { std.json.Bad } {
     match kind(key) {
         "boolean" => v.kind()? is .Bool,
         "integer" => v.as_u64()? <= 2147483647,
@@ -72,7 +72,7 @@ priv fn valid(key: str, v: std.json.Cursor) -> bool fails { std.json.Bad } {
         },
         _ => {
             let s = v.as_str()?
-            s.len() <= 65536 && !s.contains("\x00")
+            s.len() <= string_limit && !s.contains("\x00")
         },
     }
 }
@@ -85,7 +85,8 @@ pub fn Tool.validate(tool: Tool, args: std.json.Cursor) -> str fails { std.json.
         if seen.contains(key) || (!tool.required.contains(key) && !tool.optional.contains(key)) {
             return "Unexpected or duplicate argument: $key"
         }
-        if !(valid(key, f.value) ?? false) { return "Invalid argument: $key" }
+        let field = tool.name == "preview_act" && key == "value" && args.str_or("action","")? == "set_field"
+        if !(valid(key, f.value, if field { 262144 } else { 65536 }) ?? false) { return "Invalid argument: $key" }
         seen.push(move key)
     }
     for key in tool.required {

@@ -875,6 +875,11 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext, args: Map<str, std.jso
             }
         }
     }
+    if call.tool == "agent_cursor" {
+        let raw = match required_str(args, "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let tab = try { resolve_tab(p, grant, raw)? } catch { e => return .Err(e) }
+        return point_at(p, call, args, tab, frame_id)
+    }
     if call.tool == "click" || call.tool == "click_at" {
         let raw = match required_str(args, "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
         let point: Option<(f64,f64)> = if call.tool == "click_at" {
@@ -1423,7 +1428,8 @@ priv fn authorize_and_dispatch(mut p: LocalProvider, call: CallContext, capabili
             }
         }
     }
-    let reserve = own && write && share is .None && p.sessions.live.contains(call.session_id)
+    // Presentation respects the current writer but never claims an unowned page.
+    let reserve = own && write && tool != "agent_cursor" && share is .None && p.sessions.live.contains(call.session_id)
     if reserve && !change_writer(p.support_dir, call.session_id, tab_id, .Claim) {
         return .Err(tab_refusal(tab_id, "foreign_item", "Unable to reserve this tab for the session."))
     }

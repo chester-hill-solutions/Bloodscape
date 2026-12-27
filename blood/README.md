@@ -10,7 +10,7 @@ its README).
 
 | Package | Path | Responsibility |
 |---|---|---|
-| `crab-protocol` | `blood/protocol` | Stable IDs, session grants/capabilities (including `use:media`), 76-tool catalogue (72 agent tools + 4 native media tools), MCP revision negotiation. |
+| `crab-protocol` | `blood/protocol` | Stable IDs, session grants/capabilities (including `use:media`), 77-tool catalogue (73 agent tools + 4 native media tools), MCP revision negotiation. |
 | `crab-state` | `blood/state` | Workspace v7 model, pane layout tree, profiles/spaces/tabs/folders transitions, history, bookmarks, downloads, settings, omnibox, atomic JSON stores. |
 | `crab-agent` | `blood/agent` | Policy engine, grant/session registry, MCP wire serialisation, digest-only audit, reading projections and validation. |
 | `crab-browser` | `blood/browser` | Native WebKit adapter over `kit.call` (`preview_*`): background tabs, navigation/stop, zoom, enriched snapshots/locators, actions, evaluate, capture, bounded page text and history metadata. |
@@ -278,7 +278,7 @@ Call `ask_user`, `request_permission` and `fill_secret` individually, outside `r
   DOM outline, console/frames/wait/history, screenshots (inline/file/downscaled),
   tables, grep, form field read/write/check, point clicks, file staging, page
   waits, tabs/splits/pin/move/pane-width/restore/bulk-close, plus the four native
-  media tools. All 76 catalogue descriptors have a dispatch path.
+  media tools. All 77 catalogue descriptors have a dispatch path.
 - **Native surfaces**: background WKWebView tabs, AppKit window + address bar,
   NSAlert approval prompt, tab-bound JS dialogs/file-chooser/HTTP-auth surfaces,
   Local MCP over stdio, Unix, loopback TCP and authenticated HTTP/SSE, with a read-only Unix observer socket and private discovery files.
@@ -792,6 +792,24 @@ tabs after `state_unavailable` before deciding whether to act again.
 A failed close keeps the original WebKit document and its writer. A `run`
 publishes each step before continuing, so earlier successful steps remain
 in effect if a later one fails.
+
+### Point to something on a shared page
+
+`agent_cursor` marks a location without moving the Mac pointer, selecting
+the tab, scrolling or sending page input. Pass `tab_id` and either a live
+`handle` whose centre is visible or viewport `x` and `y` in CSS pixels.
+It requires `act:page` and follows the same shared-page safeguards as a
+click. It cannot claim an unowned tab. The result says `attached: false`
+for a background view without a pane and for an offscreen Agent tab.
+Offscreen Agent tabs stay separate from personal windows.
+
+The violet target and caption are part of the native view. A click or
+visible form action places the mark automatically. The caption names the
+action and never shows the field value. Check the action receipt to learn
+whether the page changed. The mark stays until another action replaces
+it, you interact with the page, the viewport moves, the document changes
+or access ends. Switching tabs hides it with its page. It accepts no
+clicks, never animates and adds nothing to the website.
 
 ### Check a click, key or scroll
 

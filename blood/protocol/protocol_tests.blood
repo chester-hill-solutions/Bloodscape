@@ -2,15 +2,16 @@ namespace crab.protocol
 
 test "catalog contract" {
     let all = catalog()
-    assert all.len() == 76
+    assert all.len() == 77
     assert all[0].name == "list_windows"
-    assert all[72].name == "media_probe"
+    assert all[73].name == "media_probe"
+    assert capability_for_tool("agent_cursor") == .Some(.ActPage)
     assert capability_for_tool("explain_last_action") == .Some(.ReadSidebar)
     assert capability_for_tool("set_muted") == .Some(.ActTabsOwn)
     let alpha: Vec<str> = []
     for t in all.clone() { alpha.push(t.name.clone()) }
     alpha.sort()
-    assert alpha[0] == "answer_turn"
+    assert alpha[0] == "agent_cursor"
     assert alpha[alpha.len() - 1] == "wait_for_selector"
     assert alpha.contains("list_bookmarks")
     for t in all.clone() {
@@ -21,12 +22,12 @@ test "catalog contract" {
     assert capability_for_tool("person_turn") is .None
     assert descriptor("nope") is .None
     assert journey_tools().len() == 16
-    assert interaction_tools().len() == 24
+    assert interaction_tools().len() == 25 && interaction_tools().contains("agent_cursor")
     assert osr_only_tools().len() == 5
     assert cef_journey_tools().len() == 17
     assert cef_tools().len() == 29
     assert headless_tools().len() == 27
-    assert tab_action_tools().len() == 9
+    assert tab_action_tools().len() == 10 && tab_action_tools().contains("agent_cursor")
 }
 
 test "input schemas describe the guarded click and content-free evidence" {

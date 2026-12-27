@@ -169,7 +169,7 @@ test "wire revision gates" {
         .Some(v) => {
             let tools_val: Option<std.json.Value> = try { .Some(v.get("tools")?) } catch { NotFound { .. } => .None }
             match tools_val {
-                .Some(tools) => { assert tools.len() == 76 }
+                .Some(tools) => { assert tools.len() == 77 }
                 .None => assert false
             }
         }

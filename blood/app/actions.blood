@@ -99,6 +99,32 @@ priv fn viewport_point(args: Map<str, std.json.Value>) -> (f64,f64) fails { Prov
     (x,y)
 }
 
+@derive(std.Json)
+priv struct MarkerReply {
+    changed: bool
+    attached: bool
+}
+
+priv fn point_at(p: LocalProvider, call: CallContext, args: Map<str, std.json.Value>, tab: str, frame: str) -> Result<crab.protocol.ToolResult, ProviderError> needs { kit.Native } {
+    let point = if args.contains("handle") {
+        if args.len() != 2 { return .Err(provider_error("invalid_argument", "Supply a handle or viewport coordinates, not both.")) }
+        let handle = arg_str(args, "handle") ?? ""
+        ",\"locator\":${std.json.encode(handle)}${crab.browser.frame_args(frame)}"
+    } else {
+        let (x,y) = try { viewport_point(args)? } catch { e => return .Err(e) }
+        if args.len() != 3 { return .Err(provider_error("invalid_argument", "Supply only tab_id and the viewport coordinates x and y.")) }
+        ",\"x\":$x,\"y\":$y"
+    }
+    if crab.browser.tab_index(p.engine,tab).is_none() {
+        return .Err(provider_error("no_such_tab", "Read the live page before pointing to a target."))
+    }
+    let response = kit.call("preview_act","{\"action\":\"point\",\"tabId\":${std.json.encode(tab)}$point}")
+    if extra_native_error(response) is .Some(e) { return .Err(e) }
+    let marker = std.json.decode<MarkerReply>(response) ?? return .Err(provider_error("unavailable", "The browser could not verify the marker."))
+    let data = "{\"tab_id\":${std.json.encode(tab)},\"marked\":true,\"attached\":${marker.attached}}"
+    .Ok(state_result(call, data, "Native marker set. No input was sent. A detached or offscreen page stays in the background.", "marker_set", marker.changed))
+}
+
 // Native wheel events take whole pixels. A fractional delta must not turn
 // into zero or produce a different movement in an embedded view.
 priv fn wheel_delta(args: Map<str, std.json.Value>, key: str) -> f64 fails { ProviderError } {

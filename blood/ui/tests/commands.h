@@ -66,6 +66,16 @@ static NSDictionary *RunCLI(NSString *executable, NSArray *args) {
     return data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
 }
 
+static NSView *AgentMarker(WKWebView *web) {
+    NSView *marker = nil;
+    for (NSView *view in web.subviews) {
+        if (![view isKindOfClass:NSClassFromString(@"BNKAgentMarker")]) continue;
+        CHECK(!marker && view.clipsToBounds && !view.acceptsFirstResponder && view.isAccessibilityElement);
+        marker = view;
+    }
+    return marker;
+}
+
 // The actual stdio client, UI socket and WebKit document participate. All
 // pages are inline fixtures, with no contact to a web server.
 static void TestSharedPage(CrabWindowController *ui, NSDictionary *writer,
@@ -105,12 +115,16 @@ static void TestSharedPage(CrabWindowController *ui, NSDictionary *writer,
         return result;
     };
     NSDictionary *field = @{@"selector":@"#note"}, *edit = @{@"selector":@"#note", @"value":@"written"};
+    NSDictionary *point = @{@"x":@2.5, @"y":@2.0};
+    CHECK([call(@"agent_cursor",point)[@"code"] isEqual:@"fresh_read_required"] && !AgentMarker(web));
     CHECK([call(@"set_field",edit)[@"code"] isEqual:@"fresh_read_required"]);
     CHECK([call(@"get_field",field).description containsString:@"draft"]);
     CHECK([call(@"set_field",edit)[@"tool"] isEqual:@"set_field"]);
+    CHECK([AgentMarker(web).accessibilityLabel isEqual:@"Agent filled"]);
     CHECK([call(@"get_field",field).description containsString:@"written"]);
     CHECK([call(@"get_console",@{}).description containsString:@"First message"]);
     load(@"Replacement");
+    CHECK(!AgentMarker(web));
     CHECK([call(@"set_field",edit)[@"code"] isEqual:@"fresh_read_required"]);
     CHECK([call(@"wait_for_selector",field)[@"tool"] isEqual:@"wait_for_selector"]);
     CHECK([call(@"set_field",edit)[@"code"] isEqual:@"fresh_read_required"]);
@@ -119,6 +133,7 @@ static void TestSharedPage(CrabWindowController *ui, NSDictionary *writer,
     CHECK([call(@"get_field",field).description containsString:@"draft"]);
     Choose(window,^{
         CHECK([call(@"set_field",edit)[@"code"] isEqual:@"person_busy"]);
+        CHECK([call(@"agent_cursor",point)[@"code"] isEqual:@"person_busy"] && !AgentMarker(web));
     });
     CHECK([window makeFirstResponder:ui->_address]);
     NSTextView *editor = (id)ui->_address.currentEditor;
@@ -128,6 +143,7 @@ static void TestSharedPage(CrabWindowController *ui, NSDictionary *writer,
     NSString *text = editor.string.copy;
     CHECK([call(@"get_page_text",@{}).description containsString:@"Local report"]);
     CHECK([call(@"set_field",edit)[@"code"] isEqual:@"person_busy"]);
+    CHECK([call(@"agent_cursor",point)[@"code"] isEqual:@"person_busy"] && !AgentMarker(web));
     CHECK([window.firstResponder isEqual:editor] && [editor.string isEqual:text] && editor.hasMarkedText &&
           NSEqualRanges(editor.markedRange,marked) && NSEqualRanges(editor.selectedRange,selection));
     [editor unmarkText];
@@ -181,6 +197,7 @@ static void TestSharedPage(CrabWindowController *ui, NSDictionary *writer,
     CHECK([call(@"get_field",field).description containsString:@"draft"]);
     CHECK([PageString(web,@"note.focus();note.setSelectionRange(1,4);document.activeElement.id") isEqual:@"note"]);
     CHECK([call(@"set_field",edit)[@"code"] isEqual:@"person_busy"]);
+    CHECK([call(@"agent_cursor",point)[@"code"] isEqual:@"person_busy"] && !AgentMarker(web));
     CHECK([PageString(web,@"[note.value,note.selectionStart,note.selectionEnd].join(',')") isEqual:@"draft,1,4"]);
     CHECK([PageString(web,@"note.blur();getSelection().selectAllChildren(document.querySelector('p'));getSelection().toString()")
         isEqual:@"Local report"]);
@@ -216,10 +233,28 @@ static void TestSharedPage(CrabWindowController *ui, NSDictionary *writer,
     NSDictionary *buttons = call(@"get_element_handles",@{@"selector":@"#check"});
     NSString *button = [buttons[@"data"][@"elements"] firstObject][@"handle"];
     CHECK(button.length);
+    NSResponder *focus = window.firstResponder;
+    NSString *markup = PageString(web,@"document.documentElement.outerHTML");
+    NSDictionary *pointed = call(@"agent_cursor",point);
+    CHECK([pointed[@"data"][@"attached"] isEqual:@YES] && [pointed[@"outcome"][@"evidence"] isEqual:@"marker_set"]);
+    NSView *marker = AgentMarker(web);
+    CHECK([marker.accessibilityLabel isEqual:@"Agent pointed"] && NSEqualRects(marker.frame,web.bounds));
+    CHECK(NSEqualPoints([[marker valueForKey:@"target"] pointValue],NSMakePoint(2.5*web.pageZoom,2*web.pageZoom)));
+    CHECK([marker hitTest:NSMakePoint(3,3)] == nil && !marker.layer.animationKeys.count);
+    CHECK([PageString(web,@"document.documentElement.outerHTML") isEqual:markup] && window.firstResponder == focus);
+    CHECK([call(@"agent_cursor",point)[@"outcome"][@"changed"] isEqual:@NO] && AgentMarker(web)==marker);
+    CHECK([call(@"agent_cursor",@{@"handle":button})[@"outcome"][@"changed"] isEqual:@YES]);
+    CHECK([PageString(web,@"check.textContent") isEqual:@"Ready"] && window.firstResponder == focus);
+    NSEvent *person = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
+        location:[web convertPoint:NSMakePoint(50,50) toView:nil] modifierFlags:0 timestamp:0
+        windowNumber:window.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1];
+    RememberLinkInput((id)window,person);
+    CHECK(!AgentMarker(web) && window.firstResponder == focus);
     NSDictionary *clicked = call(@"click",@{@"handle":button});
     CHECK([clicked[@"data"][@"delivered"] boolValue] && [clicked[@"outcome"][@"changed"] boolValue] &&
           [clicked[@"outcome"][@"evidence"] isEqual:@"dom_changed"]);
     CHECK([PageString(web,@"[document.activeElement.tagName,check.textContent].join()") isEqual:@"BODY,Done"]);
+    CHECK([AgentMarker(web).accessibilityLabel isEqual:@"Agent clicked"] && window.firstResponder == focus);
     // A handler can do work with no visible change. Preserve delivery and
     // require a fresh shared read before the next write, even inside stdio.
     CHECK([PageString(web,@"window.hits=0;check.onclick=()=>window.hits++;'set'") isEqual:@"set"]);
@@ -228,9 +263,11 @@ static void TestSharedPage(CrabWindowController *ui, NSDictionary *writer,
           [unchanged[@"outcome"][@"delivered"] boolValue] && ![unchanged[@"retryable"] boolValue]);
     CHECK([call(@"click",@{@"handle":button})[@"code"] isEqual:@"fresh_read_required"]);
     CHECK([PageString(web,@"String(window.hits)") isEqual:@"1"]);
+    CHECK([AgentMarker(web).accessibilityLabel isEqual:@"Agent clicked"]);
     CHECK([call(@"get_field",field)[@"tool"] isEqual:@"get_field"]);
     CHECK([call(@"scroll",@{@"delta_y":@120})[@"outcome"][@"evidence"] isEqual:@"scrolled"]);
     CHECK([PageString(web,@"String(scrollY)") isEqual:@"120"]);
+    Until(^BOOL{ return !AgentMarker(web); });
     CHECK([call(@"scroll",@{@"delta_y":@-120})[@"outcome"][@"evidence"] isEqual:@"scrolled"]);
     NSDictionary *nodes = call(@"get_element_handles",field);
     NSString *handle = [nodes[@"data"][@"elements"] firstObject][@"handle"];
@@ -241,11 +278,14 @@ static void TestSharedPage(CrabWindowController *ui, NSDictionary *writer,
     NSDictionary *key = @{@"handle":handle, @"key":@"Enter"};
     CHECK([call(@"press_key",key)[@"code"] isEqual:@"not_actionable"]);
     NSDictionary *append = @{@"handle":handle,@"text":@"!"};
+    CHECK([call(@"agent_cursor",point)[@"data"][@"attached"] isEqual:@NO] && !web.window && AgentMarker(web));
     CHECK([call(@"type_text",append).description containsString:@"written!"]);
+    CHECK([AgentMarker(web).accessibilityLabel isEqual:@"Agent typed"]);
     CHECK([PageString(web,@"document.activeElement.tagName") isEqual:@"BODY"]);
     CHECK(!web.window && window.firstResponder == responder && [ui->_activeTab isEqual:prior]);
     CHECK([window makeFirstResponder:nil]);
     SelectTab(ui,tid);
+    CHECK([AgentMarker(web).accessibilityLabel isEqual:@"Agent typed"] && AgentMarker(web).window == window);
     CHECK([window makeFirstResponder:web]);
     // The agent commits a real WebKit navigation; supply the response
     // inline so this standalone test never resolves a network address.
@@ -266,15 +306,29 @@ static void TestSharedPage(CrabWindowController *ui, NSDictionary *writer,
     class_replaceMethod(CrabWebView.class,sel,original,method_getTypeEncoding(method));
     imp_removeBlock(fixture);
     CHECK([receipt[@"tool"] isEqual:@"navigate"] && [receipt[@"data"][@"settled"] boolValue]);
-    CHECK([web.URL.absoluteString isEqual:nextURL] && !web.sharedRead);
+    CHECK([web.URL.absoluteString isEqual:nextURL] && !web.sharedRead && !AgentMarker(web));
     CHECK([call(@"set_field",edit)[@"code"] isEqual:@"fresh_read_required"]);
     CHECK([call(@"get_page_text",@{}).description containsString:@"Next report"]);
     CHECK([call(@"type_text",append)[@"code"] isEqual:@"no_such_frame"]);
     CHECK([call(@"set_field",edit)[@"tool"] isEqual:@"set_field"]);
+    CHECK([call(@"agent_cursor",point)[@"data"][@"attached"] isEqual:@YES] && AgentMarker(web));
+    CHECK(UpdateCooperation(^BOOL(NSMutableDictionary *root, NSMutableArray *shares) {
+        (void)shares;
+        root[@"paused"] = @YES;
+        return YES;
+    }));
+    CHECK(!AgentMarker(web) && [call(@"agent_cursor",point)[@"code"] isEqual:@"paused"]);
+    CHECK(UpdateCooperation(^BOOL(NSMutableDictionary *root, NSMutableArray *shares) {
+        (void)shares;
+        root[@"paused"] = @NO;
+        return YES;
+    }));
+    CHECK([call(@"get_page_text",@{})[@"tool"] isEqual:@"get_page_text"]);
+    CHECK([call(@"agent_cursor",point)[@"data"][@"attached"] isEqual:@YES] && AgentMarker(web));
     [ui closeTab:nil];
-    CHECK(!ShareInRoot(LoadCooperationRoot(),tid));
+    CHECK(!ShareInRoot(LoadCooperationRoot(),tid) && !AgentMarker(web));
     SelectTab(ui,prior);
-    puts("Shared page: real writer, navigation, same-URL replacement, fresh reads, protected input and detached tabs passed.");
+    puts("Shared page: real writer, native markers, navigation, same-URL replacement, fresh reads, protected input and detached tabs passed.");
 }
 
 // Both the agent bridge and the account panel exchange newline-delimited

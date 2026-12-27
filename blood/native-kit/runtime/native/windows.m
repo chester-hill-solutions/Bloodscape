@@ -31,6 +31,7 @@ Object Handoff(BNKTab *tab, BOOL show) {
     if (!tab.persistent) return Problem(@"policy",@"Handoff requires a persistent profile");
     if (!tab.window && tab.web.superview) return Failure(@"Detach the embedded view first");
     if (tab.handoff != show || (tab.window.visible && !tab.offscreen) != show) {
+        ClearAgentMarker(tab);
         Present(tab,!show);
         tab.handoff = show;
         [tab event:show ? @"handoff.shown" : @"handoff.hidden" data:@{}];

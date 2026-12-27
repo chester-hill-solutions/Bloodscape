@@ -1871,10 +1871,17 @@ static NSDictionary *LoadCooperationRoot(void) {
 }
 
 static NSDictionary *gCooperation = nil;
+static NSDictionary *ShareInRoot(NSDictionary *root, NSString *tabId);
 
 static void RefreshCooperation(void) {
     NSDictionary *latest = LoadCooperationRoot() ?: @{};
     if ([latest isEqual:gCooperation]) return;
+    for (NSDictionary *prior in gCooperation[@"shares"]) {
+        NSString *tid = prior[@"tabID"];
+        if (![prior isEqual:ShareInRoot(latest,tid)] || [latest[@"paused"] boolValue] ||
+            [latest[@"agentsPaused"] boolValue] || ![latest[@"agentEpoch"] isEqual:gCooperation[@"agentEpoch"]])
+            BNKClearAgentMarker(tid);
+    }
     gCooperation = latest;
     for (CrabWindowController *browser in gWindows) [browser->_table reloadData];
 }
@@ -2026,6 +2033,7 @@ static void FlushRevocations(void) {
 }
 
 static void InvalidateSharedRead(CrabWebView *web) {
+    BNKClearAgentMarker(web.tabID);
     web.shareRevision++;
     NSDictionary *grant = web.sharedRead[@"grant"];
     if (!grant) return;
@@ -2037,6 +2045,7 @@ static void InvalidateSharedRead(CrabWebView *web) {
 
 static void RevokeShare(NSDictionary *share) {
     if (!share) return;
+    BNKClearAgentMarker(share[@"tabID"]);
     if (!gRevokedShares) gRevokedShares = [NSMutableDictionary dictionary];
     gRevokedShares[share[@"tabID"]] = share;
     FlushRevocations();
@@ -7669,8 +7678,14 @@ static void SharedPageCall(NSDictionary *scope, NSString *name, NSDictionary *ar
             ![document isEqual:BNKMainDocument(tid)] || ![address isEqual:web.URL])) return fresh;
         return nil;
     };
+    BOOL inputAction = [name isEqual:@"preview_act"];
+    NSUInteger before = gInputRevision;
     Reply finish = ^(Object result) {
         NSDictionary *issue = check(navigate);
+        if (inputAction && (issue || before != gInputRevision || SharedPageBusy(web))) {
+            BNKClearAgentMarker(tid);
+            if (!issue && [args[@"action"] isEqual:@"point"]) issue = busy;
+        }
         if (issue) return done(issue);
         if (read && result && !result[@"error"])
             web.sharedRead = @{@"grant":grant, @"document":document, @"address":address};
