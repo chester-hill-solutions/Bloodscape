@@ -2,9 +2,21 @@
 
 static Object Key(BNKTab *tab, Object args) {
     NSDictionary *keys = @{@"Enter":@[@36,@"\r"], @"Tab":@[@48,@"\t"], @"Escape":@[@53,@"\033"],
+        @"Backspace":@[@51,@"\177"], @"Home":@[@115,@"\uf729"], @"End":@[@119,@"\uf72b"],
+        @"PageUp":@[@116,@"\uf72c"], @"PageDown":@[@121,@"\uf72d"],
         @"ArrowLeft":@[@123,@"\uf702"], @"ArrowRight":@[@124,@"\uf703"],
         @"ArrowUp":@[@126,@"\uf700"], @"ArrowDown":@[@125,@"\uf701"], @"Space":@[@49,@" "]};
-    NSArray *key = keys[args[@"key"]];
+    NSString *name = args[@"key"];
+    NSArray *key = keys[name];
+    BOOL printable = !key;
+    if (!key && name.length && NSEqualRanges([name rangeOfComposedCharacterSequenceAtIndex:0],NSMakeRange(0,name.length)) &&
+        [name rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location==NSNotFound) {
+        // macOS virtual key codes follow physical positions. Use an
+        // unmapped code for text without a corresponding ANSI position.
+        NSString *positions = @"asdfhgzxcv§bqweryt123465=97-80]ou[ip\rlj'k;\\,/nm.\t `";
+        NSRange index = [positions rangeOfString:name.lowercaseString];
+        key = @[@(index.location==NSNotFound ? 0xff : index.location),name];
+    }
     if (!key) return Failure(@"Unknown key");
     NSDictionary *masks = @{@"Shift":@(NSEventModifierFlagShift), @"Control":@(NSEventModifierFlagControl),
         @"Option":@(NSEventModifierFlagOption), @"Command":@(NSEventModifierFlagCommand)};
@@ -13,11 +25,19 @@ static Object Key(BNKTab *tab, Object args) {
         if (!masks[name]) return Failure(@"Unknown modifier");
         flags |= [masks[name] unsignedLongLongValue];
     }
-    [tab.window makeFirstResponder:tab.web];
+    NSString *characters = key[1];
+    if (printable && (flags & NSEventModifierFlagShift)) {
+        NSString *plain = @"`1234567890-=[]\\;',./";
+        NSString *shifted = @"~!@#$%^&*()_+{}|:\"<>?";
+        NSRange index = [plain rangeOfString:name];
+        if (index.location != NSNotFound) characters = [shifted substringWithRange:index];
+        else if (name.uppercaseString.length==name.length) characters = name.uppercaseString;
+    }
+    if (![tab.window makeFirstResponder:tab.web]) return Problem(@"not_actionable",@"The page did not accept keyboard focus.");
     for (NSUInteger i=0; i<2; i++) {
         NSEvent *event = [NSEvent keyEventWithType:i ? NSEventTypeKeyUp : NSEventTypeKeyDown location:NSZeroPoint
             modifierFlags:flags timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:tab.window.windowNumber
-            context:nil characters:key[1] charactersIgnoringModifiers:key[1] isARepeat:NO keyCode:[key[0] unsignedShortValue]];
+            context:nil characters:characters charactersIgnoringModifiers:characters isARepeat:NO keyCode:[key[0] unsignedShortValue]];
         if (i) [tab.web keyUp:event];
         else [tab.web keyDown:event];
     }
@@ -97,6 +117,60 @@ static void FramePoint(BNKTab *tab, NSDictionary *routes, NSString *key, Object 
     });
 }
 
+// A new document can retire the isolated world before it acknowledges the
+// event. Check only events that followed this delivery, leaving the queue for
+// the browser's usual notices. A pending load gets its own bounded interval.
+static void InputReceipt(BNKTab *tab, Object prior, Object point, NSString *effect, double deadline, Reply done) {
+    if (![effect isEqual:@"target_missed"]) {
+        for (Object event in tab.events.reverseObjectEnumerator) {
+            if (event == prior) break;
+            NSString *type = event[@"type"];
+            if ([type isEqual:@"download.started"]) { effect = @"download_started"; break; }
+            if ([type isEqual:@"dialog.opened"] || [type isEqual:@"surface.opened"] || [type isEqual:@"popup.opened"]) {
+                effect = @"surface_opened";
+                break;
+            }
+            if ([type isEqual:@"navigation.finished"]) { effect = @"navigation_finished"; break; }
+            if ([type isEqual:@"navigation.failed"]) {
+                effect = [event[@"data"][@"blocked"] boolValue] ? @"navigation_blocked" : @"navigation_failed";
+                break;
+            }
+            if ([type isEqual:@"process.terminated"]) { effect = @"interrupted"; break; }
+            if ([type isEqual:@"navigation.started"]) {
+                if (NSProcessInfo.processInfo.systemUptime < deadline) {
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,30*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+                        InputReceipt(tab,prior,point,effect,deadline,done);
+                    });
+                    return;
+                }
+                effect = @"navigation_started";
+                break;
+            }
+        }
+    }
+    NSMutableDictionary *value = point.mutableCopy;
+    value[@"effect"] = effect;
+    done(@{@"status":tab.status, @"value":value});
+}
+
+// Offscreen responders queue real events. Never retry delivery if a dialog,
+// process exit or navigation suspends the original acknowledgement.
+static void ObserveInput(BNKTab *tab, Object options, Object point, Object leaf, double expiry, Reply done) {
+    Object prior = tab.events.lastObject;
+    Object result = [options[@"action"] isEqual:@"press_key"] ? Key(tab,options) : Pointer(tab,options,point);
+    if (result[@"error"]) return done(result);
+    Object location = @{@"x":point[@"x"],@"y":point[@"y"],@"role":leaf[@"role"] ?: @"",@"coordinates":@"tab_viewport"};
+    double deadline = MIN(expiry-0.05, NSProcessInfo.processInfo.systemUptime+2);
+    Reply finish = Deadline(0.85, ^(Object ack) {
+        NSString *effect = [ack[@"value"] isKindOfClass:NSString.class] ? ack[@"value"] : @"unobserved";
+        InputReceipt(tab,prior,location,effect,deadline,^(Object receipt) {
+            done(@{@"dispatch":@"responder",@"status":receipt[@"status"],@"value":receipt[@"value"]});
+        });
+    });
+    PageScript(tab,@"const input=globalThis.bnkInput; if(input?.id!==options.inputId)return null;"
+         "delete globalThis.bnkInput;return await input.completed;",options,YES,finish);
+}
+
 void Input(BNKTab *tab, Object args, NSString *script, Reply done) {
     NSString *action = args[@"action"];
     BOOL upload = [action isEqual:@"upload_file"];
@@ -115,12 +189,18 @@ void Input(BNKTab *tab, Object args, NSString *script, Reply done) {
     }
     NSMutableDictionary *options = args.mutableCopy;
     options[@"native"] = @(native);
+    if (native) options[@"inputId"] = NSUUID.UUID.UUIDString;
     double expiry = NSProcessInfo.processInfo.systemUptime + [args[@"timeoutMs"] ?: @15000 doubleValue]/1000;
+    Object prior = tab.events.lastObject;
     PageScript(tab,script,options,YES,^(Object result) {
+        if (!native && !result[@"error"] && [@[@"click",@"double_click",@"scroll"] containsObject:action]) {
+            Object point = result[@"value"];
+            return InputReceipt(tab,prior,point,point[@"effect"],0,done);
+        }
         if (result[@"error"] || (!native && !scrollTo)) return done(result);
         if (NSProcessInfo.processInfo.systemUptime >= expiry) return done(Problem(@"timeout",@"Input timed out"));
-        if (key) return done(Key(tab,args));
         Object value = result[@"value"];
+        if (key) return ObserveInput(tab,options,value,value,expiry,done);
         FramePoint(tab,tab.frameRoutes,args[@"frameId"],options,value,^(Object point) {
             if (point[@"error"]) return done(point);
             if (NSProcessInfo.processInfo.systemUptime >= expiry) return done(Problem(@"timeout",@"Input timed out"));
@@ -128,6 +208,7 @@ void Input(BNKTab *tab, Object args, NSString *script, Reply done) {
                 double zoom = tab.web.pageZoom;
                 NSPoint center = NSMakePoint([point[@"x"] doubleValue]*zoom,[point[@"y"] doubleValue]*zoom);
                 return done(@{@"box":value[@"box"],@"scroll_x":value[@"scrollX"],@"scroll_y":value[@"scrollY"],
+                    @"changed":point[@"scrolled"] ?: @NO,
                     @"in_viewport":NSPointInRect(center,tab.web.bounds) ? @YES : @NO});
             }
             if (upload) {
@@ -147,16 +228,8 @@ void Input(BNKTab *tab, Object args, NSString *script, Reply done) {
                 if (status[@"error"]) tab.uploadReply(status);
                 return;
             }
-            Object status = Pointer(tab,args,point);
-            if (status[@"error"] || ![value[@"waitForMouseUp"] boolValue]) return done(status);
-            Object delivered = @{@"dispatch":@"responder",@"value":@{@"x":point[@"x"],@"y":point[@"y"],
-                @"role":value[@"role"] ?: @"", @"coordinates":@"tab_viewport"}};
-            // WebKit can queue mouseUp behind a renderer round trip. Navigation
-            // after the click may already have replaced that isolated world.
-            PageScript(tab,@"return await globalThis.bnkMouseUp",options,YES,^(Object acknowledgement) {
-                (void)acknowledgement;
-                done(delivered);
-            });
+            if ([action isEqual:@"hover"]) return done(Pointer(tab,args,point));
+            ObserveInput(tab,options,point,value,expiry,done);
         });
     });
 }

@@ -186,17 +186,34 @@ pub fn redact_shapes(raw: str) -> str {
 // A live field reply can repeat a value in characters, result.value,
 // diff.after or a page error. A truncated JSON prefix cannot be filtered
 // reliably. Keep the outcome and target, and never quote the journal itself.
-priv enum JournalContent { Preview, TextInput, Form, Metadata }
+priv enum JournalContent { Preview, TextInput, Target, Metadata }
 
 priv fn journal_content(tool: str) -> JournalContent {
     match tool {
         "type_text" | "set_field" | "fill" => .TextInput
-        "get_field" | "check" | "select_option" | "press_key" | "handle_dialog" | "get_dialog" | "upload_file" => .Form
+        "get_field" | "check" | "select_option" | "press_key" | "handle_dialog" | "get_dialog" | "upload_file" |
+        "element_at_point" | "click" | "click_at" | "scroll" | "scroll_into_view" => .Target
         "run" | "get_journal" | "explain_last_action" | "answer_turn" | "get_person_turns" | "select_page_session" |
         "ask_user" | "request_permission" | "report_activity" | "send_feedback" | "submit_work" |
         "list_work" | "fill_secret" | "unknown_tool" => .Metadata
         _ => .Preview
     }
+}
+
+// The provider and journal must agree on which refusals are browser codes.
+// Neither a successful result nor a site error may supply a code by spelling.
+pub fn denial_code(code: str) -> bool {
+    match code {
+        "denied" | "foreign_item" | "foreign_space" | "paused" | "fresh_read_required" |
+        "stale_approval" | "stale_authority" | "origin_changed" | "forbidden_field" | "private_session" => true
+        _ => false
+    }
+}
+
+priv fn journal_preview(content: JournalContent, outcome: str, raw: str) -> str {
+    if content is .Preview { return truncate_bytes(redact_shapes(raw), 2048) }
+    if content is .Target && outcome == "denied" && denial_code(raw) { return raw.clone() }
+    ""
 }
 
 priv fn input_size(raw: str, stored: bool) -> str {
@@ -346,7 +363,7 @@ pub fn append_entry(support: str, session_id: str, tool: str, call_id: str, args
         arguments: redact_arguments(name, args_json),
         outcome: outcome.clone(),
         duration_ms: duration_ms,
-        result_preview: if journal_content(name) is .Preview { truncate_bytes(redact_shapes(preview_raw), 2048) } else { "" },
+        result_preview: journal_preview(journal_content(name), outcome, preview_raw),
         steps: redact_steps(name, attempted),
     }
     let line = std.json.encode(entry)
@@ -372,7 +389,7 @@ pub fn read_entries(support: str, session_id: str, limit: u64) -> Vec<JournalEnt
         // keystroke or dialog arguments. Preserve existing input byte counts.
         let content = journal_content(e.tool)
         if !(content is .Preview) {
-            e.result_preview = ""
+            e.result_preview = journal_preview(content, e.outcome, e.result_preview)
             e.arguments = redact_arguments(e.tool, e.arguments, true)
         }
         for step in mut e.steps {

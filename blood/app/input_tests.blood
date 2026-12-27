@@ -1,0 +1,314 @@
+namespace crab.app
+
+// These exercise WebKit's actual offscreen responder, including events that
+// move focus, selection or a control without changing rendered body text.
+priv fn input_target(p: LocalProvider, selector: str) -> str needs { kit.Native } fails { crab.browser.EngineError } {
+    let rows = p.engine.elements("si_agent", .Some(selector.clone()), 2)?
+    assert rows.len() == 1
+    rows[0].handle.clone()
+}
+
+test "click receipts distinguish focus, checked state, DOM changes and no visible effect" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let _ = mode_session(mut p, "test")
+        let tab = "si_agent"
+        let _ = p.engine.open_tab(tab, "about:blank", .None)?
+        defer p.engine.close_tab(tab)
+        let _ = p.engine.evaluate_value(tab, r#"(() => {
+            document.body.innerHTML = `<p>unlogged-before</p><input id="edit">
+                <input type="checkbox" id="toggle">
+                <button id="status" onclick="this.setAttribute('aria-pressed','true')">Start</button>
+                <div id="plain" onclick="window.hits++" style="width:90px;height:40px">Click</div>`;
+            window.hits = 0;
+            return true;
+        })()"#)?
+        for (selector, effect) in [("#edit","focus_changed"),("#toggle","control_changed"),("#status","dom_changed")] {
+            let handle = input_target(p, selector)?
+            let args = "{\"tab_id\":\"si_agent\",\"handle\":${std.json.encode(handle)},\"diff\":\"none\"}"
+            let result = call(mut p, "click", args, "click")?
+            let .Some(receipt) = result.outcome else { assert false; return }
+            assert receipt.delivered && receipt.changed && receipt.verified == .Dom
+            assert receipt.evidence == effect
+            assert !result.data.contains("diff") && !result.data.contains("unlogged")
+        }
+        assert p.engine.evaluate_value(tab, "toggle.checked")?.as_bool() == .Some(true)
+        let _ = p.engine.evaluate_value(tab, "(() => { document.activeElement.blur();return true; })()")?
+        let handle = input_target(p, "#plain")?
+        let args = "{\"tab_id\":\"si_agent\",\"handle\":${std.json.encode(handle)}}"
+        let .Err(issue) = call(mut p, "click", args, "still") else { assert false; return }
+        assert issue.code == "no_observable_effect" && !issue.retryable
+        assert issue.outcome is .Some(o) && o.delivered && !o.changed && o.verified == .None
+        assert p.engine.evaluate_value(tab, "hits")?.as_u64() == .Some(1)
+        let retained = explanation(mut p, "test")?
+        assert retained.get("outcome")? == std.json.Value.parse(std.json.encode(issue.outcome))?
+        assert !std.json.encode(retained).contains("unlogged")
+    }
+}
+
+test "point reads guard a later click against a replacement and covered handles" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let tab = "si_agent"
+        let _ = p.engine.open_tab(tab, "about:blank", .None)?
+        defer p.engine.close_tab(tab)
+        let _ = p.engine.evaluate_value(tab, r#"(() => {
+            document.body.innerHTML = `<p>unlogged-body-text</p><button id="target" style="position:fixed;left:0;top:0;width:100px;height:60px"
+                onclick="window.hits++;this.textContent='Updated'" ondblclick="window.doubles++">Click</button>`;
+            window.hits = window.doubles = 0;
+            return true;
+        })()"#)?
+        let point = r#"{"tab_id":"si_agent","x":20,"y":20}"#
+        let read = call(mut p, "element_at_point", point, "read")?
+        let target = std.json.Value.parse(read.data)?.get("target")?
+        let handle = target.get("handle")?.as_str() ?? ""
+        assert handle == input_target(p, "#target")?
+        let click = "{\"tab_id\":\"si_agent\",\"x\":20,\"y\":20,\"handle\":${std.json.encode(handle)},\"click_count\":2}"
+        let result = call(mut p, "click_at", click, "point")?
+        assert result.outcome is .Some(o) && o.delivered && o.changed
+        assert !result.data.contains("unlogged") && result.data.contains("\"changed\":true")
+        assert p.engine.evaluate_value(tab, "hits===2 && doubles===1")?.as_bool() == .Some(true)
+        let _ = p.engine.evaluate_value(tab, "(() => { target.insertAdjacentHTML('afterend',target.outerHTML.replace('target','cover'));return true; })()")?
+        let .Err(moved) = call(mut p, "click_at", click, "moved") else { assert false; return }
+        assert moved.code == "target_changed" && !moved.retryable
+        let by_handle = "{\"tab_id\":\"si_agent\",\"handle\":${std.json.encode(handle)}}"
+        let .Err(covered) = call(mut p, "click", by_handle, "covered") else { assert false; return }
+        assert covered.code == "not_actionable"
+        let _ = p.engine.evaluate_value(tab, "(() => { cover.remove();target.disabled=true;return true; })()")?
+        assert call(mut p, "click_at", point, "disabled").is_err()
+        let _ = p.engine.evaluate_value(tab, "(() => { target.replaceWith(target.cloneNode(true));target.disabled=false;return true; })()")?
+        assert call(mut p, "click_at", click, "gone").is_err()
+        assert call(mut p, "click_at", r#"{"tab_id":"si_agent","x":99999,"y":99999}"#, "outside").is_err()
+        assert p.engine.evaluate_value(tab, "hits")?.as_u64() == .Some(2)
+    }
+}
+
+test "keys verify their target and malformed chords never turn into unmodified keys" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let tab = "si_agent"
+        let _ = p.engine.open_tab(tab, "about:blank", .None)?
+        defer p.engine.close_tab(tab)
+        let _ = p.engine.evaluate_value(tab, r#"(() => {
+            document.body.innerHTML = `<input id="edit" value="unlogged-value"><input id="secret" type="password">`;
+            window.presses = 0;
+            document.addEventListener('keydown',()=>window.presses++);
+            edit.focus(); edit.setSelectionRange(1,1);
+            return true;
+        })()"#)?
+        let edit = input_target(p, "#edit")?
+        let body = "{\"tab_id\":\"si_agent\",\"handle\":${std.json.encode(edit)},\"key\":\"ArrowRight\""
+        for invalid in ["null","\"shipt\"","\"ctrl,unknown\"","\"ctrl,control\"","\"ctrl,,cmd\"","42"] {
+            assert call(mut p, "press_key", "$body,\"modifiers\":$invalid}", "bad").is_err()
+        }
+        assert p.engine.evaluate_value(tab, "presses")?.as_u64() == .Some(0)
+        let key = call(mut p, "press_key", "$body}", "key")?
+        assert key.outcome is .Some(o) && o.changed && o.evidence == "selection_changed"
+        assert !key.data.contains("unlogged")
+        assert p.engine.evaluate_value(tab, "edit.selectionStart")?.as_u64() == .Some(2)
+        let typed = call(mut p, "press_key", "${body.replace("ArrowRight","x")}}", "shortcut")?
+        assert typed.outcome is .Some(o) && o.changed && o.evidence == "control_changed"
+        let secret = input_target(p, "#secret")?
+        let args = "{\"tab_id\":\"si_agent\",\"handle\":${std.json.encode(secret)},\"key\":\"z\"}"
+        let protected = call(mut p, "press_key", args, "protected")?
+        assert protected.outcome is .Some(o) && !o.changed && o.verified == .None && o.evidence == "protected_input_delivered"
+        assert !protected.data.contains("\"z\"")
+    }
+}
+
+test "scroll outcomes distinguish viewport movement, an edge and an already visible control" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let tab = "si_agent"
+        let _ = p.engine.open_tab(tab, "about:blank", .None)?
+        defer p.engine.close_tab(tab)
+        let _ = p.engine.evaluate_value(tab, "(() => { document.body.innerHTML='<div style=\"height:3200px\"></div><button>End</button>';return true; })()")?
+        let handle = input_target(p, "button")?
+        let down = call(mut p,"scroll",r#"{"tab_id":"si_agent","delta_y":300}"#,"wheel")?
+        assert down.outcome is .Some(o) && o.changed && o.evidence == "scrolled"
+        assert p.engine.evaluate_value(tab, "scrollY>0")?.as_bool() == .Some(true)
+        let args = "{\"tab_id\":\"si_agent\",\"handle\":${std.json.encode(handle)}}"
+        let end = call(mut p,"scroll_into_view",args,"end")?
+        assert end.outcome is .Some(o) && o.changed && o.verified == .Dom
+        let again = call(mut p,"scroll_into_view",args,"again")?
+        assert again.outcome is .Some(o) && !o.changed && o.evidence == "already_in_view"
+        let .Err(edge) = call(mut p,"scroll",r#"{"tab_id":"si_agent","delta_y":300}"#,"edge") else { assert false; return }
+        assert edge.code == "no_observable_effect" && edge.outcome is .Some(o) && o.delivered && !o.changed
+    }
+}
+
+test "click observations include a delayed change, a blocked URL and a script dialog" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let tab = "si_agent"
+        let _ = p.engine.open_tab(tab, "about:blank", .None)?
+        defer p.engine.close_tab(tab)
+        let _ = p.engine.evaluate_value(tab, r#"(() => {
+            document.body.innerHTML = `<div id="late" onclick="setTimeout(()=>this.textContent='updated',150)">Later</div>
+                <a href='#fragment'>Go</a>
+                <button id="ask" onclick="alert('unlogged dialog')">Ask</button>`;
+            return true;
+        })()"#)?
+        // The offscreen host permits only the exact about:blank URL.
+        let link = input_target(p, "a")?
+        let .Err(blocked) = call(mut p,"click","{\"tab_id\":\"si_agent\",\"handle\":${std.json.encode(link)}}","denied") else { assert false; return }
+        assert blocked.code == "navigation_blocked" && blocked.outcome is .Some(o) && o.delivered && !o.changed
+        for (selector, expected) in [("#late","dom_changed"),("#ask","surface_opened")] {
+            let handle = input_target(p, selector)?
+            let args = "{\"tab_id\":\"si_agent\",\"handle\":${std.json.encode(handle)}}"
+            let click = call(mut p, "click", args, "effect")?
+            let .Some(o) = click.outcome else { assert false; return }
+            assert o.changed && o.delivered
+            assert o.evidence == expected
+            assert !click.data.contains("unlogged")
+        }
+        let dialog = call(mut p, "get_dialog", r#"{"tab_id":"si_agent"}"#, "inspect")?
+        assert dialog.data.contains("unlogged dialog")
+    }
+}
+
+test "point and handle input preserve the original shadow child under covered hosts" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let tab = "si_agent"
+        let _ = p.engine.open_tab(tab, "about:blank", .None)?
+        defer p.engine.close_tab(tab)
+        let _ = p.engine.evaluate_value(tab, r#"(() => {
+            document.body.innerHTML='<div id="host"></div>';
+            const root = document.getElementById('host').attachShadow({mode:'open'});
+            root.innerHTML = '<button id="shadow" style="width:150px;height:60px" onclick="this.textContent=event.detail">Go</button>';
+            return true;
+        })()"#)?
+        let handle = input_target(p, "#shadow")?
+        let args = "{\"tab_id\":\"si_agent\",\"handle\":${std.json.encode(handle)},\"click_count\":2}"
+        let result = call(mut p, "click", args, "double")?
+        assert result.data.contains("\"click_count\":2")
+        assert p.engine.evaluate_value(tab, "host.shadowRoot.querySelector('button').textContent")?.as_str() == .Some("2")
+        let _ = p.engine.evaluate_value(tab, "document.body.insertAdjacentHTML('beforeend','<div style=\"position:fixed;inset:0\"></div>'),true")?
+        let .Err(e) = call(mut p, "click", args, "covered") else { assert false; return }
+        assert e.code == "not_actionable" && e.message.contains("covered")
+    }
+}
+
+test "a point guard binds the exact hit including an inserted descendant or a shadow child" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let tab = "si_agent"
+        let _ = p.engine.open_tab(tab, "about:blank", .None)?
+        defer p.engine.close_tab(tab)
+        let _ = p.engine.evaluate_value(tab, r#"(() => {
+            document.body.innerHTML = `<div id="root" style="position:absolute;inset:0" onclick="window.hit++"></div>`;
+            window.hit = 0;
+            return true;
+        })()"#)?
+        let point = r#"{"tab_id":"si_agent","x":48,"y":28"#
+        let read = call(mut p, "element_at_point", "$point}", "read")?
+        let handle = std.json.Value.parse(read.data)?.get("target")?.get("handle")?.as_str() ?? ""
+        let args = "$point,\"handle\":${std.json.encode(handle)}}"
+        let _ = p.engine.evaluate_value(tab, "root.innerHTML='<button style=\"position:absolute;inset:0\">Different target</button>',true")?
+        let .Err(issue) = call(mut p, "click_at", args, "changed") else { assert false; return }
+        assert issue.code == "target_changed" && issue.outcome.is_none()
+        assert p.engine.evaluate_value(tab,"window.hit")?.as_u64() == .Some(0)
+        let _ = p.engine.evaluate_value(tab, "root.attachShadow({mode:'open'}).innerHTML='<input id=\"check\" type=checkbox style=\"position:absolute;inset:0;width:120px;height:60px\">',true")?
+        let read = call(mut p, "element_at_point", "$point}", "shadow")?
+        let id = std.json.Value.parse(read.data)?.get("target")?.get("handle")?.as_str() ?? ""
+        assert id == input_target(p, "#check")?
+        let click = call(mut p, "click_at", "$point,\"handle\":${std.json.encode(id)}}", "exact")?
+        assert click.outcome is .Some(o) && o.evidence == "control_changed"
+        assert p.engine.evaluate_value(tab,"window.hit")?.as_u64() == .Some(1)
+    }
+}
+
+test "keyboard setup focus does not count as a swallowed key and valid modifiers are delivered" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let tab = "si_agent"
+        let _ = p.engine.open_tab(tab, "about:blank", .None)?
+        defer p.engine.close_tab(tab)
+        let _ = p.engine.evaluate_value(tab, r#"(() => {
+            document.body.innerHTML = `<input id="field" value="abc"><input id="next"><input id="move" onfocus="next.focus()">`;
+            window.keys = [];
+            field.addEventListener('keydown', event => {
+                window.keys.push([event.key, event.shiftKey, event.ctrlKey, event.altKey].join(':'));
+                if (event.key==='Escape') event.preventDefault();
+                else document.body.dataset.presses = keys.length;
+            });
+            return true;
+        })()"#)?
+        let handle = input_target(p, "#field")?
+        let base = "{\"tab_id\":\"si_agent\",\"handle\":${std.json.encode(handle)}"
+        let .Err(nothing) = call(mut p, "press_key", "$base,\"key\":\"Escape\"}", "swallowed") else { assert false; return }
+        assert nothing.code == "no_observable_effect" && nothing.outcome is .Some(o) && o.delivered
+        let _ = call(mut p, "press_key", "$base,\"key\":\"a\",\"modifiers\":\"shift\"}", "upper")?
+        assert p.engine.evaluate_value(tab, "keys[1]")?.as_str() == .Some("A:true:false:false")
+        let _ = call(mut p, "press_key", "$base,\"key\":\"ArrowRight\",\"modifiers\":\"ctrl,alt\"}", "chord")?
+        assert p.engine.evaluate_value(tab, "keys[2]")?.as_str() == .Some("ArrowRight:false:true:true")
+        for key in ["Backspace","Home","End","PageUp","PageDown","Space"] {
+            let action = call(mut p, "press_key", "$base,\"key\":\"$key\"}", "named")?
+            assert action.outcome is .Some(o) && o.delivered
+        }
+        assert p.engine.evaluate_value(tab, "keys.slice(3).map(s=>s.split(':')[0]).join(',')")?.as_str() == .Some("Backspace,Home,End,PageUp,PageDown, ")
+        let other = input_target(p, "#move")?
+        let .Err(focus) = call(mut p, "press_key", "{\"tab_id\":\"si_agent\",\"key\":\"s\",\"handle\":${std.json.encode(other)}}", "focus") else { assert false; return }
+        assert focus.code == "not_actionable"
+        assert p.engine.evaluate_value(tab, "next.value==='' && move.value===''")?.as_bool() == .Some(true)
+    }
+}
+
+test "click observes the new document before reporting navigation and never credits a prior URL change" {
+    provide { std.sys.Host, kit.Native, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let p = LocalProvider.new(test_workspace())
+        let tab = "si_agent"
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog:4 })?
+        let origin = "http://127.0.0.1:${std.sys.Net.local_port(listener) ?? 0}"
+        let fd = std.os.into_raw(move listener)
+        let pages: Vec<FixturePage> = [
+            FixturePage { path:"/begin", html:"<a href='/end'>Go</a>" },
+            FixturePage { path:"/end", html:"<div onclick='window.hit=1'>Still</div>" }
+        ]
+        defer p.engine.close_tab(tab)
+        scope {
+            let server = fork { serve_fixture(fd, pages) }
+            let journey: Option<(u64,crab.protocol.ToolResult)> = try {
+                let before = p.engine.open_tab(tab, "$origin/begin", .None)?
+                let handle = input_target(p, "a")?
+                let args = "{\"tab_id\":\"si_agent\",\"handle\":${std.json.encode(handle)}}"
+                let click = call(mut p, "click", args, "go")?
+                .Some((before.document_version,click))
+            } catch { _ => .None }
+            let problem = std.tasks.Task.join(move server).ok() ?? "joining listener"
+            assert problem.is_empty()
+            let .Some((version,click)) = journey else { assert false; return }
+            assert click.outcome is .Some(o) && o.changed && o.verified == .Navigation
+            let info = std.json.Value.parse(click.data)?
+            assert info.get("url")?.as_str() == .Some("$origin/end")
+            assert info.get("document_version")?.as_u64() == .Some(version + 1)
+        }
+        let _ = p.engine.evaluate_value(tab, "history.pushState({},'', '/elsewhere'),true")?
+        let handle = input_target(p, "div")?
+        let args = "{\"tab_id\":\"si_agent\",\"handle\":${std.json.encode(handle)}}"
+        let .Err(issue) = call(mut p, "click", args, "still") else { assert false; return }
+        assert issue.code == "no_observable_effect" && issue.outcome is .Some(o) && o.delivered
+    }
+}
+
+test "malformed input requests cannot click or scroll a lazy page" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        for fields in [
+            "\"x\":true,\"y\":0", "\"x\":20,\"y\":-1", "\"x\":null,\"y\":0", "\"x\":1",
+            "\"x\":1,\"y\":1,\"click_count\":3", "\"x\":1,\"y\":1,\"click_count\":\"2\"",
+            "\"x\":1,\"y\":1,\"click_count\":0", "\"x\":1,\"y\":1,\"diff\":false", "\"x\":1,\"y\":1,\"handle\":null"
+        ] {
+            let .Err(e) = call(mut p, "click_at", "{\"tab_id\":\"si_agent\",$fields}", "bad") else { assert false; return }
+            assert e.outcome.is_none() && !e.retryable
+        }
+        for delta in ["0","0.5","-5001","5001","null","\"2\""] {
+            let .Err(e) = call(mut p,"scroll","{\"tab_id\":\"si_agent\",\"delta_y\":$delta}","bad") else { assert false; return }
+            assert e.outcome.is_none() && !e.retryable
+        }
+        assert crab.browser.tab_index(p.engine, "si_agent").is_none()
+        assert wheel_delta(parse_args(r#"{"x":-45}"#)?, "x")? == -45.0
+        assert wheel_delta(parse_args(r#"{"y":5000.0}"#)?, "y")? == 5000.0
+    }
+}

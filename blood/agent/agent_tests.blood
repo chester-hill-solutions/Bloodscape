@@ -280,7 +280,8 @@ test "journal keeps targets without form values, prompt responses or quoted jour
         let dir = t.path()
         let values = r#"{"tab_id":"si_agent","handle":"eh_1","text":"draft-one","value":"draft-two","characters":"draft-three","label":"draft-four","key":"draft-five","prompt_text":"draft-six","checked":true,"extra":{"token":"draft-seven"},"note":"draft-eight"}"#
         let echoed = r#"{"result":{"value":"draft-two"},"diff":{"after":"draft-one"},"characters":"draft-three"}"#
-        let fields = ["type_text","set_field","fill","get_field","check","select_option","press_key","handle_dialog","get_dialog","upload_file"]
+        let fields = ["type_text","set_field","fill","get_field","check","select_option","press_key","handle_dialog","get_dialog","upload_file",
+            "element_at_point","click","click_at","scroll","scroll_into_view"]
         let metadata = ["get_journal","explain_last_action","fill_secret","ask_user","answer_turn","get_person_turns","select_page_session",
                         "report_activity","send_feedback","request_permission","submit_work","list_work"]
         for tool in fields {
@@ -304,6 +305,26 @@ test "journal keeps targets without form values, prompt responses or quoted jour
             JournalStep { tool: "select_option", arguments: r#"{"label":"draft-b"}"# },
         ])
         assert steps.len() == 2 && !std.json.encode(steps).contains("draft-")
+    }
+}
+
+test "input journals keep only known denial codes and discard page replies even if shaped like codes" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("crab-journal-code")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        for (outcome, preview) in [
+            ("denied","fresh_read_required"), ("denied","untrusted_page_text"), ("allowed","stale_approval"),
+            ("failed","untrusted_page_text"), ("denied","foreign_item")
+        ] {
+            append_entry(dir, "s", "click_at", "c", "{}", outcome, 1.0, preview)
+        }
+        let file = std.sys.Fs.read_text(journal_path(dir,"s"))?
+        assert !file.contains("untrusted_page_text") && !file.contains("stale_approval")
+        assert file.contains("fresh_read_required")
+        let rows = read_entries(dir,"s",5)
+        assert rows.len() == 5 && rows[0].result_preview == "fresh_read_required" && rows[4].result_preview == "foreign_item"
+        for i in 1..4 { assert rows[i].result_preview.is_empty() }
     }
 }
 

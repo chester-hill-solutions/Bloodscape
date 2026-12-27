@@ -234,23 +234,6 @@ priv fn arg_u64(args: Map<str, std.json.Value>, key: str, fallback: u64, min: u6
     }
 }
 
-priv fn normalize_modifiers(raw: str) -> str {
-    let out = ""
-    for part in raw.split(",") {
-        let t = crab.state.lower_ascii(part.trim())
-        let name = if t == "option" || t == "alt" { "Option" }
-            else if t == "control" || t == "ctrl" { "Control" }
-            else if t == "cmd" || t == "command" { "Command" }
-            else if t == "shift" { "Shift" }
-            else { "" }
-        if !name.is_empty() {
-            if out.len() > 0 { out.push("+") }
-            out.push(name)
-        }
-    }
-    out
-}
-
 priv fn required_str(args: Map<str, std.json.Value>, key: str) -> Result<str, ProviderError> {
     match arg_str(args, key) {
         .Some(s) => {
@@ -892,31 +875,30 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext, args: Map<str, std.jso
             }
         }
     }
-    if call.tool == "click" {
-        let tab_id_raw = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
-        let handle = match required_str(args.clone(), "handle") { .Ok(s) => s, .Err(e) => return .Err(e) }
-        let item_id = try { resolve_tab(p.clone(), grant.clone(), tab_id_raw.clone())? } catch { e => return .Err(e) }
-        ensure_engine_tab(mut p, item_id.clone())
-        let delivery = try { p.engine.click(item_id, handle, share_key.is_some())? } catch { e => return .Err(map_engine_error(e)) }
+    if call.tool == "click" || call.tool == "click_at" {
+        let raw = match required_str(args, "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let point: Option<(f64,f64)> = if call.tool == "click_at" {
+            try { .Some(viewport_point(args)?) } catch { e => return .Err(e) }
+        } else { .None }
+        let handle = if point.is_some() && !args.contains("handle") { "" }
+            else { match required_str(args, "handle") { .Ok(s) => s, .Err(e) => return .Err(e) } }
+        let count = match arg_u64(args, "click_count", 1, 1, 2) { .Ok(n) => n, .Err(e) => return .Err(e) }
+        let diff = try { wants_diff(args)? } catch { e => return .Err(e) }
+        let tab = try { resolve_tab(p, grant, raw)? } catch { e => return .Err(e) }
+        ensure_engine_tab(mut p, tab)
+        let delivery = try { p.engine.click(tab, handle, count, point)? } catch { e => return .Err(map_engine_error(e)) }
         let page = delivery.page
-        sync_url(mut p, item_id.clone(), page.url.clone())
-        let out = "{\"tab_id\":"
-        out.push(std.json.encode(item_id.clone()))
-        out.push(",\"url\":")
-        out.push(std.json.encode(page.url.clone()))
-        out.push(",\"document_version\":")
-        std.text.push_u64(mut out, page.document_version)
-        out.push(",\"handle\":")
-        out.push(std.json.encode(handle.clone()))
-        out.push(",\"role\":")
-        out.push(std.json.encode(delivery.point.role))
-        out.push(",\"coordinates\":${std.json.encode(delivery.point.coordinates)},\"frame_id\":${std.json.encode(frame_id)}")
-        out.push(",\"point\":{\"x\":")
-        out.push(std.text.show(delivery.point.x))
-        out.push(",\"y\":")
-        out.push(std.text.show(delivery.point.y))
-        out.push("},\"click_count\":1,\"delivered\":true}")
-        return .Ok(crab.protocol.ToolResult { tool: call.tool.clone(), provenance: .PageContent, data: out, note: .Some("Click delivered."), call_id: .None })
+        let hit = delivery.point
+        if share_key.is_none() { sync_url(mut p, tab, page.url) }
+        let out = "{\"tab_id\":${std.json.encode(tab)},\"delivered\":true,\"click_count\":$count"
+        if point.is_some() { out.push(",\"x\":${hit.x},\"y\":${hit.y}") }
+        else {
+            out.push(",\"url\":${std.json.encode(page.url)},\"document_version\":${page.document_version}")
+            out.push(",\"handle\":${std.json.encode(handle)},\"role\":${std.json.encode(hit.role)}")
+            out.push(",\"coordinates\":${std.json.encode(hit.coordinates)},\"frame_id\":${std.json.encode(frame_id)}")
+            out.push(",\"point\":{\"x\":${hit.x},\"y\":${hit.y}}")
+        }
+        return input_result(call, out, hit.effect, diff)
     }
     if call.tool == "fill" || call.tool == "type_text" {
         let tab = match required_str(args, "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
@@ -941,30 +923,16 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext, args: Map<str, std.jso
         return field_result(call, out, write.receipt)
     }
     if call.tool == "press_key" {
-        let tab_id_raw = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
-        let handle = match required_str(args.clone(), "handle") { .Ok(s) => s, .Err(e) => return .Err(e) }
-        let key = match required_str(args.clone(), "key") { .Ok(s) => s, .Err(e) => return .Err(e) }
-        let modifiers = arg_str(args.clone(), "modifiers") ?? ""
-        let native_mods = normalize_modifiers(modifiers.clone())
-        let item_id = try { resolve_tab(p.clone(), grant.clone(), tab_id_raw.clone())? } catch { e => return .Err(e) }
-        ensure_engine_tab(mut p, item_id.clone())
-        let tmp_page: Result<crab.browser.TabState, ProviderError> = try { .Ok(crab.browser.Engine.press_key(mut p.engine, item_id.clone(), handle.clone(), key.clone(), native_mods.clone())?) } catch { e => .Err(map_engine_error(e)) }
-        let page = match tmp_page {
-            .Ok(pg) => pg
-            .Err(e) => return .Err(e)
-        }
-        let out = "{\"tab_id\":"
-        out.push(std.json.encode(item_id.clone()))
-        out.push(",\"url\":")
-        out.push(std.json.encode(page.url.clone()))
-        out.push(",\"handle\":")
-        out.push(std.json.encode(handle.clone()))
-        out.push(",\"key\":")
-        out.push(std.json.encode(key.clone()))
-        out.push(",\"modifiers\":")
-        out.push(std.json.encode(modifiers.clone()))
-        out.push(",\"delivered\":true}")
-        return .Ok(crab.protocol.ToolResult { tool: call.tool.clone(), provenance: .PageContent, data: out, note: .Some("Key delivered."), call_id: .None })
+        let raw = match required_str(args, "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let handle = match required_str(args, "handle") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let (key, modifiers) = try { key_arguments(args)? } catch { e => return .Err(e) }
+        let diff = try { wants_diff(args)? } catch { e => return .Err(e) }
+        let tab = try { resolve_tab(p, grant, raw)? } catch { e => return .Err(e) }
+        ensure_engine_tab(mut p, tab)
+        let input = try { p.engine.press_key(tab, handle, key, modifiers)? } catch { e => return .Err(map_engine_error(e)) }
+        if share_key.is_none() { sync_url(mut p, tab, input.page.url) }
+        let out = "{\"tab_id\":${std.json.encode(tab)},\"handle\":${std.json.encode(handle)},\"url\":${std.json.encode(input.page.url)},\"delivered\":true"
+        return input_result(call, out, input.point.effect, diff)
     }
     if call.tool == "select_option" {
         let accumulate = try { action_flag(args, "accumulate")? } catch { e => return .Err(e) }
@@ -1019,25 +987,24 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext, args: Map<str, std.jso
         scroll.frame_id = frame_id.clone()
         scroll.handle = handle.clone()
         scroll.delivered = true
-        return .Ok(extra_result(call, std.json.encode(scroll), "Position after scrolling the element and its enclosing frames.", .PageContent))
+        let outcome = delivered(if !scroll.in_viewport { "outside_viewport" } else if scroll.changed { "scrolled" } else { "already_in_view" }, scroll.changed, .Dom)
+        if !scroll.in_viewport {
+            return .Err(ProviderError { code:"not_actionable", message:"The centre of the target is still outside the viewport.", outcome:.Some(outcome) })
+        }
+        let result = extra_result(call, std.json.encode(scroll), "Position after scrolling the element and its enclosing frames.", .PageContent)
+        result.outcome = .Some(outcome)
+        return .Ok(result)
     }
     if call.tool == "scroll" {
         let tab_id_raw = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
         let item_id = try { resolve_tab(p.clone(), grant.clone(), tab_id_raw.clone())? } catch { e => return .Err(e) }
-        let dx = try { action_number(args, "delta_x", 5000.0)? } catch { e => return .Err(e) }
-        let dy = try { action_number(args, "delta_y", 5000.0)? } catch { e => return .Err(e) }
+        let dx = try { wheel_delta(args, "delta_x")? } catch { e => return .Err(e) }
+        let dy = try { wheel_delta(args, "delta_y")? } catch { e => return .Err(e) }
+        if dx == 0.0 && dy == 0.0 { return .Err(provider_error("out_of_range", "Supply a nonzero delta_x or delta_y.")) }
         ensure_engine_tab(mut p, item_id.clone())
-        let tmp_page: Result<crab.browser.TabState, ProviderError> = try { .Ok(crab.browser.Engine.scroll(mut p.engine, item_id.clone(), dx, dy)?) } catch { e => .Err(map_engine_error(e)) }
-        let page = match tmp_page {
-            .Ok(pg) => pg
-            .Err(e) => return .Err(e)
-        }
-        let out = "{\"tab_id\":"
-        out.push(std.json.encode(item_id.clone()))
-        out.push(",\"url\":")
-        out.push(std.json.encode(page.url.clone()))
-        out.push(",\"delivered\":true}")
-        return .Ok(crab.protocol.ToolResult { tool: call.tool.clone(), provenance: .PageContent, data: out, note: .Some("Scroll delivered."), call_id: .None })
+        let input = try { p.engine.scroll(item_id, dx, dy)? } catch { e => return .Err(map_engine_error(e)) }
+        let out = "{\"tab_id\":${std.json.encode(item_id)},\"url\":${std.json.encode(input.page.url)},\"delivered\":true"
+        return input_result(call, out, input.point.effect, false)
     }
     if call.tool == "get_dom_outline" || call.tool == "get_distilled_dom" {
         let tab_id_raw = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
@@ -1104,7 +1071,7 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext, args: Map<str, std.jso
             try { action_flag(args, "muted", true)? } catch { e => return .Err(e) }
         } else { false }
         let level = if call.tool == "set_zoom" {
-            try { action_number(args, "level", 2.0, true)? } catch { e => return .Err(e) }
+            try { std.num.clamp(action_number(args, "level")?, -2.0, 2.0) } catch { e => return .Err(e) }
         } else { 0.0 }
         ensure_engine_tab(mut p, item)
         let before = try { p.engine.status(item)? } catch { e => return .Err(map_engine_error(e)) }
@@ -1260,11 +1227,7 @@ priv fn execute_checked(mut p: LocalProvider, call: CallContext, confirmed: Opti
 }
 
 priv fn record_failure(mut p: LocalProvider, call: CallContext, e: ProviderError, started_ms: f64) needs { std.sys.Fs, std.sys.Clock } {
-    let denied = match e.code {
-        "denied" | "foreign_item" | "foreign_space" | "paused" | "fresh_read_required" |
-        "stale_approval" | "stale_authority" | "origin_changed" | "forbidden_field" | "private_session" => true
-        _ => false
-    }
+    let denied = crab.agent.denial_code(e.code)
     record_audit(mut p, call, if denied { .Denied } else { .Failed })
     remember_action(mut p, call, if denied { "denied" } else { "failed" }, started_ms, e.outcome, .Some(e.code.clone()))
     // Error messages can echo arguments or page content. The browser's
@@ -1394,6 +1357,9 @@ priv fn authorize_and_dispatch(mut p: LocalProvider, call: CallContext, capabili
     if !frame_id.is_empty() && !(decision is .Deny { .. }) {
         let resolved = try { resolve_tab(p, grant, raw_id)? } catch { e => return .Err(e) }
         let frame = try { verify_frame(p, share, resolved, frame_id)? } catch { e => return .Err(e) }
+        if tool == "click_at" && !frame.is_main {
+            return .Err(provider_error("not_actionable", "Viewport coordinates require a top document handle. Use click for a frame."))
+        }
         frame_url = frame.url.clone()
         if tool == "fill_secret" && !frame.is_main {
             return .Err(provider_error("denied", "Saved credentials can only fill the top document."))

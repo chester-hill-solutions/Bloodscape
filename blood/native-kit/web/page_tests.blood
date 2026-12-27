@@ -1,5 +1,16 @@
 namespace web.tests
 
+test "only matching document handles can guard coordinate clicks" {
+    let args = r#"{"x":10,"y":25,"action":"click","frameId":"fr_a","locator":"aria-ref=fr_a:eh_1"}"#
+    for action in ["click","double_click"] {
+        assert web.validate(std.json.Cursor.new(args.replace("click",action)))?.is_empty()
+    }
+    for bad in [args.replace("click","press_key"), args.replace("aria-ref=fr_a:", "aria-ref=fr_b:"),
+            args.replace("aria-ref=fr_a:eh_1", "button"), args.replace("\"y\":25,","")] {
+        assert !web.validate(std.json.Cursor.new(bad))?.is_empty()
+    }
+}
+
 test "Keychain creation and presence flags are booleans, never strings" {
     for tool in web.tools() {
         if tool.name != "preview_secret_set" { continue }

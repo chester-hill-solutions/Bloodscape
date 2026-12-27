@@ -85,6 +85,16 @@ pub fn script(name: str) -> str {
                 const node = refs.get(locator.slice(9))?.node.deref();
                 return node?.isConnected && node.ownerDocument === document ? node : null;
               };
+              const hit = (x,y) => {
+                if (!(x>=0 && y>=0 && x<innerWidth && y<innerHeight)) return null;
+                let node = document.elementFromPoint(x,y);
+                for (let i=0; node?.shadowRoot && i<16; i++) {
+                  const inner = node.shadowRoot.elementFromPoint(x,y);
+                  if (!inner || inner===node) break;
+                  node = inner;
+                }
+                return node;
+              };
               // The embedding host can flag an edit without passing the
               // edited element, its contents or the input event to native.
               let edited = false;
@@ -180,6 +190,7 @@ pub fn script(name: str) -> str {
                 if (!child) return null;
                 const owner = Array.from(document.querySelectorAll('iframe,frame')).find(el => el.contentWindow === child);
                 if (!owner || !owner.isConnected) return null;
+                const prior = owner.getBoundingClientRect();
                 owner.scrollIntoView({block:'nearest', inline:'nearest', behavior:'instant'});
                 const box = owner.getBoundingClientRect();
                 if (!box.width || !box.height || !owner.offsetWidth || !owner.offsetHeight) return null;
@@ -191,9 +202,10 @@ pub fn script(name: str) -> str {
                 const style = getComputedStyle(owner);
                 const x = box.x + owner.clientLeft + parseFloat(style.paddingLeft) + point.x;
                 const y = box.y + owner.clientTop + parseFloat(style.paddingTop) + point.y;
-                return document.elementFromPoint(x,y) === owner ? {x,y} : null;
+                const scrolled = !!point.scrolled || prior.x!==box.x || prior.y!==box.y;
+                return document.elementFromPoint(x,y) === owner ? {x,y,scrolled} : null;
               };
-              Object.defineProperty(globalThis,'__bnkFrame',{value:Object.freeze({current, describe, translate, remember, lookup, matches, roleOf, observe, sensitive, editing, setEdited})});
+              Object.defineProperty(globalThis,'__bnkFrame',{value:Object.freeze({current, describe, translate, remember, lookup, hit, matches, roleOf, observe, sensitive, editing, setEdited})});
               start();
             })();
         "#,
@@ -272,25 +284,28 @@ pub fn script(name: str) -> str {
             const {locator,x,y,action,text,clear,deltaX=0,deltaY=0,byLabel=false,accumulate=false} = options;
             const bound = locator?.startsWith('aria-ref=');
             const resolve = () => bound ? (globalThis.__bnkFrame?.lookup(locator) || globalThis.refs?.get(locator.slice(9))?.el) :
-              locator ? document.querySelector(locator) : x!=null ? document.elementFromPoint(x,y) :
+              locator ? document.querySelector(locator) : x!=null ? globalThis.__bnkFrame.hit(x,y) :
               action==='scroll' ? window : document.activeElement;
             const end = performance.now()+Math.max(0,(options.timeoutMs??15000)-150);
             let el = resolve();
-            while (!el && !options.sharedOrigin && !locator?.startsWith('aria-ref=') && performance.now()<end) {
+            while (!el && x==null && !options.sharedOrigin && !bound && performance.now()<end) {
               await new Promise(done=>setTimeout(done,30)); el = resolve();
             }
             if (options.frameId && !globalThis.__bnkFrame?.current(options.frameId)) throw Error('BNK_FRAME_GONE');
             if (bound && (!el || !el.isConnected || el.ownerDocument!==document)) throw Error('BNK_MISSING_HANDLE');
-            if (!el || el.isConnected===false || el.matches?.(':disabled') || el.closest?.('[inert]')) throw Error('Missing, stale or disabled target');
+            if (!el || el.isConnected===false) throw Error('BNK_COVERED');
+            if (el.matches?.(':disabled') || el.closest?.('[inert]')) throw Error('BNK_DISABLED');
             const currentTarget = () => el.isConnected && el.ownerDocument===document &&
               (!bound || resolve()===el) && (!options.frameId || globalThis.__bnkFrame?.current(options.frameId));
             const role = globalThis.__bnkFrame?.roleOf(locator) || '';
             if (['click','double_click','press_key'].includes(action) && ['iframe','frame'].includes(el.localName))
               throw Error('BNK_FRAME_TARGET');
             if (action==='scroll_into_view') {
+              const before = el.getBoundingClientRect();
               el.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});
               const r = el.getBoundingClientRect();
               return {x:r.x+r.width/2,y:r.y+r.height/2,scrollX,scrollY,
+                scrolled:r.x!==before.x || r.y!==before.y,
                 box:{x:r.x,y:r.y,width:r.width,height:r.height}};
             }
             if (action==='select_option') {
@@ -319,54 +334,143 @@ pub fn script(name: str) -> str {
             }
             if (action==='upload_file' && (el.tagName!=='INPUT' || el.type!=='file' || el.ownerDocument!==document))
               throw Error('Expected a main document file input');
-            if (options.native && action!=='type') {
-              // Let WebKit commit the scrolling tree before sending the first wheel event.
-              if (action==='scroll') await new Promise(resolve=>{
+            // Measure effects in the same isolated document. No form value,
+            // selection text or page excerpt crosses the WebKit boundary.
+            const watch = (target, native) => {
+              const active = () => {
+                let node = document.activeElement;
+                while (node?.shadowRoot?.activeElement) node = node.shadowRoot.activeElement;
+                return node;
+              };
+              const scrolling = action==='scroll';
+              const key = action==='press_key';
+              const focus = active(), address = location.href;
+              const control = target?.closest?.('label')?.control || target;
+              const field = control?.matches?.('input,textarea,select');
+              const sensitive = () => field && (globalThis.__bnkFrame?.sensitive(control) ?? true);
+              const hidden = sensitive();
+              const read = () => control.matches('input[type=checkbox i],input[type=radio i]') ?
+                control.checked : control.localName==='select' ? control.selectedIndex : control.value;
+              const value = field && !hidden ? read() : null;
+              const caret = () => field && !hidden && !sensitive() ? [control.selectionStart,control.selectionEnd] : [];
+              const [start, end] = caret();
+              const selection = () => {
+                const s = !field && !scrolling && getSelection();
+                return s && !s.isCollapsed ? [s.anchorNode,s.anchorOffset,s.focusNode,s.focusOffset] : [];
+              };
+              const selected = selection();
+              const left = scrollX, top = scrollY;
+              let mutated = false, scrolled = false, seen = !native, missed = false;
+              const changes = new MutationObserver(() => { mutated = true; });
+              const observe = root => changes.observe(root,{subtree:true,attributes:true,childList:true,characterData:true});
+              observe(document);
+              const root = target?.getRootNode?.();
+              if (root && root!==document) observe(root);
+              const events = new AbortController();
+              const listen = (type, handler) => addEventListener(type,handler,{capture:true,signal:events.signal});
+              listen('scroll', event => { if (event.isTrusted) scrolled = true; });
+              const effect = () => {
+                if (missed) return 'target_missed';
+                if (location.href!==address) return 'url_changed';
+                const moved = left!==scrollX || top!==scrollY || scrolled;
+                if (scrolling && moved) return 'scrolled';
+                if (!seen) return 'unobserved';
+                if (key && (hidden || sensitive())) return 'protected_input_delivered';
+                if (field && !hidden && !sensitive() && control.isConnected && read()!==value) return 'control_changed';
+                if (active()!==focus) return 'focus_changed';
+                const [a,b] = caret();
+                if (a!==start || b!==end) return 'selection_changed';
+                const now = selection();
+                if (now.length!==selected.length || now.some((v,i)=>v!==selected[i])) return 'selection_changed';
+                if (moved) return 'scrolled';
+                mutated ||= changes.takeRecords().length>0;
+                return mutated ? 'dom_changed' : 'unchanged';
+              };
+              const finish = result => {
+                changes.disconnect();
+                events.abort();
+                return result;
+              };
+              // Shared input stays in the isolated world. Wait only for
+              // observation, never to perform a second action after yielding.
+              if (!native) return async () => {
+                await Promise.resolve();
+                if (effect()==='unchanged') await new Promise(resolve=>setTimeout(resolve,300));
+                return finish(effect());
+              };
+              // An offscreen responder queues real events. Acknowledge the
+              // target before sampling, and release observers on timeout too.
+              const completed = new Promise(resolve => {
+                let timer;
+                const stop = () => { clearTimeout(timer); resolve(finish(effect())); };
+                const type = scrolling ? 'wheel' : key ? 'keydown' : 'click';
+                listen(type, event => {
+                  if (!event.isTrusted || seen) return;
+                  if (!scrolling && !event.composedPath().includes(target)) missed = true;
+                  if (action==='double_click' && event.detail!==2) return;
+                  seen = true;
+                  clearTimeout(timer);
+                  // A handler can queue rendering after the native reply.
+                  // Give a negative observation a longer, bounded window.
+                  timer = setTimeout(() => {
+                    if (effect()==='unchanged') timer = setTimeout(stop, 220);
+                    else stop();
+                  }, 80);
+                });
+                timer = setTimeout(stop, 350);
+              });
+              globalThis.bnkInput = {id:options.inputId,completed};
+            };
+            const pointer = action==='click' || action==='double_click';
+            if (options.native || pointer || action==='scroll') {
+              if (options.native && action==='scroll') await new Promise(resolve=>{
                 requestAnimationFrame(()=>requestAnimationFrame(resolve));
                 setTimeout(resolve,85);
               });
-              if (locator) el.scrollIntoView({block:'nearest',behavior:'instant'});
-              if (action==='press_key' && locator) {
-                el.focus();
-                if (el.getRootNode().activeElement!==el) throw Error('Target did not accept focus');
-              }
+              if (locator && x==null) el.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'});
               const r = el===window ? {left:0,top:0,width:innerWidth,height:innerHeight} : el.getBoundingClientRect();
-              if (bound && action!=='press_key') {
-                const hit = el.getRootNode().elementFromPoint(r.left+r.width/2,r.top+r.height/2);
-                if (!hit || !(hit===el || el.contains(hit))) throw Error('Target is covered or outside the frame');
+              const point = {x:x??(r.left+r.width/2),y:y??(r.top+r.height/2),role,
+                coordinates:self===top?'tab_viewport':'frame_viewport'};
+              if (pointer) {
+                // Do not scroll a coordinate under a different target. Check
+                // shadow hosts as well as the leaf against the current hit.
+                if (!currentTarget()) throw Error('BNK_MISSING_HANDLE');
+                if (x!=null && bound && globalThis.__bnkFrame.hit(x,y)!==el)
+                  throw Error('BNK_TARGET_CHANGED');
+                for (let node=el; node; node=node.getRootNode().host) {
+                  const hit = node.getRootNode().elementFromPoint(point.x,point.y);
+                  if (!hit || (hit!==node && !node.contains(hit))) throw Error('BNK_COVERED');
+                  if (hit.closest('[inert],[aria-disabled=true i],:disabled')) throw Error('BNK_DISABLED');
+                }
+                if (!el.checkVisibility({opacityProperty:true,visibilityProperty:true})) throw Error('BNK_COVERED');
               }
-              const waitForMouseUp = action==='click' || action==='double_click';
-              if (waitForMouseUp) {
-                const doc = el.ownerDocument;
-                globalThis.bnkMouseUp = new Promise(resolve=>{
-                  function finish() {
-                    doc.removeEventListener('mouseup',released,true);
-                    clearTimeout(timer);
-                    resolve(true);
-                  }
-                  function released(event) {
-                    if (event.isTrusted && (action==='click' || event.detail===2)) finish();
-                  }
-                  const timer = setTimeout(finish,150);
-                  doc.addEventListener('mouseup',released,true);
-                });
+              if (options.native && (pointer || action==='press_key' || action==='scroll')) {
+                if (action==='press_key' && locator) {
+                  globalThis.__bnkFrame?.sensitive(el);
+                  el.focus();
+                  if (!currentTarget() || el.getRootNode().activeElement!==el) throw Error('BNK_NO_FOCUS');
+                }
+                watch(el,true);
+                return point;
               }
-              return {waitForMouseUp,role,x:x??(r.left+r.width/2),y:y??(r.top+r.height/2)};
+              if (options.native) return point;
+              if (pointer || action==='scroll') {
+                const finish = watch(el,false);
+                if (action==='scroll') el.scrollBy({left:deltaX,top:deltaY,behavior:'instant'});
+                else {
+                  if (!options.sharedOrigin) el.focus();
+                  el.click();
+                  if (action==='double_click' && currentTarget()) {
+                    el.click();
+                    el.dispatchEvent(new MouseEvent('dblclick',{detail:2,bubbles:true}));
+                  }
+                }
+                return {...point,effect:await finish()};
+              }
             }
             if (action==='hover') for (const name of ['mouseover','mouseenter','mousemove'])
               el.dispatchEvent(new MouseEvent(name,{bubbles:true}));
-            if (action==='double_click') {
-              el.click(); el.click(); el.dispatchEvent(new MouseEvent('dblclick',{detail:2,bubbles:true}));
-            }
             if (action==='right_click') el.dispatchEvent(new MouseEvent('contextmenu',{button:2,bubbles:true,cancelable:true}));
-            if (action==='scroll') el.scrollBy({left:deltaX,top:deltaY,behavior:'instant'});
-            if (action==='click') {
-              el.scrollIntoView({block:'nearest',behavior:'instant'});
-              const r=el.getBoundingClientRect();
-              if (!options.sharedOrigin) el.focus();
-              el.click();
-              return {x:r.x+r.width/2,y:r.y+r.height/2,role,coordinates:self===top?'tab_viewport':'frame_viewport'};
-            }
             if (action==='type') {
               const password = options.passwordURL !== undefined;
               if (password) {
@@ -454,7 +558,15 @@ pub fn validate(a: std.json.Cursor) -> str fails { std.json.Bad } {
     } else if timeout < 100 || timeout > 60000 { return "Use timeoutMs in 100..60000" }
     let point = a.get_field("x")?.is_some()
     let locator = a.get_field("locator")?.is_some()
-    if point != a.get_field("y")?.is_some() || (point && locator) { return "Pass a locator or both x and y" }
+    let action = a.str_or("action", "none")?
+    if point != a.get_field("y")?.is_some() { return "Pass both x and y" }
+    if point && locator {
+        let frame = a.str_or("frameId", "")?
+        if (action != "click" && action != "double_click") || frame.is_empty() ||
+            !a.str_or("locator","")?.starts_with("aria-ref=$frame:") {
+            return "A point click can only be guarded by a handle in its document"
+        }
+    }
     if a.get_field("maxBytes")?.is_some() {
         let maxBytes = a.u64_or("maxBytes", 65536)?
         if maxBytes < 1 || maxBytes > 1048576 { return "Use maxBytes in 1..1048576" }
@@ -463,7 +575,6 @@ pub fn validate(a: std.json.Cursor) -> str fails { std.json.Bad } {
         let level = a.f64_or("level", 1.0)?
         if !(level >= 0.25 && level <= 4.0) { return "Use zoom level in 0.25..4.0" }
     }
-    let action = a.str_or("action", "none")?
     if a.get_field("passwordURL")?.is_some() {
         if action != "type" || !locator || a.get_field("frameId")?.is_none() || a.str_or("passwordURL", "")?.is_empty() {
             return "A saved password requires a bound document and field"

@@ -793,6 +793,34 @@ A failed close keeps the original WebKit document and its writer. A `run`
 publishes each step before continuing, so earlier successful steps remain
 in effect if a later one fails.
 
+### Check a click, key or scroll
+
+Use `click` with a current handle. For a viewport point, call
+`element_at_point`, then pass its `target.handle` with the same `x` and `y`
+to `click_at`. Coordinates are CSS pixels from the top left. The optional
+handle guards the exact hit, including inside an open shadow root. A
+replacement, a covering element or a different document stops the click.
+Without a handle, `click_at` acts on whatever is there now. Both click tools
+accept `click_count: 1` or `2`.
+
+Check `outcome.evidence` for a change in focus, selection, control state,
+scroll position, DOM or address. A completed navigation reports
+`verified: "navigation"`. A download starting or a dialog opening requires
+a separate check of `list_downloads` or `get_surfaces`. An observed change
+can be unrelated to the action, and a site can react after observation ends.
+`no_observable_effect` means the browser observed delivery and saw no
+change. `outcome_unknown` means it lacked reliable evidence. **Inspect the
+site before repeating either action.** `diff: "none"` suppresses the
+change summary. `summary` and `full` both return a change flag and evidence,
+without copying page text.
+
+`press_key` accepts a named key or one printable character. Separate
+modifiers with commas, for example `shift,option`. Invalid chords fail
+before delivery. Shared tabs refuse native keys and use DOM clicks without
+requesting keyboard focus. `scroll` takes whole-pixel deltas from −5000 to
+5000, with at least one nonzero axis. `scroll_into_view` reports
+`already_in_view` when the target is visible and no movement was needed.
+
 ### Check what a form action did
 
 `fill`, `type_text`, `check`, `set_field`, `upload_file` and `select_option` return an

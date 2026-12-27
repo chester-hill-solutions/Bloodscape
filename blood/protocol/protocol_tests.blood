@@ -29,6 +29,23 @@ test "catalog contract" {
     assert tab_action_tools().len() == 9
 }
 
+test "input schemas describe the guarded click and content-free evidence" {
+    for name in ["click","click_at","press_key","scroll","scroll_into_view"] {
+        let .Some(d) = descriptor(name) else { assert false; return }
+        assert d.returns_page_content
+        let fields = std.json.Cursor.new(d.input_schema).field("properties")?
+        if name == "click_at" {
+            assert fields.field("handle")?.field("type")?.as_str()? == "string"
+            let required = std.json.Value.parse(d.input_schema)?.get("required")?
+            assert !std.json.encode(required).contains("handle")
+        }
+        if name == "click" || name == "click_at" || name == "press_key" {
+            assert fields.field("diff")?.field("description")?.as_str()?.contains("evidence")
+        }
+        if name == "scroll" { assert fields.field("delta_y")?.field("type")?.as_str()? == "integer" }
+    }
+}
+
 test "capability wire names and grants" {
     assert capability_wire(.ReadSidebar) == "read:sidebar"
     assert capability_wire(.ActTabsOwn) == "act:tabs(own)"

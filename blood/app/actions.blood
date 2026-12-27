@@ -69,9 +69,6 @@ priv fn browser_outcome(tool: str) -> Option<crab.protocol.ToolCallOutcome> {
         "open_tab" | "open_split" => .Some(delivered("tab_opened", true))
         "restore_last_closed" => .Some(delivered("tab_restored", true))
         "close_tab" => .Some(delivered("tab_closed", true))
-        "scroll" | "scroll_into_view" => .Some(delivered("scroll_delivered"))
-        "press_key" => .Some(delivered("key_delivered"))
-        "click" | "click_at" => .Some(delivered("click_delivered"))
         "handle_dialog" => .Some(delivered("dialog_answered", true))
         "cancel_surface" => .Some(delivered("surface_cancelled", true))
         _ => .None
@@ -86,12 +83,31 @@ priv fn action_flag(args: Map<str, std.json.Value>, key: str, required: bool = f
     value.as_bool() ?? fail provider_error("invalid_argument", "Send $key as true or false.")
 }
 
-priv fn action_number(args: Map<str, std.json.Value>, key: str, limit: f64, required: bool = false) -> f64 fails { ProviderError } {
-    if required && !args.contains(key) { fail provider_error("missing", "Supply required argument $key.") }
-    let value = args.lookup(key) ?? return 0.0
+priv fn action_number(args: Map<str, std.json.Value>, key: str) -> f64 fails { ProviderError } {
+    let value = args.lookup(key) ?? fail provider_error("missing", "Supply required argument $key.")
     let n = value.as_f64() ?? fail provider_error("invalid_argument", "Send a number for $key.")
-    if !(n == n) { fail provider_error("invalid_argument", "Send a finite number for $key.") }
-    std.num.clamp(n, -limit, limit)
+    if !std.f64.is_finite(n) { fail provider_error("invalid_argument", "Send a finite number for $key.") }
+    n
+}
+
+priv fn viewport_point(args: Map<str, std.json.Value>) -> (f64,f64) fails { ProviderError } {
+    let x = action_number(args, "x")?
+    let y = action_number(args, "y")?
+    if x < 0.0 || y < 0.0 || x > 10000000.0 || y > 10000000.0 {
+        fail provider_error("out_of_range", "Use nonnegative CSS coordinates in the current viewport.")
+    }
+    (x,y)
+}
+
+// Native wheel events take whole pixels. A fractional delta must not turn
+// into zero or produce a different movement in an embedded view.
+priv fn wheel_delta(args: Map<str, std.json.Value>, key: str) -> f64 fails { ProviderError } {
+    if !args.contains(key) { return 0.0 }
+    let n = action_number(args, key)?
+    if n < -5000.0 || n > 5000.0 || n.to_i64().to_f64() != n {
+        fail provider_error("out_of_range", "Use a whole number from -5000 to 5000 for $key.")
+    }
+    n
 }
 
 priv fn wants_diff(args: Map<str, std.json.Value>) -> bool fails { ProviderError } {
@@ -146,4 +162,75 @@ priv fn field_diff(receipt: crab.browser.FieldReceipt, after: str, bytes: u64, a
     if added is .Some(count) { out.push(",\"added_chars\":$count,\"removed_chars\":0") }
     out.push("}")
     out
+}
+
+// Use a closed vocabulary: a receipt can outlive the document.
+priv fn input_outcome(effect: str, wheel: bool) -> crab.protocol.ToolCallOutcome fails { ProviderError } {
+    match effect {
+        "navigation_finished" => delivered(effect, true, .Navigation)
+        "control_changed" | "selection_changed" | "focus_changed" | "dom_changed" | "scrolled" => delivered(effect, true, .Dom)
+        "navigation_started" | "url_changed" | "download_started" | "surface_opened" => delivered(effect, true)
+        "protected_input_delivered" => delivered(effect)
+        "navigation_blocked" | "navigation_failed" => {
+            let message = if effect == "navigation_blocked" { "The browser blocked the navigation triggered by the input." }
+                else { "WebKit received the input but could not load its destination. Check the current page." }
+            fail ProviderError { code:effect.clone(), message, outcome:.Some(delivered(effect)) }
+        }
+        "unchanged" => {
+            let message = if wheel { "No scrolling or page change was observed. Inspect the scroll position or use scroll_into_view." }
+                else { "The page received input but showed no change. Check the site for a result before repeating it." }
+            fail ProviderError { code:"no_observable_effect", message, outcome:.Some(delivered("no_observed_change")) }
+        }
+        "target_missed" => fail ProviderError { code:"target_changed", message:"Input reached a different target. Inspect the page before acting again.", outcome:.Some(delivered("target_missed")) }
+        _ => fail ProviderError { code:"outcome_unknown", message:"WebKit accepted the input but its effect could not be verified. Check the site before repeating it.", outcome:.Some(delivered("unobserved")) }
+    }
+}
+
+priv fn input_result(call: CallContext, data: str, effect: str, diff: bool) -> Result<crab.protocol.ToolResult, ProviderError> {
+    let outcome = try { input_outcome(effect, call.tool == "scroll")? } catch { e => return .Err(e) }
+    let out = data.clone()
+    if diff && effect != "protected_input_delivered" && crab.protocol.grant_permits(call.grant, .ReadPage) {
+        out.push(",\"diff\":{\"changed\":${outcome.changed},\"evidence\":${std.json.encode(effect)}}")
+    }
+    out.push("}")
+    let note = if effect == "protected_input_delivered" { "Input delivered to a protected field. No value was read back." }
+        else { "Input delivered. The observed change does not confirm a server-side result." }
+    let result = extra_result(call, out, note, .PageContent)
+    result.outcome = .Some(outcome)
+    .Ok(result)
+}
+
+priv fn key_arguments(args: Map<str, std.json.Value>) -> (str, str) fails { ProviderError } {
+    let key = arg_str(args, "key") ?? fail provider_error("missing", "Supply a key.")
+    if key == " " { key = "Space" }
+    match key {
+        "Enter" | "Tab" | "Space" | "Escape" | "Backspace" | "Home" | "End" | "PageUp" | "PageDown" |
+        "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight" => {}
+        _ => {
+            let bad = provider_error("unknown_value", "Choose a named key or one printable character.")
+            if key.len() > 4 || character_count(key) != 1 { fail bad }
+            for c in key.chars() {
+                // AppKit reserves the private-use range for function keys.
+                if c < 32 || (c >= 127 && c <= 159) || (c >= 0xf700 && c <= 0xf8ff) { fail bad }
+            }
+        }
+    }
+    let out = ""
+    let bad = provider_error("unknown_value", "Use a comma-separated list of cmd, shift, option or control.")
+    let raw = if args.contains("modifiers") { arg_str(args, "modifiers") ?? fail bad } else { "" }
+    if raw.is_empty() { return (key, out) }
+    if raw.len() > 64 { fail bad }
+    for part in raw.split(",") {
+        let name = match crab.state.lower_ascii(part.trim()) {
+            "option" | "alt" => "Option"
+            "control" | "ctrl" => "Control"
+            "cmd" | "command" => "Command"
+            "shift" => "Shift"
+            _ => fail bad
+        }
+        if out.contains(name) { fail bad }
+        if !out.is_empty() { out.push("+") }
+        out.push(name)
+    }
+    (key, out)
 }

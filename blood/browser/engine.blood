@@ -12,7 +12,8 @@ pub enum EngineError {
     OriginChanged
     OutOfRange { field: str, reason: str }
     InvalidSelector { selector: str }
-    NotActionable { handle: str }
+    NotActionable { reason: str }
+    TargetChanged
     NotEditable { handle: str }
     Unavailable { reason: str }
     UnknownValue { field: str, value: str }
@@ -31,6 +32,7 @@ pub fn EngineError.code(e: EngineError) -> str {
         .OutOfRange { .. } => "out_of_range"
         .InvalidSelector { .. } => "invalid_selector"
         .NotActionable { .. } => "not_actionable"
+        .TargetChanged => "target_changed"
         .NotEditable { .. } => "not_editable"
         .Unavailable { .. } => "unavailable"
         .UnknownValue { .. } => "unknown_value"
@@ -49,7 +51,8 @@ pub fn EngineError.message(e: EngineError) -> str {
         .NoSuchHandle { handle } => "No element handle $handle in this document."
         .OutOfRange { field, reason } => "$field is out of range: $reason"
         .InvalidSelector { selector } => "The selector $selector is not valid."
-        .NotActionable { handle } => "Element $handle is not actionable."
+        .NotActionable { reason } => reason.clone()
+        .TargetChanged => "The point no longer hits the expected element. Read the target again."
         .NotEditable { handle } => "Element $handle is not editable."
         .Unavailable { reason } => "Native WebKit unavailable: $reason"
         .UnknownValue { field, value } => "Send a value $field accepts; the caller sent $value."
@@ -240,7 +243,8 @@ priv fn map_error(resp: str, action: str, handle: str) -> Option<EngineError> {
             if code == "person_busy" { return .Some(.PersonBusy) }
             if code == "no_such_frame" { return .Some(.NoSuchFrame) }
             if code == "origin_changed" { return .Some(.OriginChanged) }
-            if code == "not_actionable" { return .Some(.NotActionable { handle: handle.clone() }) }
+            if code == "target_changed" { return .Some(.TargetChanged) }
+            if code == "not_actionable" { return .Some(.NotActionable { reason:msg.clone() }) }
             if code == "no_such_handle" { return .Some(.NoSuchHandle { handle: handle.clone() }) }
             if code == "invalid_selector" { return .Some(.InvalidSelector { selector: handle.clone() }) }
             let low = crab.state.lower_ascii(msg.clone())
@@ -251,7 +255,7 @@ priv fn map_error(resp: str, action: str, handle: str) -> Option<EngineError> {
                 return .Some(.NotEditable { handle: handle.clone() })
             }
             if low.contains("target") || low.contains("stale") || low.contains("disabled") {
-                return .Some(.NotActionable { handle: handle.clone() })
+                return .Some(.NotActionable { reason:"The target is missing, stale or disabled." })
             }
             .Some(.Unavailable { reason: msg })
         }
@@ -605,57 +609,58 @@ pub fn Engine.elements(e: Engine, tab_id: str, selector: Option<str>, max_handle
     out
 }
 
-priv fn wait_idle(tab_id: str) needs { kit.Native } {
-    let args = "{\"condition\":\"network_idle\",\"tabId\":"
-    args.push(quoted(tab_id.clone()))
-    args.push(",\"timeoutMs\":2000}")
-    let _ = kit.call("preview_wait_for", args)
-}
-
 @derive(std.Json, std.Show)
-pub struct ClickPoint {
+pub struct InputPoint {
     pub x: f64
     pub y: f64
     pub role: str = ""
     pub coordinates: str = "tab_viewport"
+    pub effect: str = "unobserved"
 }
 
 @derive(std.Json)
-priv struct ClickReply {
-    value: ClickPoint
+priv struct InputReply {
+    value: InputPoint
+    status: StatusReply
 }
 
-pub struct ClickResult {
+pub struct InputResult {
     pub page: TabState
-    pub point: ClickPoint
+    pub point: InputPoint
 }
 
-pub fn Engine.click(mut e: Engine, tab_id: str, handle: str, shared: bool = false) -> ClickResult needs { kit.Native } fails { EngineError } {
-    let meta = match tab_by_id(e.clone(), tab_id.clone()) {
-        .Some(t) => t
-        .None => fail .NoSuchTab { id: tab_id.clone() }
+priv fn send_input(mut e: Engine, tab: str, action: str, handle: str, fields: str) -> InputResult needs { kit.Native } fails { EngineError } {
+    let meta = tab_by_id(e, tab) ?? fail .NoSuchTab { id:tab.clone() }
+    let args = "{\"action\":${quoted(action)},\"tabId\":${quoted(meta.item_id)}$fields"
+    if !handle.is_empty() {
+        args.push(",\"locator\":${quoted(handle)}${frame_args(handle_frame(handle))}")
     }
-    let args = "{\"action\":\"click\",\"tabId\":"
-    args.push(quoted(meta.item_id.clone()))
-    args.push(frame_args(handle_frame(handle)))
-    args.push(",\"locator\":")
-    args.push(quoted(handle.clone()))
     args.push("}")
     let resp = kit.call("preview_act", args)
-    match map_error(resp.clone(), "click", handle.clone()) {
-        .Some(err) => fail err
-        .None => {}
-    }
-    let reply = std.json.decode<ClickReply>(resp) ?? fail .Unavailable { reason: "invalid click receipt" }
-    // Shared pages support bounded isolated-world observations only.
-    if !shared { wait_idle(meta.item_id.clone()) }
-    let sargs = "{\"tabId\":"
-    sargs.push(quoted(meta.item_id.clone()))
-    sargs.push("}")
-    let sresp = kit.call("preview_status", sargs)
-    if response_error(sresp.clone()) is .Some(_) { return ClickResult { page: meta, point: reply.value } }
-    let status = decode_status(sresp)?
-    ClickResult { page: apply_status(mut e, meta.item_id.clone(), status, "click")?, point: reply.value }
+    if map_error(resp, action, handle) is .Some(err) { fail err }
+    let reply = std.json.decode<InputReply>(resp) ?? fail .Unavailable { reason:"invalid input receipt" }
+    // A stale URL in the model is not evidence for this input. The host
+    // observes the address in the original document and returns status with
+    // the acknowledgement, including when the input navigates.
+    let mode = if reply.value.effect == "navigation_finished" { "navigate" } else { "status" }
+    let page = apply_status(mut e, meta.item_id, reply.status, mode)?
+    InputResult { page, point:reply.value }
+}
+
+pub fn Engine.click(mut e: Engine, tab_id: str, handle: str, count: u64 = 1,
+        point: Option<(f64,f64)> = .None) -> InputResult needs { kit.Native } fails { EngineError } {
+    let fields = if point is .Some((x,y)) { ",\"x\":$x,\"y\":$y" } else { "" }
+    send_input(mut e, tab_id, if count == 2 { "double_click" } else { "click" }, handle, fields)?
+}
+
+pub fn Engine.press_key(mut e: Engine, tab_id: str, handle: str, key: str, modifiers: str) -> InputResult needs { kit.Native } fails { EngineError } {
+    let fields = ",\"key\":${quoted(key)}"
+    if !modifiers.is_empty() { fields.push(",\"modifiers\":${quoted(modifiers)}") }
+    send_input(mut e, tab_id, "press_key", handle, fields)?
+}
+
+pub fn Engine.scroll(mut e: Engine, tab_id: str, delta_x: f64, delta_y: f64) -> InputResult needs { kit.Native } fails { EngineError } {
+    send_input(mut e, tab_id, "scroll", "", ",\"deltaX\":$delta_x,\"deltaY\":$delta_y")?
 }
 
 @derive(std.Json, std.Eq, std.Show, Copy)
@@ -726,33 +731,6 @@ priv fn type_field(e: Engine, tab_id: str, handle: str, text: Option<str>, passw
     field_reply(meta, resp)?
 }
 
-pub fn Engine.press_key(mut e: Engine, tab_id: str, handle: str, key: str, modifiers: str) -> TabState needs { kit.Native } fails { EngineError } {
-    let meta = match tab_by_id(e.clone(), tab_id.clone()) {
-        .Some(t) => t
-        .None => fail .NoSuchTab { id: tab_id.clone() }
-    }
-    let args = "{\"action\":\"press_key\",\"tabId\":"
-    args.push(quoted(meta.item_id.clone()))
-    args.push(frame_args(handle_frame(handle)))
-    args.push(",\"key\":")
-    args.push(quoted(key.clone()))
-    if !handle.is_empty() {
-        args.push(",\"locator\":")
-        args.push(quoted(handle.clone()))
-    }
-    if !modifiers.is_empty() {
-        args.push(",\"modifiers\":")
-        args.push(quoted(modifiers.clone()))
-    }
-    args.push("}")
-    let resp = kit.call("preview_act", args)
-    match map_error(resp.clone(), "press_key", handle.clone()) {
-        .Some(err) => fail err
-        .None => {}
-    }
-    meta
-}
-
 pub fn Engine.select_option(e: Engine, tab_id: str, handle: str, value: str, by_label: bool, accumulate: bool) -> FieldResult needs { kit.Native } fails { EngineError } {
     let meta = match tab_by_id(e.clone(), tab_id.clone()) {
         .Some(t) => t
@@ -776,26 +754,6 @@ pub fn Engine.select_option(e: Engine, tab_id: str, handle: str, value: str, by_
         .None => {}
     }
     field_reply(meta, resp)?
-}
-
-pub fn Engine.scroll(mut e: Engine, tab_id: str, delta_x: f64, delta_y: f64) -> TabState needs { kit.Native } fails { EngineError } {
-    let meta = match tab_by_id(e.clone(), tab_id.clone()) {
-        .Some(t) => t
-        .None => fail .NoSuchTab { id: tab_id.clone() }
-    }
-    let args = "{\"action\":\"scroll\",\"tabId\":"
-    args.push(quoted(meta.item_id.clone()))
-    args.push(",\"deltaX\":")
-    args.push(std.text.show(delta_x))
-    args.push(",\"deltaY\":")
-    args.push(std.text.show(delta_y))
-    args.push("}")
-    let resp = kit.call("preview_act", args)
-    match map_error(resp.clone(), "scroll", "") {
-        .Some(err) => fail err
-        .None => {}
-    }
-    meta
 }
 
 pub fn Engine.evaluate_value(e: Engine, tab_id: str, expression: str, frame: str = "", isolated: bool = false) -> std.json.Value needs { kit.Native } fails { EngineError } {

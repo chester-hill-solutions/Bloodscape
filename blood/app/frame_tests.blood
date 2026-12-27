@@ -64,10 +64,11 @@ priv fn visit_attachment(dir: str, origin: str) -> str needs { std.sys.Fs, std.s
     defer { let _ = p.engine.close_tab(tab) }
     let links = p.engine.elements(tab, .Some("a"), 1) ?? return "finding link"
     if links.len() != 1 { return "missing link" }
-    let _ = p.engine.click(tab, links[0].handle) ?? return "clicking link"
+    let result = p.engine.click(tab, links[0].handle) ?? return "clicking link"
     let deadline = std.sys.Clock.now() + 8_000_000_000
     while p.downloads.rows.is_empty() && std.sys.Clock.now() < deadline { collect_native_notices(mut p) }
     if p.downloads.rows.len() != 1 { return "waiting for terminal event" }
+    if result.point.effect != "download_started" { return "unexpected effect: ${result.point.effect}" }
     let row = p.downloads.rows[0].clone()
     if row.state != .Completed || row.id.is_empty() || row.profile_id != .Some(pid("pf_agent")) { return "completion" }
     let path = std.path.join(folder, "receipt (1).txt")
@@ -116,7 +117,7 @@ test "WebKit history controls follow same-document entries in an Agent tab" {
         let url = "http://127.0.0.1:${std.sys.Net.local_port(listener) ?? 0}/history"
         let fd = std.os.into_raw(move listener)
         scope {
-            let server = fork { serve_fixture(fd, [FixturePage { path: "/history", html: "<p>Report</p>" }]) }
+            let server = fork { serve_fixture(fd, [FixturePage { path: "/history", html: "<p>Report</p><a href='#part'>Part</a>" }]) }
             let opened = try p.engine.open_tab(tab, url, .None)
             let problem = std.tasks.Task.join(move server).ok() ?? "joining listener"
             assert problem.is_empty() && opened.is_ok()
@@ -140,6 +141,10 @@ test "WebKit history controls follow same-document entries in an Agent tab" {
             assert state.can_go_back == (part > 0) && state.can_go_forward == (part < 3)
         }
         assert call(mut p, "go_forward", args, "end").is_err()
+        let link = input_target(p, "a")?
+        let follow = call(mut p, "click", "{\"tab_id\":\"si_agent\",\"handle\":${std.json.encode(link)}}", "fragment")?
+        assert follow.outcome is .Some(o) && o.changed && (o.evidence == "url_changed" || o.verified == .Navigation)
+        assert p.engine.status(tab)?.url.ends_with("#part")
     }
 }
 

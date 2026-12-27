@@ -215,8 +215,23 @@ static void TestSharedPage(CrabWindowController *ui, NSDictionary *writer,
           NSEqualRects(web.bounds,bounds) && [PageString(web,@"String(scrollY)") isEqual:@"0"]);
     NSDictionary *buttons = call(@"get_element_handles",@{@"selector":@"#check"});
     NSString *button = [buttons[@"data"][@"elements"] firstObject][@"handle"];
-    CHECK(button.length && [call(@"click",@{@"handle":button})[@"data"][@"delivered"] boolValue]);
+    CHECK(button.length);
+    NSDictionary *clicked = call(@"click",@{@"handle":button});
+    CHECK([clicked[@"data"][@"delivered"] boolValue] && [clicked[@"outcome"][@"changed"] boolValue] &&
+          [clicked[@"outcome"][@"evidence"] isEqual:@"dom_changed"]);
     CHECK([PageString(web,@"[document.activeElement.tagName,check.textContent].join()") isEqual:@"BODY,Done"]);
+    // A handler can do work with no visible change. Preserve delivery and
+    // require a fresh shared read before the next write, even inside stdio.
+    CHECK([PageString(web,@"window.hits=0;check.onclick=()=>window.hits++;'set'") isEqual:@"set"]);
+    NSDictionary *unchanged = call(@"click",@{@"handle":button,@"diff":@"none"});
+    CHECK([unchanged[@"code"] isEqual:@"no_observable_effect"] &&
+          [unchanged[@"outcome"][@"delivered"] boolValue] && ![unchanged[@"retryable"] boolValue]);
+    CHECK([call(@"click",@{@"handle":button})[@"code"] isEqual:@"fresh_read_required"]);
+    CHECK([PageString(web,@"String(window.hits)") isEqual:@"1"]);
+    CHECK([call(@"get_field",field)[@"tool"] isEqual:@"get_field"]);
+    CHECK([call(@"scroll",@{@"delta_y":@120})[@"outcome"][@"evidence"] isEqual:@"scrolled"]);
+    CHECK([PageString(web,@"String(scrollY)") isEqual:@"120"]);
+    CHECK([call(@"scroll",@{@"delta_y":@-120})[@"outcome"][@"evidence"] isEqual:@"scrolled"]);
     NSDictionary *nodes = call(@"get_element_handles",field);
     NSString *handle = [nodes[@"data"][@"elements"] firstObject][@"handle"];
     CHECK(handle.length);

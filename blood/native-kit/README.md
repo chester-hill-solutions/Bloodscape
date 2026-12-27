@@ -80,6 +80,13 @@ Fork improvements carried here:
   the original node after its handlers run. Selection checks compare the
   actual option nodes. Protected fields omit value evidence. The saved-login
   probe and delivery keep their boolean reply.
+- Pointer, key and wheel input reports a bounded observation from the
+  isolated document alongside the tab status. `preview_act` accepts a point
+  and a document-bound locator together for a guarded click. The native
+  responder uses the original frame and a one-use acknowledgement, checks
+  navigation, download and dialog events without draining the queue, and
+  leaves blocked or inconclusive actions to the caller. Observations contain
+  no field or selection text.
 - `preview_secret_list` optionally limits metadata to one account.
   `preview_secret_set` supports create-only writes and checks Data Protection
   Keychain availability before requiring user presence. The adapter refuses

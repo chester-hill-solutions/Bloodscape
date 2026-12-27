@@ -20,6 +20,10 @@ void PageScript(BNKTab *tab, NSString *body, Object args, BOOL isolated, Reply d
             if (wanted && (error.code == WKErrorJavaScriptInvalidFrameTarget || [message containsString:@"BNK_FRAME_GONE"]))
                 return done(Problem(@"no_such_frame",@"The frame document changed. Call list_frames again."));
             if ([message containsString:@"BNK_FRAME_TARGET"]) return done(Problem(@"not_actionable",@"Choose the target inside the frame with list_frames and get_element_handles."));
+            if ([message containsString:@"BNK_TARGET_CHANGED"]) return done(Problem(@"target_changed",@"The point no longer hits the expected element. Read it again before acting."));
+            if ([message containsString:@"BNK_COVERED"]) return done(Problem(@"not_actionable",@"The target is covered, hidden or outside the viewport."));
+            if ([message containsString:@"BNK_DISABLED"]) return done(Problem(@"not_actionable",@"The target is disabled or inert."));
+            if ([message containsString:@"BNK_NO_FOCUS"]) return done(Problem(@"not_actionable",@"The target did not retain keyboard focus."));
             if ([message containsString:@"BNK_MISSING_HANDLE"]) return done(Problem(@"no_such_handle",@"That element no longer exists. Read the document again."));
             if ([message containsString:@"BNK_NOT_A_TABLE"]) return done(Problem(@"not_a_table",@"The selector matched a non-table element."));
             if ([message containsString:@"BNK_INVALID_SELECTOR"]) return done(Problem(@"invalid_selector",@"The CSS selector is invalid."));

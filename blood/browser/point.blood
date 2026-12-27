@@ -19,12 +19,15 @@ priv fn point_helpers() -> str {
 }
 
 pub fn element_at_point_script(x: f64, y: f64) -> str {
-    let js = "(() => {${point_helpers()} const el = document.elementFromPoint($x, $y);"
+    let js = "(() => {${point_helpers()} const frame = globalThis.__bnkFrame, el = frame?.hit($x, $y);"
     js.push(r#"
         if (!el) return {target:null};
-        return {target:{tag:el.localName,id:el.id||'',role:roleOf(el),
-            name:(el.getAttribute('aria-label')||el.innerText||el.title||'').trim().slice(0,256),
-            text:(el.innerText||'').trim().slice(0,512),box:boxOf(el.getBoundingClientRect())}};
+        const text = frame.sensitive(el) ? '' : (el.innerText||'').trim().slice(0,512);
+        const role = roleOf(el);
+        return {target:{tag:el.localName,id:(el.id||'').slice(0,256),role,
+            handle:frame.remember(el,el.localName==='tr',role),
+            name:(el.getAttribute('aria-label')||text||el.title||'').trim().slice(0,256),
+            text,box:boxOf(el.getBoundingClientRect())}};
     })()"#)
     js
 }

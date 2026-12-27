@@ -99,20 +99,6 @@ priv fn ct_eval_obj(p: LocalProvider, item_id: str, js: str, frame: str = "") ->
 }
 
 
-priv fn ct_coord(args: Map<str, std.json.Value>, key: str) -> Result<f64, ProviderError> {
-    match arg_value(args, key) {
-        .Some(v) => {
-            let n = match v.as_f64() {
-                .Some(x) => x
-                .None => return .Err(provider_error("unknown_value", "Send a number for $key."))
-            }
-            if !(n == n) || n < 0.0 { return .Err(provider_error("out_of_range", "$key must be at least 0.")) }
-            .Ok(n)
-        }
-        .None => .Err(provider_error("missing", "Supply required argument $key."))
-    }
-}
-
 priv fn ct_map_js_error(e: ProviderError) -> ProviderError {
     let low = crab.state.lower_ascii(e.message.clone())
     if low.contains("syntaxerror") || low.contains("not a valid selector") || low.contains("queryselector") || low.contains("is not a valid selector") {
@@ -146,19 +132,6 @@ priv fn ct_apply_viewport_width(p: LocalProvider, item_id: str, width: u64) -> O
     }
     let w = std.num.min(width, 4096)
     ct_resize(item_id, w, h)
-}
-
-priv fn ct_action_check(resp: str) -> Result<(), ProviderError> {
-    match extra_native_error(resp) {
-        .Some(e) => {
-            let low = crab.state.lower_ascii(e.message.clone())
-            if low.contains("editable") { return .Err(provider_error("not_editable", e.message.clone())) }
-            if low.contains("disabled") || low.contains("stale") || low.contains("target") { return .Err(provider_error("not_actionable", e.message.clone())) }
-            if low.contains("missing option") { return .Err(provider_error("unknown_value", e.message.clone())) }
-            .Err(e)
-        }
-        .None => .Ok(())
-    }
 }
 
 pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.json.Value>, grant: crab.protocol.SessionGrant, frame_id: str, shared: bool) -> Result<Option<crab.protocol.ToolResult>, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
@@ -414,9 +387,8 @@ pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.
     if tool == "element_at_point" {
         let tab_id = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
         let item = try { resolve_tab(p.clone(), grant.clone(), tab_id.clone())? } catch { e => return .Err(e) }
+        let (x,y) = try { viewport_point(args)? } catch { e => return .Err(e) }
         ensure_engine_tab(mut p, item.clone())
-        let x = match ct_coord(args.clone(), "x") { .Ok(v) => v, .Err(e) => return .Err(e) }
-        let y = match ct_coord(args.clone(), "y") { .Ok(v) => v, .Err(e) => return .Err(e) }
         let js = crab.browser.element_at_point_script(x, y)
         let res = match ct_eval_obj(p, item, js, frame_id) { .Ok(v) => v, .Err(e) => return .Err(e) }
         let out = "{\"tab_id\":"
@@ -429,58 +401,6 @@ pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.
         out.push(std.json.encode(match obj_get_extra(res, "target") { .Some(v) => v, .None => std.json.Value.Null }))
         out.push("}")
         return .Ok(.Some(extra_result(call, out, "Element under the viewport point.", .PageContent)))
-    }
-    if tool == "click_at" {
-        let tab_id = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
-        let item = try { resolve_tab(p.clone(), grant.clone(), tab_id.clone())? } catch { e => return .Err(e) }
-        ensure_engine_tab(mut p, item.clone())
-        let x = match ct_coord(args.clone(), "x") { .Ok(v) => v, .Err(e) => return .Err(e) }
-        let y = match ct_coord(args.clone(), "y") { .Ok(v) => v, .Err(e) => return .Err(e) }
-        let click_count = match arg_u64(args.clone(), "click_count", 1, 1, 2) { .Ok(v) => v, .Err(e) => return .Err(e) }
-        let diff_mode = arg_str(args.clone(), "diff") ?? "summary"
-        if diff_mode != "none" && diff_mode != "summary" && diff_mode != "full" { return .Err(provider_error("unknown_value", "diff must be none, summary or full")) }
-        let before_text = if diff_mode != "none" {
-            match ct_eval_obj(p.clone(), item.clone(), "document.body ? document.body.innerText : ''") { .Ok(v) => ct_val_str(v) ?? "", .Err(_) => "" }
-        } else { "" }
-        let action = if click_count == 2 { "double_click" } else { "click" }
-        let act = "{\"action\":"
-        act.push(std.json.encode(action.clone()))
-        act.push(",\"tabId\":")
-        act.push(std.json.encode(item.clone()))
-        act.push(",\"x\":")
-        act.push(std.text.show(x))
-        act.push(",\"y\":")
-        act.push(std.text.show(y))
-        act.push("}")
-        let resp = kit.call("preview_act", act)
-        match ct_action_check(resp) { .Ok(_) => {}, .Err(e) => return .Err(e) }
-        let out = "{\"tab_id\":"
-        out.push(std.json.encode(item.clone()))
-        out.push(",\"x\":")
-        out.push(std.text.show(x))
-        out.push(",\"y\":")
-        out.push(std.text.show(y))
-        out.push(",\"click_count\":")
-        std.text.push_u64(mut out, click_count)
-        out.push(",\"delivered\":true")
-        if diff_mode != "none" {
-            let after_text = match ct_eval_obj(p.clone(), item.clone(), "document.body ? document.body.innerText : ''") { .Ok(v) => ct_val_str(v) ?? "", .Err(_) => "" }
-            let changed = before_text != after_text
-            out.push(",\"diff\":{\"changed\":")
-            out.push(if changed { "true" } else { "false" })
-            out.push(",\"before_bytes\":")
-            std.text.push_u64(mut out, before_text.len())
-            out.push(",\"after_bytes\":")
-            std.text.push_u64(mut out, after_text.len())
-            out.push(",\"added\":[")
-            if changed {
-                let preview = if after_text.len() > 120 { after_text[..after_text.floor_char_boundary(120)].clone() } else { after_text.clone() }
-                out.push(std.json.encode(preview))
-            }
-            out.push("],\"removed\":[]}")
-        }
-        out.push("}")
-        return .Ok(.Some(extra_result(call, out, "Point click delivered.", .PageContent)))
     }
     if tool == "upload_file" {
         let tab_id = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
