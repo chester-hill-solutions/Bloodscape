@@ -529,8 +529,12 @@ pub fn script(name: str) -> str {
               // An offscreen responder queues real events. Acknowledge the
               // target before sampling, and release observers on timeout too.
               const completed = new Promise(resolve => {
-                let timer;
-                const stop = () => { clearTimeout(timer); resolve(finish(effect())); };
+                let timer, early;
+                const stop = () => {
+                  clearTimeout(timer);
+                  clearTimeout(early);
+                  resolve(finish(effect()));
+                };
                 if (scrolling) listen('scroll', event => {
                   if (event.isTrusted && effect()==='scrolled') stop();
                 });
@@ -541,12 +545,11 @@ pub fn script(name: str) -> str {
                   if (action==='double_click' && event.detail!==2) return;
                   seen = true;
                   clearTimeout(timer);
-                  // A handler can queue rendering after the native reply.
-                  // Give a negative observation a longer, bounded window.
-                  timer = setTimeout(() => {
-                    if (effect()==='unchanged') timer = setTimeout(stop, scrolling ? 750 : 220);
-                    else stop();
-                  }, 80);
+                  // Measure both intervals from the trusted event. In a
+                  // hidden frame a second chained timer can cost another
+                  // full second even when the observation window has passed.
+                  early = setTimeout(() => { if (effect()!=='unchanged') stop(); }, 80);
+                  timer = setTimeout(stop, scrolling ? 830 : 300);
                 });
                 timer = setTimeout(stop, scrolling ? 1000 : 350);
               });

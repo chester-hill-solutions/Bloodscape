@@ -183,7 +183,7 @@ test "WebKit frame tree reads and trusted actions bind the exact tab document an
             // These two local host names deliberately have different origins.
             let pages: Vec<FixturePage> = [
                 FixturePage { path: "/", html: "<!doctype html><title>Frames</title><input id='value' value='main'><label for='pw'>Password</label><input type='password' autocomplete='current-password' id='pw' required><iframe name='remote' width='520' height='180' src='http://localhost:$port/child'></iframe><iframe name='local' srcdoc='<p>Same origin</p>'></iframe><iframe sandbox='allow-scripts' srcdoc='<p>Sandbox</p>'></iframe>" },
-                FixturePage { path: "/child", html: "<!doctype html><title>Remote</title><h1>Child content</h1><input id='value' value='child'><button onclick='this.textContent=event.isTrusted'>Press</button><input type='password' value='never-return'><table><tbody><tr><td>Songbird</td></tr></tbody></table>" },
+                FixturePage { path: "/child", html: "<!doctype html><title>Remote</title><h1>Child content</h1><input id='value' value='child'><button onclick='if(this.textContent===`Press`) this.textContent=event.isTrusted'>Press</button><input type='password' value='never-return'><table><tbody><tr><td>Songbird</td></tr></tbody></table>" },
             ]
             let server = fork { serve_fixture(fd, pages) }
             let result = try p.engine.open_tab(tab, "http://127.0.0.1:$port/", .None)
@@ -298,8 +298,22 @@ test "WebKit frame tree reads and trusted actions bind the exact tab document an
         assert offscreen.code == "not_actionable" && p.engine.evaluate_value(tab,"scrollY")?.as_u64() == .Some(0)
         let _ = p.engine.evaluate_value(tab, "(document.querySelector('iframe').style.marginTop='', true)")?
         assert frame_call(mut p,"get_page_text","$args}")?.contains("Press")
-        let _ = frame_call(mut p, "click", click)?
+        // Background child frames can coalesce timers onto one-second
+        // boundaries. Exercise both outcomes without resending a click.
+        let _ = p.engine.evaluate_value(tab, r#"(() => {
+            const schedule = setTimeout;
+            globalThis.setTimeout = (f,ms,...args) => schedule(f,Math.max(1000,ms),...args);
+            globalThis.fixtureClicks = 0;
+            addEventListener('click', e => { if (e.isTrusted) fixtureClicks++; }, true);
+            return true;
+        })()"#,id,true)?
+        let hit = call(mut p,"click",click,"changed")
+        if hit is .Err(e) { std.sys.Stdio.eprintln("Child frame click: ${e.code}") }
+        assert hit is .Ok(r) && r.outcome is .Some(o) && o.delivered && o.changed
         assert frame_call(mut p, "get_page_text", "$args}")?.contains("true")
+        let .Err(still) = call(mut p,"click",click,"unchanged") else { assert false; return }
+        assert still.code=="no_observable_effect" && still.outcome is .Some(o) && o.delivered && !o.changed
+        assert p.engine.evaluate_value(tab,"fixtureClicks",id,true)?.as_u64()==.Some(2)
         // The top-level page already satisfies this condition. Never let it
         // complete a child frame's postcondition after that frame is removed.
         let state = mode_session(mut p,"frame-writer")

@@ -85,8 +85,10 @@ Fork improvements carried here:
   and a document-bound locator together for a guarded click. The native
   responder uses the original frame and a one-use acknowledgement, checks
   navigation, download and dialog events without draining the queue, and
-  leaves blocked or inconclusive actions to the caller. Observations contain
-  no field or selection text.
+  leaves blocked or inconclusive actions to the caller. A hidden child frame
+  gets up to two seconds to acknowledge a click or key. Both observation
+  timers start at the trusted event so timer coalescing never adds another
+  interval. No input is repeated. Observations contain no field or selection text.
 - `preview_wait_for` with `sample: true` checks one isolated document at a
   time. `title`, `url` and `text` compare substrings. `field_value` takes
   the selector in `value` and the comparison string in `expected`, and

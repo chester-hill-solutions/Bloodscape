@@ -168,7 +168,9 @@ static void ObserveInput(BNKTab *tab, Object options, Object point, Object leaf,
     // thread. Keep the native deadline outside the document's sampling
     // window. The responder has already run and must never be invoked again.
     BOOL wheel = [options[@"action"] isEqual:@"scroll"];
-    Reply finish = Deadline(wheel ? 2.0 : 0.85, ^(Object ack) {
+    // WebKit can align a background frame's timers to whole seconds.
+    BOOL child = options[@"frameId"] && ![options[@"frameId"] isEqual:tab.mainDocument];
+    Reply finish = Deadline(wheel || child ? 2.0 : 0.85, ^(Object ack) {
         NSString *effect = [ack[@"value"] isKindOfClass:NSString.class] ? ack[@"value"] : @"unobserved";
         InputReceipt(tab,prior,location,effect,deadline,^(Object receipt) {
             done(@{@"dispatch":@"responder",@"status":receipt[@"status"],@"value":receipt[@"value"]});

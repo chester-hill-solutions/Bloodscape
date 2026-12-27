@@ -308,9 +308,18 @@ test "approved file navigation keeps one pending RPC, elapsed time and the expli
             assert poll_approval(mut p,mut session,control).is_none()
             assert session.waiting.is_none() && session.wait_rpc_id.is_some() && p.parked.is_empty()
             assert !p.session_allowed.contains("approved|file://")
-            let _ = p.engine.evaluate_value("si_agent","document.body.append('only-page-check'),true")?
+            // The first poll can finish before WebKit returns a matching
+            // sample. No session grant or terminal receipt exists yet.
             std.sys.Clock.Test.advance(std.time.nanos(120000000))
-            let reply = poll_page_wait(mut p,mut session,load_provider_cooperation(p)) ?? ""
+            assert poll_page_wait(mut p,mut session,load_provider_cooperation(p)).is_none()
+            assert !p.session_allowed.contains("approved|file://") && p.audit.entries.len()==1
+            let _ = p.engine.evaluate_value("si_agent","document.body.append('only-page-check'),true")?
+            let reply = loop {
+                assert session_busy(session) && std.sys.Clock.now() <= 2700000000
+                std.sys.Clock.Test.advance(std.time.nanos(page_poll_ns(p)))
+                if poll_page_wait(mut p,mut session,load_provider_cooperation(p)) is .Some(raw) { break raw }
+            }
+            let elapsed = std.sys.Clock.now()/1000000
             let response = std.json.Value.parse(reply)?
             assert response.get("id")?.as_str()==.Some("request")
             let outcome = response.get("result")?.get("structuredContent")?.get("outcome")?
@@ -318,7 +327,7 @@ test "approved file navigation keeps one pending RPC, elapsed time and the expli
             assert p.audit.entries.len()==2 && p.audit.entries[0].outcome==.Allowed && p.audit.entries[1].outcome==.Requested
             assert p.session_allowed.contains("approved|file://")
             let last = explanation(mut p,"approved")?
-            assert last.get("elapsed_ms")?.as_u64()==.Some(820)
+            assert elapsed >= 820 && last.get("elapsed_ms")?.as_u64()==.Some(elapsed)
             assert poll_page_wait(mut p,mut session,control).is_none()
         }
         let next = args.replace("text_contains","url_contains").replace("only-page-check","file://")
