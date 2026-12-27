@@ -150,6 +150,9 @@ Fork improvements carried here:
   without replacing existing files. The UI and permission store use the same
   mode-0600 atomic writer. AppKit swaps a reply into an existing empty
   file. Once the provider removes that file, a late reply cannot recreate it.
+  `BNKDismissPrivateReply` atomically moves an existing empty private reply
+  slot to `.cancelled` without replacing an existing marker or recreating a
+  slot the provider has already removed.
   Replies are capped at 262,144 UTF-8 bytes in both the composer and native
   fill primitive; failed or stale writes leave the person's draft untouched.
 - The host's transient buffer is POSIX shared memory, mode 0600, with two

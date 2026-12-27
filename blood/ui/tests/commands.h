@@ -394,6 +394,12 @@ static NSDictionary *ReceiveLine(NSPipe *output, NSMutableData *buffer, void (*p
     return reply;
 }
 
+static NSDictionary *PromptData(NSDictionary *reply) {
+    NSString *data = reply[@"structuredContent"][@"data"];
+    CHECK([data isKindOfClass:NSString.class]);
+    return [NSJSONSerialization JSONObjectWithData:[data dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+}
+
 static void TestQuestionBridge(CrabWindowController *ui, NSString *sid, NSPipe *input,
                                void (^send)(NSNumber *, NSString *, NSDictionary *), NSDictionary *(^receive)(NSNumber *)) {
     NSString *tab = ui->_activeTab;
@@ -443,6 +449,105 @@ static void TestQuestionBridge(CrabWindowController *ui, NSString *sid, NSPipe *
     NSString *log = [NSString stringWithContentsOfFile:ChatLogPath() encoding:NSUTF8StringEncoding error:nil];
     CHECK([log containsString:@"My second answer"] && ![log containsString:@"Retain my reply"]);
 
+    // Review owns a separate reply field. Its ordinary answer buttons must
+    // never turn the literal word Cancel into a dismissal or overwrite chat.
+    NSString *literalID = ask(@206, @"Reply with a word?");
+    draft(@"Keep this composer draft");
+    NSMenuItem *reviewItem = gQuestionMenu;
+    CHECK(reviewItem.action == @selector(reviewQuestion:) && [reviewItem.title isEqual:@"Review Question…"] && reviewItem.keyEquivalent.length);
+    CHECK(!NSApp.active);
+    [ui reviewQuestion:nil];
+    CHECK(!confirmation && !ui->_window.attachedSheet);
+    CHECK([ui->_window makeFirstResponder:ui->_chatInput]);
+    NSTextView *composer = (id)ui->_chatInput.currentEditor;
+    CHECK(composer && composer == ui->_window.firstResponder);
+    [composer setMarkedText:@"かな" selectedRange:NSMakeRange(1, 0) replacementRange:NSMakeRange(0, 0)];
+    NSRange composerMark = composer.markedRange;
+    NSString *markedComposer = composer.string.copy;
+    Choose(ui->_window, ^{
+        [ui reviewQuestion:nil];
+        CHECK(!confirmation && composer.hasMarkedText && NSEqualRanges(composer.markedRange, composerMark) &&
+            [composer.string isEqual:markedComposer]);
+    });
+    [composer unmarkText];
+    [ui->_window makeFirstResponder:focus];
+    draft(@"Keep this composer draft");
+    NSRect originalFrame = ui->_window.frame;
+    NSRect narrowFrame = originalFrame;
+    narrowFrame.size.width = 1100;
+    [ui->_window setFrame:narrowFrame display:NO];
+    UpdateChatVisibility(ui);
+    CHECK(ui->_chatPane.hidden);
+    Choose(ui->_window, ^{ [ui reviewQuestion:nil]; });
+    CHECK(confirmation && confirmation.buttons.count == 3 &&
+        [confirmation.buttons[0].title isEqual:@"Send Answer"] &&
+        [confirmation.buttons[1].title isEqual:@"Dismiss Question"] &&
+        [confirmation.buttons[2].title isEqual:@"Later"] && [confirmation.buttons[2].keyEquivalent isEqual:@"\e"]);
+    CHECK([confirmation.informativeText containsString:sid]);
+    NSTextField *reviewReply = (NSTextField *)confirmation.window.initialFirstResponder;
+    CHECK([reviewReply isKindOfClass:NSTextField.class]);
+    reviewReply.stringValue = @"Cancel";
+    AnswerPicker(ui->_window, NSAlertThirdButtonReturn);
+    CHECK(WaitingForReply(literalID, NO) && [gDraftQuestions[tab] isEqual:literalID] &&
+        [ui->_chatInput.stringValue isEqual:@"Keep this composer draft"]);
+    NSRect normalFrame = originalFrame;
+    normalFrame.size.width = 1300;
+    [ui->_window setFrame:normalFrame display:NO];
+    UpdateChatVisibility(ui);
+    CHECK(!ui->_chatPane.hidden);
+    Choose(ui->_window, ^{ [ui reviewQuestion:nil]; });
+    CHECK(confirmation && [confirmation.buttons[0].title isEqual:@"Send Answer"]);
+    reviewReply = (NSTextField *)confirmation.window.initialFirstResponder;
+    CHECK([reviewReply.stringValue isEqual:@"Cancel"]);
+    AnswerPicker(ui->_window, NSAlertFirstButtonReturn);
+    NSDictionary *literalReply = PromptData(receive(@206));
+    CHECK([literalReply[@"answer"] isEqual:@"Cancel"] && [literalReply[@"decision"] isEqual:@"answered"]);
+    CHECK([ui->_chatInput.stringValue isEqual:@"Keep this composer draft"] &&
+        [gDraftQuestions[tab] isEqual:literalID]);
+    [ui->_window setFrame:originalFrame display:NO];
+    UpdateChatVisibility(ui);
+    [ui->_window makeFirstResponder:focus];
+
+    draft(@"");
+    [ui->_window setFrame:narrowFrame display:NO];
+    UpdateChatVisibility(ui);
+    CHECK(ui->_chatPane.hidden);
+    NSString *dismissID = ask(@207, @"Dismiss explicitly?");
+    draft(@"Keep on dismissal");
+    Choose(ui->_window, ^{ [ui reviewQuestion:nil]; });
+    CHECK(confirmation && [confirmation.buttons[1].title isEqual:@"Dismiss Question"]);
+    AnswerPicker(ui->_window, NSAlertSecondButtonReturn);
+    NSDictionary *dismissReply = PromptData(receive(@207));
+    CHECK([dismissReply[@"reason"] isEqual:@"person_cancelled"] && dismissReply[@"answer"] == NSNull.null);
+    CHECK(!WaitingForReply(dismissID, NO) && [ui->_chatInput.stringValue isEqual:@"Keep on dismissal"] &&
+        [gDraftQuestions[tab] isEqual:dismissID]);
+
+    [ui->_window makeFirstResponder:focus];
+    NSString *staleID = ask(@208, @"Withdraw while reviewed?");
+    Choose(ui->_window, ^{ [ui reviewQuestion:nil]; });
+    CHECK(confirmation && answer);
+    cancel(@208);
+    CHECK(![NSFileManager.defaultManager fileExistsAtPath:PromptReplyPath(staleID)]);
+    send(@209, @"tools/call", @{@"name":@"ask_user", @"arguments":@{@"question":@"Replacement question?"}});
+    Until(^BOOL{
+        RefreshChatPane(ui);
+        return ui->_chatPendingPrompt.length && ![ui->_chatPendingPrompt isEqual:staleID];
+    });
+    NSString *replacementID = ui->_chatPendingPrompt;
+    CHECK(!confirmation.buttons[0].enabled && !confirmation.buttons[1].enabled);
+    AnswerPicker(ui->_window, NSAlertFirstButtonReturn);
+    CHECK(WaitingForReply(replacementID, NO));
+    Choose(ui->_window, ^{ [ui reviewQuestion:nil]; });
+    CHECK(confirmation && WaitingForReply(replacementID, NO));
+    NSTextField *replacementReply = (NSTextField *)confirmation.window.initialFirstResponder;
+    replacementReply.stringValue = @"Current answer";
+    AnswerPicker(ui->_window, NSAlertFirstButtonReturn);
+    CHECK([receive(@209).description containsString:@"Current answer"]);
+
+    draft(@"");
+    [ui->_window setFrame:originalFrame display:NO];
+    UpdateChatVisibility(ui);
+    log = [NSString stringWithContentsOfFile:ChatLogPath() encoding:NSUTF8StringEncoding error:nil];
     NSString *boundedPath = PromptReplyPath(@"q_262144");
     CHECK(BNKWritePrivateData(boundedPath, NSData.data));
     NSData *oversize = [[@"x" stringByPaddingToLength:262145 withString:@"x" startingAtIndex:0]
@@ -498,18 +603,33 @@ static void TestQuestionBridge(CrabWindowController *ui, NSString *sid, NSPipe *
     draft(@"A private answer");
     Choose(ui->_window,^{ [ui chatSend:nil]; });
     CHECK([receive(@205).description containsString:@"A private answer"] && !gPrivateQuestions.count);
-    NSString *pausedID = @"q_pause_fixture";
-    gPrivateQuestions[pausedID] = @{ @"id":pausedID, @"sessionID":sid, @"page_session_id":page,
-        @"role":@"question", @"text":@"Paused request", @"expiresAt":@(NSDate.date.timeIntervalSince1970 + 60) };
-    ui->_chatRaw = nil;
-    RefreshChatPane(ui);
-    CHECK([ui->_chatPendingPrompt isEqual:pausedID]);
+    [ui->_window makeFirstResponder:focus];
+    NSString *privateDismissID = ask(@210, @"Dismiss this private question?");
+    draft(@"Keep private draft");
+    Choose(ui->_window, ^{ [ui reviewQuestion:nil]; });
+    CHECK(confirmation && [confirmation.buttons[1].title isEqual:@"Dismiss Question"]);
+    AnswerPicker(ui->_window, NSAlertSecondButtonReturn);
+    NSDictionary *privateDismissReply = PromptData(receive(@210));
+    CHECK([privateDismissReply[@"reason"] isEqual:@"person_cancelled"] && privateDismissReply[@"answer"] == NSNull.null);
+    CHECK(!gPrivateQuestions[privateDismissID] && ![NSFileManager.defaultManager fileExistsAtPath:PromptReplyPath(privateDismissID)] &&
+        [ui->_chatInput.stringValue isEqual:@"Keep private draft"] && [gDraftQuestions[tab] isEqual:privateDismissID]);
+    CHECK([log isEqual:[NSString stringWithContentsOfFile:ChatLogPath() encoding:NSUTF8StringEncoding error:nil]]);
+    draft(@"");
+    send(@211, @"tools/call", @{@"name":@"ask_user", @"arguments":@{@"question":@"Expires during review", @"timeout_ms":@1500}});
+    Until(^BOOL{ ProcessAgentProxy(); return ui->_chatPendingPrompt.length && gPrivateQuestions.count; });
+    Choose(ui->_window, ^{ [ui reviewQuestion:nil]; });
+    CHECK(confirmation && confirmation.buttons[0].enabled);
+    CHECK([PromptData(receive(@211))[@"reason"] isEqual:@"timed_out"]);
+    CHECK(!gPrivateQuestions.count && !ui->_chatPendingPrompt && !confirmation.buttons[0].enabled);
+    AnswerPicker(ui->_window, NSAlertThirdButtonReturn);
+    NSString *pausedID = ask(@212, @"Paused request");
     draft(@"Keep while paused");
     CHECK(SetAgentControl(YES, NO));
     Choose(ui->_window,^{ [ui chatSend:nil]; });
     CHECK([ui->_chatInput.stringValue isEqual:@"Keep while paused"] && !gPrivateQuestions[pausedID][@"reply"]);
+    CHECK([PromptData(receive(@212))[@"reason"] isEqual:@"paused"]);
+    CHECK(!gPrivateQuestions.count && !ui->_chatPendingPrompt);
     CHECK(SetAgentControl(NO, NO));
-    [gPrivateQuestions removeObjectForKey:pausedID];
     draft(@"");
     RefreshChatPane(ui);
     NSString *revokedID = @"q_revoked_fixture";
@@ -528,12 +648,16 @@ static void TestQuestionBridge(CrabWindowController *ui, NSString *sid, NSPipe *
     draft(@"");
     RefreshChatPane(ui);
     [ui->_window makeFirstResponder:focus];
+    NSString *abandoned = ask(@213, @"Disconnect during review");
+    [input.fileHandleForWriting closeFile];
+    Until(^BOOL{ ProcessAgentProxy(); return !gPrivateQuestions[abandoned]; });
+    CHECK(!ui->_chatPendingPrompt && ![NSFileManager.defaultManager fileExistsAtPath:PromptReplyPath(abandoned)]);
     CHECK([log isEqual:[NSString stringWithContentsOfFile:ChatLogPath() encoding:NSUTF8StringEncoding error:nil]]);
     CHECK(focus == ui->_window.firstResponder && [ui->_activeTab isEqual:tab] && !ui->_chatInput.stringValue.length);
     [gPrivatePageSessions removeObjectForKey:page];
     profile[@"isIncognito"] = @NO;
     PageRequestsChanged();
-    puts("Agent questions: public and private replies, withdrawal, missing reply files, focus and draft ownership passed.");
+    puts("Agent questions: 1100/1300 pt reviews, explicit dismissal, literal Cancel, permissions, private expiry, pause, disconnect, IME and draft ownership passed.");
 }
 
 // Cross the real process boundary: Blood parks a call, AppKit reads and
@@ -561,9 +685,44 @@ static void TestApprovalBridge(NSString *executable) {
     };
     send(@1, @"initialize", @{@"protocolVersion":@"2025-11-25"});
     CHECK(receive(@1)[@"serverInfo"]);
+    // The browser labels the session and capability separately from the reason.
+    NSDictionary *permissionWriter = TabWriters().firstObject;
+    CHECK(permissionWriter && ![permissionWriter[@"grants"] containsObject:@"upload:file"]);
+    NSArray *decisions = @[
+        @{@"rid":@7, @"button":@(NSAlertSecondButtonReturn), @"result":@"declined", @"reason":@"Decline this upload"},
+        @{@"rid":@8, @"button":@(NSAlertThirdButtonReturn), @"result":@"cancelled", @"reason":@"Cancel this upload"},
+        @{@"rid":@9, @"button":@(NSAlertFirstButtonReturn), @"result":@"approved", @"reason":@"Approve this upload"}
+    ];
+    for (NSDictionary *decision in decisions) {
+        NSNumber *rid = decision[@"rid"];
+        NSString *reason = decision[@"reason"];
+        send(rid, @"tools/call", @{@"name":@"request_permission", @"arguments":@{
+            @"capability":@"upload:file", @"reason":reason}});
+        Until(^BOOL{
+            RefreshChatPane(ui);
+            return ui->_chatPermission && ui->_chatPendingPrompt.length && [ui->_chatText.string containsString:reason];
+        });
+        CHECK(!confirmation && ui->_chatPermission);
+        Choose(ui->_window, ^{ [ui reviewQuestion:nil]; });
+        CHECK(confirmation && confirmation.buttons.count == 3 &&
+            [confirmation.buttons[0].title isEqual:@"Approve"] &&
+            [confirmation.buttons[1].title isEqual:@"Decline"] &&
+            [confirmation.buttons[2].title isEqual:@"Cancel"]);
+        NSString *trustedDetails = [NSString stringWithFormat:@"%@ %@", confirmation.messageText, confirmation.informativeText];
+        CHECK([trustedDetails containsString:permissionWriter[@"id"]] && [trustedDetails containsString:@"upload:file"]);
+        NSScrollView *scroll = (id)confirmation.accessoryView.subviews.firstObject;
+        CHECK(![trustedDetails containsString:reason] && [[scroll.documentView string] containsString:reason]);
+        AnswerPicker(ui->_window, (NSModalResponse)[decision[@"button"] integerValue]);
+        NSDictionary *permissionReply = PromptData(receive(rid));
+        CHECK([permissionReply[@"decision"] isEqual:decision[@"result"]]);
+        if ([decision[@"result"] isEqual:@"cancelled"]) CHECK([permissionReply[@"reason"] isEqual:@"person_cancelled"]);
+        BOOL granted = [decision[@"result"] isEqual:@"approved"];
+        CHECK([permissionReply[@"granted"] boolValue] == granted);
+        CHECK([TabWriters().firstObject[@"grants"] containsObject:@"upload:file"] == granted);
+    }
     // Start with the narrower conversation grant. Only an explicit reply
     // can permit file navigation, which still requires its own review.
-    send(@7, @"tools/call", @{@"name":@"request_permission", @"arguments":@{@"capability":@"navigate:file", @"reason":@"Read a local fixture"}});
+    send(@10, @"tools/call", @{@"name":@"request_permission", @"arguments":@{@"capability":@"navigate:file", @"reason":@"Read a local fixture"}});
     Until(^BOOL{
         RefreshChatPane(ui);
         return ui->_chatPermission && ui->_chatPendingPrompt.length;
@@ -577,7 +736,7 @@ static void TestApprovalBridge(NSString *executable) {
     ui->_chatInput.stringValue = @"Approve";
     RecordChatEdit(ui,pending);
     Choose(ui->_window,^{ [ui chatSend:nil]; });
-    CHECK([receive(@7).description containsString:@"approved"] && !WaitingForReply(pending,NO));
+    CHECK([receive(@10).description containsString:@"approved"] && !WaitingForReply(pending,NO));
     CHECK([TabWriters().firstObject[@"grants"] containsObject:@"navigate:file"]);
     NSURL *url = [NSURL fileURLWithPath:@"only-in-arguments.html"];
     CHECK([@"<title>Local approval</title>Sample" writeToURL:url atomically:YES encoding:NSUTF8StringEncoding error:nil]);
@@ -623,7 +782,6 @@ static void TestApprovalBridge(NSString *executable) {
     CHECK(![summary[@"isError"] boolValue] && [summary.description containsString:@"Read the changes"]);
     TestSharedPage(ui,writer,send,receive);
     TestQuestionBridge(ui,writer[@"id"],input,send,receive);
-    [input.fileHandleForWriting closeFile];
     Until(^BOOL{ return !agent.running; });
     CHECK(agent.terminationStatus == 0 && !LiveAgentSessions(YES).count && !NSApp.active);
     CHECK(!ShareInRoot(LoadCooperationRoot(), @"si_personal"));

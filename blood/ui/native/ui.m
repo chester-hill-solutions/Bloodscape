@@ -673,6 +673,7 @@ static void ClearPagePresentation(CrabWindowController *ui) {
     ui->_chatRaw = nil;
     ui->_chatPendingPrompt = nil;
     ui->_chatPromptEvent = nil;
+    ui->_questionDraft = nil;
     ui->_chatInput.stringValue = @"";
     FitChatDraft(ui);
     ui->_chatText.string = @"";
@@ -720,6 +721,25 @@ static void RefreshReadingText(NSTextView *view, NSAttributedString *body, BOOL 
     if (selected) view.selectedRange = selection;
     if (follow && body.length) [view scrollRangeToVisible:NSMakeRange(body.length, 0)];
     else [view scrollPoint:same ? visible.origin : NSZeroPoint];
+}
+
+static NSString *QuestionText(NSDictionary *ev) {
+    NSString *text = ConversationString(ev, @"text");
+    NSString *options = [ev[@"options"] isKindOfClass:NSString.class] ? ev[@"options"] : @"";
+    if (options.length) {
+        NSArray *parsed = nil;
+        NSData *odata = [options dataUsingEncoding:NSUTF8StringEncoding];
+        id obj = odata ? [NSJSONSerialization JSONObjectWithData:odata options:0 error:nil] : nil;
+        if ([obj isKindOfClass:NSArray.class]) parsed = obj;
+        if (parsed.count) {
+            NSMutableArray *labels = [NSMutableArray array];
+            for (id item in parsed) if ([item isKindOfClass:NSString.class]) [labels addObject:item];
+            text = [NSString stringWithFormat:@"%@\n%@", text, [labels componentsJoinedByString:@"  ·  "]];
+        } else {
+            text = [NSString stringWithFormat:@"%@\n%@", text, options];
+        }
+    }
+    return text;
 }
 
 static void RefreshChatPane(CrabWindowController *ui) {
@@ -796,20 +816,7 @@ static void RefreshChatPane(CrabWindowController *ui) {
                 ui->_chatPermission = permission;
                 ui->_chatPromptExpiry = expires;
             }
-            NSString *options = [ev[@"options"] isKindOfClass:NSString.class] ? ev[@"options"] : @"";
-            if (options.length) {
-                NSArray *parsed = nil;
-                NSData *odata = [options dataUsingEncoding:NSUTF8StringEncoding];
-                id obj = odata ? [NSJSONSerialization JSONObjectWithData:odata options:0 error:nil] : nil;
-                if ([obj isKindOfClass:NSArray.class]) parsed = obj;
-                if (parsed.count) {
-                    NSMutableArray *labels = [NSMutableArray array];
-                    for (id item in parsed) if ([item isKindOfClass:NSString.class]) [labels addObject:item];
-                    text = [NSString stringWithFormat:@"%@\n%@", text, [labels componentsJoinedByString:@"  ·  "]];
-                } else {
-                    text = [NSString stringWithFormat:@"%@\n%@", text, options];
-                }
-            }
+            text = QuestionText(ev);
         } else if ([role isEqual:@"cancelled"]) { label = @"Cancelled"; }
         else if ([role isEqual:@"activity"]) { label = @"Activity"; }
         else if ([role isEqual:@"feedback"]) { label = @"Feedback"; roleColor = NSColor.systemOrangeColor; }
@@ -825,6 +832,17 @@ static void RefreshChatPane(CrabWindowController *ui) {
     if (pending.length)
         AppendChatBlock(out, draftTarget && ![draftTarget isEqual:pending] ? @"Waiting question" : @"Replying to",
             TruncateText(question, 180), NSColor.systemOrangeColor);
+    if (![pending isEqual:ui->_chatPendingPrompt]) {
+        ui->_questionDraft = nil;
+        // Leave the editor and any marked text alone. An open review can
+        // never follow the queue to a different person's request.
+        NSAlert *review = ui->_questionSheet;
+        if (review) {
+            review.buttons[0].enabled = review.buttons[1].enabled = NO;
+            review.buttons[2].title = @"Close";
+            review.messageText = @"This question has closed.";
+        }
+    }
     ui->_chatPendingPrompt = pending;
     if (!pending) ui->_chatPromptEvent = nil;
     if (ui->_chatInput) ui->_chatInput.placeholderString = pending.length ? (ui->_chatPermission ? @"Approve, Decline or Cancel" : @"Answer the agent…") : @"Message the agent…";
@@ -920,13 +938,62 @@ static void ClearSentDraft(CrabWindowController *ui, NSString *tabId) {
 
 static void PreparePageRequest(CrabWindowController *ui, NSString *question, NSString *recipient);
 
+// Menu review and the composer share one delivery path. A nil reply means
+// the person chose Dismiss Question; no answer text is reserved.
+static BOOL DeliverPrompt(CrabWindowController *ui, NSDictionary *event, NSString *text) {
+    NSString *pending = ConversationString(event, @"id");
+    NSString *page = ConversationString(event, @"page_session_id");
+    RefreshCooperation();
+    RefreshChatPane(ui);
+    if (!pending.length || ![event isEqual:ui->_chatPromptEvent] || !PromptControlCurrent(event) ||
+        ConversationNumber(event, @"expiresAt").doubleValue <= NSDate.date.timeIntervalSince1970 ||
+        (page.length && ![page isEqual:[@"ps_" stringByAppendingString:ui->_activeTab ?: @""]])) {
+        PanelNotice(ui->_window, @"This question is no longer waiting.");
+        return NO;
+    }
+    if (text && (!text.length || [text lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 262144)) {
+        PanelNotice(ui->_window, @"Enter a reply of up to 262,144 UTF-8 bytes.");
+        return NO;
+    }
+    if ([event[@"kind"] isEqual:@"permission"] && ![@[@"approve", @"decline", @"cancel"] containsObject:text.lowercaseString]) {
+        PanelNotice(ui->_window, @"Reply with Approve, Decline or Cancel to decide this permission.");
+        return NO;
+    }
+    if (ActiveProfileIncognito(ui)) {
+        BOOL recipientLive = NO;
+        for (NSDictionary *session in ConnectedAgentSessions()) {
+            if ([session[@"id"] isEqual:event[@"sessionID"]] && CanAnswerQuestions(session)) { recipientLive = YES; break; }
+        }
+        if (!recipientLive || ![gPrivateQuestions[pending] isEqual:event] || event[@"reply"] || !page.length) {
+            PanelNotice(ui->_window, @"This question is no longer waiting.");
+            return NO;
+        }
+        NSMutableDictionary *answered = [event mutableCopy];
+        answered[@"reply"] = text ?: NSNull.null;
+        gPrivateQuestions[pending] = answered;
+        if (!WakePrivateRecipients()) {
+            gPrivateQuestions[pending] = event;
+            PanelNotice(ui->_window, @"The agent could not be reached. Try again.");
+            return NO;
+        }
+    } else {
+        NSString *path = PromptReplyPath(pending);
+        if (!(text ? BNKFillPrivateReply(path, [text dataUsingEncoding:NSUTF8StringEncoding]) : BNKDismissPrivateReply(path))) {
+            RefreshChatPane(ui);
+            PanelNotice(ui->_window, [ui->_chatPendingPrompt isEqual:pending] ?
+                @"Could not send the reply. Try again." : @"The question has closed.");
+            return NO;
+        }
+        if (text) AppendChatLine(ui, @{@"role":@"person", @"text":text, @"reply_to":pending, @"page_session_id":page});
+    }
+    ui->_chatRaw = nil;
+    RefreshChatPane(ui);
+    return YES;
+}
+
 static void SendChatMessage(CrabWindowController *ui, NSString *raw) {
     if (!BrowserWindowReady(ui) || [(NSTextView *)ui->_chatInput.currentEditor hasMarkedText]) return;
     NSString *text = [raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    if ([text lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 262144) {
-        PanelNotice(ui->_window, @"Replies must be 262,144 UTF-8 bytes or less. Your draft is still here.");
-        return;
-    }
     NSString *pending = ui->_chatPendingPrompt;
     // Keep the target of a draft fixed through asynchronous inbox changes.
     // Only a new draft can answer a newly arrived question.
@@ -942,56 +1009,7 @@ static void SendChatMessage(CrabWindowController *ui, NSString *raw) {
         PreparePageRequest(ui, text, nil);
         return;
     }
-    RefreshCooperation();
-    NSString *page = ConversationString(ui->_chatPromptEvent, @"page_session_id");
-    if (!PromptControlCurrent(ui->_chatPromptEvent) || ui->_chatPromptExpiry <= NSDate.date.timeIntervalSince1970 ||
-        (page.length && ![page isEqual:[@"ps_" stringByAppendingString:ui->_activeTab ?: @""]])) {
-        PanelNotice(ui->_window, @"This question has expired. Your draft is still here.");
-        return;
-    }
-    if (ui->_chatPermission && ![@[@"approve", @"decline", @"cancel"] containsObject:text.lowercaseString]) {
-        PanelNotice(ui->_window, @"Reply with Approve, Decline or Cancel to decide this permission.");
-        return;
-    }
-    if (ActiveProfileIncognito(ui)) {
-        NSDictionary *event = gPrivateQuestions[pending];
-        BOOL recipientLive = NO;
-        NSString *recipient = ConversationString(event, @"sessionID");
-        for (NSDictionary *session in ConnectedAgentSessions()) {
-            if ([ConversationString(session, @"id") isEqual:recipient] && CanAnswerQuestions(session)) {
-                recipientLive = YES;
-                break;
-            }
-        }
-        if (!recipientLive || ![event isEqual:ui->_chatPromptEvent] || event[@"reply"] ||
-            ![event[@"page_session_id"] isEqual:[@"ps_" stringByAppendingString:ui->_activeTab ?: @""]]) {
-            PanelNotice(ui->_window, @"This question is no longer waiting. Your draft is still here.");
-            return;
-        }
-        NSMutableDictionary *answered = [event mutableCopy];
-        answered[@"reply"] = text;
-        gPrivateQuestions[pending] = answered;
-        if (!WakePrivateRecipients()) {
-            gPrivateQuestions[pending] = event;
-            PanelNotice(ui->_window, @"The agent could not be reached. Your draft is still here.");
-            return;
-        }
-        ClearSentDraft(ui, ui->_activeTab);
-        ui->_chatRaw = nil;
-        RefreshChatPane(ui);
-        return;
-    }
-    if (!BNKFillPrivateReply(PromptReplyPath(pending), [text dataUsingEncoding:NSUTF8StringEncoding])) {
-        RefreshChatPane(ui);
-        PanelNotice(ui->_window, [ui->_chatPendingPrompt isEqual:pending] ?
-            @"Could not send the reply. Your draft is still here." : @"The question has closed. Your draft is still here.");
-        return;
-    }
-    AppendChatLine(ui, @{@"role":@"person", @"text":text, @"reply_to":pending, @"page_session_id":page ?: @""});
-    ClearSentDraft(ui, ui->_activeTab);
-    ui->_chatPendingPrompt = nil;
-    ui->_chatRaw = nil;
-    RefreshChatPane(ui);
+    if (DeliverPrompt(ui, ui->_chatPromptEvent, text)) ClearSentDraft(ui, ui->_activeTab);
 }
 
 static void UpdateChatVisibility(CrabWindowController *ui) {
@@ -3934,7 +3952,7 @@ static NSString *MediaCommand(CrabWebView *web) {
 // Agent Mode shares only display-safe decisions across the process boundary.
 // The caller, RPC id, arguments and action stay in the process that parked them.
 static NSSet *gCatalogueNames;
-static NSMenuItem *gPauseMenu, *gEndMenu, *gReviewMenu;
+static NSMenuItem *gPauseMenu, *gEndMenu, *gReviewMenu, *gQuestionMenu;
 
 static NSString *AgentApprovalPath(void) {
     return [gSupportPath stringByAppendingPathComponent:@"agent-approvals.json"];
@@ -4399,13 +4417,16 @@ static void RefreshAgentMode(CrabWindowController *ui) {
     NSString *identity = n ? AgentName(sessions.firstObject) : @"Agent";
     NSString *status = paused ? @"Agents paused" : n ? [NSString stringWithFormat:@"%@ · %@", identity, count] : @"No agent connected";
     if (httpPort) status = [NSString stringWithFormat:@"HTTP :%lu · %@", (unsigned long)httpPort, count];
-    NSString *title = pending ? [NSString stringWithFormat:@"Review %lu request%@", (unsigned long)pending, pending == 1 ? @"" : @"s"] : status;
+    BOOL question = ui->_chatPendingPrompt.length && PromptControlCurrent(ui->_chatPromptEvent);
+    NSString *title = pending ? [NSString stringWithFormat:@"Review %lu request%@", (unsigned long)pending, pending == 1 ? @"" : @"s"] :
+        question ? @"Question waiting · ⌥⌘Y" : status;
     if (![ui->_agentButton.title isEqual:title] || changed) {
         ui->_agentButton.title = title;
         ui->_agentButton.image = SymbolImage(pending ? @"hand.raised.fill" : paused ? @"pause.circle.fill" : n ? @"person.2.fill" : @"person.2", @"Agent sessions", 14, NSFontWeightMedium, pending ? NSColor.systemOrangeColor : paused ? NSColor.systemYellowColor : n ? NSColor.systemGreenColor : NSColor.secondaryLabelColor);
         ui->_agentButton.accessibilityLabel = [@"Agent sessions: " stringByAppendingString:title];
         ui->_agentButton.toolTip = httpPort ? [NSString stringWithFormat:@"Local MCP on 127.0.0.1:%lu\n%@. Open Agent Sessions to pause or end access.", (unsigned long)httpPort, count] :
             n ? [NSString stringWithFormat:@"%@\n%@", status, GrantLine(sessions.firstObject)] : @"Agent sessions and recent activity";
+        if (question && !pending) ui->_agentButton.toolTip = @"Choose Agent → Review Question… (⌥⌘Y) to answer. Click here for Agent Sessions.";
     }
     if (!ui->_chatPendingPrompt.length) ui->_chatStatus.stringValue = status;
     NSUInteger total = 0;
@@ -4417,7 +4438,10 @@ static void RefreshAgentMode(CrabWindowController *ui) {
         [NSFileManager.defaultManager fileExistsAtPath:[gSupportPath stringByAppendingPathComponent:@"tcp.json"]];
     gPauseMenu.enabled = paused || n > 0 || launched || httpPort > 0;
     gEndMenu.enabled = gPauseMenu.enabled;
-    if (ui == FrontWindow()) gReviewMenu.enabled = pending > 0;
+    if (ui == FrontWindow()) {
+        gReviewMenu.enabled = pending > 0;
+        gQuestionMenu.enabled = question;
+    }
     if (ui->_agentPanel) {
         ui->_agentSummary.stringValue = paused ? @"Agent access is paused" : n ? [NSString stringWithFormat:@"%@ · this Mac", count] : @"No agent connected";
         if (httpPort) ui->_agentSummary.stringValue = [NSString stringWithFormat:@"Local HTTP :%lu · %@", (unsigned long)httpPort, count];
@@ -5163,6 +5187,60 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     [_agentFeed scrollPoint:NSZeroPoint];
     RefreshCooperation();
     RefreshAgentMode(self);
+}
+- (void)reviewQuestion:(id)sender {
+    if (_questionSheet || !BrowserWindowReady(self) || ComposingText(_window)) return;
+    NSDictionary *event = _chatPromptEvent;
+    RefreshCooperation();
+    RefreshChatPane(self);
+    if (!event || ![event isEqual:_chatPromptEvent] || !PromptControlCurrent(event)) {
+        PanelNotice(_window, @"That question has closed.");
+        return;
+    }
+    InteractionCheck sameTab = TrackTab(self);
+    BOOL permission = [event[@"kind"] isEqual:@"permission"];
+    NSAlert *sheet = [NSAlert new];
+    sheet.messageText = permission ? [NSString stringWithFormat:@"Allow %@ for this session?", ConversationString(event, @"capability")] : @"Answer this agent?";
+    sheet.informativeText = [NSString stringWithFormat:@"Session: %@\n%@", ConversationString(event, @"sessionID"),
+        permission ? @"Browser actions may still require review. Message from the agent:" : @"Message from the agent:"];
+    NSView *box = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 360, permission ? 112 : 150)];
+    NSScrollView *scroll = [NSTextView scrollableTextView];
+    scroll.frame = NSMakeRect(0, permission ? 0 : 38, 360, 112);
+    scroll.hasVerticalScroller = YES;
+    NSTextView *message = scroll.documentView;
+    message.editable = NO;
+    message.accessibilityLabel = @"Agent message";
+    message.string = QuestionText(event);
+    [box addSubview:scroll];
+    NSTextField *field = nil;
+    if (!permission) {
+        field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 360, 26)];
+        field.placeholderString = field.accessibilityLabel = @"Your answer";
+        field.stringValue = _questionDraft ?: @"";
+        [box addSubview:field];
+    }
+    sheet.accessoryView = box;
+    NSButton *send = [sheet addButtonWithTitle:permission ? @"Approve" : @"Send Answer"];
+    [sheet addButtonWithTitle:permission ? @"Decline" : @"Dismiss Question"];
+    NSButton *cancel = [sheet addButtonWithTitle:permission ? @"Cancel" : @"Later"];
+    cancel.keyEquivalent = @"\e";
+    // An incidental Return must never grant a capability.
+    if (permission) { send.keyEquivalent = @""; sheet.window.initialFirstResponder = cancel; }
+    else sheet.window.initialFirstResponder = field;
+    _questionSheet = sheet;
+    [sheet beginSheetModalForWindow:_window completionHandler:^(NSModalResponse choice) {
+        self->_questionSheet = nil;
+        if (![event isEqual:self->_chatPromptEvent]) return;
+        if (choice < NSAlertFirstButtonReturn || choice > NSAlertThirdButtonReturn || ComposingText(sheet.window)) return;
+        if (field) self->_questionDraft = field.stringValue;
+        if (!permission && choice == NSAlertThirdButtonReturn) return;
+        NSString *text = permission ? @[@"Approve", @"Decline", @"Cancel"][choice - NSAlertFirstButtonReturn] :
+            choice == NSAlertSecondButtonReturn ? nil : [field.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        AfterSheet(self, self->_window, sheet.window, ^{
+            if (!sameTab() || !BrowserWindowReady(self) || ComposingText(self->_window)) return;
+            DeliverPrompt(self, event, text);
+        });
+    }];
 }
 - (void)reviewAgent:(id)sender { ShowNextApproval(self, sender); }
 - (void)pauseAgents:(id)sender {
@@ -7419,6 +7497,7 @@ static NSDictionary *PrivateRequestCommand(NSDictionary *args) {
         if (![event[@"sessionID"] isEqual:sid] || [event[@"expiresAt"] doubleValue] <= now) return @{@"cancelled":@YES};
         if (!event[@"reply"]) return @{};
         [gPrivateQuestions removeObjectForKey:key];
+        if (event[@"reply"] == NSNull.null) return @{@"dismissed":@YES};
         return @{@"answer":event[@"reply"]};
     }
     if ([op isEqual:@"prompt"] || [op isEqual:@"list_work"] || [op isEqual:@"submit_work"]) {
@@ -8449,6 +8528,9 @@ static void InstallBrowserMenus(CrabWindowController *ui) {
     [agentMenu addItemWithTitle:@"Share Selection with Agent" action:@selector(shareSelection:) keyEquivalent:@"E"].target = ui;
     [agentMenu addItemWithTitle:@"Snip" action:@selector(snip:) keyEquivalent:@"S"].target = ui;
     [agentMenu addItemWithTitle:@"Review Attachments…" action:@selector(reviewClips:) keyEquivalent:@""].target = ui;
+    gQuestionMenu = [agentMenu addItemWithTitle:@"Review Question…" action:@selector(reviewQuestion:) keyEquivalent:@"y"];
+    gQuestionMenu.keyEquivalentModifierMask = NSEventModifierFlagOption | NSEventModifierFlagCommand;
+    gQuestionMenu.target = ui;
     gReviewMenu = [agentMenu addItemWithTitle:@"Review Request…" action:@selector(reviewAgent:) keyEquivalent:@""];
     gReviewMenu.target = ui;
     [agentMenu addItemWithTitle:@"Keep Agent Tab…" action:@selector(keepAgentTab:) keyEquivalent:@""].target = ui;

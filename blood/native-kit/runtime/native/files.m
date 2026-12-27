@@ -92,6 +92,15 @@ BOOL BNKFillPrivateReply(NSString *path, NSData *data) {
         InstallPrivateData(path, data, RENAME_SWAP);
 }
 
+// Withdraw only the provider-owned empty slot. The exclusive rename never
+// replaces a prior cancellation marker and cannot recreate a withdrawn slot.
+BOOL BNKDismissPrivateReply(NSString *path) {
+    NSData *empty;
+    if (!ReadStore(path, 0, YES, &empty) || !empty) return NO;
+    NSString *cancelled = [path stringByAppendingString:@".cancelled"];
+    return renamex_np(path.fileSystemRepresentation, cancelled.fileSystemRepresentation, RENAME_EXCL) == 0;
+}
+
 BOOL BNKPreserveStore(NSString *path, NSData *data) {
     if (!path.length || !data) return NO;
     NSString *stem = path.stringByDeletingPathExtension;

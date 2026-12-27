@@ -107,6 +107,8 @@
     NSString *_chatPage;
     NSString *_chatPendingPrompt;
     NSDictionary *_chatPromptEvent;
+    NSString *_questionDraft;
+    NSAlert *_questionSheet;
     NSUInteger _captureIntent;
     NSTimeInterval _chatPromptExpiry;
     BOOL _chatPermission;
@@ -233,6 +235,7 @@
 - (void)changeAgent:(id)sender;
 - (void)showLatestActivity:(id)sender;
 - (void)reviewAgent:(id)sender;
+- (void)reviewQuestion:(id)sender;
 - (void)pauseAgents:(id)sender;
 - (void)endAgents:(id)sender;
 - (void)showSettings:(id)sender;

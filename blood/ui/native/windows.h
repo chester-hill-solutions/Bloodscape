@@ -103,6 +103,7 @@ static void BindWindowCommands(CrabWindowController *ui) {
         }
     }
     gReviewMenu.enabled = ui->_approvalRows.count > 0;
+    gQuestionMenu.enabled = ui->_chatPendingPrompt.length && PromptControlCurrent(ui->_chatPromptEvent);
 }
 
 static void RefreshProfileMenus(void) {

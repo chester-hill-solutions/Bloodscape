@@ -35,6 +35,8 @@ BOOL BNKWritePrivateData(NSString *path, NSData *data);
 // Atomically fill an existing provider-owned empty slot; reply payloads are
 // limited to 262,144 UTF-8 bytes and cannot recreate a withdrawn slot.
 BOOL BNKFillPrivateReply(NSString *path, NSData *data);
+// Atomically move an existing empty provider-owned slot to its .cancelled name.
+BOOL BNKDismissPrivateReply(NSString *path);
 
 // Embedded views receive the actual top-level navigation, including its final
 // destination after redirects. A handled action cancels the original request.

@@ -2405,6 +2405,60 @@ test "question withdrawal discards a queued answer, then the same session can an
     }
 }
 
+test "public question dismissal is distinct from free text Cancel and queued cancellation wins" {
+    provide { std.sys.Host, kit.Native } {
+        let dir = std.test.TempDir.with_prefix("crab-public-dismiss")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let support = dir.path()
+        let p = make_provider(support)?
+        let s = mode_session(mut p,"public")
+        let request = r#"{"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"ask_user","arguments":{"question":"Continue?"}}}"#
+        let cancel = r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":31}}"#
+        let other = std.path.join(support,"not-a-marker")
+        assert crab.state.write_text_atomic(other,"not a dismissal")?
+        for mode in ["dismissed","queued_cancel","free_text_cancel","malformed_marker","symlink_marker","missing_slot"] {
+            assert mcp_handle_line(mut p,request,mut s,support).is_empty()
+            let prompt = p.prompts.get("public")?
+            let slot = std.path.join(support,"prompt-${prompt.id}.answer")
+            let marker = "${slot}.cancelled"
+            if mode=="dismissed" || mode=="queued_cancel" {
+                std.sys.Fs.rename(slot,marker)?
+                if mode=="queued_cancel" { assert mcp_handle_line(mut p,cancel,mut s,support).is_empty() }
+            } else if mode=="free_text_cancel" {
+                assert crab.state.write_text_atomic(slot,"Cancel")?
+            } else {
+                std.sys.Fs.remove(slot)?
+                if mode=="malformed_marker" {
+                    assert crab.state.write_text_atomic(marker,"not empty")?
+                } else if mode=="symlink_marker" {
+                    std.sys.Fs.symlink(other,marker)?
+                }
+            }
+            let raw = poll_person_prompt(mut p,mut s,load_provider_cooperation(p)) ?? ""
+            let data = std.json.Value.parse(raw)?.get("result")?.get("structuredContent")?.get("data")?.as_str() ?? ""
+            let reply = std.json.Value.parse(data)?
+            if mode=="dismissed" {
+                assert reply.get("decision")?.as_str()==.Some("cancelled")
+                assert reply.get("reason")?.as_str()==.Some("person_cancelled")
+                assert reply.get("answer")?.is_null()
+            } else if mode=="queued_cancel" {
+                assert reply.get("reason")?.as_str()==.Some("withdrawn") && reply.get("answer")?.is_null()
+            } else if mode=="free_text_cancel" {
+                assert reply.get("decision")?.as_str()==.Some("answered")
+                assert reply.get("answer")?.as_str()==.Some("Cancel") && (try reply.get("reason")).is_err()
+            } else {
+                assert reply.get("decision")?.as_str()==.Some("cancelled")
+                assert reply.get("reason")?.as_str()==.Some("unavailable") && reply.get("answer")?.is_null()
+            }
+            assert !session_busy(s) && p.prompts.is_empty()
+            assert !std.sys.Fs.exists(slot)? && !std.sys.Fs.exists(marker)?
+            assert std.sys.Fs.read_text(other)?=="not a dismissal"
+            assert poll_person_prompt(mut p,mut s,load_provider_cooperation(p)).is_none()
+        }
+        assert p.session_approved.is_empty()
+    }
+}
+
 test "page delivery routes content-free notices to live recipients only" {
     provide { std.sys.Host, kit.Native } {
         let temp = std.test.TempDir.with_prefix("crab-delivery")?

@@ -50,7 +50,7 @@ window host and run real background-tab tests against `about:blank` pages.
 ./crab --support /tmp/crab-support tool open_tab '{"url":"https://example.com"}'
 ./crab --support /tmp/crab-support tool navigate '{"tab_id":"si_agent","url":"file:///tmp/a"}' --ask
 ./crab --support /tmp/crab-support ui https://example.com
-# in another terminal, with the Agent chat pane open (window width >= 1180):
+# in another terminal; use Agent → Review Question… in the browser:
 ./crab --support /tmp/crab-support tool ask_user '{"question":"Which trip?","timeout_ms":60000}' --person
 ./crab --support /tmp/crab-support serve --socket /tmp/crab.sock
 ./crab --support /tmp/crab-support serve --tcp 127.0.0.1:0 --token-file /abs/token
@@ -441,11 +441,23 @@ Connecting, copying or receiving a reply never opens setup or shares a tab.
 
 ## Person channel and chat pane
 
-`crab ui` hosts a responsive **Agent** chat pane on the right when the window is
-at least 1180 pt wide. It watches `<support>/chat.jsonl` and the composer writes
-person events there. Person-capable CLI calls (`crab tool ... --person`) can use
-`ask_user`, which appends a question event, waits for the person's reply in the
-pane, reads `<support>/prompt-<id>.answer`, and returns the answer verbatim.
+At any window width, choose **Agent → Review Question…** (⌥⌘Y) to inspect
+a waiting question for the current tab or a general question in regular chat.
+Check the session ID and any requested capability above the agent’s message.
+The review opens only when you choose it. It leaves the chat draft alone.
+
+- **Send Answer** returns your text. Typing “Cancel” is still an answer.
+  **Dismiss Question** returns `decision: "cancelled"`, `reason: "person_cancelled"`
+  and `answer: null`. **Later** (Esc) leaves the question open until it expires.
+- A capability request offers **Approve**, **Decline** and **Cancel**.
+  Cancel returns `granted: false` with `reason: "person_cancelled"`.
+- A question closed in another window, withdrawn or expired cannot receive an
+  answer. Open Review Question again to inspect the next request.
+
+The right-hand **Agent** pane also appears at 1,180 pt and wider. Its composer
+writes regular replies to local chat. A draft stays tied to the question
+it was started for, even if the next question arrives while you type.
+
 To ask about a page, type a question and choose **Send**. The browser shows
 the exact selection or rendered excerpt, any current attachments and the
 recipient picker. **Send Request** authorizes just that snapshot for one live

@@ -268,6 +268,13 @@ static void TestAttention(void) {
     CHECK([snapshot[@"ok"] boolValue] && [snapshot[@"address"] isEqual:@""]);
     CHECK([one->_chatInput.stringValue isEqual:@"Unsent reply"] && [gChatDrafts[@"one"] isEqual:@"Unsent reply"]);
     CHECK([one->_chatPendingPrompt isEqual:@"q_1"] && [gDraftQuestions[@"one"] isEqual:@"q_1"]);
+    BindWindowCommands(two);
+    CHECK(gQuestionMenu.target == two && !gQuestionMenu.enabled);
+    Choose(two->_window, ^{ [one reviewQuestion:nil]; [two reviewQuestion:nil]; });
+    BindWindowCommands(one);
+    CHECK(gQuestionMenu.target == one && gQuestionMenu.enabled);
+    Choose(one->_window, ^{ [one reviewQuestion:gQuestionMenu]; });
+    CHECK(!confirmation && editor.hasMarkedText && NSEqualRanges(mark, editor.markedRange));
     // Error feedback belongs to the chosen window. Never interrupt a
     // composition, show an alert, or move focus back to the source field.
     NSString *before = one->_window.subtitle;
@@ -302,6 +309,13 @@ static void TestAttention(void) {
         [one->_address.currentEditor doCommandBySelector:@selector(cancelOperation:)];
     });
     CHECK(ShellMayEdit());
+    // A review completed in another window cannot send or dismiss a reply.
+    Choose(one->_window, ^{ [one reviewQuestion:gQuestionMenu]; });
+    CHECK(confirmation && answer);
+    Choose(two->_window, ^{ answer(NSAlertSecondButtonReturn); });
+    confirmation = nil;
+    answer = nil;
+    CHECK(WaitingForReply(@"q_1", NO) && [one->_chatInput.stringValue isEqual:@"Unsent reply"]);
     minimized = two->_window;
     RefuseEdits(@"two");
     CHECK(![Shell(@"move_tab_to_window", @"one")[@"ok"] boolValue]);

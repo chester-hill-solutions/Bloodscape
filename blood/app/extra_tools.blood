@@ -508,23 +508,35 @@ priv fn check_person_prompt(mut p: LocalProvider, mut prompt: PersonPrompt, cont
                     prompt.request_revision = control.request_revision
                     return .None
                 }
-                if fields.len() == 1 && arg_str(fields,"answer") is .Some(text) && !text.is_empty() && text.len() <= 262144 {
+                if fields.len() == 1 && arg_bool(fields,"dismissed",false) {
+                    reason = "person_cancelled"
+                } else if fields.len() == 1 && arg_str(fields,"answer") is .Some(text) && !text.is_empty() && text.len() <= 262144 {
                     answer = .Some(text.clone())
                 }
             }
-            if answer.is_none() { reason = "unavailable" }
+            if answer.is_none() && reason.is_empty() { reason = "unavailable" }
         }
-        if !reason.is_empty() { let _ = private_exchange(p,call.session_id,"withdraw",prompt.id,"") }
+        if !reason.is_empty() && reason != "person_cancelled" { let _ = private_exchange(p,call.session_id,"withdraw",prompt.id,"") }
     } else {
         let path = std.path.join(p.support_dir,"prompt-${prompt.id}.answer")
+        // Dismissal moves the empty slot. Every UTF-8 reply, including the
+        // word "Cancel", remains an ordinary answer to a question.
+        let dismissed = "$path.cancelled"
         if reason.is_empty() {
-            if (crab.state.read_store_bytes(path,true,262144) ?? .None) is .Some(bytes) {
-                if bytes.is_empty() { return .None }
-                answer = (try std.text.from_utf8(bytes)).ok()
+            match try crab.state.read_store_bytes(path,true,262144) {
+                .Ok(.Some(bytes)) => {
+                    if bytes.is_empty() { return .None }
+                    answer = (try std.text.from_utf8(bytes)).ok()
+                }
+                .Ok(.None) => {
+                    if (crab.state.read_store_bytes(dismissed,true,0) ?? .None).is_some() { reason = "person_cancelled" }
+                }
+                .Err(_) => {}
             }
-            if answer.is_none() { reason = "unavailable" }
+            if answer.is_none() && reason.is_empty() { reason = "unavailable" }
         }
         std.sys.Fs.remove(path) ?? ()
+        std.sys.Fs.remove(dismissed) ?? ()
     }
     let current = prompt_stop(p,prompt,load_provider_cooperation(p))
     if current == "session_ended" || reason.is_empty() { reason = current }
