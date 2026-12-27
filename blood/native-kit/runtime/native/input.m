@@ -182,6 +182,19 @@ static void ObserveInput(BNKTab *tab, Object options, Object point, Object leaf,
 // delivered action into a failure or asks the caller to send input twice.
 static Reply MarkInput(BNKTab *tab, NSMutableDictionary *options, double expiry, Reply done) {
     NSString *action = options[@"action"];
+    // WebKit can withhold scroll events in a hidden view. Retire the
+    // previous target before reporting observed movement, but never clear
+    // a newer marker on a late reply.
+    BOOL reveal = [action isEqual:@"scroll_into_view"];
+    if (tab.markerTicket && (reveal || [action isEqual:@"scroll"] || [action isEqual:@"press_key"])) {
+        NSString *prior = tab.markerTicket;
+        return ^(Object result) {
+            BOOL moved = reveal ? [result[@"changed"] boolValue] :
+                [result[@"value"] isKindOfClass:NSDictionary.class] && [result[@"value"][@"effect"] isEqual:@"scrolled"];
+            if (moved && [prior isEqual:tab.markerTicket]) ClearAgentMarker(tab);
+            done(result);
+        };
+    }
     BOOL point = [action isEqual:@"point"];
     BOOL click = [action isEqual:@"click"] || [action isEqual:@"double_click"];
     NSDictionary *labels = @{@"point":@"Agent pointed", @"click":@"Agent clicked", @"double_click":@"Agent clicked",
@@ -202,7 +215,7 @@ static Reply MarkInput(BNKTab *tab, NSMutableDictionary *options, double expiry,
         }
         Object target = click || point ? value : value[@"marker"];
         if (![target isKindOfClass:NSDictionary.class] || ![ticket isEqual:tab.markerTicket] ||
-            ![address isEqual:tab.web.URL] || [value[@"effect"] isEqual:@"target_missed"] ||
+            ![address isEqual:tab.web.URL] || [value[@"effect"] isEqual:@"target_missed"] || [value[@"effect"] isEqual:@"scrolled"] ||
             [value[@"effect"] isEqual:@"interrupted"] || [value[@"effect"] isEqual:@"unobserved"]) {
             if ([ticket isEqual:tab.markerTicket]) ClearAgentMarker(tab);
             return done(point ? Problem(@"not_actionable",@"The marker target changed.") : result);

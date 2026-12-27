@@ -71,13 +71,13 @@ priv fn withdraw_approval(mut p: LocalProvider, id: u64, error: ProviderError) n
     record_failure(mut p, parked.call, error, parked.started_ms)
 }
 
-priv fn complete_approval(mut p: LocalProvider, id: u64, decision: ApprovalDecision) -> Result<Option<crab.protocol.ToolResult>, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
+priv fn complete_approval(mut p: LocalProvider, id: u64, decision: ApprovalDecision, deferred: bool = false) -> Result<Option<crab.protocol.ToolResult>, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
     if !(decision is .Deny) && !refresh_workspace(mut p) {
         let error = provider_error("state_unavailable", "The workspace could not be loaded. No input was delivered.")
         withdraw_approval(mut p, id, error)
         return .Err(error)
     }
-    p.resolve_approval(id, decision, true)
+    p.resolve_approval(id, decision, true, deferred)
 }
 
 priv fn approval_response(result: Result<Option<crab.protocol.ToolResult>, ProviderError>, tool: str, revision: str) -> str {
@@ -137,7 +137,11 @@ priv fn poll_approval(mut p: LocalProvider, mut state: McpState, coop: crab.stat
         "allow_session" => .AllowSession
         _ => .Deny
     }
-    let result = complete_approval(mut p, id, decision)
+    let result = complete_approval(mut p, id, decision, true)
+    if result is .Err(e) && e.code == "wait_pending" && p.waits.contains(state.session_id) {
+        state.wait_rpc_id = .Some(waiting.rpc_id.clone())
+        return .None
+    }
     .Some(rpc_result(waiting.rpc_id, approval_response(result, waiting.tool, state.revision)))
 }
 

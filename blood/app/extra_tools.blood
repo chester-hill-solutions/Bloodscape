@@ -130,7 +130,7 @@ priv fn fill_saved_login(mut p: LocalProvider, approval: ParkedCall, args: Map<s
     field_result(call, std.json.encode(out), crab.browser.FieldReceipt { state:.Protected, changed:false })?
 }
 
-priv fn extra_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.json.Value>, frame_id: str, shared: bool) -> Result<Option<crab.protocol.ToolResult>, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
+priv fn extra_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.json.Value>, frame_id: str, shared: bool, mut follow: Option<PageWait>) -> Result<Option<crab.protocol.ToolResult>, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
     let grant = call.grant.clone()
     let own_pid = grant.profile_id.raw_value.clone()
     let tool = call.tool.clone()
@@ -343,7 +343,7 @@ priv fn extra_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.j
     if tool == "ask_user" || tool == "request_permission" {
         return begin_person_prompt(mut p, call, args)
     }
-    match catalog_tool(mut p, call.clone(), args.clone(), grant.clone(), frame_id, shared) {
+    match catalog_tool(mut p, call.clone(), args.clone(), grant.clone(), frame_id, shared,mut follow) {
         .Ok(.Some(tr)) => return .Ok(.Some(tr))
         .Ok(.None) => {}
         .Err(e) => return .Err(e)
@@ -525,6 +525,7 @@ priv fn run_steps(mut p: LocalProvider, call: CallContext, args: Map<str, std.js
                 if !(key is .Some(k) && p.session_allowed.contains(k)) { preflight = .Some(separate_approval(tool)) }
             }
         }
+        if preflight.is_none() && (try expectation_for(tool,params,grant)) is .Err(e) { preflight = .Some(e) }
         if preflight.is_some() { first = i }
     }
     let timer = std.time.Timer.start()
@@ -561,6 +562,8 @@ priv fn run_steps(mut p: LocalProvider, call: CallContext, args: Map<str, std.js
             record_failure(mut p, step_call, err, now_ms())
             .Err(err.clone())
         } else { p.execute(step_call, call.publish_steps) }
+        // The former provider may no longer write even a summary or audit row.
+        if res is .Err(e) && e.code == "session_ended" { return .Err(e.clone()) }
         if count > 0 { out.push(",") }
         if preflight.is_none() { count += 1 }
         out.push("{\"index\":")

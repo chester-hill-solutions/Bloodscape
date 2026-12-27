@@ -7,6 +7,10 @@ priv struct PageWait {
     tab: str
     frame: str
     share_key: Option<str>
+    read_key: Option<str> = .None
+    check: Option<Expectation> = .None
+    action: Option<crab.protocol.ToolResult> = .None
+    can_observe_change: bool = false
     condition: str
     selector: str = ""
     requested: str = ""
@@ -87,6 +91,7 @@ priv fn wait_met(w: PageWait) -> bool {
     if w.condition == "loading" { return w.loading }
     if w.condition == "settled" { return !w.loading }
     let d = w.doc.clone() ?? return false
+    if w.condition == "expect" && w.check is .Some(check) { return expectation_met(check,d) }
     match w.condition {
         "selector" => d.addressable
         "rows" => d.rows >= w.minimum
@@ -123,16 +128,42 @@ priv fn PageWait.result(w: PageWait, met: bool) -> crab.protocol.ToolResult need
     extra_result(w.call, out, note, .PageContent)
 }
 
+// A navigation can ask for both DOM quiet and a subsequent condition.
+// Finish the quiet receipt first, then switch probes in the same pending
+// call, without dispatching again or charging the next condition for it.
+priv fn PageWait.complete(mut w: PageWait, met: bool) -> Option<crab.protocol.ToolResult> needs { std.sys.Clock } fails { ProviderError } {
+    let check = w.check.clone() ?? return .Some(w.result(met))
+    if w.condition == "expect" { return .Some(checked_result(w,check,met)?) }
+    let action = w.result(met)
+    action.outcome = browser_outcome("navigate")
+    w.action = .Some(move action)
+    w.condition = "expect"
+    if w.doc is .Some(d) { w.frame = d.document_id.clone() }
+    w.doc = .None
+    w.next = 0
+    w.started = std.sys.Clock.now()
+    w.deadline = w.started + check.timeout_ms * 1000000
+    .None
+}
+
 priv fn PageWait.probe(mut w: PageWait, mut p: LocalProvider) -> Option<crab.protocol.ToolResult> needs { std.sys.Clock, kit.Native } fails { ProviderError } {
     let now = std.sys.Clock.now()
-    if w.next != 0 && now >= w.deadline { return .Some(w.result(false)) }
+    if now >= w.deadline { return w.complete(false)? }
     if now < w.next { return .None }
-    let remaining = if now < w.deadline { w.deadline - now } else { 1 }
+    let remaining = w.deadline - now
     let budget = std.num.min(100, (remaining + 999999) / 1000000)
-    let query = crab.browser.ObservationQuery {
-        condition: w.condition.clone(), selector: w.selector.clone(), frame: w.frame.clone(), budget_ms: budget
+    let query = if w.condition == "expect" && w.check is .Some(check) { expectation_query(check,w.frame,budget) }
+        else { crab.browser.ObservationQuery { condition:w.condition.clone(), selector:w.selector.clone(), frame:w.frame.clone(), budget_ms:budget } }
+    let (page, doc) = try { p.engine.observe(w.tab, query)? } catch { e => {
+        if w.condition == "expect" { fail observation_error(e) }
+        fail map_engine_error(e)
+    } }
+    if w.condition == "expect" && doc is .Some(sample) {
+        if !sample.issue.is_empty() { fail check_issue(sample.issue) }
+        // A main-frame click can navigate. Bind future samples to the
+        // resulting document as soon as it is available.
+        if w.frame.is_empty() { w.frame = sample.document_id.clone() }
     }
-    let (page, doc) = try { p.engine.observe(w.tab, query)? } catch { e => fail map_engine_error(e) }
     // A final probe can run out of time before WebKit responds. Preserve
     // the previous sample and its timestamp, but only let a new observation
     // satisfy a wait. In particular, missing replies never prove DOM quiet.
@@ -145,8 +176,8 @@ priv fn PageWait.probe(mut w: PageWait, mut p: LocalProvider) -> Option<crab.pro
         if doc is .Some(d) { record_wait_document(mut w, d.clone(), end) }
         w.observed_at = now_seconds()
     }
-    if end >= w.deadline { return .Some(w.result(false)) }
-    if sampled && wait_met(w) { return .Some(w.result(true)) }
+    if end >= w.deadline { return w.complete(false)? }
+    if sampled && wait_met(w) { return w.complete(true)? }
     let delay: u64 = 35000000
     if sampled && w.condition == "content_quiet" && w.doc is .Some(d) {
         if d.quiet_for_ms < w.minimum { delay = std.num.min(delay, (w.minimum - d.quiet_for_ms) * 1000000) }
@@ -157,33 +188,65 @@ priv fn PageWait.probe(mut w: PageWait, mut p: LocalProvider) -> Option<crab.pro
     .None
 }
 
+priv fn wait_failure(w: PageWait, error: ProviderError) -> ProviderError {
+    let e = error.clone()
+    if e.outcome.is_none() && w.action is .Some(action) {
+        e.outcome = action.outcome.clone()
+    }
+    e
+}
+
+// A WebKit turn can span a lock, takeover or page replacement. Check both
+// sides of it, including probes that threw or finished after the deadline.
+priv fn checked_probe(mut w: PageWait, mut p: LocalProvider) -> Option<crab.protocol.ToolResult> needs { std.sys.Clock, std.sys.Fs, kit.Native } fails { ProviderError } {
+    let sample = try w.probe(mut p)
+    if wait_refusal(p,w,load_provider_cooperation(p)) is .Some(e) { fail e }
+    match sample {
+        .Ok(r) => r
+        .Err(e) => fail wait_failure(w,e)
+    }
+}
+
 priv fn run_wait(mut p: LocalProvider, request: PageWait, deferred: bool) -> Result<crab.protocol.ToolResult, ProviderError> needs { std.sys.Clock, std.sys.Fs, kit.Native } {
     let w = request.clone()
     w.started = std.sys.Clock.now()
     w.deadline = w.started + w.budget
     loop {
-        let result = try { w.probe(mut p)? } catch { e => return .Err(e) }
+        if wait_refusal(p,w,load_provider_cooperation(p)) is .Some(e) { return .Err(e) }
+        let result = try { checked_probe(mut w,mut p)? } catch { e => return .Err(e) }
         if result is .Some(r) { return .Ok(r) }
         if deferred {
+            let pending = wait_failure(w,provider_error("wait_pending", "Waiting for the browser."))
             p.waits.insert(w.call.session_id.clone(), move w)
-            return .Err(provider_error("wait_pending", "Waiting for the browser."))
+            return .Err(pending)
         }
         let now = std.sys.Clock.now()
         if w.next > now { std.time.sleep(std.time.nanos(w.next - now)) }
-        if wait_revoked(p, w, load_provider_cooperation(p)) { return .Err(wait_authority_error(w)) }
     }
 }
 
 priv fn wait_revoked(p: LocalProvider, w: PageWait, coop: crab.state.CooperationFile) -> bool {
-    if coop.schema_version != 1 || coop.agents_paused || coop.agent_epoch != p.agent_epoch { return true }
+    if coop.agents_paused { return true }
     if coop.find_share(w.tab) is .Some(s) {
-        return coop.paused || s.taken_over || s.session_id != w.call.session_id || w.share_key != .Some(s.grant_key())
+        return coop.paused || s.taken_over || s.session_id != w.call.session_id || w.share_key != .Some(s.grant_key()) ||
+            (w.read_key.is_some() && w.read_key != .Some(s.read_key()))
+    }
+    if w.check.is_some() {
+        let writer = coop.writer(w.tab)
+        if writer is .Some(id) && id != w.call.session_id { return true }
+        if !p.support_dir.is_empty() && p.sessions.live.contains(w.call.session_id) && writer.is_none() { return true }
     }
     w.share_key.is_some() || coop.person_tabs.contains(w.tab) || !item_owned_by_profile(p.workspace, w.call.grant.profile_id.raw_value, w.tab)
 }
 
-priv fn wait_authority_error(w: PageWait) -> ProviderError {
-    tab_refusal(w.tab, "stale_authority", "The page or session changed during the wait.")
+priv fn wait_refusal(p: LocalProvider, w: PageWait, coop: crab.state.CooperationFile) -> Option<ProviderError> {
+    if coop.agent_epoch != p.agent_epoch || coop.schema_version != 1 {
+        return .Some(wait_failure(w,provider_error("session_ended", "The browser session ended during the wait.")))
+    }
+    if wait_revoked(p,w,coop) {
+        return .Some(wait_failure(w,tab_refusal(w.tab, "stale_authority", "The page or session changed during the wait.")))
+    }
+    .None
 }
 
 // The poll timeout follows the earliest pending sample, including a budget
@@ -207,8 +270,9 @@ priv fn poll_page_wait(mut p: LocalProvider, mut state: McpState, coop: crab.sta
         return .Some(rpc_error(id, -32003, "The pending wait was withdrawn."))
     }
     let outcome: Result<crab.protocol.ToolResult, ProviderError> = try {
+        if !p.sessions.live.contains(state.session_id) { fail provider_error("session_ended", "The client disconnected.") }
+        if wait_refusal(p,w,coop) is .Some(e) { fail e }
         if w.cancelled { fail provider_error("cancelled", "The client cancelled its wait.") }
-        if !p.sessions.live.contains(state.session_id) || wait_revoked(p, w, coop) { fail wait_authority_error(w) }
         if std.sys.Clock.now() < w.next {
             p.waits.insert(state.session_id.clone(), move w)
             return .None
@@ -216,9 +280,8 @@ priv fn poll_page_wait(mut p: LocalProvider, mut state: McpState, coop: crab.sta
         if coop.find_share(w.tab) is .Some(s) { scope_proxy(p.support_dir, s) }
         let shared = w.share_key.is_some()
         defer { if shared { let _ = kit.call("preview_set_proxy", "{\"socket\":\"\"}") } }
-        let reply = w.probe(mut p)?
+        let reply = checked_probe(mut w,mut p)?
         if reply is .Some(r) {
-            if wait_revoked(p, w, load_provider_cooperation(p)) { fail wait_authority_error(w) }
             .Ok(r)
         } else {
             p.waits.insert(state.session_id.clone(), move w)
@@ -228,9 +291,10 @@ priv fn poll_page_wait(mut p: LocalProvider, mut state: McpState, coop: crab.sta
     state.wait_rpc_id = .None
     let body = match outcome {
         .Ok(r) => crab.agent.success_json(finish_tool(mut p, w.call, r, w.started_ms), state.revision)
-        .Err(e) => {
-            // Cancelling a quiet wait cannot undo a completed navigation.
-            if w.call.tool == "navigate" { e.outcome = browser_outcome("navigate") }
+        .Err(error) => {
+            // Cancellation and revocation cannot undo delivery.
+            let e = wait_failure(w,error)
+            if w.read_key is .Some(key) { let _ = p.shared_fresh.remove(key) }
             record_failure(mut p, w.call, e, w.started_ms)
             failure_envelope(e.message, e.code, w.call.tool, e.retryable, e.target, e.outcome)
         }

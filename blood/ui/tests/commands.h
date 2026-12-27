@@ -119,8 +119,18 @@ static void TestSharedPage(CrabWindowController *ui, NSDictionary *writer,
     CHECK([call(@"agent_cursor",point)[@"code"] isEqual:@"fresh_read_required"] && !AgentMarker(web));
     CHECK([call(@"set_field",edit)[@"code"] isEqual:@"fresh_read_required"]);
     CHECK([call(@"get_field",field).description containsString:@"draft"]);
-    CHECK([call(@"set_field",edit)[@"tool"] isEqual:@"set_field"]);
+    NSDictionary *checked = call(@"set_field",@{@"selector":@"#note",@"value":@"written",
+        @"expect":@{@"field_value":@{@"selector":@"#note",@"value":@"written"}}});
+    CHECK([checked[@"outcome"][@"expectation"][@"met"] isEqual:@YES]);
     CHECK([AgentMarker(web).accessibilityLabel isEqual:@"Agent filled"]);
+    // An unmet postcondition must retain the delivery receipt, discard
+    // the previous read and leave the person in control of the window.
+    NSResponder *beforeCheck = window.firstResponder;
+    NSDictionary *failed = call(@"set_field",@{@"selector":@"#note",@"value":@"still written",
+        @"expect":@{@"text_contains":@"never-copy-this-query",@"timeout_ms":@160}});
+    CHECK([failed[@"code"] isEqual:@"expectation_unmet"] && [failed[@"outcome"][@"delivered"] isEqual:@YES] &&
+        [failed[@"outcome"][@"expectation"][@"met"] isEqual:@NO] && ![failed.description containsString:@"never-copy-this-query"]);
+    CHECK(window.firstResponder == beforeCheck && [call(@"set_field",edit)[@"code"] isEqual:@"fresh_read_required"]);
     CHECK([call(@"get_field",field).description containsString:@"written"]);
     CHECK([call(@"get_console",@{}).description containsString:@"First message"]);
     load(@"Replacement");
@@ -250,7 +260,8 @@ static void TestSharedPage(CrabWindowController *ui, NSDictionary *writer,
         windowNumber:window.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1];
     RememberLinkInput((id)window,person);
     CHECK(!AgentMarker(web) && window.firstResponder == focus);
-    NSDictionary *clicked = call(@"click",@{@"handle":button});
+    NSDictionary *clicked = call(@"click",@{@"handle":button,@"expect":@{@"text_contains":@"Done"}});
+    CHECK([clicked[@"outcome"][@"expectation"][@"met"] isEqual:@YES]);
     CHECK([clicked[@"data"][@"delivered"] boolValue] && [clicked[@"outcome"][@"changed"] boolValue] &&
           [clicked[@"outcome"][@"evidence"] isEqual:@"dom_changed"]);
     CHECK([PageString(web,@"[document.activeElement.tagName,check.textContent].join()") isEqual:@"BODY,Done"]);
@@ -265,9 +276,19 @@ static void TestSharedPage(CrabWindowController *ui, NSDictionary *writer,
     CHECK([PageString(web,@"String(window.hits)") isEqual:@"1"]);
     CHECK([AgentMarker(web).accessibilityLabel isEqual:@"Agent clicked"]);
     CHECK([call(@"get_field",field)[@"tool"] isEqual:@"get_field"]);
+    // A page cannot retire the agent's marker with a synthetic event.
+    CHECK([PageString(web,@"dispatchEvent(new Event('scroll'));String(scrollY)") isEqual:@"0"] && AgentMarker(web));
     CHECK([call(@"scroll",@{@"delta_y":@120})[@"outcome"][@"evidence"] isEqual:@"scrolled"]);
-    CHECK([PageString(web,@"String(scrollY)") isEqual:@"120"]);
-    Until(^BOOL{ return !AgentMarker(web); });
+    // Once movement is reported, the old target must already be gone
+    // even when WebKit delays the scroll event in a background view.
+    CHECK(!AgentMarker(web) && [PageString(web,@"String(scrollY)") isEqual:@"120"]);
+    CHECK([call(@"agent_cursor",point)[@"tool"] isEqual:@"agent_cursor"] && AgentMarker(web));
+    NSDictionary *backToField = call(@"scroll_into_view",@{@"handle":button});
+    CHECK([backToField[@"outcome"][@"changed"] boolValue] && !AgentMarker(web));
+    CHECK([PageString(web,@"String(scrollY)") isEqual:@"0"]);
+    CHECK([call(@"agent_cursor",point)[@"tool"] isEqual:@"agent_cursor"] && AgentMarker(web));
+    CHECK([call(@"scroll_into_view",@{@"handle":button})[@"outcome"][@"changed"] isEqual:@NO] && AgentMarker(web));
+    CHECK([call(@"scroll",@{@"delta_y":@120})[@"outcome"][@"evidence"] isEqual:@"scrolled"] && !AgentMarker(web));
     CHECK([call(@"scroll",@{@"delta_y":@-120})[@"outcome"][@"evidence"] isEqual:@"scrolled"]);
     NSDictionary *nodes = call(@"get_element_handles",field);
     NSString *handle = [nodes[@"data"][@"elements"] firstObject][@"handle"];
@@ -298,7 +319,8 @@ static void TestSharedPage(CrabWindowController *ui, NSDictionary *writer,
         return [view loadHTMLString:@"<title>Next</title><p>Next report</p><input id='note'>" baseURL:request.URL];
     });
     CHECK(class_addMethod(CrabWebView.class,sel,fixture,method_getTypeEncoding(method)));
-    NSDictionary *navigate = @{@"url":nextURL,@"wait_for":@"content_quiet",@"quiet_ms":@50};
+    NSDictionary *navigate = @{@"url":nextURL,@"wait_for":@"content_quiet",@"quiet_ms":@50,
+        @"expect":@{@"title_contains":@"Next"}};
     CHECK([PageString(web,@"note.focus();note.value") isEqual:@"written!"]);
     CHECK([call(@"navigate",navigate)[@"code"] isEqual:@"person_busy"]);
     CHECK([PageString(web,@"note.blur();location.search") isEqual:@"?page=2"]);
@@ -306,6 +328,7 @@ static void TestSharedPage(CrabWindowController *ui, NSDictionary *writer,
     class_replaceMethod(CrabWebView.class,sel,original,method_getTypeEncoding(method));
     imp_removeBlock(fixture);
     CHECK([receipt[@"tool"] isEqual:@"navigate"] && [receipt[@"data"][@"settled"] boolValue]);
+    CHECK([receipt[@"outcome"][@"expectation"][@"met"] isEqual:@YES]);
     CHECK([web.URL.absoluteString isEqual:nextURL] && !web.sharedRead && !AgentMarker(web));
     CHECK([call(@"set_field",edit)[@"code"] isEqual:@"fresh_read_required"]);
     CHECK([call(@"get_page_text",@{}).description containsString:@"Next report"]);

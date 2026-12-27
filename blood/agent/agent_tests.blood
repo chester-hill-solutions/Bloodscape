@@ -273,6 +273,14 @@ test "sign-in addresses are omitted from journal arguments and result previews" 
     }
 }
 
+test "journals discard expectations even if a client supplied malformed plain text" {
+    for tool in ["navigate","set_field","click","close_tab"] {
+        for raw in [r#"{"expect":"private-check"}"#,r#"{"expect":{"text_contains":"private-check"}}"#] {
+            assert redact_arguments(tool, raw) == "{}"
+        }
+    }
+}
+
 test "journal keeps targets without form values, prompt responses or quoted journal rows" {
     provide { std.sys.Host } {
         let t = std.test.TempDir.with_prefix("crab-journal-input")?

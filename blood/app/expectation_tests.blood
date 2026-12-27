@@ -1,0 +1,415 @@
+namespace crab.app
+
+test "expect checks one typed, bounded condition and requires separate read permission" {
+    let grant = local_agent_grant()
+    let good = parse_args(r#"{"expect":{"field_value":{"selector":"textarea","value":""},"timeout_ms":80}}"#)?
+    let .Some(check) = expectation_for("fill",good,grant)? else { assert false; return }
+    assert check.target == "textarea" && check.value == .Some("") && check.timeout_ms == 80
+    let write_only = crab.protocol.grant_of([.ActPage,.ActTabsOwn],pid("pf_agent"),.Stdio)
+    let .Err(denied) = try expectation_for("click",good,write_only) else { assert false; return }
+    assert denied.code == "denied"
+    for tool in ["close_tab","agent_cursor","get_field","fill_secret","run"] {
+        assert (try expectation_for(tool,good,grant)).is_err()
+    }
+    let rows = parse_args(r#"{"expect":{"row_count":{"selector":"table","count":0}}}"#)?
+    let .Some(table) = expectation_for("set_field",rows,grant)? else { assert false; return }
+    assert table.rows == 0 && table.timeout_ms == 1000
+    let missing = crab.browser.DocumentObservation { ready:"complete",parsed:true }
+    assert !expectation_met(table,missing)
+    missing.matched = true
+    assert expectation_met(table,missing)
+    for raw in ["null","false","{}","[]","42","\"not an object\"",r#"{"timeout_ms":2}"#,r#"{"url_contains":""}"#,
+            r#"{"text_contains":"  "}"#,r#"{"title_contains":2}"#,r#"{"unknown":"needle"}"#,
+            r#"{"url_contains":"example","title_contains":"Bird"}"#,r#"{"selector_present":"a","timeout_ms":0}"#,
+            r#"{"selector_present":"a","timeout_ms":5001}"#,r#"{"selector_present":"a","timeout_ms":"2"}"#,
+            r#"{"row_count":{"selector":"table","count":-1}}"#,r#"{"row_count":{"selector":"table","count":1000001}}"#,
+            r#"{"field_value":{"selector":"input","value":null}}"#,r#"{"field_value":{"selector":"input","value":"ok","any":true}}"#] {
+        let invalid = parse_args("{\"expect\":$raw}")?
+        assert (try expectation_for("click",invalid,grant)).is_err()
+    }
+    let large = "•"
+    for _ in 0..11 { large.push(large.clone()) }
+    let invalid = parse_args("{\"expect\":{\"text_contains\":${std.json.encode(large)}}}")?
+    assert (try expectation_for("click",invalid,grant)).is_err()
+}
+
+test "WebKit checks URL, title, text and DOM presence after delivery without returning the needles" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let tab = "si_agent"
+        defer p.engine.close_tab(tab)
+        let nav = call(mut p,"navigate",r#"{"tab_id":"si_agent","url":"about:blank","wait_for":"content_quiet","quiet_ms":50,"timeout_ms":3000,"expect":{"url_contains":"blank"}}"#,"nav")?
+        assert nav.data.contains("\"settled\":true")
+        assert nav.outcome is .Some(n) && n.verified == .Navigation && n.expectation is .Some(url) && url.condition == "url_contains" && url.met
+        let _ = p.engine.evaluate_value(tab, r#"(() => {
+            document.body.innerHTML = `<input name="draft"><p></p><span hidden class="sent"></span>`;
+            document.querySelector('input').oninput = () => {
+                document.title = 'Draft edited';
+                setTimeout(() => document.querySelector('p').textContent = 'Delivery 🦀 confirmed',180);
+            };
+            return true;
+        })()"#)?
+        let handle = input_target(p,"input")?
+        let args = "{\"tab_id\":\"si_agent\",\"handle\":${std.json.encode(handle)},\"text\":\"test\",\"diff\":\"none\""
+        for (tool,condition,needle) in [("fill","title_contains","edited"),("type_text","text_contains","🦀 confirmed"),("fill","selector_present",".sent")] {
+            let result = call(mut p,tool,"$args,\"expect\":{\"$condition\":${std.json.encode(needle)},\"timeout_ms\":3000}}",tool)?
+            assert result.outcome is .Some(o) && o.delivered && o.verified == .Dom && o.expectation is .Some(e) && e.condition == condition && e.met
+            assert !std.json.encode(result).contains(needle) && !result.data.contains("diff")
+        }
+        let _ = p.engine.evaluate_value(tab, "document.querySelector('p').textContent='unchanged'")?
+        let .Err(absent) = call(mut p,"fill","$args,\"expect\":{\"text_contains\":\"NEVER-STORED\",\"timeout_ms\":80}}","missing") else { assert false; return }
+        assert absent.code == "expectation_unmet" && !absent.retryable && !std.json.encode(absent).contains("NEVER-STORED")
+        assert absent.outcome is .Some(a) && a.delivered && !a.changed && a.verified == .Dom && a.expectation is .Some(c) && !c.met
+    }
+}
+
+test "field checks compare the same representation as get_field and refuse sensitive or ambiguous reads" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let tab = "si_agent"
+        let _ = p.engine.open_tab(tab,"about:blank",.None)?
+        defer p.engine.close_tab(tab)
+        let _ = p.engine.evaluate_value(tab, r#"(() => {
+            document.body.innerHTML = `<input id="draft"><input type=checkbox><input type=password value="secret-1">
+                <input autocomplete="one-time-code"><input type=hidden><select multiple>
+                <option value="a">A</option><option value="b">B</option></select>`;
+            return true;
+        })()"#)?
+        let base = "{\"tab_id\":\"si_agent\",\"selector\":\"#draft\",\"value\":\"entered-🦀\""
+        for target in ["[type=password]", "[type=hidden]", "[autocomplete=one-time-code]"] {
+            let raw = "$base,\"expect\":{\"field_value\":{\"selector\":${std.json.encode(target)},\"value\":\"secret-1\"}}}"
+            let .Err(issue) = call(mut p,"set_field",raw,"guard") else { assert false; return }
+            assert issue.code=="forbidden_field" && issue.outcome.is_none() && !std.json.encode(issue).contains("secret-1")
+        }
+        assert p.engine.evaluate_value(tab,"draft.value===''")?.as_bool()==.Some(true)
+        let value = "$base,\"expect\":{\"field_value\":{\"selector\":\"#draft\",\"value\":\"entered-🦀\"}}}"
+        let edit = call(mut p,"set_field",value,"edit")?
+        assert edit.outcome is .Some(o) && o.expectation is .Some(c) && c.met && c.condition=="field_value"
+        let toggle = call(mut p,"check",r#"{"tab_id":"si_agent","selector":"[type=checkbox]","checked":true,"expect":{"field_value":{"selector":"[type=checkbox]","value":"true"}}}"#,"toggle")?
+        assert toggle.outcome is .Some(t) && t.expectation is .Some(b) && b.met
+        let option = call(mut p,"select_option",r#"{"tab_id":"si_agent","selector":"select","value":"b","expect":{"field_value":{"selector":"select","value":"[\"b\"]"}}}"#,"option")?
+        assert option.outcome is .Some(s) && s.expectation is .Some(m) && m.met
+        let mismatch = "$base,\"expect\":{\"timeout_ms\":100,\"field_value\":{\"selector\":\"#draft\",\"value\":\"other-needle\"}}}"
+        let .Err(issue) = call(mut p,"set_field",mismatch,"mismatch") else { assert false; return }
+        assert issue.code=="expectation_unmet" && !std.json.encode(issue).contains("needle") && !std.json.encode(issue).contains("entered-")
+        assert issue.outcome is .Some(no) && no.expectation is .Some(c) && c.observed=="different" && !c.met
+        let many = "$base,\"expect\":{\"field_value\":{\"selector\":\"input\",\"value\":\"\"}}}"
+        let .Err(ambiguous) = call(mut p,"set_field",many,"many") else { assert false; return }
+        assert ambiguous.code == "invalid_selector" && ambiguous.outcome.is_none()
+    }
+}
+
+test "a table check distinguishes zero, absent and nested rows and preserves the writer on timeout" {
+    provide { std.sys.Host, kit.Native } {
+        let t = std.test.TempDir.with_prefix("crab-expected-rows")?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = LocalProvider.new(test_workspace())
+        p.support_dir = t.path()
+        let _ = mode_session(mut p,"test")
+        let tab = "si_agent"
+        let path = std.path.join(p.support_dir,"cooperation.json")
+        assert crab.state.save_cooperation(path,crab.state.CooperationFile { unclaimed_tabs:[tab.clone()] })
+        let _ = p.engine.open_tab(tab,"about:blank",.None)?
+        defer p.engine.close_tab(tab)
+        let _ = p.engine.evaluate_value(tab,r#"(() => {
+            document.body.innerHTML = `<input><table class="report"><thead><tr><th>Totals</th></tr></thead>
+                <tbody><tr><td>1<table><tr><td>Nested</td></tr></table></td></tr></tbody>
+                <tbody><tr><td>2</td></tr></tbody><tfoot><tr><td>2</td></tr></tfoot></table><table class="empty"></table>`;
+            return true;
+        })()"#)?
+        let args = "{\"tab_id\":\"si_agent\",\"selector\":\"input\",\"value\":\"private-value\",\"expect\":{\"timeout_ms\":350,\"row_count\":{\"selector\":\".report\",\"count\":3}}}"
+        let .Err(issue) = call(mut p,"set_field",args,"rows") else { assert false; return }
+        assert issue.code=="expectation_unmet" && issue.outcome is .Some(o) && o.delivered && o.changed
+        assert issue.outcome is .Some(receipt) && receipt.expectation is .Some(actual) && !actual.met && actual.rows==.Some(2)
+        assert crab.state.load_cooperation(path).writer(tab)==.Some("test")
+        let last = explanation(mut p,"test")?
+        let stored = last.get("outcome")?.get("expectation")?
+        assert stored.get("met")?.as_bool()==.Some(false) && (try stored.get("rows")).is_err()
+        let journal = std.sys.Fs.read_text(crab.agent.journal_path(p.support_dir,"test"))?
+        assert !journal.contains(".report") && !journal.contains("private-value")
+        let correct = call(mut p,"set_field",args.replace("count\":3","count\":2"),"right")?
+        assert correct.outcome is .Some(r) && !r.changed && r.expectation is .Some(c) && c.met && c.rows==.Some(2)
+        let zero = args.replace("count\":3","count\":0").replace(".report",".empty")
+        let empty = call(mut p,"set_field",zero,"empty")?
+        assert empty.outcome is .Some(z) && z.expectation is .Some(e) && e.met && e.rows==.Some(0)
+        let .Err(missing) = call(mut p,"set_field",zero.replace(".empty",".missing"),"absent") else { assert false; return }
+        assert missing.outcome is .Some(x) && x.expectation is .Some(a) && a.observed=="absent" && a.rows.is_none()
+    }
+}
+
+test "a click can be confirmed by a delayed transition but never by a pre-existing match" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let tab = "si_agent"
+        let _ = p.engine.open_tab(tab,"about:blank",.None)?
+        defer p.engine.close_tab(tab)
+        let _ = p.engine.evaluate_value(tab,r#"(() => {
+            document.body.innerHTML='<div style="height:60px">Send</div>';
+            window.hits=0;
+            document.querySelector('div').onclick=()=>{
+                hits++;
+                if (hits===1) setTimeout(()=>document.body.append(document.createElement('output')),650);
+            };
+            return true;
+        })()"#)?
+        let handle = input_target(p,"div")?
+        let args = "{\"tab_id\":\"si_agent\",\"handle\":${std.json.encode(handle)},\"expect\":{\"selector_present\":\"output\",\"timeout_ms\":3000}}"
+        let result = call(mut p,"click",args,"click")?
+        assert result.outcome is .Some(o) && o.delivered && o.changed && o.verified==.Dom && o.expectation is .Some(c) && c.met
+        let diff = std.json.Value.parse(result.data)?.get("diff")?
+        assert diff.get("changed")?.as_bool()==.Some(true)
+        assert result.outcome is .Some(proof) && diff.get("evidence")?.as_str()==.Some(proof.evidence.clone())
+        let .Err(noop) = call(mut p,"click",args,"still") else { assert false; return }
+        assert noop.code=="no_observable_effect" && noop.outcome is .Some(n) && n.delivered && !n.changed
+        assert p.engine.evaluate_value(tab,"hits")?.as_u64()==.Some(2)
+    }
+}
+
+test "unusable postconditions never send input or let earlier batch steps run" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let tab = "si_agent"
+        let base = r#"{"tab_id":"si_agent","selector":"input","value":"new","expect":{"title_contains":"done"}}"#
+        let missing_read = CallContext { tool:"set_field", session_id:"write-only", call_id:"no-read", arguments:base.clone(),
+            grant:crab.protocol.grant_of([.ActPage],pid("pf_agent"),.Stdio) }
+        let .Err(denied) = p.execute(missing_read) else { assert false; return }
+        assert denied.code=="denied" && denied.outcome.is_none()
+        let .Err(unsupported) = call(mut p,"close_tab",base,"closed") else { assert false; return }
+        assert unsupported.code=="invalid_expectation" && unsupported.outcome.is_none()
+        let bad = base.replace("title_contains","unknown")
+        let steps = "[{\"tool\":\"pin_tab\",\"arguments\":{\"tab_id\":\"si_agent\",\"pinned\":true}},{\"tool\":\"set_field\",\"arguments\":$bad}]"
+        let before = p.workspace.clone()
+        let failed = call(mut p,"run","{\"steps\":${std.json.encode(steps)}}","batch")?
+        let report = std.json.Value.parse(failed.data)?
+        assert report.get("preflight")?.as_bool()==.Some(true) && report.get("failed_step")?.as_u64()==.Some(1)
+        assert report.get("completed")?.as_u64()==.Some(0) && p.workspace==before && p.parked.is_empty()
+        assert crab.browser.tab_by_id(p.engine,tab).is_none()
+        let lazy = r#"{"tab_id":"si_agent","url":"about:blank","expect":{"selector_present":"invalid-private["}}"#
+        let .Err(syntax) = call(mut p,"navigate",lazy,"lazy") else { assert false; return }
+        assert syntax.code=="invalid_selector" && syntax.outcome.is_none() && !syntax.message.contains("private")
+        assert crab.browser.tab_by_id(p.engine,tab).is_none()
+        let _ = p.engine.open_tab(tab,"about:blank",.None)?
+        defer p.engine.close_tab(tab)
+        let _ = p.engine.evaluate_value(tab,"document.body.innerHTML='<input>'")?
+        let invalid = base.replace("title_contains","selector_present").replace("done","private-invalid[")
+        let .Err(css) = call(mut p,"set_field",invalid,"bad-css") else { assert false; return }
+        assert css.code=="invalid_selector" && css.outcome.is_none() && !css.message.contains("private-invalid")
+        assert p.engine.evaluate_value(tab,"document.querySelector('input').value===''")?.as_bool()==.Some(true)
+    }
+}
+
+test "batch summary preserves actual input evidence and stops at an unmet expectation" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let _ = mode_session(mut p,"test")
+        let tab = "si_agent"
+        let _ = p.engine.open_tab(tab,"about:blank",.None)?
+        defer p.engine.close_tab(tab)
+        let _ = p.engine.evaluate_value(tab,"document.body.innerHTML='<input>'")?
+        let steps = r#"[
+          {"tool":"set_field","arguments":{"tab_id":"si_agent","selector":"input","value":"first","expect":{"selector_present":"input"}}},
+          {"tool":"set_field","arguments":{"tab_id":"si_agent","selector":"input","value":"second","expect":{"title_contains":"private-title","timeout_ms":100}}},
+          {"tool":"set_field","arguments":{"tab_id":"si_agent","selector":"input","value":"third"}}
+        ]"#
+        let result = call(mut p,"run","{\"steps\":${std.json.encode(steps)},\"summary_only\":true}","batch")?
+        let data = std.json.Value.parse(result.data)?
+        assert data.get("completed")?.as_u64()==.Some(2) && data.get("failed_step")?.as_u64()==.Some(1)
+        let actions = data.get("steps")?
+        assert actions.at(0)?.get("outcome")?.get("expectation")?.get("met")?.as_bool()==.Some(true)
+        let failure = actions.at(1)?.get("error")?
+        assert failure.get("code")?.as_str()==.Some("expectation_unmet")
+        assert failure.get("outcome")?.get("delivered")?.as_bool()==.Some(true)
+        assert failure.get("outcome")?.get("expectation")?.get("met")?.as_bool()==.Some(false)
+        assert !result.data.contains("private-title") && !result.data.contains("second")
+        assert p.engine.evaluate_value(tab,"document.querySelector('input').value")?.as_str()==.Some("second")
+        assert explanation(mut p,"test")?.get("code")?.as_str()==.Some("expectation_unmet")
+    }
+}
+
+test "MCP action checks yield, cancel, time out and lose authority without losing delivery" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let session = mode_session(mut p,"test")
+        let reader = mode_session(mut p,"other")
+        let tab = "si_agent"
+        let _ = p.engine.open_tab(tab,"about:blank",.None)?
+        defer p.engine.close_tab(tab)
+        let _ = p.engine.evaluate_value(tab,"document.body.innerHTML='<input oninput=\"hits++\">',window.hits=0")?
+        let request = r#"{"jsonrpc":"2.0","id":"after","method":"tools/call","params":{"name":"set_field","arguments":{"tab_id":"si_agent","selector":"input","value":"private-edit","expect":{"text_contains":"private-needle","timeout_ms":500}}}}"#
+        let cancel = r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"after"}}"#
+        let tabs = r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"list_tabs","arguments":{}}}"#
+        provide { std.sys.Clock.Test } {
+            for code in ["cancelled","stale_authority","expectation_unmet","ok"] {
+                let coop = crab.state.CooperationFile {}
+                assert mcp_handle_line(mut p,request,mut session,"").is_empty()
+                assert session_busy(session) && !session_busy(reader) && p.waits.len()==1
+                assert mcp_handle_line(mut p,tabs,mut reader,"").contains("si_agent")
+                let notices: Vec<str> = []
+                drain_notices(mut p,"other",coop,mut notices)
+                assert !std.json.encode(notices).contains("agent_action_completed")
+                if code=="cancelled" { assert mcp_handle_line(mut p,cancel,mut session,"").is_empty() }
+                if code=="stale_authority" { coop.person_tabs=[tab.clone()] }
+                if code=="ok" { let _ = p.engine.evaluate_value(tab,"document.body.append('private-needle'),true")? }
+                std.sys.Clock.Test.advance(std.time.nanos(if code=="expectation_unmet" { 550000000 } else { 90000000 }))
+                let reply = poll_page_wait(mut p,mut session,coop) ?? ""
+                assert !reply.contains("private-needle") && !session_busy(session) && p.waits.is_empty()
+                let response = std.json.Value.parse(reply)?
+                assert response.get("id")?.as_str()==.Some("after")
+                let body = response.get("result")?
+                let detail = body.get("structuredContent")?
+                assert detail.get("outcome")?.get("delivered")?.as_bool()==.Some(true)
+                let last = explanation(mut p,"test")?
+                if code=="ok" {
+                    assert detail.get("outcome")?.get("expectation")?.get("met")?.as_bool()==.Some(true)
+                    assert last.get("status")?.as_str()==.Some("ok")
+                } else {
+                    assert body.get("isError")?.as_bool()==.Some(true) && detail.get("code")?.as_str()==.Some(code.clone())
+                    assert detail.get("retryable")?.as_bool()==.Some(false) && !reply.contains("private-edit")
+                    assert last.get("code")?.as_str()==.Some(code.clone())
+                }
+                assert detail.get("outcome")?==last.get("outcome")?
+                assert !std.json.encode(last).contains("private-")
+                assert poll_page_wait(mut p,mut session,coop).is_none()
+                drain_notices(mut p,"other",crab.state.CooperationFile {},mut notices)
+                assert std.json.encode(notices).contains("agent_action_completed") == (code=="ok")
+            }
+        }
+        assert p.engine.evaluate_value(tab,"hits")?.as_u64()==.Some(4)
+    }
+}
+
+test "approved file navigation keeps one pending RPC, elapsed time and the explicit session grant" {
+    provide { std.sys.Host, kit.Native } {
+        let t = std.test.TempDir.with_prefix("crab-expected-file")?
+        defer std.test.TempDir.close_quiet(move t)
+        let support = t.path()
+        let p = make_provider(support)?
+        defer kit.Native.transient_close()
+        let path = std.path.join(support,"cooperation.json")
+        let queue = std.path.join(support,"agent-approvals.json")
+        let control = crab.state.CooperationFile { ui_pid:std.os.current_pid().to_u64() }
+        assert crab.state.save_cooperation(path,control)
+        let session = mode_session(mut p,"approved")
+        let page = std.path.join(support,"check.html")
+        std.sys.write_text(page,"<title>Page</title><p>Start</p>")?
+        let args = "{\"tab_id\":\"si_agent\",\"url\":\"file://$page\",\"expect\":{\"text_contains\":\"only-page-check\",\"timeout_ms\":2000}}"
+        let request = "{\"jsonrpc\":\"2.0\",\"id\":\"request\",\"method\":\"tools/call\",\"params\":{\"name\":\"navigate\",\"arguments\":$args}}"
+        defer p.engine.close_tab("si_agent")
+        provide { std.sys.Clock.Test } {
+            assert mcp_handle_line(mut p,request,mut session,support).is_empty()
+            assert session.waiting.is_some() && session.wait_rpc_id.is_none()
+            let raw = std.sys.Fs.read_text(queue)?
+            assert !raw.contains("only-page-check") && !raw.contains("check.html")
+            let approvals = std.json.decode<ApprovalQueue>(raw)?
+            assert approvals.requests.len()==1 && approvals.requests[0].request.can_allow_session
+            approvals.requests[0].decision = "allow_session"
+            std.sys.write_text(queue,std.json.encode(approvals))?
+            std.sys.Clock.Test.advance(std.time.nanos(700000000))
+            assert poll_approval(mut p,mut session,control).is_none()
+            assert session.waiting.is_none() && session.wait_rpc_id.is_some() && p.parked.is_empty()
+            assert !p.session_allowed.contains("approved|file://")
+            let _ = p.engine.evaluate_value("si_agent","document.body.append('only-page-check'),true")?
+            std.sys.Clock.Test.advance(std.time.nanos(120000000))
+            let reply = poll_page_wait(mut p,mut session,load_provider_cooperation(p)) ?? ""
+            let response = std.json.Value.parse(reply)?
+            assert response.get("id")?.as_str()==.Some("request")
+            let outcome = response.get("result")?.get("structuredContent")?.get("outcome")?
+            assert outcome.get("expectation")?.get("met")?.as_bool()==.Some(true) && !reply.contains("only-page-check")
+            assert p.audit.entries.len()==2 && p.audit.entries[0].outcome==.Allowed && p.audit.entries[1].outcome==.Requested
+            assert p.session_allowed.contains("approved|file://")
+            let last = explanation(mut p,"approved")?
+            assert last.get("elapsed_ms")?.as_u64()==.Some(820)
+            assert poll_page_wait(mut p,mut session,control).is_none()
+        }
+        let next = args.replace("text_contains","url_contains").replace("only-page-check","file://")
+        let nav = p.execute(CallContext { tool:"navigate", arguments:next, session_id:"approved", grant:local_agent_grant(), call_id:"again" })?
+        assert nav.outcome is .Some(o) && o.expectation is .Some(c) && c.met
+        assert !std.sys.Fs.read_text(crab.agent.journal_path(support,"approved"))?.contains("only-page-check")
+    }
+}
+
+test "ending the agent session discards a pending check without a late journal or audit write" {
+    provide { std.sys.Host, kit.Native } {
+        let t = std.test.TempDir.with_prefix("crab-ended-check")?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = make_provider(t.path())?
+        defer kit.Native.transient_close()
+        let session = mode_session(mut p,"waiting")
+        let req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"navigate","arguments":{"tab_id":"si_agent","url":"about:blank","expect":{"title_contains":"private-await","timeout_ms":4000}}}}"#
+        defer p.engine.close_tab("si_agent")
+        assert mcp_handle_line(mut p,req,mut session,t.path()).is_empty()
+        let path = std.path.join(t.path(),"cooperation.json")
+        let coop = load_provider_cooperation(p)
+        coop.agent_epoch += 1
+        assert crab.state.save_cooperation(path,coop)
+        let rows = p.audit.entries.len()
+        let journal = crab.agent.journal_path(t.path(),"waiting")
+        let prior = std.sys.Fs.read_text(journal) ?? ""
+        let reply = poll_page_wait(mut p,mut session,coop) ?? ""
+        assert reply.contains("session_ended") && !reply.contains("private-await") && reply.contains("\"delivered\":true")
+        assert p.waits.is_empty() && p.last_actions.is_empty() && p.audit.entries.len()==rows
+        assert (std.sys.Fs.read_text(journal) ?? "") == prior
+    }
+}
+
+test "a publication conflict retires the pending check and keeps the actual navigation evidence" {
+    provide { std.sys.Host, kit.Native } {
+        let t = std.test.TempDir.with_prefix("crab-check-save")?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = make_provider(t.path())?
+        defer kit.Native.transient_close()
+        let _ = mode_session(mut p,"writer")
+        let other = LocalProvider.new(p.workspace)
+        other.support_dir = t.path()
+        let _ = crab.state.open_tab(mut other.workspace,pid("ws_1"),pid("sp_agent"),pid("pn_new"),pid("si_new"),.None,.None,false)?
+        assert publish_workspace(other,p.workspace)
+        let tab = "si_agent"
+        let _ = p.engine.open_tab(tab,"about:blank",.None)?
+        defer p.engine.close_tab(tab)
+        for condition in ["title_contains","url_contains"] {
+            // Simulate publication between reading an old address and saving
+            // a new one. Only the blank page is ever loaded by WebKit.
+            let _ = crab.state.update_tab_url(mut p.workspace,pid(tab),.Some("https://example.test/old"))?
+            let args = "{\"tab_id\":\"si_agent\",\"url\":\"about:blank\",\"expect\":{\"$condition\":\"blank\",\"timeout_ms\":3000}}"
+            let action = CallContext { tool:"navigate", session_id:"writer", grant:local_agent_grant(), call_id:"save", arguments:args }
+            let .Err(failed) = p.execute(action,true,true) else { assert false; return }
+            assert failed.code=="state_unavailable" && !failed.retryable && p.waits.is_empty()
+            let .Some(o) = failed.outcome else { assert false; return }
+            assert o.delivered && o.verified==.Navigation
+            if condition=="title_contains" { assert o.expectation.is_none() }
+            else { assert o.expectation is .Some(c) && c.met }
+            assert load_provider_cooperation(p).writer(tab)==.Some("writer")
+        }
+    }
+}
+
+test "a failed check before input releases the writer and pending checks stop on a lost reservation" {
+    provide { std.sys.Host, kit.Native } {
+        let t = std.test.TempDir.with_prefix("crab-check-owner")?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = make_provider(t.path())?
+        defer kit.Native.transient_close()
+        let session = mode_session(mut p,"test")
+        let path = std.path.join(t.path(),"cooperation.json")
+        let tab = "si_agent"
+        let _ = p.engine.open_tab(tab,"about:blank",.None)?
+        defer p.engine.close_tab(tab)
+        let _ = p.engine.evaluate_value(tab,"document.body.innerHTML='<input>'")?
+        assert crab.state.save_cooperation(path,crab.state.CooperationFile { unclaimed_tabs:[tab.clone()] })
+        let bad = r#"{"tab_id":"si_agent","selector":"input","value":"edit","expect":{"row_count":{"selector":"input","count":0}}}"#
+        let .Err(err) = call(mut p,"set_field",bad,"wrong-table") else { assert false; return }
+        assert err.code=="not_a_table" && err.outcome.is_none()
+        let untouched = load_provider_cooperation(p)
+        assert untouched.unclaimed_tabs.contains(tab) && untouched.writer(tab).is_none()
+        assert p.engine.evaluate_value(tab,"document.querySelector('input').value")?.as_str()==.Some("")
+        let req = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"set_field","arguments":{"tab_id":"si_agent","selector":"input","value":"edit","expect":{"text_contains":"never-write-this","timeout_ms":4000}}}}"#
+        assert mcp_handle_line(mut p,req,mut session,t.path()).is_empty()
+        assert load_provider_cooperation(p).writer(tab)==.Some("test")
+        assert crab.state.save_cooperation(path,untouched)
+        let reply = poll_page_wait(mut p,mut session,untouched) ?? ""
+        assert reply.contains("stale_authority") && reply.contains("\"delivered\":true") && !reply.contains("never-write-this")
+        assert p.waits.is_empty() && load_provider_cooperation(p).writer(tab).is_none()
+        let entries = crab.agent.read_entries(t.path(),"test",20)
+        assert entries.len()==2 && entries[1].outcome=="denied"
+    }
+}

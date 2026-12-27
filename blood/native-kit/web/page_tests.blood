@@ -1,5 +1,19 @@
 namespace web.tests
 
+test "field comparisons have an isolated typed input distinct from the selector" {
+    let args = r#"{"condition":"field_value","value":"input","expected":"","sample":true,"timeoutMs":80}"#
+    assert web.validate(std.json.Cursor.new(args))?.is_empty()
+    for bad in [args.replace("field_value","selector"),args.replace("true","false"),
+        args.replace("\"expected\":\"\",",""),args.replace("input",""),args.replace(":80",":0")] {
+        assert !web.validate(std.json.Cursor.new(bad))?.is_empty()
+    }
+    for kind in ["row_count","title"] {
+        let data = "{\"condition\":\"$kind\",\"value\":\"table\",\"sample\":true,\"timeoutMs\":100}"
+        assert web.validate(std.json.Cursor.new(data))?.is_empty()
+        assert !web.validate(std.json.Cursor.new(data.replace("true","false")))?.is_empty()
+    }
+}
+
 test "only matching document handles can guard coordinate clicks" {
     let args = r#"{"x":10,"y":25,"action":"click","frameId":"fr_a","locator":"aria-ref=fr_a:eh_1"}"#
     for action in ["click","double_click"] {

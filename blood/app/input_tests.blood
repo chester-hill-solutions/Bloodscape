@@ -63,9 +63,9 @@ test "point reads guard a later click against a replacement and covered handles"
         let target = std.json.Value.parse(read.data)?.get("target")?
         let handle = target.get("handle")?.as_str() ?? ""
         assert handle == input_target(p, "#target")?
-        let click = "{\"tab_id\":\"si_agent\",\"x\":20,\"y\":20,\"handle\":${std.json.encode(handle)},\"click_count\":2}"
+        let click = "{\"tab_id\":\"si_agent\",\"x\":20,\"y\":20,\"handle\":${std.json.encode(handle)},\"click_count\":2,\"expect\":{\"text_contains\":\"Updated\"}}"
         let result = call(mut p, "click_at", click, "point")?
-        assert result.outcome is .Some(o) && o.delivered && o.changed
+        assert result.outcome is .Some(o) && o.delivered && o.changed && o.expectation is .Some(c) && c.met
         assert !result.data.contains("unlogged") && result.data.contains("\"changed\":true")
         assert p.engine.evaluate_value(tab, "hits===2 && doubles===1")?.as_bool() == .Some(true)
         let _ = p.engine.evaluate_value(tab, "(() => { target.insertAdjacentHTML('afterend',target.outerHTML.replace('target','cover'));return true; })()")?
@@ -106,8 +106,10 @@ test "keys verify their target and malformed chords never turn into unmodified k
         assert key.outcome is .Some(o) && o.changed && o.evidence == "selection_changed"
         assert !key.data.contains("unlogged")
         assert p.engine.evaluate_value(tab, "edit.selectionStart")?.as_u64() == .Some(2)
-        let typed = call(mut p, "press_key", "${body.replace("ArrowRight","x")}}", "shortcut")?
-        assert typed.outcome is .Some(o) && o.changed && o.evidence == "control_changed"
+        let expected = r#"{"field_value":{"selector":"input[id=edit]","value":"unxlogged-value"}}"#
+        let typed = call(mut p, "press_key", "${body.replace("ArrowRight","x")},\"expect\":$expected}", "shortcut")?
+        assert typed.outcome is .Some(o) && o.changed && o.evidence == "control_changed" && o.expectation is .Some(c) && c.met
+        assert !std.json.encode(typed).contains("unxlogged-value")
         let secret = input_target(p, "#secret")?
         let args = "{\"tab_id\":\"si_agent\",\"handle\":${std.json.encode(secret)},\"key\":\"z\"}"
         let protected = call(mut p, "press_key", args, "protected")?
@@ -310,13 +312,15 @@ test "click observes the new document before reporting navigation and never cred
                 let before = p.engine.open_tab(tab, "$origin/begin", .None)?
                 let handle = input_target(p, "a")?
                 let args = "{\"tab_id\":\"si_agent\",\"handle\":${std.json.encode(handle)}}"
-                let click = call(mut p, "click", args, "go")?
+                let checked = args.replace("}",",\"expect\":{\"url_contains\":\"/end\"}}")
+                let click = call(mut p, "click", checked, "go")?
                 .Some((before.document_version,click))
             } catch { _ => .None }
             let problem = std.tasks.Task.join(move server).ok() ?? "joining listener"
             assert problem.is_empty()
             let .Some((version,click)) = journey else { assert false; return }
             assert click.outcome is .Some(o) && o.changed && o.verified == .Navigation
+            assert click.outcome is .Some(done) && done.expectation is .Some(url) && url.met
             let info = std.json.Value.parse(click.data)?
             assert info.get("url")?.as_str() == .Some("$origin/end")
             assert info.get("document_version")?.as_u64() == .Some(version + 1)

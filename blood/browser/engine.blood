@@ -934,6 +934,9 @@ pub struct DocumentObservation {
     pub document_id: str = ""
     pub matched: bool = false
     pub addressable: bool = false
+    pub equal: bool = false
+    pub main: bool = false
+    pub issue: str = ""
     pub rows: u64 = 0
     pub generation: u64 = 0
     pub quiet_for_ms: u64 = 0
@@ -948,6 +951,7 @@ priv struct ProbeReply {
 pub struct ObservationQuery {
     pub condition: str
     pub selector: str
+    pub expected: Option<str> = .None
     pub frame: str
     pub budget_ms: u64
 }
@@ -963,10 +967,19 @@ pub fn Engine.observe(mut e: Engine, tab_id: str, query: ObservationQuery) -> (T
         return (e.status(tab_id)?, .None)
     }
     let args = "{\"tabId\":${quoted(tab_id)},\"condition\":${quoted(query.condition)},\"value\":${quoted(query.selector)}"
+    if query.expected is .Some(value) { args.push(",\"expected\":${quoted(value)}") }
     args.push(frame_args(query.frame))
     args.push(",\"sample\":true,\"timeoutMs\":${query.budget_ms}}")
     let resp = kit.call("preview_wait_for", args)
     if map_error(resp, "observe", query.selector) is .Some(error) { fail error }
     let probe = std.json.decode<ProbeReply>(resp) ?? fail .Unavailable { reason: "Invalid observation from WebKit." }
-    (apply_status(mut e, tab_id, probe.status, "status")?, probe.value)
+    let page = apply_status(mut e,tab_id,probe.status,"status")?
+    // An approved local file is served to WebKit through kit://app/.
+    // Check the address the browser displays, never its internal route.
+    if query.condition == "url" && !page.local_root.is_empty() && probe.value is .Some(sample) && sample.main {
+        let d = sample.clone()
+        d.matched = page.url.contains(query.selector)
+        return (page,.Some(d))
+    }
+    (page, probe.value)
 }

@@ -87,12 +87,22 @@ Fork improvements carried here:
   navigation, download and dialog events without draining the queue, and
   leaves blocked or inconclusive actions to the caller. Observations contain
   no field or selection text.
+- `preview_wait_for` with `sample: true` checks one isolated document at a
+  time. `title`, `url` and `text` compare substrings. `field_value` takes
+  the selector in `value` and the comparison string in `expected`, and
+  shares the protected-field rules and value format with `get_field`.
+  `row_count` distinguishes one table's own body rows from a missing table.
+  The host compares counts and enforces the deadline. A probe returns its
+  document ID and observation flags, never the field value.
 - `preview_act` supports `point`, `check` and `set_field`. The latter two
   pass a selector and value as separate arguments to the isolated action.
   Native markers draw a fixed caption at the last click, visible field or
   requested point. They travel with their `WKWebView`. Frame translation
   for presentation never scrolls. A document-bound ticket prevents a late
   reply from redrawing the marker after the person has cleared it.
+  Confirmed scrolls retire the previous target before the reply, including
+  in hidden views where WebKit can delay movement events. A late scroll
+  reply cannot clear a newer target.
 - `preview_secret_list` optionally limits metadata to one account.
   `preview_secret_set` supports create-only writes and checks Data Protection
   Keychain availability before requiring user presence. The adapter refuses

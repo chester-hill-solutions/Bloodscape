@@ -3,8 +3,40 @@ namespace crab.protocol
 // Based on rust/crab-agent/tests/fixtures/catalog.json. The Blood surface also
 // exposes WebKit playback suspension through set_muted.
 
+pub fn supports_expectation(tool: str) -> bool {
+    match tool {
+        "click" | "click_at" | "press_key" | "fill" | "type_text" | "select_option" |
+        "set_field" | "check" | "navigate" => true
+        _ => false
+    }
+}
+
+priv const EXPECTATION_SCHEMA: str = r#"{
+    "type":"object","additionalProperties":false,
+    "description":"After delivery, check one condition in the action's frame. Requires read:page. A failed check does not undo input. Strings are case-sensitive and limited to 4096 UTF-8 bytes.",
+    "properties":{
+        "timeout_ms":{"type":"integer","minimum":1,"maximum":5000,"default":1000},
+        "url_contains":{"type":"string","minLength":1,"maxLength":4096},
+        "title_contains":{"type":"string","minLength":1,"maxLength":4096},
+        "text_contains":{"type":"string","minLength":1,"maxLength":4096},
+        "selector_present":{"type":"string","minLength":1,"maxLength":4096},
+        "field_value":{"type":"object","additionalProperties":false,"required":["selector","value"],
+            "properties":{"selector":{"type":"string","minLength":1,"maxLength":4096},"value":{"type":"string","maxLength":4096}}},
+        "row_count":{"type":"object","additionalProperties":false,"required":["selector","count"],
+            "properties":{"selector":{"type":"string","minLength":1,"maxLength":4096},"count":{"type":"integer","minimum":0,"maximum":1000000}}}
+    },
+    "oneOf":[{"required":["url_contains"]},{"required":["title_contains"]},{"required":["text_contains"]},
+        {"required":["selector_present"]},{"required":["field_value"]},{"required":["row_count"]}]
+}"#
+
 priv fn d(name: str, title: str, summary: str, schema: str, returns_page_content: bool) -> ToolDescriptor {
-    ToolDescriptor { name: name.clone(), title: title.clone(), summary: summary.clone(), input_schema: schema.clone(), returns_page_content }
+    let input_schema = if supports_expectation(name) {
+        // MCP stdio carries one JSON value per line. Every supported
+        // action has exactly one top-level tab_id property.
+        let check = EXPECTATION_SCHEMA.replace("\n","")
+        schema.replace("\"tab_id\":{","\"expect\":$check,\"tab_id\":{")
+    } else { schema.clone() }
+    ToolDescriptor { name: name.clone(), title: title.clone(), summary: summary.clone(), input_schema, returns_page_content }
 }
 
 pub fn catalog() -> Vec<ToolDescriptor> {

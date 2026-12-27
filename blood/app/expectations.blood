@@ -1,0 +1,169 @@
+namespace crab.app
+
+// One condition per action. The caller's strings are inputs to an isolated
+// comparison, never part of a receipt, approval card or journal.
+priv struct Expectation {
+    condition: str
+    target: str
+    value: Option<str> = .None
+    rows: u64 = 0
+    timeout_ms: u64
+}
+
+priv fn invalid_expectation() -> ProviderError {
+    provider_error("invalid_expectation", "Use one expect condition and an optional timeout_ms. Supply a selector and value for field_value, or a selector and count for row_count.")
+}
+
+priv fn expectation_for(tool: str, args: Map<str, std.json.Value>, grant: crab.protocol.SessionGrant) -> Option<Expectation> fails { ProviderError } {
+    let raw = args.get_view("expect") ?? return .None
+    if !crab.protocol.supports_expectation(tool) { fail provider_error("invalid_expectation", "This action cannot check a live page after delivery.") }
+    if !crab.protocol.grant_permits(grant, .ReadPage) { fail provider_error("denied", "Checking a page result requires read:page.") }
+    if !raw.is_object() { fail invalid_expectation() }
+    let fields = std.json.decode<Map<str, std.json.Value>>(std.json.encode(raw)) ?? fail invalid_expectation()
+    let budget = wait_number(fields, "timeout_ms", 1000, 1, 5000)?
+    let _ = fields.remove("timeout_ms")
+    if fields.len() != 1 { fail invalid_expectation() }
+    let condition = fields.keys_view()[0].clone()
+    let input = fields.get_view(condition) ?? fail invalid_expectation()
+    let check = Expectation { condition:condition.clone(), target:"", timeout_ms:budget }
+    match condition {
+        "url_contains" | "title_contains" | "text_contains" | "selector_present" => {
+            check.target = input.as_str() ?? fail invalid_expectation()
+        }
+        "field_value" | "row_count" => {
+            if !input.is_object() || input.len() != 2 { fail invalid_expectation() }
+            check.target = (input.get("selector") ?? fail invalid_expectation()).as_str() ?? fail invalid_expectation()
+            if condition == "row_count" {
+                check.rows = (input.get("count") ?? fail invalid_expectation()).as_u64() ?? fail invalid_expectation()
+                if check.rows > 1000000 { fail provider_error("out_of_range", "Use a row count from 0 to 1000000.") }
+            } else {
+                let value = (input.get("value") ?? fail invalid_expectation()).as_str() ?? fail invalid_expectation()
+                if value.len() > 4096 || value.contains("\x00") { fail invalid_expectation() }
+                check.value = .Some(value)
+            }
+        }
+        _ => fail invalid_expectation()
+    }
+    if check.target.trim().is_empty() || check.target.len() > 4096 || check.target.contains("\x00") { fail invalid_expectation() }
+    .Some(check)
+}
+
+priv fn expectation_query(check: Expectation, frame: str, budget_ms: u64) -> crab.browser.ObservationQuery {
+    let condition = match check.condition {
+        "url_contains" => "url"
+        "title_contains" => "title"
+        "text_contains" => "text"
+        "selector_present" => "selector"
+        _ => check.condition.clone()
+    }
+    crab.browser.ObservationQuery { condition, selector:check.target.clone(), expected:check.value.clone(), frame:frame.clone(), budget_ms }
+}
+
+priv fn expectation_met(check: Expectation, d: crab.browser.DocumentObservation) -> bool {
+    if !d.matched || !d.issue.is_empty() { return false }
+    match check.condition {
+        "field_value" => d.equal
+        "row_count" => d.rows == check.rows
+        _ => true
+    }
+}
+
+priv fn observation_error(e: crab.browser.EngineError) -> ProviderError {
+    // An engine diagnostic can contain the selector. Keep postcondition
+    // failures independent of page-supplied text and the expected value.
+    match e {
+        .InvalidSelector { .. } => provider_error("invalid_selector", "The CSS selector in expect is invalid.")
+        .NotATable | .NoSuchFrame | .StaleAuthority | .FreshReadRequired | .OriginChanged | .PersonBusy => map_engine_error(e)
+        _ => provider_error("unavailable", "The browser could not check the requested result.")
+    }
+}
+
+priv fn check_issue(issue: str) -> ProviderError {
+    match issue {
+        "forbidden_field" => provider_error("forbidden_field", "Protected fields cannot be compared.")
+        "selector_not_unique" => provider_error("invalid_selector", "The check needs a selector for exactly one element.")
+        "not_a_field" => provider_error("unknown_value", "The selector in field_value did not match a form field.")
+        _ => provider_error("unavailable", "The requested page state was unavailable.")
+    }
+}
+
+// Reserve the observation before dispatch. A click with no immediate
+// effect may still cause an asynchronous change, but a condition that was
+// already met cannot turn that unchanged click into a successful one.
+priv fn prepare_observation(call: CallContext, args: Map<str, std.json.Value>, tab: str, frame: str,
+        share: Option<crab.state.CooperationShare>, check: Option<Expectation>, started_ms: f64) -> Option<PageWait> needs { std.sys.Clock } fails { ProviderError } {
+    let navigation = call.tool == "navigate"
+    let quiet = navigation && arg_str(args, "wait_for") == .Some("content_quiet")
+    if !quiet && check.is_none() { return .None }
+    let key: Option<str> = if share is .Some(s) { .Some(s.grant_key()) } else { .None }
+    let w = if quiet { new_wait(call, args, tab, "", key)? } else {
+        PageWait { call:call.clone(), tab:tab.clone(), frame:frame.clone(), share_key:key, condition:"expect", started_ms, budget:0 }
+    }
+    w.started_ms = started_ms
+    if check is .Some(c) {
+        w.check = .Some(c.clone())
+        if !quiet { w.budget = c.timeout_ms * 1000000 }
+        if !navigation && share is .Some(s) { w.read_key = .Some(s.read_key()) }
+    }
+    .Some(w)
+}
+
+// Validate the action's own arguments before loading a lazy tab. Perform
+// the same isolated preflight there as on an already running page.
+priv fn action_tab(mut p: LocalProvider, call: CallContext, raw: str, mut follow: Option<PageWait>) -> str needs { std.sys.Fs, kit.Native } fails { ProviderError } {
+    let tab = resolve_tab(p,call.grant,raw)?
+    let lazy = crab.browser.tab_index(p.engine,tab).is_none()
+    ensure_engine_tab(mut p,tab)
+    let w = std.mem.replace(mut follow,.None) ?? return tab
+    if w.check is .Some(c) {
+        let navigation = call.tool == "navigate"
+        let gesture = call.tool == "click" || call.tool == "click_at" || call.tool == "press_key"
+        let selector = c.condition == "field_value" || c.condition == "row_count" || c.condition == "selector_present"
+        // Bind selector-only input to the document we validated, even when
+        // the requested observation is a title or a substring of the page.
+        if gesture || selector || (!navigation && w.frame.is_empty()) {
+            errdefer { if lazy { let _ = p.engine.close_tab(tab) } }
+            let query = if navigation {
+                // Parse the selector without reading the departing control.
+                crab.browser.ObservationQuery { condition:"selector", selector:c.target.clone(), frame:"", budget_ms:300 }
+            } else if !gesture && !selector {
+                crab.browser.ObservationQuery { condition:"load_state", selector:"", frame:"", budget_ms:300 }
+            } else { expectation_query(c,w.frame,300) }
+            let (_, prior) = try { p.engine.observe(tab,query)? } catch { e => fail observation_error(e) }
+            if wait_refusal(p,w,load_provider_cooperation(p)) is .Some(e) { fail e }
+            let d = prior ?? fail provider_error("unavailable", "The page did not respond before the action. No input was sent.")
+            if !navigation {
+                if !d.issue.is_empty() { fail check_issue(d.issue) }
+                w.can_observe_change = gesture && !expectation_met(c,d)
+                if w.frame.is_empty() { w.frame = d.document_id.clone() }
+            }
+        }
+    }
+    follow = .Some(move w)
+    tab
+}
+
+priv fn checked_result(w: PageWait, check: Expectation, met: bool) -> crab.protocol.ToolResult fails { ProviderError } {
+    let result = w.action.clone() ?? fail provider_error("unavailable", "The delivered action was unavailable.")
+    let outcome = result.outcome.clone() ?? fail provider_error("unavailable", "The delivery receipt was unavailable.")
+    let receipt = crab.protocol.ExpectationReceipt { condition:check.condition.clone(), met, observed:"unobserved" }
+    if w.doc is .Some(d) {
+        receipt.observed = if met { "matched" } else if expectation_met(check,d) { "late" }
+            else if !d.matched { "absent" } else { "different" }
+        if check.condition == "row_count" && d.matched { receipt.rows = .Some(d.rows) }
+    }
+    if met && outcome.evidence == "no_observed_change" && w.can_observe_change {
+        outcome = delivered("expected_change",true,.Dom)
+        if (std.json.Cursor.new(w.call.arguments).opt_str("diff") ?? .None) != .Some("none") {
+            // Input data is a JSON object. Only add the delayed diff after
+            // observing the transition, never to a pending or failed call.
+            result.data = "${result.data[..result.data.len()-1]}${input_diff(outcome)}}"
+        }
+    }
+    outcome.expectation = .Some(receipt)
+    if !met {
+        fail ProviderError { code:"expectation_unmet", message:"The action was delivered, but ${check.condition} was not confirmed before the deadline. Inspect the page before repeating it.", outcome:.Some(outcome) }
+    }
+    result.outcome = .Some(outcome)
+    result
+}

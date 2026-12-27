@@ -262,7 +262,9 @@ test "WebKit frame tree reads and trusted actions bind the exact tab document an
         let .Err(otp) = call(mut p, "get_field", "{\"tab_id\":\"$tab\",\"selector\":\"#pw\"}", "otp") else { assert false; return }
         assert otp.code == "forbidden_field"
         let field = "$args,\"selector\":\"#value\""
-        assert frame_call(mut p, "set_field", "$field,\"value\":\"changed\"}")?.contains("changed")
+        let checked_field = "$field,\"value\":\"changed\",\"expect\":{\"field_value\":{\"selector\":\"#value\",\"value\":\"changed\"}}}"
+        let changed = call(mut p,"set_field",checked_field,"check-frame")?
+        assert changed.data.contains("changed") && changed.outcome is .Some(o) && o.expectation is .Some(c) && c.met
         assert frame_call(mut p, "get_field", "$field}")?.contains("changed")
         assert frame_call(mut p, "get_field", "{\"tab_id\":\"$tab\",\"selector\":\"#value\"}")?.contains("main")
         assert frame_call(mut p, "read_table", "$args,\"include_row_handles\":true}")?.contains("ehrow_")
@@ -298,7 +300,18 @@ test "WebKit frame tree reads and trusted actions bind the exact tab document an
         assert frame_call(mut p,"get_page_text","$args}")?.contains("Press")
         let _ = frame_call(mut p, "click", click)?
         assert frame_call(mut p, "get_page_text", "$args}")?.contains("true")
-        let _ = p.engine.evaluate_value(tab, "document.querySelector('iframe').remove(),true")?
+        // The top-level page already satisfies this condition. Never let it
+        // complete a child frame's postcondition after that frame is removed.
+        let state = mode_session(mut p,"frame-writer")
+        let edit = "$field,\"value\":\"next\",\"expect\":{\"title_contains\":\"Frames\",\"timeout_ms\":3000}}"
+        let req = "{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"tools/call\",\"params\":{\"name\":\"set_field\",\"arguments\":$edit}}"
+        provide { std.sys.Clock.Test } {
+            assert mcp_handle_line(mut p,req,mut state,"").is_empty()
+            let _ = p.engine.evaluate_value(tab, "document.querySelector('iframe').remove(),true")?
+            std.sys.Clock.Test.advance(std.time.nanos(100000000))
+            let reply = poll_page_wait(mut p,mut state,crab.state.CooperationFile {}) ?? ""
+            assert reply.contains("no_such_frame") && reply.contains("\"delivered\":true") && !reply.contains("Frames")
+        }
         assert (try frame_call(mut p, "click", click)).is_err()
         assert (try frame_call(mut p, "get_page_text", "$args}")).is_err()
         assert frame_call(mut p, "get_field", "{\"tab_id\":\"$tab\",\"selector\":\"#value\"}")?.contains("main")

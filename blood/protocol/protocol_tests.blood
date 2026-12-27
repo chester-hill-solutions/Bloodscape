@@ -47,6 +47,27 @@ test "input schemas describe the guarded click and content-free evidence" {
     }
 }
 
+test "action checks have one optional condition, a bounded budget and a content-free receipt" {
+    let supported: Vec<str> = []
+    for tool in catalog() {
+        assert !tool.input_schema.contains("\n")
+        let properties = std.json.Cursor.new(tool.input_schema).field("properties")?
+        if properties.get_field("expect")? is .Some(check) {
+            supported.push(tool.name.clone())
+            assert properties.field("tab_id")?.field("type")?.as_str()? == "string"
+            assert check.field("properties")?.field("timeout_ms")?.field("maximum")?.as_u64()? == 5000
+            assert std.json.Value.parse(tool.input_schema)?.get("properties")?.get("expect")?.get("oneOf")?.len() == 6
+        }
+    }
+    supported.sort()
+    assert supported == ["check","click","click_at","fill","navigate","press_key","select_option","set_field","type_text"]
+    let schema = std.json.Cursor.new(OUTPUT_SCHEMA).field("properties")?.field("outcome")?.field("properties")?
+    assert schema.field("expectation")?.field("properties")?.field("met")?.field("type")?.as_str()? == "boolean"
+    let outcome = ToolCallOutcome { delivered:true, changed:true, verified:.Dom, evidence:"control_changed",
+        expectation:.Some(ExpectationReceipt { condition:"row_count", met:false, observed:"different", rows:.Some(0) }) }
+    assert std.json.decode<ToolCallOutcome>(std.json.encode(outcome))? == outcome
+}
+
 test "capability wire names and grants" {
     assert capability_wire(.ReadSidebar) == "read:sidebar"
     assert capability_wire(.ActTabsOwn) == "act:tabs(own)"

@@ -241,7 +241,8 @@ pub fn redact_arguments(tool: str, args_json: str, stored: bool = false) -> str 
     let out = "{"
     let count: u64 = 0
     for key in keys {
-        if is_secret_key(key) { continue }
+        // Even a refused, incorrectly typed expectation can contain page text.
+        if key == "expect" || is_secret_key(key) { continue }
         let v = map.lookup(key) ?? continue
         // Composite requests have a dedicated step representation. Never
         // stringify arbitrary nested arguments past the secret-name filter.

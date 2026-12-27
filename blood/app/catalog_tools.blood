@@ -134,7 +134,7 @@ priv fn ct_apply_viewport_width(p: LocalProvider, item_id: str, width: u64) -> O
     ct_resize(item_id, w, h)
 }
 
-pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.json.Value>, grant: crab.protocol.SessionGrant, frame_id: str, shared: bool) -> Result<Option<crab.protocol.ToolResult>, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
+pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.json.Value>, grant: crab.protocol.SessionGrant, frame_id: str, shared: bool, mut follow: Option<PageWait>) -> Result<Option<crab.protocol.ToolResult>, ProviderError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock, kit.Native } {
     let tool = call.tool.clone()
     let own_pid = grant.profile_id.raw_value.clone()
     if tool == "screenshot" {
@@ -345,16 +345,10 @@ pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.
         let selector = match required_str(args.clone(), "selector") { .Ok(s) => s, .Err(e) => return .Err(e) }
         let max_bytes = match arg_u64(args.clone(), "max_bytes", 65536, 1, 262144) { .Ok(x) => x, .Err(e) => return .Err(e) }
         let js = r#"((selector, limit) => {
-          const all = document.querySelectorAll(selector);
-          if (!all.length) return {error:'no_such_handle'};
-          if (all.length!==1) return {error:'selector_not_unique'};
-          const el = all[0], tag = el.localName;
-          if (!['input','textarea','select'].includes(tag) && !el.isContentEditable) return {error:'not_a_field'};
-          if (globalThis.__bnkFrame?.sensitive(el) ?? true) return {error:'forbidden_field'};
+          const {error,el,tag,raw} = globalThis.__bnkFrame.field(selector);
+          if (error) return {error};
           const toggle = tag==='input' && (el.type==='checkbox' || el.type==='radio');
           const multiple = tag==='select' && el.multiple;
-          const raw = toggle ? String(el.checked) : multiple ? JSON.stringify([...el.selectedOptions].map(o=>o.value)) :
-            el.isContentEditable ? el.innerText : el.value;
           const bytes = new TextEncoder().encode(raw), truncated = bytes.length > limit;
           // An incomplete code point at the boundary is not part of the prefix.
           const value = truncated ? new TextDecoder('utf-8',{ignoreBOM:true}).decode(bytes.subarray(0,limit),{stream:true}) : raw;
@@ -367,6 +361,7 @@ pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.
         match ct_json_error_field(res.clone(), "error") {
             .Some(code) => {
                 let msg = code.clone()
+                if msg == "invalid_selector" { return .Err(provider_error("invalid_selector", "The selector is not valid.")) }
                 if msg == "no_such_handle" { return .Err(provider_error("no_such_handle", "No field matches that selector.")) }
                 if msg == "selector_not_unique" { return .Err(provider_error("invalid_selector", "Selector matched more than one element.")) }
                 if msg == "not_a_field" { return .Err(provider_error("unknown_value", "Matched element is not a form field.")) }
@@ -485,8 +480,8 @@ pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.
         if value.len() > 262144 { return .Err(provider_error("out_of_range", "The value exceeds 262144 UTF-8 bytes.")) }
         let commit = !check && (try { action_flag(args, "commit")? } catch { e => return .Err(e) })
         let diff = try { wants_diff(args)? } catch { e => return .Err(e) }
-        let item = try { resolve_tab(p, grant, tab_id)? } catch { e => return .Err(e) }
-        ensure_engine_tab(mut p, item)
+        let item = try { action_tab(mut p,call,tab_id,mut follow)? } catch { e => return .Err(e) }
+        let frame_id = if follow is .Some(w) { w.frame.clone() } else { frame_id.clone() }
         // Send the selector and value as typed data. The isolated action
         // validates the whole selection before the first write.
         let act = "{\"action\":\"$tool\",\"tabId\":${std.json.encode(item)}${crab.browser.frame_args(frame_id)}"

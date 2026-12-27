@@ -103,23 +103,25 @@ pub fn script(name: str) -> str {
                 if (!id || document !== initialDocument) return;
                 channel.postMessage({id, edited});
               };
-              // One listener group per marked frame, retired on movement or
-              // replacement. No page nodes, events or text cross the channel.
-              let marker;
+              // Keep one listener group while the frame is marked. Recheck
+              // a hidden page's viewport when the person returns to it.
+              let marker, tracking;
               const trackMarker = ticket => {
                 if (!ticket) return;
-                marker?.abort();
-                marker = new AbortController();
-                const x = scrollX, y = scrollY, width = innerWidth, height = innerHeight;
+                marker = {ticket,x:scrollX,y:scrollY,width:innerWidth,height:innerHeight};
+                if (tracking && !tracking.signal.aborted) return;
+                tracking = new AbortController();
                 const moved = e => {
-                  if (!e.isTrusted || !id) return;
-                  if (e.type==='scroll' && e.target===document && x===scrollX && y===scrollY) return;
-                  if (e.type==='resize' && width===innerWidth && height===innerHeight) return;
-                  marker.abort();
+                  if (!e.isTrusted || !id || !marker) return;
+                  const {ticket,x,y,width,height} = marker;
+                  const nested = e.type==='scroll' && e.target!==document;
+                  if (!nested && x===scrollX && y===scrollY && width===innerWidth && height===innerHeight) return;
+                  tracking.abort();
+                  marker = null;
                   channel.postMessage({id, moved:ticket});
                 };
-                for (const type of ['scroll','resize'])
-                  addEventListener(type,moved,{capture:true,passive:true,signal:marker.signal});
+                for (const type of ['scroll','resize','visibilitychange'])
+                  addEventListener(type,moved,{capture:true,passive:true,signal:tracking.signal});
               };
               const start = () => {
                 id = 'fr_' + randomId();
@@ -129,7 +131,7 @@ pub fn script(name: str) -> str {
               addEventListener('pagehide', e => {
                 if (!e.isTrusted || !id) return;
                 channel.postMessage({id, gone:true});
-                id = ''; refs.clear(); marker?.abort();
+                id = ''; refs.clear(); tracking?.abort(); marker = null;
               }, true);
               addEventListener('pageshow', e => { if (e.isTrusted && !id) start(); }, true);
               const current = wanted => !!id && id === wanted && document === initialDocument;
@@ -152,10 +154,28 @@ pub fn script(name: str) -> str {
                 clearTimeout(release);
               };
               addEventListener('pagehide', e => { if (e.isTrusted) stopObserving(); }, true);
-              const observe = (condition, selector) => {
+              // Keep the field policy and value representation identical
+              // for direct reads and comparisons. Only direct reads export
+              // the value from the isolated world.
+              const fieldValue = el => {
+                if (el.matches('input[type=checkbox i],input[type=radio i]')) return String(el.checked);
+                if (el.localName==='select' && el.multiple) return JSON.stringify([...el.selectedOptions].map(o=>o.value));
+                return el.isContentEditable ? el.innerText : el.value;
+              };
+              const field = selector => {
+                let all;
+                try { all = document.querySelectorAll(selector); } catch { return {error:'invalid_selector'}; }
+                if (!all.length) return {error:'no_such_handle'};
+                if (all.length!==1) return {error:'selector_not_unique'};
+                const el = all[0], tag = el.localName;
+                if (!['input','textarea','select'].includes(tag) && !el.isContentEditable) return {error:'not_a_field'};
+                if (sensitive(el)) return {error:'forbidden_field'};
+                return {el,tag,raw:fieldValue(el)};
+              };
+              const observe = (condition, selector, expected) => {
                 if (!current(id)) return null;
                 const ready = document.readyState;
-                const result = {ready, parsed: parsed || ready === 'complete'};
+                const result = {ready, parsed: parsed || ready === 'complete', documentId:id};
                 if (condition === 'content_quiet') {
                   if (!observer) {
                     changed = performance.now();
@@ -165,12 +185,28 @@ pub fn script(name: str) -> str {
                   // An abandoned wait leaves no permanent work in this document.
                   clearTimeout(release);
                   release = setTimeout(stopObserving, 1000);
-                  result.documentId = id;
                   result.generation = generation;
                   result.quietForMs = Math.max(0,Math.floor(performance.now()-changed));
-                } else if (condition === 'selector' || condition === 'rows') {
+                } else if (condition==='field_value') {
+                  const {error,raw} = field(selector);
+                  if (error==='invalid_selector') throw Error('BNK_INVALID_SELECTOR');
+                  if (error && error!=='no_such_handle') result.issue = error;
+                  result.matched = !error;
+                  result.equal = !error && typeof expected==='string' && raw===expected;
+                } else if (condition==='url' || condition==='title' || condition==='text') {
+                  if (condition==='url') result.main = self===top;
+                  const text = condition==='url' ? location.href :
+                    condition==='title' ? document.title : document.body?.innerText;
+                  result.matched = !!selector && !!text?.includes(selector);
+                } else if (condition === 'selector' || condition === 'rows' || condition==='row_count') {
                   let el;
-                  try { el = document.querySelector(selector); }
+                  try {
+                    if (condition==='row_count') {
+                      const all = document.querySelectorAll(selector);
+                      if (all.length>1) return {...result,issue:'selector_not_unique'};
+                      el = all[0];
+                    } else el = document.querySelector(selector);
+                  }
                   catch { throw Error('BNK_INVALID_SELECTOR'); }
                   result.matched = !!el;
                   if (condition === 'selector') {
@@ -225,13 +261,13 @@ pub fn script(name: str) -> str {
                 trackMarker(ticket);
                 return {x,y,scrolled};
               };
-              Object.defineProperty(globalThis,'__bnkFrame',{value:Object.freeze({current, describe, translate, remember, lookup, hit, matches, roleOf, observe, sensitive, editing, setEdited, trackMarker})});
+              Object.defineProperty(globalThis,'__bnkFrame',{value:Object.freeze({current, describe, translate, remember, lookup, hit, matches, roleOf, observe, field, fieldValue, sensitive, editing, setEdited, trackMarker})});
               start();
             })();
         "#,
         "preview_wait_for" => r#"
             const {condition,value} = options;
-            if (options.sample) return globalThis.__bnkFrame?.observe(condition,value) ?? null;
+            if (options.sample) return globalThis.__bnkFrame?.observe(condition,value,options.expected) ?? null;
             if (condition!=='network_idle' && !value) throw Error('Expected value');
             if (condition==='selector') return !!document.querySelector(value);
             if (condition==='text') return document.body?.innerText.includes(value) || false;
@@ -332,8 +368,7 @@ pub fn script(name: str) -> str {
               if (el.matches(':disabled') || el.readOnly || el.closest('[inert]')) return {error:'not_editable'};
               if (globalThis.__bnkFrame?.sensitive(el) ?? true) return {error:'forbidden_field'};
               const multi = tag==='select' && el.multiple;
-              const read = () => multi ? JSON.stringify([...el.selectedOptions].map(o=>o.value)) :
-                toggle ? String(el.checked) : el.value;
+              const read = () => frame.fieldValue(el);
               const before = read();
               let wanted = raw;
               if (toggle) {
@@ -652,6 +687,15 @@ pub fn validate(a: std.json.Cursor) -> str fails { std.json.Bad } {
     let height = a.u64_or("height", 768)?
     if width < 1 || height < 1 || width > 4096 || height > 4096 { return "Viewport must be in 1..4096" }
     let timeout = a.u64_or("timeoutMs", 15000)?
+    let condition = a.str_or("condition","")?
+    if (condition=="field_value") != a.get_field("expected")?.is_some() { return "Only field_value requires expected" }
+    if condition=="field_value" || condition=="row_count" || condition=="title" {
+        if !a.bool_or("sample",false)? { return "Use sample for this comparison" }
+        let target = a.str_or("value","")?
+        if target.trim().is_empty() || target.len()>4096 || a.str_or("expected","")?.len()>4096 {
+            return "Supply a comparison target and strings up to 4096 UTF-8 bytes"
+        }
+    }
     if a.get_field("sample")?.is_some() {
         if timeout < 1 || timeout > 1000 { return "Use a probe timeout in 1..1000 ms" }
     } else if timeout < 100 || timeout > 60000 { return "Use timeoutMs in 100..60000" }

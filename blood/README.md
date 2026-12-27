@@ -501,8 +501,8 @@ work submissions. Reading an older journal hides sensitive previews without
 rewriting the file. Other tools can record up to 2 KiB of page content per preview.
 
 `run` accepts 1–50 steps. Before the first action it checks the structure,
-tool names, profile and grant for every step, including file destinations
-and page reads after navigation. A refusal here reports `preflight: true`,
+tool names, profile and grant for every step, including file destinations,
+the shape of each `expect` and permission to read the page. A refusal here reports `preflight: true`,
 `completed: 0` and the failed step's index. Each step checks its arguments,
 live document and authority again when reached. A failure stops the batch.
 If a step needs a person’s approval, request it separately. A stopped run
@@ -768,6 +768,52 @@ The last three waits accept `frame_id`. The default budget is 30 seconds
 a result. A client can send `notifications/cancelled` with the original
 `requestId`. Other sessions keep running between observations. A wait
 cannot satisfy the fresh page read required after handback.
+
+### Check a result after an action
+
+For a delayed result, add one `expect` object to `click`, `click_at`,
+`press_key`, `fill`, `type_text`, `set_field`, `check`, `select_option` or
+`navigate`. The action needs its usual permission plus `read:page`.
+For example, to check for a receipt after clicking once:
+
+```json
+{
+  "tab_id": "si_agent",
+  "handle": "<handle from get_element_handles>",
+  "expect": { "selector_present": "output.receipt", "timeout_ms": 2500 }
+}
+```
+
+| Example `expect` | What WebKit checks |
+|---|---|
+| `{"url_contains":"/orders/"}` | A substring of the address. Local files use the displayed `file://` address. |
+| `{"title_contains":"Order received"}` | A substring of the document title. |
+| `{"text_contains":"Thank you"}` | A substring of the body's rendered text (`innerText`). |
+| `{"selector_present":"#receipt"}` | At least one CSS match, even if hidden. Use `wait_for_selector` for a positive-size box. |
+| `{"field_value":{"selector":"#city","value":"Ottawa"}}` | One readable field matches exactly. As in `get_field`, a toggle uses `"true"` or `"false"` and a multiple select uses a JSON array encoded as a string. Protected controls refuse comparison. |
+| `{"row_count":{"selector":"#orders","count":0}}` | One table has exactly that many body rows (0–1,000,000). A missing table cannot match zero. |
+
+Strings are case-sensitive, up to 4,096 UTF-8 bytes. Only a field's expected
+value can be empty. The nested `timeout_ms` is 1–5,000 ms (default 1,000).
+It starts after delivery and any requested `navigate` quiet wait. Check
+`settled` separately when using both. A check stays in the action's frame;
+a top-level navigation can check its destination. Replacing a child frame
+cannot redirect its check to the parent.
+
+Read `outcome.expectation` for `condition`, `met` and `observed` (`matched`,
+`different`, `absent`, `late` or `unobserved`). A table match also reports
+the observed `rows`. The check adds no selector, expected string or field
+value to the response. Ordinary action data can still include the URL or a
+form preview; use `diff: "none"` to suppress previews. The journal omits
+`expect` and `explain_last_action` omits row counts.
+
+**An unmet check does not undo the action.** `expectation_unmet` is a
+nonretryable tool error with the delivery evidence. A `run` stops at that
+step. After cancellation, timeout or a changed share, inspect the current
+page before deciding whether to act again. A click or key that showed no
+immediate effect can succeed on an observed transition from an unmet
+condition to a match. A pre-existing match alone cannot confirm the input.
+Page observations cannot establish that a server saved the change.
 
 ### Check the last browser action
 

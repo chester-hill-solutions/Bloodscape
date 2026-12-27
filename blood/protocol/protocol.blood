@@ -211,11 +211,23 @@ pub struct PageChange {
 }
 
 @derive(std.Json, std.Eq, std.Show)
+pub struct ExpectationReceipt {
+    pub condition: str
+    pub met: bool
+    // A fixed observation class. Never include a needle or page value.
+    pub observed: str
+    @std.Json(omit_empty)
+    pub rows: Option<u64> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
 pub struct ToolCallOutcome {
     pub delivered: bool
     pub changed: bool
     pub verified: Verification
     pub evidence: str
+    @std.Json(omit_empty)
+    pub expectation: Option<ExpectationReceipt> = .None
 }
 
 @derive(std.Json, std.Eq, std.Show)
@@ -240,7 +252,7 @@ pub fn is_core_name(name: str) -> bool {
     core_names().contains(name)
 }
 
-pub const OUTPUT_SCHEMA: str = r#"{"type":"object","properties":{"tool":{"type":"string"},"provenance":{"type":"string"},"data":{"type":"string"},"note":{"type":"string"},"call_id":{"type":"string"},"outcome":{"type":"object","properties":{"delivered":{"type":"boolean"},"changed":{"type":"boolean"},"verified":{"enum":["none","dom","navigation","server"]},"evidence":{"type":"string"}},"required":["delivered","changed","verified","evidence"]}},"required":["tool","provenance","data"],"additionalProperties":true}"#
+pub const OUTPUT_SCHEMA: str = r#"{"type":"object","properties":{"tool":{"type":"string"},"provenance":{"type":"string"},"data":{"type":"string"},"note":{"type":"string"},"call_id":{"type":"string"},"outcome":{"type":"object","properties":{"delivered":{"type":"boolean"},"changed":{"type":"boolean"},"verified":{"enum":["none","dom","navigation","server"]},"evidence":{"type":"string"},"expectation":{"type":"object","properties":{"condition":{"type":"string"},"met":{"type":"boolean"},"observed":{"type":"string"},"rows":{"type":"integer","minimum":0}},"required":["condition","met","observed"]}},"required":["delivered","changed","verified","evidence"]}},"required":["tool","provenance","data"],"additionalProperties":true}"#
 
 pub fn is_dated_revision(s: str) -> bool {
     if s.len() != 10 { return false }

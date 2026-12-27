@@ -39,6 +39,15 @@ priv fn remember_action(mut p: LocalProvider, call: CallContext, status: str, st
     let elapsed = std.num.max(0.0, now_ms() - started_ms)
     let receipt = ActionReceipt { tool:call.tool.clone(), call_id, status:status.clone(),
         elapsed_ms:elapsed.to_u64(), outcome:outcome.clone() }
+    // A live row-count observation belongs to the caller, not the
+    // connection's content-free explanation.
+    if receipt.outcome is .Some(original) && original.expectation is .Some(live) {
+        let o = original.clone()
+        let check = live.clone()
+        check.rows = .None
+        o.expectation = .Some(check)
+        receipt.outcome = .Some(o)
+    }
     if tab is .Some(t) && t.len() <= 128 && crab.agent.sanitize_session_id(t) == t { receipt.tab_id = .Some(t.clone()) }
     if code is .Some(c) && c.len() <= 64 && crab.agent.sanitize_session_id(c) == c { receipt.code = .Some(c.clone()) }
     p.last_actions.insert(call.session_id.clone(), move receipt)
@@ -212,11 +221,17 @@ priv fn input_outcome(effect: str, wheel: bool) -> crab.protocol.ToolCallOutcome
     }
 }
 
-priv fn input_result(call: CallContext, data: str, effect: str, diff: bool) -> Result<crab.protocol.ToolResult, ProviderError> {
-    let outcome = try { input_outcome(effect, call.tool == "scroll")? } catch { e => return .Err(e) }
+priv fn input_diff(outcome: crab.protocol.ToolCallOutcome) -> str {
+    ",\"diff\":{\"changed\":${outcome.changed},\"evidence\":${std.json.encode(outcome.evidence)}}"
+}
+
+priv fn input_result(call: CallContext, data: str, effect: str, diff: bool, can_observe_change: bool = false) -> Result<crab.protocol.ToolResult, ProviderError> {
+    let pending = can_observe_change && effect == "unchanged"
+    let outcome = if pending { delivered("no_observed_change") }
+        else { try { input_outcome(effect, call.tool == "scroll")? } catch { e => return .Err(e) } }
     let out = data.clone()
-    if diff && effect != "protected_input_delivered" && crab.protocol.grant_permits(call.grant, .ReadPage) {
-        out.push(",\"diff\":{\"changed\":${outcome.changed},\"evidence\":${std.json.encode(effect)}}")
+    if diff && !pending && effect != "protected_input_delivered" && crab.protocol.grant_permits(call.grant, .ReadPage) {
+        out.push(input_diff(outcome))
     }
     out.push("}")
     let note = if effect == "protected_input_delivered" { "Input delivered to a protected field. No value was read back." }
