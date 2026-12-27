@@ -916,6 +916,18 @@ static void TestPageActions(void) {
     DeliverRead(page, window);
     NSArray *contexts = SharedContextsForSession(psid, NO);
     CHECK(contexts.count == 1 && [contexts.firstObject[@"text"] isEqual:@"A short passage."]);
+    ui->_chatPane.hidden = NO;
+    RefreshChatContextStrip(ui);
+    CHECK(!ui->_chatInput.stringValue.length && UpdateChatAction(ui) == ChatReviewPage);
+    Choose(window, ^{ [ui chatSend:ui->_chatPrimary]; });
+    DeliverRead(page, window);
+    request = (id)ui->_pageConsent.contentViewController;
+    CHECK(!request.note.stringValue.length && [request.attachments isEqual:contexts]);
+    [request.recipientMenu selectItemAtIndex:1];
+    Choose(review, ^{ [request choose:request.recipientMenu]; });
+    CHECK(request.send.enabled && ![PageSessionRecordForTab(tid)[@"turns"] count]);
+    dismiss();
+    ui->_chatPane.hidden = hidden;
     ask();
     DeliverRead(page, window);
     request = (id)ui->_pageConsent.contentViewController;

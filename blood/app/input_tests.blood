@@ -161,16 +161,24 @@ test "a delayed wheel effect is observed once without repeating the input" {
         let _ = p.engine.evaluate_value(tab, r#"(() => {
             document.body.style.height = '3000px';
             window.wheels = 0;
+            window.started = performance.now();
             addEventListener('wheel', event => {
                 if (!event.isTrusted) return;
                 event.preventDefault();
                 wheels++;
-                setTimeout(() => scrollTo(0,160), 510);
+                window.deliveredAt = performance.now() - started;
+                setTimeout(() => {
+                    window.effectAt = performance.now() - started;
+                    scrollTo(0,160);
+                }, 510);
             }, {passive:false});
             return true;
         })()"#)?
         let result = call(mut p,"scroll",r#"{"tab_id":"si_agent","delta_y":300}"#,"slow")
-        if result is .Err(e) { std.sys.Stdio.eprintln("Delayed wheel: ${e.code}") }
+        if result is .Err(e) {
+            let state = p.engine.evaluate_value(tab, "({wheels,scrollY,delivered:window.deliveredAt,effect:window.effectAt,elapsed:performance.now()-started,visibility:document.visibilityState})")?
+            std.sys.Stdio.eprintln("Delayed wheel: ${e.code}, fixture ${std.json.encode(state)}")
+        }
         assert result is .Ok(r) && r.outcome is .Some(o) && o.changed && o.evidence == "scrolled"
         assert p.engine.evaluate_value(tab,"wheels===1 && scrollY===160")?.as_bool() == .Some(true)
     }

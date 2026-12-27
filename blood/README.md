@@ -460,7 +460,9 @@ The commands say **Show** or **Hide** according to what is on screen.
   when both sides are hidden. The claw marks **Snip** (⇧⌘S).
 - In **Agent**, choose **Chat** to ask about the current page or **Work** to
   inspect results. **Review Work…** offers actions for the selected result
-  and **Open in Library…**. Switching views keeps the draft and reading position.
+  and **Open in Library…**. Both use the result you selected when opening
+  the menu. If it changes, reopen the menu to review the new revision.
+  Switching views keeps the draft and reading position.
 
 The standalone build embeds the crab-over-globe mark from the tracked icon set.
 Build from the repository root. See [local bundle setup](SIGN-IN.md) for the
@@ -481,11 +483,18 @@ The review opens only when you choose it. It leaves the chat draft alone.
 - A question closed in another window, withdrawn or expired cannot receive an
   answer. Open Review Question again to inspect the next request.
 
-The **Chat** composer
-writes regular replies to local chat. A draft stays tied to the question
+**Connect…** opens setup when no agent can receive questions, including when
+only read-only sessions are connected. **Sessions…** opens Agent Sessions
+when access is paused. Both keep your draft. Neither sends it or grants access.
+Pressing Return in the draft leaves these panels closed. Connecting later
+doesn't open review or send the draft.
+
+The **Chat** composer writes regular replies to local chat. A draft stays tied to the question
 it was started for, even if the next question arrives while you type.
 
-To ask about a page, type a question and choose **Review…**. Return follows the displayed action; Shift-Return inserts a line break. **Reply** sends a direct answer without sharing the page. The browser shows
+To ask about a page, type a question and choose **Review…**. Return invokes
+review or reply when available; Shift-Return inserts a line break. **Reply**
+sends a direct answer without sharing the page. In page review the browser shows
 the exact selection or rendered excerpt, any current attachments and the
 recipient picker. **Send Request** authorizes just that snapshot for one live
 connection. The popover rejects a changed document, recipient or attachment.

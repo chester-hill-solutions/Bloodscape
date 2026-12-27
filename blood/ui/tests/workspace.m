@@ -257,6 +257,105 @@ static void TestPaneCommands(CrabWindowController *ui, CrabWindowController *oth
     [window setFrame:frame display:NO];
     [ui windowDidResize:[NSNotification notificationWithName:NSWindowDidResizeNotification object:window]];
 }
+static void TestChatRecovery(CrabWindowController *ui) {
+    NSString *path = [gSupportPath stringByAppendingPathComponent:@"agent-sessions.json"];
+    NSDictionary *saved = ReadJSONFile(path);
+    NSNumber *epoch = gCooperation[@"agentEpoch"] ?: @0;
+    NSDictionary *reader = @{@"id":@"reader", @"pid":@(getpid()), @"epoch":epoch, @"readOnly":@YES,
+        @"grants":@[@"ask:user",@"act:page"], @"eventChannel":@YES};
+    NSMutableDictionary *writer = [reader mutableCopy];
+    writer[@"readOnly"] = @NO;
+    writer[@"id"] = @"writer";
+    NSWindow *window = ui->_window;
+    NSResponder *focus = window.firstResponder;
+    CHECK(!ui->_setupPanel && !ui->_chatInput.stringValue.length && !ui->_chatPane.hidden);
+    CHECK(ui->_workSwitcher.accessibilityLabel.length);
+    // Capture only the ordering request. No panel may reach Window Server.
+    Method order = class_getInstanceMethod(NSWindow.class, @selector(makeKeyAndOrderFront:));
+    __block NSWindow *shown = nil;
+    IMP capture = imp_implementationWithBlock(^(NSWindow *panel, id sender) {
+        CHECK(!sender && !shown && (panel == ui->_setupPanel || panel == ui->_agentPanel));
+        shown = panel;
+    });
+    IMP original = method_setImplementation(order,capture);
+    void (^checkAction)(NSString *) = ^(NSString *title) {
+        RefreshAgentMode(ui);
+        CHECK(ui->_chatPrimary.enabled && [ui->_chatPrimary.title isEqual:title]);
+        CHECK([ui->_chatPrimary.accessibilityLabel isEqual:title] && ui->_chatPrimary.accessibilityHelp.length);
+    };
+    CHECK(WritePrivateJSON(path,@{@"sessions":@[]}));
+    NSString *draft = @"Keep this draft";
+    ui->_chatInput.stringValue = draft;
+    RecordChatEdit(ui,nil);
+    checkAction(@"Connect…");
+    CHECK([window makeFirstResponder:ui->_chatInput]);
+    NSTextView *editor = (id)ui->_chatInput.currentEditor;
+    editor.selectedRange = NSMakeRange(2,4);
+    Choose(window, ^{
+        CHECK([ui control:ui->_chatInput textView:editor doCommandBySelector:@selector(insertNewline:)]);
+    });
+    [ui chatSend:ui->_chatPrimary];
+    CHECK(!shown && !ui->_setupPanel && !confirmation);
+    Choose(window, ^{ [ui chatSend:ui->_chatPrimary]; });
+    CHECK(shown && shown == ui->_setupPanel && !ui->_setupPanel.chosen.length);
+    CHECK(editor == window.firstResponder && NSEqualRanges(editor.selectedRange,NSMakeRange(2,4)));
+    ui->_setupPanel = nil;
+    shown = nil;
+    CHECK(WritePrivateJSON(path,@{@"sessions":@[reader]}));
+    checkAction(@"Connect…");
+    CHECK(ui->_sessionRows.count == 1);
+    [editor setMarkedText:@"かな" selectedRange:NSMakeRange(1,0) replacementRange:editor.selectedRange];
+    NSRange mark = editor.markedRange;
+    Choose(window, ^{ [ui chatSend:ui->_chatPrimary]; });
+    CHECK(!shown && editor.hasMarkedText && NSEqualRanges(mark,editor.markedRange));
+    [editor unmarkText];
+    [editor insertText:draft replacementRange:NSMakeRange(0,editor.string.length)];
+    editor.selectedRange = NSMakeRange(2,4);
+    CHECK(SetAgentControl(YES,NO));
+    checkAction(@"Sessions…");
+    Choose(window, ^{ [ui chatSend:ui->_chatInput]; });
+    CHECK(!shown);
+    Choose(window, ^{ [ui chatSend:ui->_chatPrimary]; });
+    CHECK(shown && shown == ui->_agentPanel);
+    shown = nil;
+    CHECK(SetAgentControl(NO,NO));
+    CHECK(WritePrivateJSON(path,@{@"sessions":@[writer]}));
+    checkAction(@"Review…");
+    CHECK(!shown && !confirmation && !ui->_pageConsent && [editor.string isEqual:draft]);
+    CHECK(editor == window.firstResponder && NSEqualRanges(editor.selectedRange,NSMakeRange(2,4)));
+    method_setImplementation(order,original);
+    imp_removeBlock(capture);
+    CHECK([window makeFirstResponder:focus]);
+    ui->_chatInput.stringValue = @"";
+    RecordChatEdit(ui,nil);
+    CHECK(WritePrivateJSON(path,saved ?: @{}));
+    RefreshAgentMode(ui);
+}
+
+// Legacy ICNS frames can decode at the right size and still contain noise.
+// Compare premultiplied pixels so transparent RGB and rounding don't matter.
+static void CheckSmallIcons(NSString *source) {
+    for (NSString *name in @[@"icon_16x16.png", @"icon_32x32.png"]) {
+        NSBitmapImageRep *(^bitmap)(NSString *) = ^(NSString *dir) {
+            NSData *data = [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:name]];
+            return [[NSBitmapImageRep alloc] initWithData:data];
+        };
+        NSBitmapImageRep *a = bitmap(source), *b = bitmap(@"check.iconset");
+        CHECK(a && b && a.pixelsWide == b.pixelsWide && a.pixelsHigh == b.pixelsHigh);
+        CGFloat error = 0;
+        for (NSInteger y = 0; y < a.pixelsHigh; y++) for (NSInteger x = 0; x < a.pixelsWide; x++) {
+            NSColor *p = [[a colorAtX:x y:y] colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+            NSColor *q = [[b colorAtX:x y:y] colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+            CHECK(p && q);
+            error += fabs(p.alphaComponent - q.alphaComponent);
+            for (NSInteger i = 0; i < 3; i++)
+                error += fabs(CGColorGetComponents(p.CGColor)[i] * p.alphaComponent -
+                              CGColorGetComponents(q.CGColor)[i] * q.alphaComponent);
+        }
+        CHECK(error / (4 * a.pixelsWide * a.pixelsHigh) < 0.03);
+    }
+}
+
 static void TestQuietLaunch(void) {
     CrabWindowController *one = WindowWithID(@"one"), *two = WindowWithID(@"two");
     CHECK(one && two && FrontWindow() == one && orders == 2);
@@ -265,6 +364,7 @@ static void TestQuietLaunch(void) {
     CHECK(installedMark == start.mark.image);
     NSString *original = NSProcessInfo.processInfo.environment[@"CRAB_TEST_MARK"];
     if (original) CHECK([[[NSImage alloc] initWithContentsOfFile:original].TIFFRepresentation isEqual:start.mark.image.TIFFRepresentation]);
+    if (getenv("CRAB_TEST_ICONSET")) CheckSmallIcons(original.stringByDeletingLastPathComponent);
     CHECK(NSApp.activationPolicy == NSApplicationActivationPolicyAccessory && !NSApp.active);
     TestPaneCommands(one,two);
     ShowWithoutActivation(one->_window);
@@ -1254,6 +1354,8 @@ int main(int argc, char **argv) {
         CHECK(crab_ui_begin_access(marker.UTF8String, [marker lengthOfBytesUsingEncoding:NSUTF8StringEncoding], 0));
         CHECK(crab_ui_open_workspace(scene.bytes, scene.length, Remember));
         TestQuietLaunch();
+        Until(^BOOL{ return ActiveBrowserPage(FrontWindow()) && !ActiveBrowserPage(FrontWindow()).loading; });
+        TestChatRecovery(FrontWindow());
         TestApprovalBridge([NSString stringWithUTF8String:argv[2]]);
         TestAttention();
         TestAgentApproval();

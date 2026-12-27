@@ -35,6 +35,15 @@ fi
 export CRAB_TEST_MARK="$PWD/../output/imagegen/Crab.iconset/icon_256x256.png"
 
 export HOME="$scratch/home" CFFIXED_USER_HOME="$scratch/home"
+# Exercise the bundle recipe, including the small Finder and Dock icons.
+icon="$(plutil -extract CFBundleIconFile raw ui/Info.plist)"
+test "$icon" = crab-navigator.icns
+iconutil -c icns ../output/imagegen/Crab.iconset -o "$scratch/$icon"
+iconutil -c iconset "$scratch/$icon" -o "$scratch/check.iconset"
+export CRAB_TEST_ICONSET=1
+for source in ../output/imagegen/Crab.iconset/*.png; do
+    test -s "$scratch/check.iconset/${source##*/}"
+done
 cd "$scratch"
 ./fixture > hooks.json
 ./fixture scene > scene.json

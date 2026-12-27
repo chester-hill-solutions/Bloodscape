@@ -170,7 +170,7 @@ registered client ID in `CRAB_GOOGLE_CLIENT_ID`:
 app=./CrabScape.app/Contents
 mkdir -p "$app/MacOS" "$app/Resources"
 cp blood/ui/Info.plist "$app/Info.plist"
-cp output/imagegen/crab-navigator.icns "$app/Resources/"
+iconutil -c icns output/imagegen/Crab.iconset -o "$app/Resources/crab-navigator.icns"
 plutil -insert GIDClientID -string "${CRAB_GOOGLE_CLIENT_ID:?Set the public client ID}" "$app/Info.plist"
 blood build crab.app.main -o "$app/MacOS/crab"
 ```

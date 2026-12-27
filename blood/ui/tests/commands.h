@@ -432,14 +432,14 @@ static void TestQuestionBridge(CrabWindowController *ui, NSString *sid, NSPipe *
     CHECK(![NSFileManager.defaultManager fileExistsAtPath:slot]);
     // Even a stale cached pane cannot re-create the answer after withdrawal.
     CHECK(!BNKFillPrivateReply(slot, Encoded(@{})));
-    Choose(ui->_window,^{ [ui chatSend:nil]; });
+    Choose(ui->_window,^{ [ui chatSend:ui->_chatPrimary]; });
     CHECK([gDraftQuestions[tab] isEqual:old] && [ui->_chatInput.stringValue isEqual:@"Retain my reply"]);
     CHECK(![NSFileManager.defaultManager fileExistsAtPath:slot]);
     RefreshChatPane(ui);
     CHECK(!ui->_chatPendingPrompt);
     NSString *next = ask(@202,@"Next regular question?");
     CHECK(![next isEqual:old]);
-    Choose(ui->_window,^{ [ui chatSend:nil]; });
+    Choose(ui->_window,^{ [ui chatSend:ui->_chatPrimary]; });
     CHECK(WaitingForReply(next,NO) && [gChatDrafts[tab] isEqual:@"Retain my reply"]);
     draft(@"");
     draft(@"My second answer");
@@ -617,18 +617,18 @@ static void TestQuestionBridge(CrabWindowController *ui, NSString *sid, NSPipe *
     NSTextView *replyEditor = (id)ui->_chatInput.currentEditor;
     CHECK(replyEditor && replyEditor == ui->_window.firstResponder);
     replyEditor.selectedRange = NSMakeRange(5, 3);
-    Choose(ui->_window,^{ [ui chatSend:nil]; });
+    Choose(ui->_window,^{ [ui chatSend:ui->_chatPrimary]; });
     CHECK([ui->_chatInput.stringValue isEqual:tooLong] && !gPrivateQuestions[ui->_chatPendingPrompt][@"reply"]);
     CHECK(replyEditor == ui->_window.firstResponder && NSEqualRanges(replyEditor.selectedRange, NSMakeRange(5, 3)));
     [replyEditor setMarkedText:@"かな" selectedRange:NSMakeRange(1, 0) replacementRange:replyEditor.selectedRange];
     NSRange replyMark = replyEditor.markedRange;
     NSString *composingDraft = replyEditor.string.copy;
-    Choose(ui->_window,^{ [ui chatSend:nil]; });
+    Choose(ui->_window,^{ [ui chatSend:ui->_chatPrimary]; });
     CHECK(replyEditor == ui->_window.firstResponder && replyEditor.hasMarkedText &&
         NSEqualRanges(replyEditor.markedRange, replyMark) && [replyEditor.string isEqual:composingDraft]);
     [replyEditor unmarkText];
     draft(@"A private answer");
-    Choose(ui->_window,^{ [ui chatSend:nil]; });
+    Choose(ui->_window,^{ [ui chatSend:ui->_chatPrimary]; });
     CHECK([receive(@205).description containsString:@"A private answer"] && !gPrivateQuestions.count);
     [ui->_window makeFirstResponder:focus];
     NSString *privateDismissID = ask(@210, @"Dismiss this private question?");
@@ -652,7 +652,7 @@ static void TestQuestionBridge(CrabWindowController *ui, NSString *sid, NSPipe *
     NSString *pausedID = ask(@212, @"Paused request");
     draft(@"Keep while paused");
     CHECK(SetAgentControl(YES, NO));
-    Choose(ui->_window,^{ [ui chatSend:nil]; });
+    Choose(ui->_window,^{ [ui chatSend:ui->_chatPrimary]; });
     CHECK([ui->_chatInput.stringValue isEqual:@"Keep while paused"] && !gPrivateQuestions[pausedID][@"reply"]);
     CHECK([PromptData(receive(@212))[@"reason"] isEqual:@"paused"]);
     CHECK(!gPrivateQuestions.count && !ui->_chatPendingPrompt);
@@ -668,7 +668,7 @@ static void TestQuestionBridge(CrabWindowController *ui, NSString *sid, NSPipe *
     RefreshChatPane(ui);
     CHECK([ui->_chatPendingPrompt isEqual:revokedID]);
     draft(@"Keep after revocation");
-    Choose(ui->_window,^{ [ui chatSend:nil]; });
+    Choose(ui->_window,^{ [ui chatSend:ui->_chatPrimary]; });
     CHECK([ui->_chatInput.stringValue isEqual:@"Keep after revocation"] && !gPrivateQuestions[revokedID][@"reply"]);
     ExpirePrivatePrompts([NSSet set]);
     CHECK(!gPrivateQuestions[revokedID] && [ui->_chatInput.stringValue isEqual:@"Keep after revocation"]);
@@ -758,13 +758,13 @@ static void TestApprovalBridge(NSString *executable) {
     NSString *pending = ui->_chatPendingPrompt;
     ui->_chatInput.stringValue = @"Do not approve";
     RecordChatEdit(ui,pending);
-    Choose(ui->_window,^{ [ui chatSend:nil]; });
+    Choose(ui->_window,^{ [ui chatSend:ui->_chatPrimary]; });
     CHECK(WaitingForReply(pending,NO) && [ui->_chatInput.stringValue isEqual:@"Do not approve"]);
     CHECK(confirmation && [ui->_chatPrimary.title isEqual:@"Review…"]);
     AnswerPicker(ui->_window, NSModalResponseAbort);
     ui->_chatInput.stringValue = @"Approve";
     RecordChatEdit(ui,pending);
-    Choose(ui->_window,^{ [ui chatSend:nil]; });
+    Choose(ui->_window,^{ [ui chatSend:ui->_chatPrimary]; });
     CHECK(confirmation && WaitingForReply(pending,NO));
     AnswerPicker(ui->_window, NSAlertFirstButtonReturn);
     ClearSentDraft(ui,ui->_activeTab);
@@ -1225,7 +1225,9 @@ static void TestDelayedCommands(void) {
     puts("Delayed commands: sheets, inactive windows, playback, IME, passive errors, suggestions and explicit open passed.");
 }
 
+static void TestPersonWorkTransitions(void);
 static void TestWorkReplies(void) {
+    TestPersonWorkTransitions();
     CrabWindowController *ui = WindowWithID(@"one"), *other = WindowWithID(@"two");
     TestWorkPanel *host = [TestWorkPanel new];
     ui->_pageThreadPanel = host;
@@ -1286,6 +1288,43 @@ static void TestWorkReplies(void) {
     CompleteCommand(@{@"items":@[item, @{@"id":@"more", @"title":@"Another item", @"revision":@1}], @"attention":@2});
     CHECK([ui->_sideWorkPicker.selectedItem.representedObject isEqual:item]);
     CHECK(NSEqualRanges(ui->_sideWorkText.selectedRange, selection));
+    NSMenu *menu = [ui sideWorkMenu];
+    NSMenuItem *staleDecision = [menu itemWithTitle:@"Approve"];
+    NSMenuItem *staleOpen = [menu itemWithTitle:@"Open in Library…"];
+    CHECK(staleDecision && staleOpen);
+    [ui->_sideWorkPicker selectItemAtIndex:0];
+    CHECK(![ui->_sideWorkPicker.selectedItem.representedObject isEqual:item]);
+    Choose(ui->_window, ^{ [ui sideVerdict:staleDecision]; });
+    CHECK([ui->_reviewSheet.informativeText containsString:item[@"title"]]);
+    AnswerPicker(ui->_window, NSAlertSecondButtonReturn);
+    Method order = class_getInstanceMethod(NSWindow.class, @selector(makeKeyAndOrderFront:));
+    IMP capture = imp_implementationWithBlock(^(NSWindow *panel, id sender) {
+        CHECK(!sender && panel == ui->_libraryPanel);
+    });
+    IMP original = method_setImplementation(order,capture);
+    NSString *libraryKind = ui->_libraryKind, *query = ui->_libraryQuery;
+    Choose(ui->_window, ^{ [ui openSideClaim:staleOpen]; });
+    CHECK([DisplayedWork(ui) isEqual:item]);
+    CHECK(PendingCommand(@"work_sync"));
+    CompleteCommand(@{@"items":@[item], @"attention":@2});
+    gWorkStamp = nil;
+    SyncWorkInbox(ui, NO);
+    NSDictionary *changed = @{ @"id":item[@"id"], @"title":item[@"title"], @"summary":item[@"summary"],
+        @"revision":@2, @"claimRevision":@2, @"state":@"approved", @"authorSessionID":@"agent" };
+    CompleteCommand(@{@"items":@[changed, @{@"id":@"more", @"title":@"Another item", @"revision":@1}], @"attention":@2});
+    ui->_libraryKind = libraryKind;
+    ui->_libraryQuery = query;
+    RefreshLibraryTable(ui);
+    Choose(ui->_window, ^{
+        [ui sideVerdict:staleDecision];
+        [ui openSideClaim:staleOpen];
+    });
+    CHECK(!ui->_reviewSheet && ui->_libraryKind == libraryKind && !gUiRequest);
+    method_setImplementation(order, original);
+    imp_removeBlock(capture);
+    gWorkStamp = nil;
+    SyncWorkInbox(ui, NO);
+    CompleteCommand(@{@"items":@[item], @"attention":@2});
     Choose(ui->_window, ^{ [ui dismissWork:nil]; });
     CHECK([PendingCommand(@"work_sync")[@"acknowledge"] boolValue]);
     CompleteCommand(@{@"attention":@0});
@@ -1333,4 +1372,28 @@ static void TestWorkReplies(void) {
     ui->_pageThreadTabId = nil;
     CHECK([ui->_chatInput.stringValue isEqual:@"Unsent reply"]);
     puts("Work: only the chosen thread switches panes; inactive updates preserve unread counts, drafts and selection.");
+}
+
+static void TestPersonWorkTransitions(void) {
+    NSDictionary *item = @{@"id":@"transition", @"state":@"drafted"};
+    CHECK(WorkCanPersonTransition(item, @"discarded"));
+    CHECK(!WorkCanPersonTransition(item, @"approved") && !WorkCanPersonTransition(item, @"done"));
+    item = @{@"id":@"transition", @"state":@"running"};
+    CHECK(WorkCanPersonTransition(item, @"discarded"));
+    CHECK(!WorkCanPersonTransition(item, @"approved") && !WorkCanPersonTransition(item, @"done"));
+    item = @{@"id":@"transition", @"state":@"readyForReview"};
+    CHECK(WorkCanPersonTransition(item, @"approved") && WorkCanPersonTransition(item, @"changesRequested") &&
+        WorkCanPersonTransition(item, @"discarded"));
+    CHECK(!WorkCanPersonTransition(item, @"done"));
+    item = @{@"id":@"transition", @"state":@"changesRequested"};
+    CHECK(WorkCanPersonTransition(item, @"discarded") && WorkCanPersonTransition(item, @"done"));
+    CHECK(!WorkCanPersonTransition(item, @"approved") && !WorkCanPersonTransition(item, @"changesRequested"));
+    item = @{@"id":@"transition", @"state":@"approved"};
+    CHECK(WorkCanPersonTransition(item, @"done"));
+    CHECK(!WorkCanPersonTransition(item, @"discarded") && !WorkCanPersonTransition(item, @"approved"));
+    item = @{@"id":@"transition", @"state":@"discarded"};
+    CHECK(WorkCanPersonTransition(item, @"done"));
+    CHECK(!WorkCanPersonTransition(item, @"approved") && !WorkCanPersonTransition(item, @"discarded"));
+    item = @{@"id":@"transition", @"state":@"done"};
+    CHECK(!WorkCanPersonTransition(item, @"done") && !WorkCanPersonTransition(item, @"approved"));
 }

@@ -687,7 +687,10 @@ static void RefreshPageThreadPanel(CrabWindowController *ui);
 static void AppendChatBlock(NSMutableAttributedString *out, NSString *label, NSString *text, NSColor *roleColor) {
     NSDictionary *roleAttrs = @{
         NSFontAttributeName: [NSFont systemFontOfSize:11 weight:NSFontWeightSemibold],
-        NSForegroundColorAttributeName: roleColor ?: NSColor.secondaryLabelColor
+        NSForegroundColorAttributeName: [NSColor colorWithName:nil dynamicProvider:^NSColor *(NSAppearance *appearance) {
+            (void)appearance;
+            return [roleColor blendedColorWithFraction:0.65 ofColor:NSColor.labelColor] ?: NSColor.labelColor;
+        }]
     };
     NSMutableParagraphStyle *para = [NSMutableParagraphStyle new];
     para.paragraphSpacing = 4;
@@ -697,7 +700,7 @@ static void AppendChatBlock(NSMutableAttributedString *out, NSString *label, NSS
         NSForegroundColorAttributeName: NSColor.labelColor,
         NSParagraphStyleAttributeName: para
     };
-    [out appendAttributedString:[[NSAttributedString alloc] initWithString:[label stringByAppendingString:@"\n"] attributes:roleAttrs]];
+    if (label.length) [out appendAttributedString:[[NSAttributedString alloc] initWithString:[label stringByAppendingString:@"\n"] attributes:roleAttrs]];
     [out appendAttributedString:[[NSAttributedString alloc] initWithString:[text stringByAppendingString:@"\n\n"] attributes:textAttrs]];
 }
 
@@ -817,9 +820,8 @@ static void RefreshChatPane(CrabWindowController *ui) {
         AppendChatBlock(out, label, text, roleColor);
     }
     if (!events.count) {
-        AppendChatBlock(out, @"AGENT",
-            @"No agent messages yet.\nQuestions and activity appear here. Open Library → Work to review results.",
-            NSColor.tertiaryLabelColor);
+        AppendChatBlock(out, @"",
+            @"Choose Work to review results.", NSColor.secondaryLabelColor);
     }
     NSString *draftTarget = ui->_activeTab ? gDraftQuestions[ui->_activeTab] : nil;
     if (pending.length)
@@ -839,7 +841,8 @@ static void RefreshChatPane(CrabWindowController *ui) {
     ui->_chatPendingPrompt = pending;
     if (!pending) ui->_chatPromptEvent = nil;
     if (ui->_chatInput) ui->_chatInput.placeholderString = pending.length ? (ui->_chatPermission ? @"Review this permission…" : @"Answer the agent…") : @"Ask about this page…";
-    if (ui->_chatStatus) ui->_chatStatus.stringValue = pending.length ? @"Waiting for your reply" : (events.count ? @"Agent channel" : @"Idle");
+    if (pending.length) ui->_chatStatus.stringValue = @"Waiting for your reply";
+    else if ([ui->_chatStatus.stringValue isEqual:@"Waiting for your reply"]) ui->_chatStatus.stringValue = @"Agent chat";
     RefreshReadingText(ui->_chatText, out, [ui->_chatPage isEqual:currentPage], YES);
     ui->_chatPage = currentPage;
     if (ui->_chatRawInitialized && ui->_activeTab.length) ScheduleSavedConversationSync(ui, ui->_activeTab);
@@ -919,7 +922,18 @@ static void RecordPersonAudit(NSString *tool, NSArray<NSString *> *targetIds, NS
 @end
 
 static NSArray *SendableContexts(NSString *psid, BOOL private);
-typedef NS_ENUM(NSInteger, ChatAction) { ChatUnavailable, ChatReviewPage, ChatReviewQuestion, ChatReply };
+typedef NS_ENUM(NSInteger, ChatAction) { ChatUnavailable, ChatReviewPage, ChatReviewQuestion, ChatReply, ChatConnect, ChatSessions };
+
+@interface CrabChatPrimaryButton : NSButton
+@property(nonatomic) NSInteger pressedAction;
+@end
+@implementation CrabChatPrimaryButton
+- (void)mouseDown:(NSEvent *)event {
+    self.pressedAction = self.tag;
+    [super mouseDown:event];
+    self.pressedAction = 0;
+}
+@end
 
 static ChatAction UpdateChatAction(CrabWindowController *ui) {
     NSString *tab = ui->_activeTab ?: @"";
@@ -929,7 +943,8 @@ static ChatAction UpdateChatAction(CrabWindowController *ui) {
     NSString *label, *help;
     ChatAction action = ChatUnavailable;
     if ([gCooperation[@"agentsPaused"] boolValue]) {
-        label = @"Paused"; help = @"Resume agents in Agent Sessions. Your draft stays here.";
+        label = @"Sessions…"; help = @"Open Agent Sessions to resume access. Your draft stays here.";
+        action = ChatSessions;
     } else if (target.length && ![target isEqual:ui->_chatPendingPrompt]) {
         label = @"Closed"; help = @"This question closed. Clear your draft to start a new message.";
     } else if (pending && !PromptControlCurrent(ui->_chatPromptEvent)) {
@@ -943,7 +958,8 @@ static ChatAction UpdateChatAction(CrabWindowController *ui) {
     } else if (!tab.length) {
         label = @"No Page"; help = @"Open a page to ask about it.";
     } else if (!ui->_hasRecipient) {
-        label = @"Offline"; help = @"Connect an agent with questions enabled in Agent Sessions.";
+        label = @"Connect…"; help = @"Open agent setup to connect an eligible recipient. Read-only sessions cannot receive questions.";
+        action = ChatConnect;
     } else if (!text.length && !gClipDrafts[tab] && (!ui->_chatContextRows.count ||
                !SendableContexts([@"ps_" stringByAppendingString:tab],ActiveProfileIncognito(ui)).count)) {
         label = @"Review…"; help = @"Write a question or attach a current page first.";
@@ -956,7 +972,9 @@ static ChatAction UpdateChatAction(CrabWindowController *ui) {
     NSButton *button = ui->_chatPrimary;
     if (![button.title isEqual:label]) button.title = label;
     button.enabled = action != ChatUnavailable;
-    button.toolTip = button.accessibilityLabel = help;
+    button.tag = action;
+    button.accessibilityLabel = label;
+    button.toolTip = button.accessibilityHelp = help;
     return action;
 }
 static void RecordChatEdit(CrabWindowController *ui, NSString *target) {
@@ -1431,7 +1449,7 @@ static void RefreshChatContextStrip(CrabWindowController *ui) {
     ownRow.translatesAutoresizingMaskIntoConstraints = NO;
     NSTextField *ownLabel = [NSTextField labelWithString:[NSString stringWithFormat:@"This page · %@", ownTitle.length ? ownTitle : @"Untitled"]];
     ownLabel.font = [NSFont systemFontOfSize:11 weight:NSFontWeightRegular];
-    ownLabel.textColor = NSColor.secondaryLabelColor;
+    ownLabel.textColor = NSColor.labelColor;
     ownLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     ownLabel.maximumNumberOfLines = 1;
     ownLabel.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1455,7 +1473,7 @@ static void RefreshChatContextStrip(CrabWindowController *ui) {
         row.translatesAutoresizingMaskIntoConstraints = NO;
         NSTextField *label = [NSTextField labelWithString:text];
         label.font = [NSFont systemFontOfSize:11 weight:NSFontWeightRegular];
-        label.textColor = stale ? NSColor.systemOrangeColor : NSColor.secondaryLabelColor;
+        label.textColor = NSColor.labelColor;
         label.lineBreakMode = NSLineBreakByTruncatingTail;
         label.maximumNumberOfLines = 1;
         label.translatesAutoresizingMaskIntoConstraints = NO;
@@ -2617,6 +2635,29 @@ static NSArray *ScopedWork(CrabWindowController *ui) {
     return ActiveProfileIncognito(ui) ? gPrivateWork[key] ?: @[] : gWorkItems;
 }
 
+static BOOL WorkCanPersonTransition(NSDictionary *item, NSString *to) {
+    NSString *state = ConversationString(item, @"state");
+    if ([state isEqual:@"drafted"] || [state isEqual:@"running"]) return [to isEqual:@"discarded"];
+    if ([state isEqual:@"readyForReview"])
+        return [to isEqual:@"approved"] || [to isEqual:@"changesRequested"] || [to isEqual:@"discarded"];
+    if ([state isEqual:@"changesRequested"])
+        return [to isEqual:@"discarded"] || [to isEqual:@"done"];
+    if ([state isEqual:@"approved"] || [state isEqual:@"discarded"]) return [to isEqual:@"done"];
+    return NO;
+}
+
+static BOOL CurrentScopedWork(CrabWindowController *ui, NSDictionary *snapshot) {
+    NSString *wid = ConversationString(snapshot, @"id");
+    if (!wid.length || [snapshot[@"isPrivate"] boolValue] != ActiveProfileIncognito(ui)) return NO;
+    BOOL matched = NO;
+    for (NSDictionary *item in ScopedWork(ui)) {
+        if (![item[@"id"] isEqual:wid]) continue;
+        if (matched || ![item isEqual:snapshot]) return NO;
+        matched = YES;
+    }
+    return matched;
+}
+
 static void UpdateSideWork(CrabWindowController *ui) {
     if (!ui->_sideWorkPicker) return;
     NSString *previous = [ui->_sideWorkPicker.selectedItem.representedObject objectForKey:@"id"];
@@ -2633,10 +2674,11 @@ static void UpdateSideWork(CrabWindowController *ui) {
     NSDictionary *item = ui->_sideWorkPicker.selectedItem.representedObject;
     ui->_sideWorkPicker.enabled = item != nil;
     ui->_sideReview.enabled = item != nil && !gWorkLoadError;
+    ui->_sideWorkPicker.hidden = !item;
+    ui->_sideReview.hidden = !item;
     if (!item) {
-        [ui->_sideWorkPicker addItemWithTitle:@"No open work"];
-        ui->_sideWorkText.string = gWorkLoadError ?: @"No work items are ready to review. When an agent creates work, it will appear here.";
-        ui->_sideWorkText.textColor = NSColor.secondaryLabelColor;
+        ui->_sideWorkText.string = gWorkLoadError ?: @"Choose Keep Reply in a page thread to save an answer here for review.";
+        ui->_sideWorkText.textColor = NSColor.labelColor;
         return;
     }
     ui->_sideWorkText.textColor = NSColor.textColor;
@@ -2739,12 +2781,11 @@ static void UpdateLibraryButtons(CrabWindowController *ui) {
     }
     ui->_libraryNotice.hidden = !notice.length;
     ui->_libraryNotice.stringValue = notice ?: @"";
-    NSString *state = @"";
-    if (workKind && has) state = ui->_libraryRows[(NSUInteger)selected][@"state"] ?: @"";
-    if (ui->_workApproveButton) { ui->_workApproveButton.hidden = !workKind; ui->_workApproveButton.enabled = workKind && has && [state isEqual:@"readyForReview"]; }
-    if (ui->_workChangesButton) { ui->_workChangesButton.hidden = !workKind; ui->_workChangesButton.enabled = workKind && has && [state isEqual:@"readyForReview"]; }
-    if (ui->_workDiscardButton) { ui->_workDiscardButton.hidden = !workKind; ui->_workDiscardButton.enabled = workKind && has && ([state isEqual:@"readyForReview"] || [state isEqual:@"changesRequested"] || [state isEqual:@"drafted"] || [state isEqual:@"running"]); }
-    if (ui->_workDoneButton) { ui->_workDoneButton.hidden = !workKind; ui->_workDoneButton.enabled = workKind && has && ([state isEqual:@"approved"] || [state isEqual:@"changesRequested"] || [state isEqual:@"discarded"]); }
+    NSDictionary *selectedWork = workKind && has ? ui->_libraryRows[(NSUInteger)selected] : nil;
+    if (ui->_workApproveButton) { ui->_workApproveButton.hidden = !workKind; ui->_workApproveButton.enabled = workKind && has && WorkCanPersonTransition(selectedWork, @"approved"); }
+    if (ui->_workChangesButton) { ui->_workChangesButton.hidden = !workKind; ui->_workChangesButton.enabled = workKind && has && WorkCanPersonTransition(selectedWork, @"changesRequested"); }
+    if (ui->_workDiscardButton) { ui->_workDiscardButton.hidden = !workKind; ui->_workDiscardButton.enabled = workKind && has && WorkCanPersonTransition(selectedWork, @"discarded"); }
+    if (ui->_workDoneButton) { ui->_workDoneButton.hidden = !workKind; ui->_workDoneButton.enabled = workKind && has && WorkCanPersonTransition(selectedWork, @"done"); }
     if (ui->_librarySearch && !ui->_librarySearch.currentEditor) ui->_librarySearch.stringValue = ui->_libraryQuery ?: @"";
     if (ui->_libraryTabs) {
         NSUInteger idx = [LibraryKinds() indexOfObject:ui->_libraryKind ?: @"history"];
@@ -3994,10 +4035,12 @@ static NSDictionary *InsertSplit(NSDictionary *node, NSString *targetPane, NSStr
 @end
 @implementation CrabTabRowView
 - (BOOL)isEmphasized { return YES; }
+- (NSBackgroundStyle)interiorBackgroundStyle { return self.selected ? NSBackgroundStyleEmphasized : NSBackgroundStyleNormal; }
+- (BOOL)allowsVibrancy { return NO; }
 - (void)drawSelectionInRect:(NSRect)dirtyRect {
     NSRect pill = NSInsetRect(self.bounds, 8.0, 2.0);
     NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:pill xRadius:6.0 yRadius:6.0];
-    NSColor *fill = [NSColor.controlAccentColor blendedColorWithFraction:0.18 ofColor:NSColor.blackColor] ?: NSColor.controlAccentColor;
+    NSColor *fill = [NSColor colorWithSRGBRed:0.02 green:0.32 blue:0.68 alpha:1];
     [fill setFill];
     [path fill];
 }
@@ -4011,10 +4054,8 @@ static NSDictionary *InsertSplit(NSDictionary *node, NSString *targetPane, NSStr
 @implementation CrabTabCellView
 - (void)setBackgroundStyle:(NSBackgroundStyle)style {
     [super setBackgroundStyle:style];
-    self.textField.textColor = (style == NSBackgroundStyleEmphasized) ? NSColor.alternateSelectedControlTextColor : NSColor.labelColor;
-    if (self.coopBadge && !self.coopBadge.hidden) {
-        self.coopBadge.textColor = (style == NSBackgroundStyleEmphasized) ? NSColor.alternateSelectedControlTextColor : (self.coopBadge.tag == 1 ? NSColor.systemOrangeColor : NSColor.systemBlueColor);
-    }
+    NSColor *ink = style == NSBackgroundStyleEmphasized ? NSColor.whiteColor : NSColor.labelColor;
+    self.textField.textColor = self.coopBadge.textColor = ink;
 }
 @end
 
@@ -4515,9 +4556,11 @@ static void RefreshAgentMode(CrabWindowController *ui) {
     gAgentRows = sessions;
     ui->_sessionRows = sessions;
     if (changed) {
+        NSCountedSet *ids = [NSCountedSet setWithArray:[sessions valueForKey:@"id"]];
         ui->_hasRecipient = NO;
         for (NSDictionary *session in sessions) {
-            if (CanAnswerQuestions(session) && [session[@"eventChannel"] boolValue] && ![session[@"id"] hasPrefix:@"mcp_read_"]) {
+            if (CanAnswerQuestions(session) && [session[@"eventChannel"] boolValue] &&
+                ![session[@"id"] hasPrefix:@"mcp_read_"] && [ids countForObject:session[@"id"]] == 1) {
                 ui->_hasRecipient = YES;
                 break;
             }
@@ -4554,7 +4597,7 @@ static void RefreshAgentMode(CrabWindowController *ui) {
     ui->_sessionsButton.accessibilityLabel = ui->_sessionsButton.toolTip = attention ?
         [@"Agent Sessions · " stringByAppendingString:question ? @"Review Question (⌥⌘Y)" : pending ? @"Review Request in Agent" : @"Review Page Requests (⌥⌘R)"] : @"Agent Sessions";
     UpdateChatAction(ui);
-    if (!ui->_chatPendingPrompt.length) ui->_chatStatus.stringValue = status;
+    if (!ui->_chatPendingPrompt.length) ui->_chatStatus.stringValue = n ? status : (paused ? @"Agents paused" : @"Agent chat");
     NSUInteger total = 0;
     for (CrabWindowController *window in gWindows) total += window->_approvalRows.count;
     NSString *badge = total ? @(total).stringValue : nil;
@@ -6182,9 +6225,18 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
 }
 - (void)chatSend:(id)sender {
     if (!BrowserWindowReady(self) || ComposingText(_window) || _workSwitcher.selectedSegment == 1) return;
+    CrabChatPrimaryButton *button = (id)_chatPrimary;
+    NSInteger requested = button.pressedAction ?: button.tag;
     ChatAction action = UpdateChatAction(self);
+    if (sender == button && (requested != action || _chatPane.hidden)) return;
+    if (action == ChatConnect || action == ChatSessions) {
+        if (sender != button) return;
+        if (action == ChatConnect) [self showSetup:sender];
+        else [self showAgents:sender];
+        return;
+    }
     if (action == ChatReviewQuestion) [self reviewQuestion:sender];
-    else if (action != ChatUnavailable) SendChatMessage(self, _chatInput.stringValue);
+    else if (action == ChatReviewPage || action == ChatReply) SendChatMessage(self, _chatInput.stringValue);
     else PanelNotice(_window, _chatPrimary.toolTip);
     UpdateChatAction(self);
 }
@@ -6984,36 +7036,42 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
     [self->_sideWorkText.textStorage setAttributedString:WorkDetail(self, self->_sideWorkPicker.selectedItem.representedObject, YES)];
     [self->_sideWorkText scrollRangeToVisible:NSMakeRange(0, 0)];
 }
-- (void)reviewSideWork:(NSButton *)sender {
-    NSDictionary *item = self->_sideWorkPicker.selectedItem.representedObject;
-    NSString *state = ConversationString(item, @"state");
-    if (!item) return;
+- (NSMenu *)sideWorkMenu {
+    NSDictionary *item = [self->_sideWorkPicker.selectedItem.representedObject copy];
+    if (!item || !CurrentScopedWork(self,item) || gWorkLoadError) return nil;
     NSMenu *menu = [NSMenu new];
-    for (NSArray *choice in @[@[@"Approve", @"approved", @"readyForReview"],
-            @[@"Request Changes…", @"changesRequested", @"readyForReview"],
-            @[@"Discard…", @"discarded", @"drafted", @"running", @"readyForReview", @"changesRequested"],
-            @[@"Done", @"done", @"approved", @"changesRequested", @"discarded"]]) {
-        if (![choice containsObject:state]) continue;
+    for (NSArray *choice in @[@[@"Approve", @"approved"],
+            @[@"Request Changes…", @"changesRequested"], @[@"Discard…", @"discarded"], @[@"Done", @"done"]]) {
+        if (!WorkCanPersonTransition(item, choice[1])) continue;
         NSMenuItem *option = [menu addItemWithTitle:choice[0] action:@selector(sideVerdict:) keyEquivalent:@""];
         option.target = self;
         option.representedObject = @{@"claim":item, @"decision":choice[1]};
     }
     if (menu.numberOfItems) [menu addItem:NSMenuItem.separatorItem];
-    [menu addItemWithTitle:@"Open in Library…" action:@selector(openSideClaim:) keyEquivalent:@""].target = self;
-    [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, sender.bounds.size.height) inView:sender];
+    NSMenuItem *open = [menu addItemWithTitle:@"Open in Library…" action:@selector(openSideClaim:) keyEquivalent:@""];
+    open.target = self;
+    open.representedObject = item;
+    return menu;
+}
+- (void)reviewSideWork:(NSButton *)sender {
+    if (!BrowserWindowReady(self) || ComposingText(_window)) return;
+    [[self sideWorkMenu] popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, sender.bounds.size.height) inView:sender];
 }
 - (void)sideVerdict:(NSMenuItem *)option {
     NSDictionary *selection = option.representedObject;
-    [self reviewItem:selection[@"claim"] decision:selection[@"decision"]
+    NSDictionary *snapshot = selection[@"claim"];
+    if (!BrowserWindowReady(self) || ComposingText(_window)) return;
+    [self reviewItem:snapshot decision:selection[@"decision"]
         label:[option.title stringByReplacingOccurrencesOfString:@"…" withString:@""] window:self->_window];
 }
 - (void)openSideClaim:(id)sender {
     if (!BrowserWindowReady(self)) return;
-    NSString *wid = [self->_sideWorkPicker.selectedItem.representedObject objectForKey:@"id"];
+    NSDictionary *snapshot = [sender isKindOfClass:NSMenuItem.class] ? [sender representedObject] : nil;
+    if (!CurrentScopedWork(self, snapshot) || ComposingText(_window) || _libraryPanel.attachedSheet || gWorkLoadError) return;
     self->_libraryQuery = @"";
     [self showWork:nil];
     for (NSUInteger i = 0; i < self->_libraryRows.count; i++) {
-        if ([wid isEqual:self->_libraryRows[i][@"id"]]) {
+        if ([snapshot isEqual:self->_libraryRows[i]]) {
             [self->_libraryTable selectRowIndexes:[NSIndexSet indexSetWithIndex:i] byExtendingSelection:NO];
             [self->_libraryTable scrollRowToVisible:i];
             break;
@@ -7055,8 +7113,9 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
     [self reviewItem:DisplayedWork(self) decision:decision label:label window:self->_libraryPanel];
 }
 - (void)reviewItem:(NSDictionary *)item decision:(NSString *)decision label:(NSString *)label window:(NSWindow *)host {
-    if (!item || gUiRequest || gWorkLoadError || _reviewSheet || _retired || !ChosenWindow(host)) return;
-    NSString *page = [@"ps_" stringByAppendingString:self->_activeTab ?: @""];
+    item = [item copy];
+    if (!item || !WorkCanPersonTransition(item, decision) || !CurrentScopedWork(self, item) ||
+        gUiRequest || gWorkLoadError || _reviewSheet || _retired || !ChosenWindow(host)) return;
     NSUInteger intent = _captureIntent;
     BOOL private = [item[@"isPrivate"] boolValue];
     NSAlert *sheet = [NSAlert new];
@@ -7079,7 +7138,7 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
         if (result != NSAlertFirstButtonReturn) return;
         AfterSheet(self, host, sheet.window, ^{
             if (intent != self->_captureIntent || private != ActiveProfileIncognito(self)) return;
-            if (gUiRequest || (private && ![gPrivateWork[page] containsObject:item])) {
+            if (gUiRequest || !CurrentScopedWork(self, item)) {
                 PanelNotice(host, @"The work changed. Review the current claim and try again.");
                 return;
             }
@@ -8821,6 +8880,8 @@ static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace) {
         ui->_sharePageButton = [NSButton buttonWithTitle:@"Attach Page…" target:ui action:@selector(sharePagePicker:)];
         ui->_sharePageButton.bezelStyle = NSBezelStyleTexturedRounded;
         ui->_sharePageButton.controlSize = NSControlSizeSmall;
+        ui->_sharePageButton.image = [NSImage imageWithSystemSymbolName:@"paperclip" accessibilityDescription:nil];
+        ui->_sharePageButton.imagePosition = NSImageLeading;
         ui->_sharePageButton.translatesAutoresizingMaskIntoConstraints = NO;
         ui->_sharePageButton.toolTip = @"Attach a snapshot of another open page. Nothing is sent yet.";
         [ui->_sharePageButton setAccessibilityLabel:@"Attach Page"];
@@ -8829,7 +8890,7 @@ static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace) {
         ui->_saveConversation.target = ui;
         ui->_chatStatus = [NSTextField labelWithString:@"Idle"];
         ui->_chatStatus.font = [NSFont systemFontOfSize:11 weight:NSFontWeightRegular];
-        ui->_chatStatus.textColor = NSColor.secondaryLabelColor;
+        ui->_chatStatus.textColor = NSColor.labelColor;
         ui->_chatStatus.lineBreakMode = NSLineBreakByTruncatingTail;
         [ui->_chatStatus setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
         ui->_chatStatus.translatesAutoresizingMaskIntoConstraints = NO;
@@ -8873,6 +8934,7 @@ static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace) {
         ui->_workSwitcher = [NSSegmentedControl segmentedControlWithLabels:@[@"Chat", @"Work"]
             trackingMode:NSSegmentSwitchTrackingSelectOne target:ui action:@selector(switchAgentView:)];
         ui->_workSwitcher.selectedSegment = 0;
+        ui->_workSwitcher.accessibilityLabel = @"Agent view";
         ui->_workSwitcher.translatesAutoresizingMaskIntoConstraints = NO;
         [ui->_chatPane addSubview:ui->_workSwitcher];
         ui->_sideWork = [NSView new];
@@ -8928,9 +8990,9 @@ static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace) {
         ui->_chatInput.delegate = ui;
         ui->_chatInput.translatesAutoresizingMaskIntoConstraints = NO;
         [ui->_chatPane addSubview:ui->_chatInput];
-        NSButton *chatSendButton = [NSButton buttonWithTitle:@"Review…" target:ui action:@selector(chatSend:)];
+        NSButton *chatSendButton = [CrabChatPrimaryButton buttonWithTitle:@"Review…" target:ui action:@selector(chatSend:)];
         ui->_chatPrimary = chatSendButton;
-        chatSendButton.contentTintColor = NSColor.controlAccentColor;
+        chatSendButton.contentTintColor = NSColor.labelColor;
         chatSendButton.bezelStyle = NSBezelStyleTexturedRounded;
         chatSendButton.translatesAutoresizingMaskIntoConstraints = NO;
         [ui->_chatPane addSubview:chatSendButton];
@@ -8993,7 +9055,7 @@ static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace) {
         ui->_table.columnAutoresizingStyle = NSTableViewLastColumnOnlyAutoresizingStyle;
         ui->_table.dataSource = ui;
         ui->_table.delegate = ui;
-        ui->_table.selectionHighlightStyle = NSTableViewSelectionHighlightStyleSourceList;
+        ui->_table.selectionHighlightStyle = NSTableViewSelectionHighlightStyleRegular;
         [ui->_table registerForDraggedTypes:@[CrabTabType]];
         [ui->_table setDraggingSourceOperationMask:NSDragOperationMove forLocal:YES];
         [ui->_table setDraggingSourceOperationMask:NSDragOperationNone forLocal:NO];
