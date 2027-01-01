@@ -41,10 +41,10 @@ priv fn watch_data(id: str, w: PageWatch) -> str {
 
 // Always sample the bound document before releasing page data, even on
 // latest. A provisional navigation or a stale frame must retire the watch.
-priv fn update_watch(mut p: LocalProvider, mut w: PageWatch) -> bool needs { std.sys.Fs, std.sys.Clock, kit.Native } fails { ProviderError } {
+priv fn update_watch(mut p: LocalProvider, mut w: PageWatch, budget_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock, kit.Native } fails { ProviderError } {
     if !watch_allowed(p,w,load_provider_cooperation(p),std.sys.Clock.now()) { fail missing_watch() }
     let frame = w.sample.document_id.clone()
-    let (_, observed) = try { p.engine.observe(w.tab,projection_query(w.scope,frame,50))? } catch { _ => fail missing_watch() }
+    let (_, observed) = try { p.engine.observe(w.tab,projection_query(w.scope,frame,budget_ms))? } catch { _ => fail missing_watch() }
     let now = std.sys.Clock.now()
     w.next = now + 75000000
     let sample = observed ?? return false
@@ -93,7 +93,8 @@ priv fn watch_page(mut p: LocalProvider, call: CallContext, args: Map<str,std.js
     if watch.owner != call.session_id { fail missing_watch() }
     let w = p.watches.remove(id) ?? fail missing_watch()
     if operation == "stop" { return extra_result(call,"{\"stopped\":true}","Watch stopped.",.AppState) }
-    let fresh = update_watch(mut p,mut w)?
+    // An explicit latest read gets the same budget as the initial snapshot.
+    let fresh = update_watch(mut p,mut w,300)?
     let data = watch_data(id,w)
     p.watches.insert(id,move w)
     if !fresh { fail provider_error("unavailable", "The page did not respond. Request latest again.") }
@@ -118,7 +119,7 @@ priv fn poll_watches(mut p: LocalProvider, session: str, control: crab.state.Coo
         }
     }
     let w = p.watches.remove(selected) ?? return
-    let fresh = update_watch(mut p,mut w) ?? return
+    let fresh = update_watch(mut p,mut w,50) ?? return
     if fresh && w.version > w.notified && w.since == 0 && p.event_outboxes.contains(session) {
         let data = watch_data(selected,w)
         let signal = crab.agent.detect_injection(data)

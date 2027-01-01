@@ -45,26 +45,35 @@ test "debounced return reports unchanged at deadline, filters incidental mutatio
         let tab = "si_agent"
         let _ = p.engine.open_tab(tab, "about:blank", .None)?
         defer p.engine.close_tab(tab)
-        let _ = p.engine.evaluate_value(tab, r#"(() => {
-            document.body.innerHTML = '<button id="go">Go</button><div id="target" role="status" aria-label="Waiting">same</div><div id="noise"></div>';
-            document.querySelector('#go').onclick = () => {
-                let i = 0;
-                const timer = setInterval(() => { document.querySelector('#noise').textContent = String(++i); }, 12);
-                setTimeout(() => clearInterval(timer), 260);
-            };
-            return true;
-        })()"#)?
+        let _ = p.engine.evaluate_value(tab, r#"document.body.innerHTML = '<button id="go" onclick="window.hits++">Go</button><div id="target" role="status" aria-label="Waiting">same</div><div id="noise"></div>',window.hits=0"#)?
         let handle = input_target(p, "#go")?
         let args = "{\"tab_id\":\"si_agent\",\"handle\":${std.json.encode(handle)},\"afterActionDebouncedReturn\":{\"selector\":\"#target\",\"fields\":[\"role\",\"name\",\"text\",\"checked\",\"disabled\"],\"debounce_ms\":60,\"timeout_ms\":180}}"
-        let result = call(mut p, "click", args, "return-unchanged")?
-        let returned = after_action_data(result)?
-        if returned.get("status")?.as_str() != .Some("unchanged") {
-            std.sys.Stdio.eprintln("Unchanged selector fixture: ${result.data}")
+        // Drive the same deferred path as MCP. Change the real DOM between
+        // probes without relying on timers in an offscreen WebKit page.
+        provide { std.sys.Clock.Test } {
+            let session = mode_session(mut p,"return-unchanged")
+            let request = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"click\",\"arguments\":$args}}"
+            assert mcp_handle_line(mut p,request,mut session,"").is_empty()
+            for i in 1..5 {
+                let _ = p.engine.evaluate_value(tab,"document.querySelector('#noise').textContent='$i'")?
+                std.sys.Clock.Test.advance(std.time.nanos(40000000))
+                assert poll_page_wait(mut p,mut session,crab.state.CooperationFile {}).is_none()
+            }
+            std.sys.Clock.Test.advance(std.time.nanos(20000000))
+            let reply = poll_page_wait(mut p,mut session,crab.state.CooperationFile {}) ?? ""
+            let result = std.json.Value.parse(reply)?.get("result")?.get("structuredContent")?
+            let data = result.get("data")?.as_str() ?? ""
+            let returned = std.json.Value.parse(data)?.get("after_action")?
+            if returned.get("status")?.as_str() != .Some("unchanged") {
+                std.sys.Stdio.eprintln("Unchanged selector fixture: $data")
+            }
+            assert returned.get("status")?.as_str() == .Some("unchanged")
+            assert returned.get("elapsed_ms")?.as_u64() == .Some(180)
+            assert returned.get("items")?.len() == 1
+            assert returned.get("items")?.at(0)?.get("text")?.as_str() == .Some("same")
+            assert result.get("outcome")?.get("delivered")?.as_bool() == .Some(true)
+            assert p.engine.evaluate_value(tab,"window.hits")?.as_u64() == .Some(1)
         }
-        assert returned.get("status")?.as_str() == .Some("unchanged")
-        assert returned.get("items")?.len() == 1
-        assert returned.get("items")?.at(0)?.get("text")?.as_str() == .Some("same")
-        assert result.outcome is .Some(o) && o.delivered
     }
 }
 
