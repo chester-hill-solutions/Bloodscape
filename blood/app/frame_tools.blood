@@ -4,7 +4,7 @@ namespace crab.app
 /// live document, and the isolated world checks it again with the operation.
 priv fn requested_frame(tool: str, args: Map<str, std.json.Value>) -> str fails { ProviderError } {
     let by_selector = match tool {
-        "get_page_text" | "get_distilled_dom" | "get_dom_outline" | "get_element_handles" |
+        "watch_page" | "get_page_text" | "get_distilled_dom" | "get_dom_outline" | "get_element_handles" |
         "read_table" | "grep_page" | "get_field" | "wait_for_selector" | "wait_for_content_quiet" | "wait_for_rows" | "set_field" |
         "select_option" | "check" | "upload_file" => true
         _ => false

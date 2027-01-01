@@ -858,7 +858,7 @@ static void TestAttachmentNote(CrabWindowController *ui, TestWorkPanel *panel, C
     puts("Attachments: note selection, composition, Text/Element, Snip, Close and page replacement passed.");
 }
 
-static void TestPageActions(void) {
+static void TestPageActions(BOOL reviewOnly) {
     CrabWindowController *ui = WindowWithID(@"two");
     NSWindow *window = ui->_window, *other = WindowWithID(@"one")->_window;
     NSString *tid = ui->_activeTab, *psid = [@"ps_" stringByAppendingString:tid];
@@ -882,9 +882,19 @@ static void TestPageActions(void) {
     RefreshAgentMode(ui);
     CHECK(!ExistingConversation(ui) && PersonRecipient(@"reader"));
     CHECK(!SharedContextsForSession(psid, NO).count);
-    CrabSnip *snip = TestSnip(ui, page);
-    TestExport(ui, page);
-    TestTabConsent(ui, page);
+    CrabSnip *snip = nil;
+    if (!reviewOnly) {
+        snip = TestSnip(ui, page);
+        TestExport(ui, page);
+    }
+    TestTabConsent(ui, page, ^{ DeliverRead(page,ui->_observationPanel); });
+    if (reviewOnly) {
+        CHECK(WritePrivateJSON(sessions, before));
+        gViews[tid] = original;
+        [page removeFromSuperview];
+        RefreshAgentMode(ui);
+        return;
+    }
 
     // Mount the real review in a hidden test panel. The popover must never
     // reach the Window Server, even if the action under test regresses.

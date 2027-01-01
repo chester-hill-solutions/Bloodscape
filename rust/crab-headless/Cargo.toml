@@ -15,3 +15,6 @@ crab-state = { path = "../crab-state" }
 crab-browser-core = { path = "../crab-browser-core" }
 serde_json = "=1.0.154"
 libc = "=0.2.191"
+
+[features]
+wpe = ["crab-browser-core/wpe"]

@@ -1,0 +1,92 @@
+namespace crab.app
+
+priv fn text_revision(data: str) -> u64 fails { std.json.Bad } {
+    std.json.Cursor.new(data).field("mutation_gen")?.as_u64()?
+}
+
+test "text reads advance on UTF-8 boundaries or fail without returning a partial character" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let _ = p.engine.open_tab("si_agent","about:blank",.None)?
+        defer p.engine.close_tab("si_agent")
+        let _ = p.engine.evaluate_value("si_agent", "document.body.textContent='🦀Aé🦀BCDE'")?
+        let base = "{\"tab_id\":\"si_agent\""
+        let .Err(small) = call(mut p,"get_page_text","$base,\"limit\":1}","tiny") else { assert false; return }
+        assert small.code=="invalid_limit" && small.message.contains("limit")
+        let first = call(mut p,"get_page_text","$base,\"limit\":6}","first")?
+        let gen = text_revision(first.data)?
+        assert gen > 0 && gen <= 9007199254740991
+        let data = std.json.Value.parse(first.data)?
+        assert data.get("text")?.as_str()==.Some("🦀A") && data.get("next_offset")?.as_u64()==.Some(5)
+        let next = "$base,\"mutation_gen\":$gen"
+        let .Err(tiny) = call(mut p,"get_page_text","$next,\"offset\":5,\"limit\":1}","tiny-continuation") else { assert false; return }
+        assert tiny.code=="invalid_limit"
+        for position in [1u64,2,3,6,8,16] {
+            let .Err(e) = call(mut p,"get_page_text","$next,\"offset\":$position}","split") else { assert false; return }
+            assert e.code=="invalid_offset" && e.message.contains("next_offset")
+        }
+        let middle = call(mut p,"get_page_text","$next,\"offset\":5,\"limit\":3}","second")?
+        assert text_revision(middle.data)? == gen
+        let value = std.json.Value.parse(middle.data)?
+        assert value.get("next_offset")?.as_u64()==.Some(7) && value.get("text")?.as_str()==.Some("é")
+        let last = call(mut p,"get_page_text","$next,\"offset\":7,\"limit\":8}","last")?
+        assert text_revision(last.data)? == gen
+        let tail = std.json.Value.parse(last.data)?
+        assert tail.get("text")?.as_str()==.Some("🦀BCDE") && tail.get("next_offset")?.as_u64()==.Some(15)
+        assert tail.get("status")?.as_str()==.Some("end") && tail.get("total_bytes")?.as_u64()==.Some(15)
+    }
+}
+
+test "page text requires the same revision across edits, options and identical same-URL replacements" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let tab = "si_agent"
+        let _ = p.engine.open_tab(tab,"about:blank",.None)?
+        defer p.engine.close_tab(tab)
+        let setup = "document.body.textContent='start-'+ 'a'.repeat(50000)+'x'"
+        let _ = p.engine.evaluate_value(tab,setup)?
+        let first = call(mut p,"get_page_text",r#"{"tab_id":"si_agent","limit":6}"#,"first")?
+        let gen = text_revision(first.data)?
+        let .Err(zero) = call(mut p,"get_page_text","{\"tab_id\":\"si_agent\",\"mutation_gen\":${gen+1}}","bad-first") else { assert false; return }
+        assert zero.code=="stale_revision"
+        let base = "{\"tab_id\":\"si_agent\",\"offset\":6,\"limit\":8"
+        let next = "$base,\"mutation_gen\":$gen"
+        for suffix in ["",",\"mutation_gen\":0",",\"mutation_gen\":null",",\"mutation_gen\":\"$gen\"",
+                ",\"mutation_gen\":9007199254740992",",\"mutation_gen\":${gen+1}",",\"mutation_gen\":$gen,\"include_option_lists\":true"] {
+            let .Err(e) = call(mut p,"get_page_text","$base$suffix}","invalid") else { assert false; return }
+            assert e.code=="stale_revision" && e.message.contains("restart")
+        }
+        let _ = p.engine.evaluate_value(tab,setup.replace("+'x'","+'y'"))?
+        let .Err(edit) = call(mut p,"get_page_text","$next}","edit") else { assert false; return }
+        assert edit.code=="stale_revision"
+        let _ = p.engine.evaluate_value(tab,setup)?
+        let _ = p.engine.evaluate_value(tab,"(document.body.replaceWith(document.body.cloneNode(true)),true)")?
+        let .Err(body) = call(mut p,"get_page_text","$next}","body") else { assert false; return }
+        assert body.code=="stale_revision"
+        let _ = p.engine.navigate(tab,"about:blank")?
+        let _ = p.engine.evaluate_value(tab,setup)?
+        let .Err(reload) = call(mut p,"get_page_text","$next}","reloaded") else { assert false; return }
+        assert reload.code=="stale_revision"
+    }
+}
+
+test "large text preserves a surrogate pair across the encoder window and a leading BOM in the next slice" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let _ = p.engine.open_tab("si_agent","about:blank",.None)?
+        defer p.engine.close_tab("si_agent")
+        let _ = p.engine.evaluate_value("si_agent",r#"(document.body.textContent='a'.repeat(32767)+'🦀\uFEFF'+'z'.repeat(1050000),true)"#)?
+        let base = "{\"tab_id\":\"si_agent\""
+        let first = call(mut p,"get_page_text","$base,\"limit\":32768}","first")?
+        let value = std.json.Value.parse(first.data)?
+        assert value.get("next_offset")?.as_u64()==.Some(32767)
+        assert value.get("total_bytes")?.as_u64()==.Some(1082774)
+        let next = "$base,\"mutation_gen\":${text_revision(first.data)?}"
+        let crab = call(mut p,"get_page_text","$next,\"offset\":32767,\"limit\":4}","crab")?
+        assert std.json.Value.parse(crab.data)?.get("text")?.as_str()==.Some("🦀")
+        let bom = call(mut p,"get_page_text","$next,\"offset\":32771,\"limit\":4}","bom")?
+        let page = std.json.Value.parse(bom.data)?
+        assert page.get("next_offset")?.as_u64()==.Some(32775)
+        assert page.get("text")?.as_str()==.Some(std.json.decode<str>(r#""\uFEFFz""#)?)
+    }
+}

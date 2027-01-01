@@ -518,18 +518,22 @@ fn find_section_open(text: &str, section: &str) -> Option<(usize, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     fn temp_dir() -> PathBuf {
-        let root = std::env::temp_dir().join(format!(
-            "crab-mcp-clients-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-        root
+        // Parallel tests can share a clock tick. Claim a fresh directory exclusively,
+        // including when a previous process with the same PID left a fixture behind.
+        static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+            let root =
+                std::env::temp_dir().join(format!("crab-mcp-clients-{}-{id}", std::process::id()));
+            match std::fs::create_dir(&root) {
+                Ok(()) => return root,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("cannot create {}: {e}", root.display()),
+            }
+        }
     }
 
     fn write(root: &Path, relative: &str, text: &str) {

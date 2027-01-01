@@ -1,6 +1,11 @@
-//! Own-tab browser provider backed by Chromium over CDP (headless by default).
+//! Shared headless workspace, tabs and browser contract.
 
-use crate::cdp::{Cdp, Identity};
+#[cfg(not(crab_wpe))]
+use crate::cdp::Cdp;
+use crate::Identity;
+#[cfg(crab_wpe)]
+#[path = "wpe.rs"]
+mod wpe;
 use crab_state::{EngineProfileID, PaneID, SidebarItemID, SpaceID, WindowID, WorkspaceDocument};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -12,7 +17,9 @@ const WINDOW: &str = "ws_headless";
 const SPACE: &str = "sp_headless";
 const PANE: &str = "pn_headless";
 const FIRST_ITEM: &str = "si_headless_1";
+#[cfg(not(crab_wpe))]
 const VIEWPORT_WIDTH: f64 = 1280.0;
+#[cfg(not(crab_wpe))]
 const VIEWPORT_HEIGHT: f64 = 800.0;
 const MAX_TABS: usize = 12;
 const MAX_SCREENSHOT_BYTES: usize = 8 * 1024 * 1024;
@@ -51,7 +58,31 @@ pub struct TabInfo {
     pub loading: bool,
 }
 
+fn workspace(url: &str) -> Result<(EngineProfileID, WorkspaceDocument), String> {
+    let profile = EngineProfileID::new("pf_headless");
+    let document = WorkspaceDocument::bootstrap_single_tab(
+        profile.clone(),
+        "Headless Agent",
+        "headless-agent",
+        WindowID::new(WINDOW),
+        SpaceID::new(SPACE),
+        PaneID::new(PANE),
+        SidebarItemID::new(FIRST_ITEM),
+        "New tab",
+        Some(url.to_owned()),
+    );
+    let mut value = document.to_value().map_err(|error| error.to_string())?;
+    value["document"]["profiles"][0]["isAgentProfile"] = json!(true);
+    let document =
+        WorkspaceDocument::from_json(&value.to_string()).map_err(|error| error.to_string())?;
+
+    Ok((profile, document))
+}
+
 struct TabState {
+    #[cfg(crab_wpe)]
+    view: wpe::View,
+    #[cfg(not(crab_wpe))]
     session: String,
     target: String,
     url: String,
@@ -61,20 +92,32 @@ struct TabState {
 }
 
 pub struct HeadlessBrowser {
+    #[cfg(not(crab_wpe))]
     cdp: Cdp,
+    #[cfg(not(crab_wpe))]
     identity: Identity,
     document: WorkspaceDocument,
     window: WindowID,
     space: SpaceID,
     profile: EngineProfileID,
     tabs: BTreeMap<String, TabState>,
+    #[cfg(crab_wpe)]
+    runtime: wpe::Runtime,
+    #[cfg(crab_wpe)]
+    support_dir: std::fs::File,
     active: Option<SidebarItemID>,
     next_id: u64,
+    #[cfg(not(crab_wpe))]
     document_version: u64,
+    #[cfg(not(crab_wpe))]
     console: BTreeMap<String, Vec<Value>>,
+    #[cfg(not(crab_wpe))]
     downloads: BTreeMap<String, Value>,
+    #[cfg(not(crab_wpe))]
     download_dir: std::path::PathBuf,
+    #[cfg(not(crab_wpe))]
     support: std::path::PathBuf,
+    #[cfg(not(crab_wpe))]
     frame_contexts: BTreeMap<String, u64>,
 }
 
@@ -104,6 +147,7 @@ pub struct LaunchOptions {
 }
 
 impl HeadlessBrowser {
+    #[cfg(not(crab_wpe))]
     pub fn start(
         chrome: &Path,
         support: &Path,
@@ -127,23 +171,7 @@ impl HeadlessBrowser {
         let download_dir = support.join("downloads");
         std::fs::create_dir_all(&download_dir).map_err(|error| error.to_string())?;
 
-        let profile = EngineProfileID::new("pf_headless");
-        let document = WorkspaceDocument::bootstrap_single_tab(
-            profile.clone(),
-            "Headless Agent",
-            "headless-agent",
-            WindowID::new(WINDOW),
-            SpaceID::new(SPACE),
-            PaneID::new(PANE),
-            SidebarItemID::new(FIRST_ITEM),
-            "New tab",
-            Some(url.to_owned()),
-        );
-        let mut value = document.to_value().map_err(|error| error.to_string())?;
-        value["document"]["profiles"][0]["isAgentProfile"] = json!(true);
-        let document =
-            WorkspaceDocument::from_json(&value.to_string()).map_err(|error| error.to_string())?;
-
+        let (profile, document) = workspace(url)?;
         let mut provider = Self {
             cdp,
             identity: options.identity,
@@ -174,6 +202,7 @@ impl HeadlessBrowser {
         Ok(provider)
     }
 
+    #[cfg(not(crab_wpe))]
     pub fn chrome_alive(&mut self) -> bool {
         self.cdp.is_alive()
     }
@@ -261,7 +290,10 @@ impl HeadlessBrowser {
     ) -> Result<Value, String> {
         self.evaluate(item, expression)
     }
+}
 
+#[cfg(not(crab_wpe))]
+impl HeadlessBrowser {
     fn attach_new_target(&mut self, item: String, url: &str) -> Result<(), String> {
         let target = self
             .cdp
@@ -423,7 +455,9 @@ impl HeadlessBrowser {
             tab.loading = ready.as_str() != Some("complete");
         }
     }
+}
 
+impl HeadlessBrowser {
     fn resolve(&self, raw: &str) -> Result<SidebarItemID, CoreError> {
         if let Some(target) = raw.strip_prefix("tb_") {
             if let Some((item, _)) = self.tabs.iter().find(|(_, tab)| tab.target == target) {
@@ -442,6 +476,7 @@ impl HeadlessBrowser {
 
     /// Smoke path for `--once`: wait for the initial tab, read its text and
     /// optionally write a PNG.
+    #[cfg(not(crab_wpe))]
     pub fn smoke(&mut self, url: &str, png: Option<&Path>) -> Result<Value, String> {
         let item = SidebarItemID::new(FIRST_ITEM);
         if !url.is_empty() && url != "about:blank" {
@@ -494,11 +529,13 @@ impl HeadlessBrowser {
         Ok(payload)
     }
 
+    #[cfg(not(crab_wpe))]
     fn tool(&self, _tool: &str, data: Value) -> Value {
         data
     }
 }
 
+#[cfg(not(crab_wpe))]
 impl HeadlessBrowser {
     pub fn execute(&mut self, call: &Request) -> CoreResult<Value> {
         if let Some(raw) = call.arguments.get("tab_id").and_then(Value::as_str) {
@@ -1837,6 +1874,7 @@ fn page_text_limit(raw: Option<&Value>) -> usize {
         .clamp(1, MAX_PAGE_TEXT_BYTES as u64) as usize
 }
 
+#[cfg(not(crab_wpe))]
 fn json_string(value: &str) -> String {
     serde_json::to_string(value).expect("string serializes")
 }
@@ -1857,6 +1895,7 @@ fn bounded_delta(
     }
 }
 
+#[cfg(not(crab_wpe))]
 fn parse_modifiers(raw: Option<&Value>) -> Result<u32, CoreError> {
     let Some(raw) = raw else {
         return Ok(0);
@@ -1891,6 +1930,7 @@ fn parse_modifiers(raw: Option<&Value>) -> Result<u32, CoreError> {
     Ok(modifiers)
 }
 
+#[cfg(not(crab_wpe))]
 fn fixed_key(raw: &str, modifiers: u32) -> (String, String, i32, Option<String>) {
     let named = match raw {
         "Enter" => Some(("Enter", "Enter", 13)),
@@ -1936,6 +1976,7 @@ fn fixed_key(raw: &str, modifiers: u32) -> (String, String, i32, Option<String>)
     (key, code, upper as i32, text)
 }
 
+#[cfg(not(crab_wpe))]
 const OUTLINE_SCRIPT: &str = r#"(() => {
   const max = __MAX__;
   const nodes = [];
@@ -1975,6 +2016,7 @@ const OUTLINE_SCRIPT: &str = r#"(() => {
   };
 })()"#;
 
+#[cfg(not(crab_wpe))]
 const HANDLES_SCRIPT: &str = r#"(async () => {
   const reg = window.__crabHeadless || (window.__crabHeadless = {doc: document, seq: 0, byHandle: new Map()});
   if (reg.doc !== document) { reg.doc = document; reg.seq = 0; reg.byHandle = new Map(); }
@@ -2025,6 +2067,7 @@ const HANDLES_SCRIPT: &str = r#"(async () => {
   return {elements: out, truncated: nodes.length > out.length, mutation_gen: 0, viewport: {x:0,y:0,width:innerWidth,height:innerHeight}};
 })()"#;
 
+#[cfg(not(crab_wpe))]
 const RESOLVE_SCRIPT: &str = r#"(async () => {
   const reg = window.__crabHeadless;
   const el = reg && reg.doc === document ? reg.byHandle.get(__HANDLE__) : null;
@@ -2058,10 +2101,14 @@ const RESOLVE_SCRIPT: &str = r#"(async () => {
   };
 })()"#;
 
+#[cfg(not(crab_wpe))]
 const FOCUS_SCRIPT: &str = r#"(() => { const reg=window.__crabHeadless, el=reg&&reg.doc===document?reg.byHandle.get(__HANDLE__):null; if(el){el.focus();return true;} return false; })()"#;
+#[cfg(not(crab_wpe))]
 const FOCUS_SELECT_SCRIPT: &str = r#"(() => { const reg=window.__crabHeadless, el=reg&&reg.doc===document?reg.byHandle.get(__HANDLE__):null; if(!el) return {found:false}; el.focus(); try { if(el.select) el.select(); else if(document.execCommand) document.execCommand('selectAll'); } catch(e) {} return {found:true}; })()"#;
+#[cfg(not(crab_wpe))]
 const POINT_SCRIPT: &str = r#"(() => { const active=document.activeElement; if(active && active!==document.body){ const r=active.getBoundingClientRect(); if(r.width>0 && r.height>0) return {x:r.left+r.width/2,y:r.top+r.height/2}; } return {x:innerWidth/2,y:innerHeight/2}; })()"#;
 const SCROLL_SCRIPT: &str = r#"(() => ({x:window.scrollX||0,y:window.scrollY||0,scroll_width:document.documentElement.scrollWidth||0,scroll_height:document.documentElement.scrollHeight||0,viewport_width:innerWidth,viewport_height:innerHeight}))()"#;
+#[cfg(not(crab_wpe))]
 const SELECT_SCRIPT: &str = r#"(async () => {
   __LOCATE__
   if (!el) return {status: 'no_such_element'};
@@ -2107,6 +2154,7 @@ fn base64_encode(bytes: &[u8]) -> String {
     STANDARD.encode(bytes)
 }
 
+#[cfg(not(crab_wpe))]
 fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     STANDARD.decode(text).map_err(|error| error.to_string())
@@ -2125,6 +2173,7 @@ impl BrowserCore for HeadlessBrowser {
         self.history_step(tab, 1)
     }
 
+    #[cfg(not(crab_wpe))]
     fn reload(&mut self, tab: &str) -> CoreResult<()> {
         let item = self.resolve(tab)?;
         let session = self
@@ -2138,6 +2187,11 @@ impl BrowserCore for HeadlessBrowser {
         self.wait_ready(&item)?;
         self.refresh_tab(&item);
         Ok(())
+    }
+
+    #[cfg(crab_wpe)]
+    fn reload(&mut self, tab: &str) -> CoreResult<()> {
+        self.history_step(tab, 0)
     }
 
     fn tabs(&self) -> Vec<TabInfo> {
@@ -2187,6 +2241,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(crab_wpe))]
     fn keys_and_modifiers_follow_the_desktop_contract() {
         let (key, code, vk, text) = super::fixed_key("Enter", 0);
         assert_eq!(

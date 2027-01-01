@@ -95,7 +95,7 @@ static void FramePoint(BNKTab *tab, NSDictionary *routes, NSString *key, Object 
         if (!path.count) return done(Problem(@"no_such_frame",@"The frame is no longer attached."));
         NSMutableDictionary *verify = options.mutableCopy;
         verify[@"path"] = path;
-        PageScript(tab,@"return globalThis.__bnkFrame.matches(options.frameId,options.path,options.locator)",
+        PageScript(tab,@"return globalThis.__bnkFrame.matches(options.frameId,options.path,options.locator,options)",
             verify,YES,^(Object result) {
                 if (result[@"error"]) return done(result);
                 if (![result[@"value"] isEqual:@YES]) return done(Problem(@"no_such_frame",@"The frame or target moved during input."));

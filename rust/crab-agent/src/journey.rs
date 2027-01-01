@@ -485,6 +485,17 @@ impl TabOwnership {
             false
         }
     }
+    /// For the engine's idle reaper only, after it has closed the supplied tabs.
+    /// Client-initiated closes must use the owner-checked `release` instead.
+    pub fn forget_reclaimed(&self, closed: &[String]) {
+        let mut owners = self
+            .owners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for id in closed {
+            owners.remove(id);
+        }
+    }
     /// Detaches authority while leaving WorkspaceDocument items and engine browsers untouched.
     pub fn detach_session(&self, session_id: &str) -> Vec<String> {
         let mut owners = self

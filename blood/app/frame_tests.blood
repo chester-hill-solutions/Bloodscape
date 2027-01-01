@@ -182,8 +182,8 @@ test "WebKit frame tree reads and trusted actions bind the exact tab document an
         scope {
             // These two local host names deliberately have different origins.
             let pages: Vec<FixturePage> = [
-                FixturePage { path: "/", html: "<!doctype html><title>Frames</title><input id='value' value='main'><label for='pw'>Password</label><input type='password' autocomplete='current-password' id='pw' required><iframe name='remote' width='520' height='180' src='http://localhost:$port/child'></iframe><iframe name='local' srcdoc='<p>Same origin</p>'></iframe><iframe sandbox='allow-scripts' srcdoc='<p>Sandbox</p>'></iframe>" },
-                FixturePage { path: "/child", html: "<!doctype html><title>Remote</title><h1>Child content</h1><input id='value' value='child'><button onclick='if(this.textContent===`Press`) this.textContent=event.isTrusted'>Press</button><input type='password' value='never-return'><table><tbody><tr><td>Songbird</td></tr></tbody></table>" },
+                FixturePage { path: "/", html: "<!doctype html><title>Frames</title><input id='value' value='main'><label for='pw'>Password</label><input type='password' autocomplete='current-password' id='pw' required><iframe name='remote' width='520' height='180' src='http://localhost:$port/child'></iframe><iframe name='local' srcdoc='<p>Same origin</p><table><thead><tr><th>State</th><th>ID</th></tr></thead><tbody><tr><td>待機</td><td>Songbird</td></tr></tbody></table>'></iframe><iframe sandbox='allow-scripts' srcdoc='<p>Sandbox</p>'></iframe>" },
+                FixturePage { path: "/child", html: "<!doctype html><title>Remote</title><h1>Child content</h1><input id='value' value='child'><button onclick='if(this.textContent===`Press`) this.textContent=event.isTrusted'>Press</button><input type='password' value='never-return'><table><thead><tr><th>State</th><th>ID</th></tr></thead><tbody><tr><td>待機</td><td>Songbird</td></tr></tbody></table>" },
             ]
             let server = fork { serve_fixture(fd, pages) }
             let result = try p.engine.open_tab(tab, "http://127.0.0.1:$port/", .None)
@@ -209,6 +209,22 @@ test "WebKit frame tree reads and trusted actions bind the exact tab document an
         let args = "{\"tab_id\":\"$tab\",\"frame_id\":\"$id\""
         assert frame_call(mut p, "get_page_text", "$args}")?.contains("Child content")
         assert !frame_call(mut p, "get_page_text", top)?.contains("Child content")
+        let other = frames.at(2)?.get("frame_id")?.as_str() ?? ""
+        for tool in ["get_page_text","read_table"] {
+            let first = frame_call(mut p,tool,"$args,\"limit\":1}")?
+            let token = std.json.Cursor.new(first).field("mutation_gen")?.as_u64()?
+            let continuation = ",\"offset\":1,\"mutation_gen\":$token}"
+            let _ = frame_call(mut p,tool,"$args$continuation")?
+            let wrong = "{\"tab_id\":\"$tab\",\"frame_id\":\"$other\"$continuation"
+            let .Err(refused) = call(mut p,tool,wrong,"other-frame") else { assert false; return }
+            assert refused.code == "stale_revision"
+        }
+        let selected = frame_call(mut p,"read_table","$args,\"columns\":[\"ID\",\"State\"]}")?
+        assert selected.contains("\"headers\":[\"ID\",\"State\"]") && selected.contains("\"cells\":[\"Songbird\",\"待機\"]")
+        let rev = std.json.Cursor.new(selected).field("mutation_gen")?.as_u64()?
+        let cross = "{\"tab_id\":\"$tab\",\"frame_id\":\"$other\",\"columns\":[\"ID\",\"State\"],\"offset\":1,\"mutation_gen\":$rev}"
+        let .Err(wrong_frame) = call(mut p,"read_table",cross,"wrong-frame") else { assert false; return }
+        assert wrong_frame.code == "stale_revision"
         let handles = frame_call(mut p, "get_element_handles", "$args}")?
         let button = role_handle(handles, "button")
         assert !handles.contains("never-return") && crab.browser.handle_frame(button) == id
@@ -262,6 +278,11 @@ test "WebKit frame tree reads and trusted actions bind the exact tab document an
         let .Err(otp) = call(mut p, "get_field", "{\"tab_id\":\"$tab\",\"selector\":\"#pw\"}", "otp") else { assert false; return }
         assert otp.code == "forbidden_field"
         let field = "$args,\"selector\":\"#value\""
+        let scoped = call(mut p,"set_field","$field,\"value\":\"scoped\",\"afterActionReturn\":{\"selector\":\"h1\",\"fields\":[\"text\"]}}","return-frame")?
+        let projection = after_action_data(scoped)?
+        assert projection.get("frame_id")?.as_str()==.Some(id.clone())
+        let heading = projection.get("items")?.at(0)?
+        assert heading.len()==1 && heading.get("text")?.as_str()==.Some("Child content")
         let checked_field = "$field,\"value\":\"changed\",\"expect\":{\"field_value\":{\"selector\":\"#value\",\"value\":\"changed\"}}}"
         let changed = call(mut p,"set_field",checked_field,"check-frame")?
         assert changed.data.contains("changed") && changed.outcome is .Some(o) && o.expectation is .Some(c) && c.met

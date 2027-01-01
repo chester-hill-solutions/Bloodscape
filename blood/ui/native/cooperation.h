@@ -121,7 +121,8 @@ static void ReviewTabConsent(CrabWindowController *ui, BOOL handback) {
     NSTextField *note = nil;
     if (handback) {
         sheet.messageText = @"Hand this tab back?";
-        sheet.informativeText = [NSString stringWithFormat:@"%@ must read this tab at %@ again before acting. Only this session receives your note.", WriterLabel(recipient), origin];
+        sheet.informativeText = [NSString stringWithFormat:@"%@ must read this tab at %@ again before acting. Only this session receives your note. %@",
+            WriterLabel(recipient), origin, SiteEffectWarning];
         note = [[NSTextField alloc] initWithFrame:NSMakeRect(0,0,360,24)];
         note.placeholderString = note.accessibilityLabel = @"Note (optional)";
         sheet.accessoryView = note;

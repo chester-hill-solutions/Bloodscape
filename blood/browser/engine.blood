@@ -129,6 +129,8 @@ priv struct TextReply {
     pub text: str = ""
     pub truncated: bool = false
     pub total_bytes: u64 = 0
+    pub mutation_gen: u64 = 0
+    pub invalid_offset: bool = false
 }
 
 @derive(std.Json, std.Eq, std.Show)
@@ -194,6 +196,8 @@ pub struct PageText {
     pub text: str
     pub truncated: bool = false
     pub total_bytes: u64 = 0
+    pub mutation_gen: u64 = 0
+    pub invalid_offset: bool = false
 }
 
 pub struct Engine {
@@ -201,6 +205,7 @@ pub struct Engine {
     pub download_directory: str = ""
     pub permission_store: str
     pub permission_scope: str
+    pub guarded_outline: bool = false
 }
 
 pub fn native_profile_uuid(storage_id: str) -> str {
@@ -647,9 +652,18 @@ priv fn send_input(mut e: Engine, tab: str, action: str, handle: str, fields: st
     InputResult { page, point:reply.value }
 }
 
+pub struct MenuGuard {
+    pub selector: str
+    pub limit: u64
+    pub name: str
+}
+
 pub fn Engine.click(mut e: Engine, tab_id: str, handle: str, count: u64 = 1,
-        point: Option<(f64,f64)> = .None) -> InputResult needs { kit.Native } fails { EngineError } {
+        point: Option<(f64,f64)> = .None, guard: Option<MenuGuard> = .None) -> InputResult needs { kit.Native } fails { EngineError } {
     let fields = if point is .Some((x,y)) { ",\"x\":$x,\"y\":$y" } else { "" }
+    if guard is .Some(menu) {
+        fields.push(",\"menuSelector\":${quoted(menu.selector)},\"menuName\":${quoted(menu.name)},\"limit\":${menu.limit}")
+    }
     send_input(mut e, tab_id, if count == 2 { "double_click" } else { "click" }, handle, fields)?
 }
 
@@ -777,7 +791,7 @@ pub fn Engine.evaluate_value(e: Engine, tab_id: str, expression: str, frame: str
     reply.value
 }
 
-pub fn Engine.page_text(mut e: Engine, tab_id: str, frame: str = "") -> PageText needs { kit.Native } fails { EngineError } {
+pub fn Engine.page_text(mut e: Engine, tab_id: str, frame: str = "", offset: Option<u64> = .None, limit: u64 = 1048576, include_options: bool = false) -> PageText needs { kit.Native } fails { EngineError } {
     let meta = match tab_by_id(e.clone(), tab_id.clone()) {
         .Some(t) => t
         .None => fail .NoSuchTab { id: tab_id.clone() }
@@ -785,7 +799,10 @@ pub fn Engine.page_text(mut e: Engine, tab_id: str, frame: str = "") -> PageText
     let sargs = "{\"tabId\":"
     sargs.push(quoted(meta.item_id.clone()))
     sargs.push(frame_args(frame))
-    sargs.push(",\"maxBytes\":1048576}")
+    if offset is .Some(start) {
+        sargs.push(",\"offset\":$start,\"includeOptionLists\":$include_options")
+    }
+    sargs.push(",\"maxBytes\":$limit}")
     let sresp = kit.call("preview_text", sargs)
     match map_error(sresp.clone(), "text", "") {
         .Some(err) => fail err
@@ -802,6 +819,8 @@ pub fn Engine.page_text(mut e: Engine, tab_id: str, frame: str = "") -> PageText
         text: reply.text.clone(),
         truncated: reply.truncated,
         total_bytes: reply.total_bytes,
+        mutation_gen: reply.mutation_gen,
+        invalid_offset: reply.invalid_offset,
     }
 }
 
@@ -850,17 +869,22 @@ pub fn Engine.set_zoom(mut e: Engine, tab_id: str, factor: f64) -> TabState need
 }
 
 pub fn Engine.dom_outline_json(e: Engine, tab_id: str, frame: str = "", max_nodes: u64 = 400, detailed: bool = false) -> str needs { kit.Native } fails { EngineError } {
-    let expr = "(() => { const max = $max_nodes, detailed = ${std.json.encode(detailed)};"
+    let guarded = detailed && e.guarded_outline
+    let expr = "(() => { const max = $max_nodes, detailed = ${std.json.encode(detailed)}, guarded = ${std.json.encode(guarded)};"
     expr.push(r#"
         const headings=[], links=[], nodes=[];
         const walker = document.createTreeWalker(document,NodeFilter.SHOW_ELEMENT);
         const encoder = new TextEncoder();
         let count=0, scanned=0, bytes=0, truncated=false;
+        let intact=guarded && document.readyState==='complete' && window===window.top;
         for(let el; (el=walker.nextNode());) {
           if (++scanned>20000) { truncated=true; break; }
           const tag=el.localName;
-          if (['script','style','template','noscript'].includes(tag) || !el.getClientRects().length ||
-              getComputedStyle(el).visibility!=='visible') continue;
+          if (['script','style','template','noscript'].includes(tag)) continue;
+          if (!el.getClientRects().length || getComputedStyle(el).visibility!=='visible') {
+            if (guarded && ['button','table','thead','tbody','tr','th','td'].includes(tag)) intact=false;
+            continue;
+          }
           const heading=/^h[1-6]$/.test(tag), link=tag==='a' && typeof el.href==='string' && el.hasAttribute('href');
           if (!detailed && !heading && !link) continue;
           if (count>=max) { truncated=true; break; }
@@ -869,6 +893,13 @@ pub fn Engine.dom_outline_json(e: Engine, tab_id: str, frame: str = "", max_node
             if (n.nodeType===Node.TEXT_NODE) text+=n.data.slice(0,200);
           }
           const r=el.getBoundingClientRect();
+          // In the disposable audit session, retain button availability and
+          // reject clipped or composite cells in this same bounded traversal.
+          if (guarded && tag==='button' && (el.closest('[inert],:disabled,[aria-disabled=true i]') ||
+              document.elementFromPoint(r.left+r.width/2,r.top+r.height/2)!==el)) intact=false;
+          if (guarded && (tag==='th'||tag==='td') && (el.childNodes.length!==1 ||
+              el.firstChild.nodeType!==Node.TEXT_NODE || el.firstChild.length>200 ||
+              r.width<=0 || r.height<=0)) intact=false;
           const node={tag,id:el.id.slice(0,256),classes:[...el.classList].slice(0,12).map(s=>s.slice(0,80)),
             role:(el.getAttribute('role')||'').slice(0,96),label:(el.getAttribute('aria-label')||'').slice(0,256),
             text:text.trim().slice(0,200),box:{x:r.x,y:r.y,width:r.width,height:r.height}};
@@ -883,7 +914,8 @@ pub fn Engine.dom_outline_json(e: Engine, tab_id: str, frame: str = "", max_node
         }
         const url=new URL(location.href); url.username=''; url.password='';
         return {title:document.title.slice(0,4096),lang:document.documentElement?.lang||'',url:url.href.slice(0,8192),
-          headings,links,...(detailed?{nodes}:{}),node_count:count,truncated,viewport:{width:innerWidth,height:innerHeight}};
+          headings,links,...(detailed?{nodes}:{}),...(guarded?{intact}:{}),
+          node_count:count,truncated,viewport:{width:innerWidth,height:innerHeight}};
       })()"#)
     let value = Engine.evaluate_value(e, tab_id, expr, frame, true)?
     std.json.encode(value)
@@ -940,6 +972,11 @@ pub struct DocumentObservation {
     pub rows: u64 = 0
     pub generation: u64 = 0
     pub quiet_for_ms: u64 = 0
+    /// Compact JSON object `{items:[...],truncated:boolean}`. Handles
+    /// are included only when requested.
+    pub projection: str = ""
+    /// JSON array of document-local node identities, independent of text.
+    pub signature: str = ""
 }
 
 @derive(std.Json)
@@ -954,6 +991,8 @@ pub struct ObservationQuery {
     pub expected: Option<str> = .None
     pub frame: str
     pub budget_ms: u64
+    pub fields: Vec<str> = []
+    pub limit: u64 = 10
 }
 
 /// One bounded sample. A missing document observation during a provisional
@@ -968,6 +1007,9 @@ pub fn Engine.observe(mut e: Engine, tab_id: str, query: ObservationQuery) -> (T
     }
     let args = "{\"tabId\":${quoted(tab_id)},\"condition\":${quoted(query.condition)},\"value\":${quoted(query.selector)}"
     if query.expected is .Some(value) { args.push(",\"expected\":${quoted(value)}") }
+    if query.condition == "projection" {
+        args.push(",\"fields\":${std.json.encode(query.fields)},\"limit\":${query.limit}")
+    }
     args.push(frame_args(query.frame))
     args.push(",\"sample\":true,\"timeoutMs\":${query.budget_ms}}")
     let resp = kit.call("preview_wait_for", args)

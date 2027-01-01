@@ -72,7 +72,7 @@ priv fn observation_error(e: crab.browser.EngineError) -> ProviderError {
     // An engine diagnostic can contain the selector. Keep postcondition
     // failures independent of page-supplied text and the expected value.
     match e {
-        .InvalidSelector { .. } => provider_error("invalid_selector", "The CSS selector in expect is invalid.")
+        .InvalidSelector { .. } => provider_error("invalid_selector", "The observation's CSS selector is invalid.")
         .NotATable | .NoSuchFrame | .StaleAuthority | .FreshReadRequired | .OriginChanged | .PersonBusy => map_engine_error(e)
         _ => provider_error("unavailable", "The browser could not check the requested result.")
     }
@@ -91,7 +91,11 @@ priv fn check_issue(issue: str) -> ProviderError {
 // effect may still cause an asynchronous change, but a condition that was
 // already met cannot turn that unchanged click into a successful one.
 priv fn prepare_observation(call: CallContext, args: Map<str, std.json.Value>, tab: str, frame: str,
-        share: Option<crab.state.CooperationShare>, check: Option<Expectation>, started_ms: f64) -> Option<PageWait> needs { std.sys.Clock } fails { ProviderError } {
+        share: Option<crab.state.CooperationShare>, check: Option<Expectation>, scope: Option<ReturnScope>, started_ms: f64) -> Option<PageWait> needs { std.sys.Clock } fails { ProviderError } {
+    if scope is .Some(s) {
+        return .Some(PageWait { call:call.clone(), tab:tab.clone(), frame:frame.clone(), share_key:.None,
+            condition:"projection", scope:scope.clone(), started_ms, budget:s.timeout_ms * 1000000 })
+    }
     let navigation = call.tool == "navigate"
     let quiet = navigation && arg_str(args, "wait_for") == .Some("content_quiet")
     if !quiet && check.is_none() { return .None }
@@ -115,6 +119,14 @@ priv fn action_tab(mut p: LocalProvider, call: CallContext, raw: str, mut follow
     let lazy = crab.browser.tab_index(p.engine,tab).is_none()
     ensure_engine_tab(mut p,tab)
     let w = std.mem.replace(mut follow,.None) ?? return tab
+    if w.scope is .Some(scope) {
+        errdefer { if lazy { let _ = p.engine.close_tab(tab) } }
+        let d = initial_projection(mut p,scope,tab,w.frame)?
+        if wait_refusal(p,w,load_provider_cooperation(p)) is .Some(e) { fail e }
+        w.frame = d.document_id.clone()
+        w.doc = .Some(move d)
+        w.can_observe_change = true
+    }
     if w.check is .Some(c) {
         let navigation = call.tool == "navigate"
         let gesture = call.tool == "click" || call.tool == "click_at" || call.tool == "press_key"

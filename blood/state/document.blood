@@ -1149,14 +1149,8 @@ pub fn active_item(doc: Workspace, window_id: crab.protocol.StableId) -> Option<
         .Some(i) => i
         .None => return .None
     }
-    find_item_in_space(space, space.content[pi].item_id.raw_value.clone())
-    let item_id = doc.windows[wi].spaces[si].content[pi].item_id.raw_value.clone()
-    match item_location(doc, item_id) {
-        .Some((_, _, tier, idx)) => {
-            let wi2 = wi
-            let si2 = si
-            space_item(doc.windows[wi2].spaces[si2].clone(), tier, idx)
-        }
+    match find_item_in_space(space, space.content[pi].item_id.raw_value) {
+        .Some((tier, idx)) => space_item(space, tier, idx)
         .None => .None
     }
 }

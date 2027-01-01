@@ -180,9 +180,10 @@ priv fn http_background(mut p: LocalProvider, mut sessions: Map<str, HttpSession
             }
             clients.insert(post.key, post)
         }
+        let notes: Vec<str> = []
+        poll_watches(mut p,session.state.session_id,coop,mut notes)
         if session.stream != 0 {
             if clients.remove(session.stream) is .Some(stream) {
-                let notes: Vec<str> = []
                 drain_notices(mut p, session.state.session_id, coop, mut notes)
                 notify_turns(p, mut session.state, mut notes, coop)
                 for line in notes { http.sse_event(mut stream.outbox, "message", "", line) }

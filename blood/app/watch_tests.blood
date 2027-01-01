@@ -1,0 +1,137 @@
+namespace crab.app
+
+priv fn watch_test_session(mut p: LocalProvider, id: str, observer: bool = false) -> McpState needs { std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Clock, kit.Native } {
+    let state = McpState.new()
+    state.session_id = id.clone()
+    state.read_only = observer
+    let support = p.support_dir.clone()
+    let response = mcp_handle_line(mut p, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}", mut state, support)
+    assert response.contains("serverInfo")
+    state
+}
+
+priv fn watch_test_data(reply: str) -> str needs { std.sys.Stdio } fails { std.json.Bad, std.NotFound } {
+    if !reply.contains("\"data\"") || reply.contains("\"isError\":true") {
+        std.sys.Stdio.eprintln("Watch fixture reply: $reply")
+    }
+    let envelope = std.json.Value.parse(reply)?
+    let result = envelope.get("result")?
+    let structured = result.get("structuredContent")?
+    structured.get("data")?.as_str() ?? ""
+}
+
+priv fn watch_test_rpc(name: str, args: str, id: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${std.json.encode(id)},\"method\":\"tools/call\",\"params\":{\"name\":${std.json.encode(name)},\"arguments\":$args}}"
+}
+
+test "watch_page starts in an initialized MCP session, coalesces snapshots, notifies privately, and stops" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        provide { std.sys.Clock.Test } {
+            let writer = watch_test_session(mut p, "watch-writer")
+            let observer = watch_test_session(mut p, "watch-observer", true)
+            let tab = "si_agent"
+            let _ = p.engine.open_tab(tab, "about:blank", .None)?
+            defer p.engine.close_tab(tab)
+            let _ = p.engine.evaluate_value(tab, r#"document.body.innerHTML='<button id="save">Save</button>'"#)?
+            let start = watch_test_rpc("watch_page", "{\"operation\":\"start\",\"tab_id\":\"si_agent\",\"selector\":\"#save\",\"fields\":[\"handle\",\"role\",\"name\",\"text\",\"checked\",\"disabled\"]}", "start")
+            let started = mcp_handle_line(mut p, start, mut writer, "")
+            assert started.contains("watch_id")
+            let data = watch_test_data(started)?
+            let decoded = std.json.Value.parse(data)?
+            let watch_id = decoded.get("watch_id")?.as_str() ?? ""
+            assert !watch_id.is_empty() && decoded.get("version")?.as_u64() == .Some(0)
+            assert data.contains("\"items\":[") && data.contains("\"truncated\":false")
+            let items = decoded.get("items")?
+            if items.len() != 1 { std.sys.Stdio.eprintln("Watch fixture initial sample: $data") }
+            assert items.len() == 1
+            let initial = items.at(0)?
+            assert initial.get("role")?.as_str() == .Some("button")
+            assert initial.get("text")?.as_str() == .Some("Save")
+
+            // A second, independently initialized MCP session cannot use the
+            // writer's watch id, even though both sessions can see the same tab.
+            let foreign = watch_test_rpc("watch_page", "{\"operation\":\"latest\",\"watch_id\":${std.json.encode(watch_id)}}", "foreign")
+            let refused = mcp_handle_line(mut p, foreign, mut observer, "")
+            assert refused.contains("no_such_watch")
+
+            let _ = p.engine.evaluate_value(tab, "document.querySelector('#save').textContent='Saved once'")?
+            std.sys.Clock.Test.advance(std.time.nanos(200000000))
+            let _ = mcp_background(mut p, mut writer, crab.state.CooperationFile {})
+            let _ = p.engine.evaluate_value(tab, "document.querySelector('#save').textContent='Saved final'")?
+            std.sys.Clock.Test.advance(std.time.nanos(200000000))
+            assert mcp_background(mut p, mut writer, crab.state.CooperationFile {}).is_empty()
+            std.sys.Clock.Test.advance(std.time.nanos(200000000))
+            let messages = mcp_background(mut p, mut writer, crab.state.CooperationFile {})
+            assert messages.len() == 1
+            assert messages[0].contains("notifications/crab/watch_changed")
+            assert messages[0].contains(watch_id) && messages[0].contains("\"version\":1")
+            // The event is session-private: draining another live session
+            // cannot observe the writer's change notification.
+            assert mcp_background(mut p, mut observer, crab.state.CooperationFile {}).is_empty()
+
+            // latest is a direct read from the watch record, not an outbox
+            // dequeue, so it remains available after the notification was sent.
+            let latest = watch_test_rpc("watch_page", "{\"operation\":\"latest\",\"watch_id\":${std.json.encode(watch_id)}}", "latest")
+            let latest_reply = mcp_handle_line(mut p, latest, mut writer, "")
+            let latest_data = watch_test_data(latest_reply)?
+            assert latest_data.contains("\"version\":1") && latest_data.contains("Saved final")
+
+            let stop = watch_test_rpc("watch_page", "{\"operation\":\"stop\",\"watch_id\":${std.json.encode(watch_id)}}", "stop")
+            let stopped = mcp_handle_line(mut p, stop, mut writer, "")
+            assert watch_test_data(stopped)?.contains("\"stopped\":true")
+            let after_stop = mcp_handle_line(mut p, latest, mut writer, "")
+            assert after_stop.contains("no_such_watch")
+
+            let expiring = watch_test_rpc("watch_page", "{\"operation\":\"start\",\"tab_id\":\"si_agent\",\"selector\":\"#save\",\"ttl_ms\":1000}", "expiring")
+            let expiry_reply = mcp_handle_line(mut p, expiring, mut writer, "")
+            let expiry_id = std.json.Value.parse(watch_test_data(expiry_reply)?)?.get("watch_id")?.as_str() ?? ""
+            assert !expiry_id.is_empty()
+            std.sys.Clock.Test.advance(std.time.nanos(1100000000))
+            let expired = watch_test_rpc("watch_page", "{\"operation\":\"latest\",\"watch_id\":${std.json.encode(expiry_id)}}", "expired")
+            assert mcp_handle_line(mut p, expired, mut writer, "").contains("no_such_watch")
+            assert p.watches.is_empty()
+
+            let navigating = watch_test_rpc("watch_page", "{\"operation\":\"start\",\"tab_id\":\"si_agent\",\"selector\":\"#save\"}", "navigating")
+            let nav_reply = mcp_handle_line(mut p, navigating, mut writer, "")
+            let nav_id = std.json.Value.parse(watch_test_data(nav_reply)?)?.get("watch_id")?.as_str() ?? ""
+            assert !nav_id.is_empty()
+            let old_frame = decoded.get("frame_id")?.as_str() ?? ""
+            assert !old_frame.is_empty()
+            let page = p.engine.navigate(tab, "about:blank")?
+            assert !page.loading
+            std.sys.Clock.Test.advance(std.time.nanos(100000000))
+            let _ = mcp_background(mut p, mut writer, crab.state.CooperationFile {})
+            assert p.watches.is_empty()
+            let _ = p.engine.evaluate_value(tab, "document.body.innerHTML='<button id=save>New</button>'")?
+            // A same-URL navigation must give the observer a different
+            // isolated document. Check readiness before testing outbox loss.
+            let (_, replacement) = p.engine.observe(tab,crab.browser.ObservationQuery {
+                condition:"selector", selector:"#save", frame:"", budget_ms:1000 })?
+            assert replacement.is_some()
+            let fresh = replacement ?? fail std.NotFound {}
+            assert fresh.matched && fresh.ready == "complete" && fresh.document_id != old_frame
+            let _ = p.event_outboxes.remove(observer.session_id)
+            let observed = watch_test_data(mcp_handle_line(mut p,start,mut observer,""))?
+            assert std.json.Value.parse(observed)?.get("frame_id")?.as_str() == .Some(fresh.document_id.clone())
+            assert observed.contains("New")
+            let observer_id = std.json.Value.parse(observed)?.get("watch_id")?.as_str() ?? ""
+            let _ = p.engine.evaluate_value(tab, "document.querySelector('#save').textContent='Without push'")?
+            let fallback = watch_test_rpc("watch_page", "{\"operation\":\"latest\",\"watch_id\":${std.json.encode(observer_id)}}", "recover")
+            let reply = mcp_handle_line(mut p,fallback,mut observer,"")
+            let recovered = std.json.Value.parse(watch_test_data(reply)?)?
+            assert recovered.get("watch_id")?.as_str() == .Some(observer_id)
+            assert recovered.get("frame_id")?.as_str() == .Some(fresh.document_id)
+            assert recovered.get("items")?.at(0)?.get("text")?.as_str() == .Some("Without push")
+            let revoked = crab.state.CooperationFile { person_tabs:["si_agent"] }
+            assert mcp_background(mut p,mut observer,revoked).is_empty()
+            assert p.watches.is_empty()
+            for _ in 0..4 { assert mcp_handle_line(mut p,start,mut writer,"").contains("watch_id") }
+            assert mcp_handle_line(mut p,start,mut writer,"").contains("busy")
+            assert p.watches.len() == 4
+            disconnect_client(mut p, writer.session_id)
+            disconnect_client(mut p, observer.session_id)
+            assert p.watches.is_empty()
+        }
+    }
+}

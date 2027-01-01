@@ -911,6 +911,12 @@ static void TestAgentApproval(void) {
     };
     NSDictionary *first = card(@"agent", @"reviewed"), *second = card(@"second", @"next");
     NSDictionary *queue = @{@"requests":@[first,second]};
+    NSMutableDictionary *expired = [first mutableCopy], *old = [first[@"request"] mutableCopy];
+    old[@"expiresAt"] = @1;
+    expired[@"request"] = old;
+    CHECK(WritePrivateJSON(AgentApprovalPath(), (@{@"requests":@[expired]})));
+    RefreshAgentMode(two);
+    CHECK(!two->_approvalRows.count && !two->_approvalSheet);
     CHECK(WritePrivateJSON(AgentApprovalPath(), queue));
     CHECK([ReadJSONFile(AgentApprovalPath()) isEqual:queue]);
     void (^review)(void) = ^{
@@ -919,7 +925,10 @@ static void TestAgentApproval(void) {
         Choose(two->_window, ^{ [two showAgents:two->_agentButton]; });
         CHECK(confirmation && two->_approvalSheet == confirmation && !one->_approvalSheet);
         CHECK(!ShellMayEdit());
-        CHECK([confirmation.informativeText containsString:@"https://example.test"]);
+        CHECK([confirmation.informativeText containsString:@"Origin: https://example.test"]);
+        CHECK([confirmation.informativeText containsString:@"Requested action: fill_secret"]);
+        CHECK([confirmation.informativeText containsString:@"Exact target and site outcome unavailable."]);
+        CHECK([confirmation.informativeText containsString:@"Allow Once permits a single attempt."]);
         CHECK(confirmation.buttons.count == 2 && [confirmation.buttons[0].title isEqual:@"Allow Once"]);
         [confirmation layout];
         CHECK(confirmation.window.defaultButtonCell != confirmation.buttons[0].cell);
@@ -1302,6 +1311,26 @@ static void TestDelayedCommands(void) {
 }
 
 static void TestPersonWorkTransitions(void);
+static id ReviewControl(NSView *view, SEL action);
+static BOOL TabKey(NSWindow *window, NSString *key, NSEventModifierFlags flags);
+
+static void CheckWorkAdvice(NSTextView *view) {
+    [view.window.contentView layoutSubtreeIfNeeded];
+    NSLayoutManager *layout = view.layoutManager;
+    [layout ensureLayoutForTextContainer:view.textContainer];
+    NSRange advice = [view.string rangeOfString:WorkAdvice];
+    CHECK(advice.location != NSNotFound);
+    NSRange glyphs = [layout glyphRangeForCharacterRange:advice actualCharacterRange:NULL];
+    NSRect rect = [layout boundingRectForGlyphRange:glyphs inTextContainer:view.textContainer];
+    NSRect visible = view.enclosingScrollView.documentVisibleRect;
+    printf("Work advice: %.0f × %.0f pt viewport, advice ends at %.0f pt.\n",
+        NSWidth(visible), NSHeight(visible), NSMaxY(rect) + view.textContainerOrigin.y);
+    CHECK(NSMinY(visible) == 0);
+    CHECK(NSMaxY(rect) + view.textContainerOrigin.y <= NSHeight(visible));
+    CHECK(NSMaxX(rect) + view.textContainerOrigin.x <= NSWidth(visible));
+    CHECK(view.enclosingScrollView.hasVerticalScroller);
+}
+
 static void TestWorkReplies(void) {
     TestPersonWorkTransitions();
     CrabWindowController *ui = WindowWithID(@"one"), *other = WindowWithID(@"two");
@@ -1354,6 +1383,8 @@ static void TestWorkReplies(void) {
     CHECK(![PendingCommand(@"work_sync")[@"acknowledge"] boolValue]);
     CompleteCommand(@{@"items":@[item], @"attention":@1});
     CHECK([ui->_sideWorkPicker.selectedItem.representedObject isEqual:item]);
+    CHECK([ui->_sideWorkText.string containsString:@"Your decision\nApprove, request changes or discard this claim."]);
+    CHECK([ui->_sideWorkText.string containsString:@"Agent report · Claim 1 · Unverified"]);
     NSRange selection = [ui->_sideWorkText.string rangeOfString:@"A first reply"];
     CHECK(selection.location != NSNotFound);
     ui->_sideWorkText.selectedRange = selection;
@@ -1365,6 +1396,9 @@ static void TestWorkReplies(void) {
     CHECK([ui->_sideWorkPicker.selectedItem.representedObject isEqual:item]);
     CHECK(NSEqualRanges(ui->_sideWorkText.selectedRange, selection));
     NSMenu *menu = [ui sideWorkMenu];
+    CHECK([menu.itemArray.firstObject.title isEqual:@"Check Result…"]);
+    CHECK([ui->_sideWorkText.string hasPrefix:@"Site outcome unverified · No referenced pages"]);
+    CheckWorkAdvice(ui->_sideWorkText);
     NSMenuItem *staleDecision = [menu itemWithTitle:@"Approve"];
     NSMenuItem *staleOpen = [menu itemWithTitle:@"Open in Library…"];
     CHECK(staleDecision && staleOpen);
@@ -1372,22 +1406,121 @@ static void TestWorkReplies(void) {
     CHECK(![ui->_sideWorkPicker.selectedItem.representedObject isEqual:item]);
     Choose(ui->_window, ^{ [ui sideVerdict:staleDecision]; });
     CHECK([ui->_reviewSheet.informativeText containsString:item[@"title"]]);
+    CHECK(!ui->_reviewSheet.buttons.firstObject.keyEquivalent.length && [ui->_reviewSheet.informativeText containsString:WorkAdvice]);
     AnswerPicker(ui->_window, NSAlertSecondButtonReturn);
     Method order = class_getInstanceMethod(NSWindow.class, @selector(makeKeyAndOrderFront:));
     IMP capture = imp_implementationWithBlock(^(NSWindow *panel, id sender) {
-        CHECK(!sender && panel == ui->_libraryPanel);
+        CHECK(!sender && (panel == ui->_libraryPanel || panel == ui->_observationPanel));
     });
     IMP original = method_setImplementation(order,capture);
     NSString *libraryKind = ui->_libraryKind, *query = ui->_libraryQuery;
+    CrabWindowController *front = FrontWindow();
+    BindWindowCommands(ui);
+    Choose(ui->_window, ^{
+        CHECK(TabKey(ui->_window,@"w",NSEventModifierFlagCommand | NSEventModifierFlagOption));
+    });
+    CHECK([ui->_libraryKind isEqual:@"work"] && PendingCommand(@"work_sync"));
+    CompleteCommand(@{@"items":@[item], @"attention":@2});
+    BindWindowCommands(front);
     Choose(ui->_window, ^{ [ui openSideClaim:staleOpen]; });
     CHECK([DisplayedWork(ui) isEqual:item]);
     CHECK(PendingCommand(@"work_sync"));
     CompleteCommand(@{@"items":@[item], @"attention":@2});
+    CHECK([ui->_workDetailText.accessibilityLabel isEqual:@"Work summary and decision"]);
+    CHECK([ui->_workDetailText.string containsString:@"Your decision"]);
+    CHECK([ui->_workDetailText.string containsString:@"Approval records your review"]);
+    // No foreground window: the harness intercepts orderBack:.
+    NSURL *beforeURL = gViews[ui->_activeTab].URL;
+    NSString *selectedTab = ui->_activeTab;
+    NSDictionary *control = LoadCooperationRoot();
+    NSResponder *focus = ui->_window.firstResponder;
+    CHECK([ui->_workDetailText.string hasPrefix:@"Site outcome unverified"] && [ui->_workDetailText.string containsString:WorkAdvice]);
+    CheckWorkAdvice(ui->_workDetailText);
+    CHECK([ui->_workCheckButton.accessibilityHelp containsString:@"separate action"]);
+    NSEvent *inspectKey = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:NSEventModifierFlagCommand | NSEventModifierFlagOption timestamp:NSProcessInfo.processInfo.systemUptime
+        windowNumber:ui->_libraryPanel.windowNumber context:nil characters:@"i" charactersIgnoringModifiers:@"i"
+        isARepeat:NO keyCode:34];
+    CHECK([ui->_workCheckButton performKeyEquivalent:inspectKey]);
+    CHECK(!gUiRequest && !gWorkObservationTokens[item[@"id"]] && [control isEqual:LoadCooperationRoot()]);
+    CHECK(ui->_window.firstResponder == focus && [selectedTab isEqual:ui->_activeTab] && [beforeURL isEqual:gViews[selectedTab].URL]);
+    CHECK([ui->_observationText.string containsString:@"no referenced pages"]);
+    CHECK([ui->_observationText.accessibilityLabel isEqual:@"Check Result · Local page text"]);
+    CHECK([ui->_observationPhrase.accessibilityLabel isEqual:@"Find text on the page"]);
+    CHECK([ui->_observationPhrase.accessibilityHelp containsString:@"only means"]);
+    CHECK([ui->_observationClaim.stringValue containsString:@"Awaiting your review"]);
+    CHECK([ui->_observationStatus.stringValue containsString:@"current control"]);
+    NSView *panel = ui->_observationPanel.contentView;
+    NSButton *check = ReviewControl(panel, @selector(runWorkCheck:));
+    CHECK(!check.enabled && check.target == ui && [check.title isEqual:@"Check Result"]);
+    CHECK([check.accessibilityHelp containsString:@"cannot confirm"] && !ui->_observationPhrase.enabled);
+    CHECK([check.keyEquivalent isEqual:@"\r"] || ui->_observationPanel.defaultButtonCell == check.cell);
+    NSButton *closeCheck = ReviewControl(panel, @selector(closeObservation:));
+    CHECK(closeCheck.enabled && closeCheck.target == ui && [closeCheck.keyEquivalent isEqual:@"\e"] &&
+          [closeCheck.title isEqual:@"Close"]);
+    CHECK(!WorkObservationForWork(item));
+    CHECK(ui->_observationPanel.initialFirstResponder == ui->_observationText);
+    CHECK(ui->_observationPhrase.nextKeyView == check && check.nextKeyView == closeCheck);
+    NSRect start = ui->_observationPanel.frame;
+    for (NSValue *size in @[[NSValue valueWithSize:start.size], [NSValue valueWithSize:ui->_observationPanel.minSize]]) {
+        [ui->_observationPanel setFrame:(NSRect){start.origin,size.sizeValue} display:NO];
+        [panel layoutSubtreeIfNeeded];
+        CHECK(NSContainsRect(panel.bounds,check.frame) && NSContainsRect(panel.bounds,closeCheck.frame));
+        CHECK(!NSIntersectsRect(check.frame,ui->_observationPhrase.frame));
+        CHECK(NSHeight(ui->_observationText.enclosingScrollView.frame) > 75);
+        CHECK(NSHeight(ui->_observationClaim.frame) >= ui->_observationClaim.fittingSize.height-1);
+        NSSize needed = [ui->_observationClaim.cell cellSizeForBounds:NSMakeRect(0,0,NSWidth(ui->_observationClaim.bounds),1000)];
+        CHECK(needed.height <= NSHeight(ui->_observationClaim.bounds)+1);
+        CHECK(NSWidth(ui->_observationStatus.bounds) >= ui->_observationStatus.fittingSize.width-1);
+        CHECK(NSWidth(check.bounds) >= check.fittingSize.width-1 && NSWidth(closeCheck.bounds) >= closeCheck.fittingSize.width-1);
+        printf("Check Result: %.0f × %.0f pt content, %.0f pt scroll area.\n",
+            NSWidth(panel.bounds), NSHeight(panel.bounds), NSHeight(ui->_observationText.enclosingScrollView.frame));
+        CHECK([ui->_observationClaim.stringValue containsString:WorkAdvice]);
+    }
+    [ui->_observationPanel setFrame:start display:NO];
+    [check performClick:nil];
+    CHECK([ui->_observationText.string containsString:@"Page text unavailable"]);
+    CHECK([ui->_observationText.string containsString:@"no referenced pages"]);
+    CHECK(!WorkObservationForWork(item) && !gUiRequest);
+    [closeCheck performClick:nil];
+    CHECK(!ui->_observationPanel.visible);
+    // Even with a referenced tab and sharing paused, opening a review must
+    // leave the original hold, document, draft and page-read token alone.
+    NSMutableDictionary *held = item.mutableCopy;
+    held[@"tabIDs"] = @[selectedTab];
+    held[@"state"] = @"drafted";
+    held[@"stalledAt"] = @1;
+    held[@"authorSessionID"] = @"private-writer-id";
+    CHECK(UpdateCooperation(^BOOL(NSMutableDictionary *root, NSMutableArray *shares) {
+        (void)shares;
+        root[@"paused"] = @YES;
+        return YES;
+    }));
+    NSDictionary *paused = LoadCooperationRoot();
+    NSNumber *document = gTabDocumentVersions[selectedTab];
+    NSString *draft = ui->_chatInput.stringValue;
+    PresentWorkInbox(ui,@{@"items":@[held], @"attention":@1});
+    CHECK([ui->_sideWorkText.string containsString:@"Agent disconnected"]);
+    NSMenuItem *inspect = [ui sideWorkMenu].itemArray.firstObject;
+    CHECK(inspect.action == @selector(workCheckResult:) && [inspect.accessibilityHelp containsString:@"separate action"]);
+    Choose(ui->_window, ^{ [ui workCheckResult:inspect]; });
+    CHECK(check.enabled && [ui->_observationText.string containsString:@"already open in this window"]);
+    CHECK(![ui->_observationClaim.stringValue containsString:@"private-writer-id"]);
+    CHECK(!gUiRequest && !gWorkObservationTokens[item[@"id"]] && [paused isEqual:LoadCooperationRoot()]);
+    CHECK([beforeURL isEqual:gViews[selectedTab].URL] && gTabDocumentVersions[selectedTab] == document);
+    CHECK([draft isEqual:ui->_chatInput.stringValue] && ui->_window.firstResponder == focus);
+    CHECK(WritePrivateJSON(CooperationFilePath(),control));
+    RefreshCooperation();
     gWorkStamp = nil;
     SyncWorkInbox(ui, NO);
     NSDictionary *changed = @{ @"id":item[@"id"], @"title":item[@"title"], @"summary":item[@"summary"],
         @"revision":@2, @"claimRevision":@2, @"state":@"approved", @"authorSessionID":@"agent" };
     CompleteCommand(@{@"items":@[changed, @{@"id":@"more", @"title":@"Another item", @"revision":@1}], @"attention":@2});
+    RefreshObservationPanel(ui);
+    CHECK(!check.enabled && [ui->_observationClaim.stringValue containsString:@"Review expired"]);
+    Choose(ui->_window, ^{ [ui workCheckResult:inspect]; });
+    CHECK(!check.enabled && !gUiRequest);
+    CHECK(!WorkObservationForWork(changed) && ![WorkDetail(ui, changed, NO).string containsString:@"Your decision"]);
     ui->_libraryKind = libraryKind;
     ui->_libraryQuery = query;
     RefreshLibraryTable(ui);
@@ -1425,6 +1558,11 @@ static void TestWorkReplies(void) {
     NSMutableDictionary *privateItem = [item mutableCopy];
     privateItem[@"id"] = @"work_private_kept_pt_private_test";
     privateItem[@"isPrivate"] = @YES;
+    CHECK([WorkDetail(ui, privateItem, YES).string containsString:@"Page checks are unavailable."]);
+    RefreshObservationPanel(ui);
+    CHECK(!check.enabled && ![ui->_observationText.string containsString:@"A first reply"]);
+    [ui workCheckResult:nil];
+    CHECK(!ui->_observationPanel.visible && !gUiRequest);
     keep();
     CHECK([PendingCommand(@"keep_reply")[@"is_private"] boolValue]);
     SelectTab(ui, @"saved");
@@ -1451,6 +1589,20 @@ static void TestWorkReplies(void) {
 }
 
 static void TestPersonWorkTransitions(void) {
+    // A verdict changes the record revision. Only another claim invalidates
+    // the person's local check when the author, scope and tabs are unchanged.
+    NSMutableDictionary *claim = [@{@"id":@"checked", @"authorSessionID":@"agent",
+        @"revision":@1, @"claimRevision":@1, @"submittedRevision":@1} mutableCopy];
+    NSMutableDictionary *check = [@{@"generation":WorkGeneration(claim)} mutableCopy];
+    StoreWorkObservation(claim[@"id"], check);
+    claim[@"revision"] = @2;
+    claim[@"state"] = @"changesRequested";
+    CHECK(WorkObservationForWork(claim) == check);
+    claim[@"revision"] = @3;
+    claim[@"claimRevision"] = @2;
+    CHECK(!WorkObservationForWork(claim));
+    [gWorkObservations removeObjectForKey:claim[@"id"]];
+
     NSDictionary *item = @{@"id":@"transition", @"state":@"drafted"};
     CHECK(WorkCanPersonTransition(item, @"discarded"));
     CHECK(!WorkCanPersonTransition(item, @"approved") && !WorkCanPersonTransition(item, @"done"));

@@ -1,6 +1,27 @@
 # crab-browser — architecture blueprint
 
-> **Architecture decision, 2026-11-15:** CrabScape’s application-owned implementation moves fully to Rust: Rune/Harbour UI, state and stores, CEF host/helpers/platform lifecycle, agent service and CLI. [MASTER-PLAN.md](MASTER-PLAN.md) owns current architecture, sequencing and acceptance. Retain CEF/Chromium and the engine/authority boundaries. Swift ownership diagrams, SwiftPM layering and implementation choices below are historical contract references; they do not prescribe a retained Swift owner, bridge or live fallback. Rust work is validated through Cargo and actual Rust behavior, without a Swift build/test prerequisite. Replaced Swift paths are retired as their Rust replacements are accepted; as of 2026-11-19 the Swift application is **removed from the tree** (git history at `897c114e`). Source paths named below are historical references to that implementation; the code that runs is `rust/`.
+## Current implementation
+
+The [Blood workspace](workspace.blood) builds `crab`. The [entry point](blood/app/main.blood)
+provides the native host and UI to all commands. The protocol, state and
+agent policy packages have no direct dependency on AppKit. The browser
+adapter reaches WebKit through [Native Kit](blood/native-kit/runtime/package.blood),
+and the [window host](blood/ui/package.blood) uses AppKit. Both supply macOS
+bindings only. CLI and MCP clients can work with background tabs on that host.
+
+The [Linux service](rust/crab-headless/README.md) runs Chromium in a separate
+Rust process. Its [stdio proxy](rust/crab-mcp/README.md) connects to that
+service or the earlier Rust desktop endpoint. Blood serves stdio directly
+with `crab mcp`. See [platforms and builds](README.md#platforms-and-builds)
+for the entry points.
+
+## Earlier architecture decisions
+
+The sections below record the Swift and Rust desktop designs, including
+the 2026-11-15 move to Rune/Harbour and CEF. The Swift application was
+removed in November 2026 (history at `897c114e`). The [Rust plan](MASTER-PLAN.md)
+records that implementation's milestones. See the [Blood reconciliation](blood/RECONCILIATION.md)
+for which behavioral contracts carry forward.
 
 This document records the architecture decisions for crab-browser: the engine, the state model,
 the domain model, and the build order. Each decision states the rationale that supports it here,

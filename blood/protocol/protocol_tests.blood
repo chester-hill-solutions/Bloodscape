@@ -2,9 +2,10 @@ namespace crab.protocol
 
 test "catalog contract" {
     let all = catalog()
-    assert all.len() == 77
+    assert all.len() == 78
     assert all[0].name == "list_windows"
-    assert all[73].name == "media_probe"
+    assert all[74].name == "media_probe"
+    assert capability_for_tool("watch_page") == .Some(.ReadPage)
     assert capability_for_tool("agent_cursor") == .Some(.ActPage)
     assert capability_for_tool("explain_last_action") == .Some(.ReadSidebar)
     assert capability_for_tool("set_muted") == .Some(.ActTabsOwn)
@@ -12,7 +13,7 @@ test "catalog contract" {
     for t in all.clone() { alpha.push(t.name.clone()) }
     alpha.sort()
     assert alpha[0] == "agent_cursor"
-    assert alpha[alpha.len() - 1] == "wait_for_selector"
+    assert alpha[alpha.len() - 1] == "watch_page"
     assert alpha.contains("list_bookmarks")
     for t in all.clone() {
         assert capability_for_tool(t.name) is .Some(_)
@@ -47,6 +48,56 @@ test "input schemas describe the guarded click and content-free evidence" {
     }
 }
 
+test "work listings contain agent claims and tab references; checks stay local" {
+    let .Some(list) = descriptor("list_work") else { assert false; return }
+    assert !list.returns_page_content && list.summary.contains("agent claims")
+    assert list.summary.contains("tab references") && list.summary.contains("checks stay local")
+    assert !list.summary.contains("attached source evidence")
+    let .Some(submit) = descriptor("submit_work") else { assert false; return }
+    assert capability_for_tool("submit_work") == .Some(.AskUser)
+    let fields = std.json.Cursor.new(submit.input_schema).field("properties")?
+    assert fields.field("tab_ids")?.field("type")?.as_str()? == "string"
+    assert fields.field("expected_revision")?.field("minimum")?.as_u64()? == 1
+}
+
+test "read_table advertises an optional bounded ordered array of header names" {
+    let .Some(table) = descriptor("read_table") else { assert false; return }
+    let schema = std.json.Value.parse(table.input_schema)?
+    let columns = schema.get("properties")?.get("columns")?
+    assert columns.get("type")?.as_str() == .Some("array")
+    assert columns.get("minItems")?.as_u64() == .Some(1)
+    assert columns.get("maxItems")?.as_u64() == .Some(32)
+    assert columns.get("uniqueItems")?.as_bool() == .Some(true)
+    assert columns.get("items")?.get("type")?.as_str() == .Some("string")
+    assert columns.get("items")?.get("maxLength")?.as_u64() == .Some(256)
+    assert !std.json.encode(schema.get("required")?).contains("columns")
+    assert table.returns_page_content && capability_for_tool("read_table") == .Some(.ReadPage)
+}
+
+test "page text and table paging require bounded snapshot tokens" {
+    for name in ["get_page_text", "read_table"] {
+        let .Some(tool) = descriptor(name) else { assert false; return }
+        let schema = std.json.Cursor.new(tool.input_schema)
+        let properties = schema.field("properties")?
+        let token = properties.field("mutation_gen")?
+        assert token.field("type")?.as_str()? == "integer"
+        assert token.field("minimum")?.as_u64()? == 1
+        assert token.field("maximum")?.as_u64()? == 9007199254740991
+        let rules = schema.field("allOf")?
+        let rule = rules.next_elem()? ?? { assert false; return }
+        let condition = rule.field("if")?
+        assert condition.field("properties")?.field("offset")?.field("minimum")?.as_u64()? == 1
+        let when_keys = condition.field("required")?
+        let required = when_keys.next_elem()? ?? { assert false; return }
+        assert required.as_str()? == "offset"
+        let then_keys = rule.field("then")?.field("required")?
+        let token_key = then_keys.next_elem()? ?? { assert false; return }
+        assert token_key.as_str()? == "mutation_gen"
+        let description = token.field("description")?.as_str()?
+        assert description.contains("offset 0") && description.contains("stale_revision")
+    }
+}
+
 test "action checks have one optional condition, a bounded budget and a content-free receipt" {
     let supported: Vec<str> = []
     for tool in catalog() {
@@ -61,6 +112,25 @@ test "action checks have one optional condition, a bounded budget and a content-
     }
     supported.sort()
     assert supported == ["check","click","click_at","fill","navigate","press_key","select_option","set_field","type_text"]
+    assert supports_return("click") && supports_return("check") && !supports_return("navigate")
+    for tool in catalog() {
+        if supports_return(tool.name) {
+            assert tool.input_schema.contains("\"afterActionReturn\"")
+            assert tool.input_schema.contains("\"afterActionDebouncedReturn\"")
+            assert tool.input_schema.contains("\"maxLength\":4096")
+            assert tool.input_schema.contains("\"debounce_ms\":{\"type\":\"integer\",\"minimum\":25")
+            assert tool.input_schema.contains("\"timeout_ms\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":5000,\"default\":1500}")
+            assert tool.input_schema.contains("\"afterActionReturn\"]}")
+        } else {
+            assert !tool.input_schema.contains("\"afterActionReturn\"")
+        }
+    }
+    let watch = descriptor("watch_page") ?? { assert false; return }
+    assert watch.input_schema.contains("\"additionalProperties\":false")
+    assert watch.input_schema.contains("\"properties\":{\"operation\"")
+    assert watch.input_schema.contains("\"oneOf\":[")
+    assert watch.input_schema.contains("\"ttl_ms\":{\"type\":\"integer\",\"minimum\":1000,\"maximum\":300000,\"default\":60000}")
+    assert watch.input_schema.contains("\"enum\":[\"latest\",\"stop\"]")
     let schema = std.json.Cursor.new(OUTPUT_SCHEMA).field("properties")?.field("outcome")?.field("properties")?
     assert schema.field("expectation")?.field("properties")?.field("met")?.field("type")?.as_str()? == "boolean"
     let outcome = ToolCallOutcome { delivered:true, changed:true, verified:.Dom, evidence:"control_changed",

@@ -703,9 +703,11 @@ name = "crab-browser-core"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "cc",
  "crab-state",
  "image",
  "libc",
+ "pkg-config",
  "serde_json",
 ]
 

@@ -12,13 +12,6 @@ priv fn ct_val_u64(v: std.json.Value) -> Option<u64> {
     x
 }
 
-priv fn ct_val_bool(v: std.json.Value) -> Option<bool> {
-    match v {
-        .Bool { value } => .Some(value)
-        _ => .None
-    }
-}
-
 priv fn ct_out_dir(p: LocalProvider, session_id: str) -> Option<str> needs { std.sys.Fs } {
     if p.support_dir.is_empty() { return .None }
     let root = std.path.join(p.support_dir.clone(), "agent-out")
@@ -79,6 +72,27 @@ priv fn ct_json_error_field(v: std.json.Value, key: str) -> Option<str> {
         .Some(x) => ct_val_str(x)
         .None => .None
     }
+}
+
+// Absence selects the original table reader. Never coerce a malformed
+// projection into a full read, including explicit null or a stringified array.
+priv fn table_columns(args: Map<str, std.json.Value>) -> str fails { ProviderError } {
+    let .Some(raw) = args.get_view("columns") else { return "null" }
+    let invalid = provider_error("invalid_columns", "Send 1–32 distinct, nonblank header strings of at most 256 UTF-8 bytes each.")
+    if !raw.is_array() || raw.len() < 1 || raw.len() > 32 { fail invalid }
+    let names: Vec<str> = []
+    for i in 0..raw.len() {
+        let item = raw.at(i) ?? fail invalid
+        let name = item.as_str() ?? fail invalid
+        if name.len() > 256 || names.contains(name) { fail invalid }
+        let blank = true
+        for c in name.chars() {
+            if c != 0xfeff && !std.text.is_whitespace(std.text.Char(c)) { blank = false; break }
+        }
+        if blank { fail invalid }
+        names.push(name.clone())
+    }
+    std.json.encode(names)
 }
 
 priv fn ct_native_json(resp: str) -> Result<std.json.Value, ProviderError> {
@@ -208,57 +222,36 @@ pub fn catalog_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.
         return .Ok(.Some(extra_result(call, out, "Viewport PNG captured.", .PageContent)))
     }
     if tool == "read_table" {
-        let tab_id = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
-        let item = try { resolve_tab(p, grant.clone(), tab_id.clone())? } catch { e => return .Err(e) }
-        ensure_engine_tab(mut p, item.clone())
-        let selector = arg_str(args.clone(), "selector") ?? ""
-        let row_selector = arg_str(args.clone(), "row_selector") ?? ""
-        let offset = match arg_u64(args.clone(), "offset", 0, 0, 1000000) { .Ok(x) => x, .Err(e) => return .Err(e) }
-        let limit = match arg_u64(args.clone(), "limit", 100, 1, 500) { .Ok(x) => x, .Err(e) => return .Err(e) }
-        let include_handles = arg_bool(args.clone(), "include_row_handles", false)
-        let base_sel = if selector.is_empty() { "table" } else { selector.clone() }
-        let js = "(() => { const base = "
-        js.push(std.json.encode(base_sel.clone()))
-        js.push("; const table = document.querySelector(base); if (!table) return {error: 'no_such_table'}; if (table.tagName !== 'TABLE') return {error: 'not_a_table'}; const allRows = [...table.tBodies].flatMap(b => [...b.rows]); let rows = allRows; const rs = ")
-        if row_selector.is_empty() { js.push("\"\"") } else { js.push(std.json.encode(row_selector.clone())) }
-        js.push("; if (rs) rows = allRows.filter(r => r.matches(rs)); const total = rows.length; const off = ")
-        std.text.push_u64(mut js, offset)
-        js.push("; const lim = ")
-        std.text.push_u64(mut js, limit)
-        js.push("; const handles = ${std.json.encode(include_handles)}")
-        js.push("; const pageRows = rows.slice(off, off + lim); const headers = [...table.querySelectorAll('thead th')].map(c => (c.innerText || '').trim()); return {headers, rows: pageRows.map(r => { const cells = [...r.cells].map(c => (c.innerText || '').trim()); return {cells, handle: handles ? globalThis.__bnkFrame.remember(r,true) : null}; }), total, offset: off, next_offset: Math.min(total, off + pageRows.length), truncated: off + pageRows.length < total}; })()")
-        let res = match ct_eval_obj(p, item, js, frame_id) { .Ok(v) => v, .Err(e) => return .Err(ct_map_js_error(e)) }
-        match ct_json_error_field(res.clone(), "error") {
-            .Some(code) => {
-                let msg = code.clone()
-                if msg == "no_such_table" { return .Err(provider_error("no_such_table", "No table matches that selector.")) }
-                if msg == "not_a_table" { return .Err(provider_error("invalid_selector", "The selector matched an element that is not a table.")) }
-                return .Err(provider_error("unavailable", msg))
+        let tab_id = match required_str(args, "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let item = try { resolve_tab(p, grant, tab_id)? } catch { e => return .Err(e) }
+        let offset = match arg_u64(args, "offset", 0, 0, 1000000) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let limit = match arg_u64(args, "limit", 100, 1, 500) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let expected = try { expected_revision(args,offset)? } catch { e => return .Err(e) }
+        let columns = try { table_columns(args)? } catch { e => return .Err(e) }
+        let handles = try { action_flag(args,"include_row_handles")? } catch { e => return .Err(e) }
+        let js = "globalThis.__bnkFrame.tablePage(${std.json.encode(item)},${std.json.encode(frame_id)},"
+        for key in ["selector","row_selector"] {
+            let value = match args.lookup(key) {
+                .Some(v) => v.as_str() ?? return .Err(provider_error("invalid_argument","Send $key as a CSS selector."))
+                .None => ""
             }
-            .None => {}
+            js.push("${std.json.encode(value)},")
         }
-        let rows_val = match obj_get_extra(res.clone(), "rows") { .Some(v) => v, .None => std.json.Value.Null }
-        let total = match obj_get_extra(res.clone(), "total") { .Some(v) => ct_val_u64(v) ?? 0, .None => 0 }
-        let next_offset = match obj_get_extra(res.clone(), "next_offset") { .Some(v) => ct_val_u64(v) ?? 0, .None => 0 }
-        let truncated = match obj_get_extra(res.clone(), "truncated") { .Some(v) => ct_val_bool(v) ?? false, .None => false }
-        let headers = match obj_get_extra(res.clone(), "headers") { .Some(v) => v, .None => std.json.Value.Null }
-        let rows_json = std.json.encode(rows_val)
-        let out = "{\"tab_id\":"
-        out.push(std.json.encode(item.clone()))
-        out.push(",\"headers\":")
-        out.push(std.json.encode(headers))
-        out.push(",\"rows\":")
-        out.push(rows_json.clone())
-        out.push(",\"total\":")
-        std.text.push_u64(mut out, total)
-        out.push(",\"offset\":")
-        std.text.push_u64(mut out, offset)
-        out.push(",\"next_offset\":")
-        std.text.push_u64(mut out, next_offset)
-        out.push(",\"truncated\":")
-        out.push(if truncated { "true" } else { "false" })
-        out.push("}")
-        return .Ok(.Some(extra_result(call, out, "Table rows read from the page.", .PageContent)))
+        js.push("$handles,$offset,$limit,$expected,$columns)")
+        ensure_engine_tab(mut p, item)
+        let res = match ct_eval_obj(p, item, js, frame_id) { .Ok(v) => v, .Err(e) => return .Err(ct_map_js_error(e)) }
+        if ct_json_error_field(res, "error") is .Some(code) {
+            if code == "stale_revision" { return .Err(stale_revision()) }
+            if code == "invalid_offset" { return .Err(invalid_offset()) }
+            if code == "no_such_table" { return .Err(provider_error(code, "No table matches that selector.")) }
+            if code == "missing_column" { return .Err(provider_error(code, "A requested header was not found. Match rendered header text exactly.")) }
+            if code == "ambiguous_column" { return .Err(provider_error(code, "A requested header appears more than once.")) }
+            if code == "unsupported_layout" { return .Err(provider_error(code, "Select one table with a single simple header row, rectangular matching rows, no spans and no nested tables.")) }
+            if code == "not_a_table" { return .Err(provider_error("invalid_selector", "The selector matched an element that is not a table.")) }
+            if code == "page_too_large" { return .Err(provider_error(code, "The table page exceeds 1 MiB. Use a smaller limit.")) }
+            return .Err(provider_error("unavailable", code))
+        }
+        return .Ok(.Some(extra_result(call, std.json.encode(res), "Table rows read from the page.", .PageContent)))
     }
     if tool == "grep_page" {
         let tab_id = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }

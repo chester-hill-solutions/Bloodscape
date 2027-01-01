@@ -1,4 +1,4 @@
-//! Headless CrabScape: a display-less Chromium with the CrabScape agent surface.
+//! Headless CrabScape: a display-less browser with the CrabScape agent surface.
 //!
 //! Two modes:
 //!   crab-headless --once https://example.com --png /tmp/shot.png
@@ -44,7 +44,10 @@ fn run() -> Result<(), String> {
     let mut probe = false;
     let mut journey = false;
     let mut png: Option<PathBuf> = None;
-    let mut sandbox = false;
+    if cfg!(feature = "wpe") != crab_browser_core::WPE_BUILD {
+        return Err("WPE requires a Linux crab-headless build with --features wpe".into());
+    }
+    let mut sandbox = crab_browser_core::WPE_BUILD;
     let mut headed = std::env::var("CRAB_HEADLESS_HEADED")
         .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
@@ -115,6 +118,9 @@ fn run() -> Result<(), String> {
             }
             "--tcp-allow-remote" => tcp_allow_remote = true,
             "--help" | "-h" => {
+                #[cfg(all(feature = "wpe", target_os = "linux"))]
+                println!("crab-headless (Linux WPE, ephemeral, sandbox required) [--agent | --once | --journey | --check | --probe] [--url URL] [--png FILE] [--support-dir DIR] [--sandbox] [--headed] [--idle-tab-secs N] [--allow-sensitive ORIGIN]...\n--headed requires an explicit WAYLAND_DISPLAY and WPE Wayland support.");
+                #[cfg(not(all(feature = "wpe", target_os = "linux")))]
                 println!(
                     "crab-headless [--agent] [--once] [--journey] [--check] [--probe] [--url URL] [--png FILE] [--support-dir DIR] [--chrome PATH] [--sandbox] [--headed] [--locale BCP47] [--timezone ZONE] [--user-agent UA] [--proxy URL] [--idle-tab-secs N] [--tcp 127.0.0.1:PORT] [--tcp-token-file PATH] [--tcp-allow-remote] [--allow-sensitive ORIGIN]...\n\
 \n\
@@ -146,6 +152,25 @@ TCP is loopback-only by default. Token auth requires a private token file (mode 
         .as_deref()
         .map(tcp::read_token_file)
         .transpose()?;
+    #[cfg(all(feature = "wpe", target_os = "linux"))]
+    let chrome = {
+        if chrome.is_some()
+            || locale.is_some()
+            || timezone.is_some()
+            || user_agent.is_some()
+            || proxy.is_some()
+        {
+            return Err("WPE does not support Chromium paths or identity overrides".into());
+        }
+        if headed
+            && (std::env::var_os("WAYLAND_DISPLAY").is_none_or(|v| v.is_empty())
+                || std::env::var_os("WAYLAND_SOCKET").is_some())
+        {
+            return Err("WPE --headed requires WAYLAND_DISPLAY without WAYLAND_SOCKET".into());
+        }
+        PathBuf::new()
+    };
+    #[cfg(not(all(feature = "wpe", target_os = "linux")))]
     let chrome = chrome
         .filter(|path| path.exists())
         .or_else(default_chrome)
@@ -198,6 +223,16 @@ TCP is loopback-only by default. Token auth requires a private token file (mode 
         },
         Transport::Stdio,
     );
+    #[cfg(all(feature = "wpe", target_os = "linux"))]
+    let mut endpoint = ReadEndpoint::start_headless_with_tools(
+        &support,
+        grant,
+        Some(crab_agent::provider::BrowserProvider::implemented_tools(
+            &provider,
+        )),
+    )
+    .map_err(|error| error.to_string())?;
+    #[cfg(not(all(feature = "wpe", target_os = "linux")))]
     let mut endpoint =
         ReadEndpoint::start_headless(&support, grant).map_err(|error| error.to_string())?;
     if let Some(address) = tcp_address {
@@ -208,6 +243,12 @@ TCP is loopback-only by default. Token auth requires a private token file (mode 
             eprintln!("crab-headless TCP bridge on {local} (loopback only; use an SSH tunnel)");
         }
     }
+    #[cfg(all(feature = "wpe", target_os = "linux"))]
+    eprintln!(
+        "crab-headless ready support={} engine=WPE",
+        support.display()
+    );
+    #[cfg(not(all(feature = "wpe", target_os = "linux")))]
     eprintln!(
         "crab-headless ready support={} chrome={}",
         support.display(),
@@ -215,9 +256,15 @@ TCP is loopback-only by default. Token auth requires a private token file (mode 
     );
     let mut last_health = std::time::Instant::now();
     while !STOP.load(Ordering::Acquire) {
+        #[cfg(all(feature = "wpe", target_os = "linux"))]
+        if !provider.chrome_alive() {
+            endpoint.stop_provider(&mut provider);
+            return Err("WPE web process terminated".into());
+        }
         endpoint.poll_provider(&mut provider);
         if last_health.elapsed() >= Duration::from_millis(500) {
             last_health = std::time::Instant::now();
+            #[cfg(not(all(feature = "wpe", target_os = "linux")))]
             if !provider.chrome_alive() {
                 eprintln!("crab-headless: Chromium exited; restarting the service");
                 endpoint.stop_provider(&mut provider);
@@ -373,6 +420,7 @@ fn proxy_url(value: &str) -> Result<String, String> {
     Ok(proxy)
 }
 
+#[cfg(not(all(feature = "wpe", target_os = "linux")))]
 fn default_chrome() -> Option<PathBuf> {
     [
         "/usr/bin/chromium",

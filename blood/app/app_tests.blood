@@ -1838,6 +1838,55 @@ test "submit_work updates, lists with cursors and records claims" {
     }
 }
 
+test "guarded cooperation checks the exact initial focus without a second tool" {
+    let p = LocalProvider.new(default_workspace())
+    p.guarded_profiles = p.workspace.profiles.clone()
+    assert initial_focus(p)
+    p.active_window_id = .Some("ws_2")
+    assert !initial_focus(p)
+    p.active_window_id = .Some("ws_1")
+    p.workspace.windows[0].active_space_id = .Some(pid("sp_agent"))
+    assert !initial_focus(p)
+    p.workspace.windows[0].active_space_id = .Some(pid("sp_personal"))
+    assert initial_focus(p)
+    p.workspace.profiles[1].storage_id = "other"
+    assert !initial_focus(p)
+    p.workspace.profiles[1].storage_id = "agent"
+    assert initial_focus(p)
+    p.workspace.windows[0].spaces[0].active_pane_id = .None
+    assert !initial_focus(p)
+}
+
+test "guarded cooperation requires original grant, writer, document and profile" {
+    let p = LocalProvider.new(default_workspace())
+    p.engine.permission_scope = agent_permission_scope(p.workspace)
+    let _ = p.engine.register_shared_tab("si_agent", "about:blank")
+    let call = CallContext { session_id: "mine", grant: local_agent_grant(), tool: "get_cooperation", arguments: "{}", call_id: "g1" }
+    let coop = crab.state.CooperationFile {}
+    assert coop.claim_tab("si_agent", "mine")
+    assert cooperation_guard(p, call, coop).is_none()
+    p.guarded_profiles = p.workspace.profiles.clone()
+    assert cooperation_guard(p, call, coop).is_some()
+    call.grant = crab.protocol.observer_grant(pid("pf_agent"), .Stdio)
+    assert cooperation_guard(p, call, coop).is_none()
+    call.grant = local_agent_grant()
+    call.session_id = "other"
+    assert cooperation_guard(p, call, coop).is_none()
+    call.session_id = "mine"
+    coop.paused = true
+    assert cooperation_guard(p, call, coop).is_none()
+    coop.paused = false
+    p.engine.tabs[0].document_version = 2
+    assert cooperation_guard(p, call, coop).is_none()
+    p.engine.tabs[0].document_version = 1
+    p.engine.tabs[0].url = "about:blank#changed"
+    assert cooperation_guard(p, call, coop).is_none()
+    p.engine.tabs[0].url = "about:blank"
+    assert cooperation_guard(p, call, coop).is_some()
+    p.engine.permission_scope = "another-profile"
+    assert cooperation_guard(p, call, coop).is_none()
+}
+
 test "get_cooperation and read tools project full per-tab authority" {
     provide { std.sys.Host, kit.Native } {
         let t = std.test.TempDir.with_prefix("crab-coop-authority")?
@@ -1853,6 +1902,7 @@ test "get_cooperation and read tools project full per-tab authority" {
                 assert tr.data.contains("\"state\":\"owned\"")
                 assert !tr.data.contains("si_personal")
                 assert tr.data.contains("\"can_write\":true")
+                assert !tr.data.contains("\"guard\"")
             }
             .Err(e) => fail e
         }
