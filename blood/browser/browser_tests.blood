@@ -73,8 +73,10 @@ test "projection returns safe bounded fields and stable actionable node identiti
             document.body.innerHTML='<button class="action">Same text</button><div role="menuitem" aria-label="Open menu">Menu</div><p aria-label="'+ 'x'.repeat(161) +'">Long label</p><input type="password" aria-label="Secret"><script>doNotExpose()</script>';
             return 1;
         })()"#)?
+        // Test field filtering and identity independently of the first
+        // offscreen layout's latency on a shared macOS runner.
         let query = ObservationQuery { condition:"projection", selector:"button.action,[role=menuitem],p,input[type=password],script",
-            expected:.None, frame:"", budget_ms:80, fields:["handle","role","name","text","checked","disabled"], limit:10 }
+            expected:.None, frame:"", budget_ms:1000, fields:["handle","role","name","text","checked","disabled"], limit:10 }
         let (_, first) = engine.observe("si_projection", query)?
         let .Some(a) = first else { assert false; return }
         assert a.projection.contains("Same text") && !a.projection.contains("Secret")
