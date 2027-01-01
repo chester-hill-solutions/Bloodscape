@@ -78,7 +78,7 @@ priv fn watch_page(mut p: LocalProvider, call: CallContext, args: Map<str,std.js
         let nonce = std.sys.Random.bytes(16) ?? fail provider_error("unavailable", "Could not allocate a watch ID.")
         let id = "watch_${std.enc.hex_str(nonce)}"
         ensure_engine_tab(mut p,tab)
-        let sample = initial_projection(mut p,scope,tab,frame)?
+        let sample = initial_projection(mut p,scope,tab,frame,scope.timeout_ms)?
         let started = std.sys.Clock.now()
         let w = PageWatch { owner:call.session_id.clone(), profile:call.grant.profile_id.raw_value.clone(), tab, scope, sample,
             expires:started + ttl * 1000000, next:started + 75000000 }
@@ -94,7 +94,8 @@ priv fn watch_page(mut p: LocalProvider, call: CallContext, args: Map<str,std.js
     let w = p.watches.remove(id) ?? fail missing_watch()
     if operation == "stop" { return extra_result(call,"{\"stopped\":true}","Watch stopped.",.AppState) }
     // An explicit latest read gets the same budget as the initial snapshot.
-    let fresh = update_watch(mut p,mut w,300)?
+    let budget = w.scope.timeout_ms
+    let fresh = update_watch(mut p,mut w,budget)?
     let data = watch_data(id,w)
     p.watches.insert(id,move w)
     if !fresh { fail provider_error("unavailable", "The page did not respond. Request latest again.") }

@@ -40,7 +40,7 @@ priv fn read_scope(args: Map<str,std.json.Value>, debounce: bool, watch: bool) -
     }
     let limit = wait_number(args,"limit",10,1,20)?
     let debounce_ms = if debounce { wait_number(args,"debounce_ms",150,25,2000)? } else { 0 }
-    let timeout_ms = if debounce && !watch { wait_number(args,"timeout_ms",1500,1,5000)? } else { 300 }
+    let timeout_ms = if watch { 1000 } else if debounce { wait_number(args,"timeout_ms",1500,1,5000)? } else { 300 }
     ReturnScope { selector, fields, limit, debounce_ms, timeout_ms }
 }
 
@@ -80,8 +80,8 @@ priv fn validate_projection(d: crab.browser.DocumentObservation, frame: str) fai
     }
 }
 
-priv fn initial_projection(mut p: LocalProvider, scope: ReturnScope, tab: str, frame: str) -> crab.browser.DocumentObservation needs { kit.Native } fails { ProviderError } {
-    let (_, sample) = try { p.engine.observe(tab,projection_query(scope,frame,300))? } catch { e => fail observation_error(e) }
+priv fn initial_projection(mut p: LocalProvider, scope: ReturnScope, tab: str, frame: str, budget_ms: u64 = 300) -> crab.browser.DocumentObservation needs { kit.Native } fails { ProviderError } {
+    let (_, sample) = try { p.engine.observe(tab,projection_query(scope,frame,budget_ms))? } catch { e => fail observation_error(e) }
     let d = sample ?? fail provider_error("unavailable", "The document did not respond to the initial read.")
     validate_projection(d,frame)?
     d

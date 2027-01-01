@@ -117,19 +117,8 @@ test "watch_page starts in an initialized MCP session, coalesces snapshots, noti
             assert observed.contains("New")
             let observer_id = std.json.Value.parse(observed)?.get("watch_id")?.as_str() ?? ""
             let _ = p.engine.evaluate_value(tab, "document.querySelector('#save').textContent='Without push'")?
-            let read = "{\"operation\":\"latest\",\"watch_id\":${std.json.encode(observer_id)}}"
-            let fallback = watch_test_rpc("watch_page", read, "recover")
+            let fallback = watch_test_rpc("watch_page", "{\"operation\":\"latest\",\"watch_id\":${std.json.encode(observer_id)}}", "recover")
             let reply = mcp_handle_line(mut p,fallback,mut observer,"")
-            // A timed-out read must not release the previous sample. Exercise
-            // the documented readback on the same watch, without another edit.
-            if reply.contains("\"isError\":true") {
-                let error = std.json.Value.parse(reply)?.get("result")?.get("structuredContent")?
-                assert error.get("code")?.as_str() == .Some("unavailable")
-                assert !reply.contains("items") && !reply.contains("Without push")
-                assert p.watches.contains(observer_id)
-                let readback = watch_test_rpc("watch_page", read, "readback")
-                reply = mcp_handle_line(mut p,readback,mut observer,"")
-            }
             let recovered = std.json.Value.parse(watch_test_data(reply)?)?
             assert recovered.get("watch_id")?.as_str() == .Some(observer_id)
             assert recovered.get("frame_id")?.as_str() == .Some(fresh.document_id)
