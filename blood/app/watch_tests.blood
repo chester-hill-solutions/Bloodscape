@@ -96,13 +96,25 @@ test "watch_page starts in an initialized MCP session, coalesces snapshots, noti
             let nav_reply = mcp_handle_line(mut p, navigating, mut writer, "")
             let nav_id = std.json.Value.parse(watch_test_data(nav_reply)?)?.get("watch_id")?.as_str() ?? ""
             assert !nav_id.is_empty()
-            let _ = p.engine.navigate(tab, "about:blank")?
+            let old_frame = decoded.get("frame_id")?.as_str() ?? ""
+            assert !old_frame.is_empty()
+            let page = p.engine.navigate(tab, "about:blank")?
+            assert !page.loading
             std.sys.Clock.Test.advance(std.time.nanos(100000000))
             let _ = mcp_background(mut p, mut writer, crab.state.CooperationFile {})
             assert p.watches.is_empty()
             let _ = p.engine.evaluate_value(tab, "document.body.innerHTML='<button id=save>New</button>'")?
+            // A same-URL navigation must give the observer a different
+            // isolated document. Check readiness before testing outbox loss.
+            let (_, replacement) = p.engine.observe(tab,crab.browser.ObservationQuery {
+                condition:"selector", selector:"#save", frame:"", budget_ms:1000 })?
+            assert replacement.is_some()
+            let fresh = replacement ?? fail std.NotFound {}
+            assert fresh.matched && fresh.ready == "complete" && fresh.document_id != old_frame
             let _ = p.event_outboxes.remove(observer.session_id)
             let observed = watch_test_data(mcp_handle_line(mut p,start,mut observer,""))?
+            assert std.json.Value.parse(observed)?.get("frame_id")?.as_str() == .Some(fresh.document_id)
+            assert observed.contains("New")
             let observer_id = std.json.Value.parse(observed)?.get("watch_id")?.as_str() ?? ""
             let _ = p.engine.evaluate_value(tab, "document.querySelector('#save').textContent='Without push'")?
             let fallback = watch_test_rpc("watch_page", "{\"operation\":\"latest\",\"watch_id\":${std.json.encode(observer_id)}}", "recover")

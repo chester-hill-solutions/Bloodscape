@@ -53,7 +53,7 @@ test "$(plutil -extract CFBundlePackageType raw "$app/Info.plist")" = APPL
 test "$(plutil -extract CFBundleExecutable raw "$app/Info.plist")" = crab
 cp "$crab" "$app/MacOS/crab"
 crab="$app/MacOS/crab"
-xcrun lipo -verify_arch arm64 "$crab"
+xcrun lipo "$crab" -verify_arch arm64
 xcrun otool -L "$crab" > "$scratch/linked"
 grep -Fq '/System/Library/Frameworks/WebKit.framework/' "$scratch/linked"
 if grep -Ei 'Chromium Embedded Framework|libcef\.' "$scratch/linked"; then
