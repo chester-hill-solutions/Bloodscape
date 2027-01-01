@@ -10,7 +10,10 @@ priv fn watch_test_session(mut p: LocalProvider, id: str, observer: bool = false
     state
 }
 
-priv fn watch_test_data(reply: str) -> str fails { std.json.Bad, std.NotFound } {
+priv fn watch_test_data(reply: str) -> str needs { std.sys.Stdio } fails { std.json.Bad, std.NotFound } {
+    if !reply.contains("\"data\"") || reply.contains("\"isError\":true") {
+        std.sys.Stdio.eprintln("Watch fixture reply: $reply")
+    }
     let envelope = std.json.Value.parse(reply)?
     let result = envelope.get("result")?
     let structured = result.get("structuredContent")?
@@ -39,7 +42,10 @@ test "watch_page starts in an initialized MCP session, coalesces snapshots, noti
             let watch_id = decoded.get("watch_id")?.as_str() ?? ""
             assert !watch_id.is_empty() && decoded.get("version")?.as_u64() == .Some(0)
             assert data.contains("\"items\":[") && data.contains("\"truncated\":false")
-            let initial = decoded.get("items")?.at(0)?
+            let items = decoded.get("items")?
+            if items.len() != 1 { std.sys.Stdio.eprintln("Watch fixture initial sample: $data") }
+            assert items.len() == 1
+            let initial = items.at(0)?
             assert initial.get("role")?.as_str() == .Some("button")
             assert initial.get("text")?.as_str() == .Some("Save")
 

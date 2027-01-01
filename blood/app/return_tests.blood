@@ -58,6 +58,9 @@ test "debounced return reports unchanged at deadline, filters incidental mutatio
         let args = "{\"tab_id\":\"si_agent\",\"handle\":${std.json.encode(handle)},\"afterActionDebouncedReturn\":{\"selector\":\"#target\",\"fields\":[\"role\",\"name\",\"text\",\"checked\",\"disabled\"],\"debounce_ms\":60,\"timeout_ms\":180}}"
         let result = call(mut p, "click", args, "return-unchanged")?
         let returned = after_action_data(result)?
+        if returned.get("status")?.as_str() != .Some("unchanged") {
+            std.sys.Stdio.eprintln("Unchanged selector fixture: ${result.data}")
+        }
         assert returned.get("status")?.as_str() == .Some("unchanged")
         assert returned.get("items")?.len() == 1
         assert returned.get("items")?.at(0)?.get("text")?.as_str() == .Some("same")
