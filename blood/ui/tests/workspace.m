@@ -1576,6 +1576,19 @@ int main(int argc, char **argv) {
         });
         TestChatTranscript(FrontWindow());
         TestChatRecovery(FrontWindow());
+        if (!strcmp(argv[2], "--review")) {
+            // Exercise the cooperation and review controls without a live
+            // agent, system login, download, or persistent website store.
+            TestAttention();
+            TestDelayedCommands();
+            @autoreleasepool { TestPageActions(YES); }
+            TestWorkReplies();
+            crab_ui_stop();
+            crab_ui_end_access();
+            CHECK(!NSApp.active);
+            puts("Offscreen review: page consent, takeover, handback, drafts and Work passed.");
+            return 0;
+        }
         TestApprovalBridge([NSString stringWithUTF8String:argv[2]]);
         TestAttention();
         TestAgentApproval();
@@ -1587,7 +1600,7 @@ int main(int argc, char **argv) {
         TestSavedConversations([NSString stringWithUTF8String:argv[2]]);
         TestSettingsPanels();
         TestDownloads();
-        @autoreleasepool { TestPageActions(); }
+        @autoreleasepool { TestPageActions(NO); }
         TestWorkReplies();
         id activity = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
             reason:@"Checking persistent WebKit stores offscreen"];

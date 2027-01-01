@@ -1,0 +1,85 @@
+namespace crab.app
+
+// A run retains only the opaque handle selected for each dependent click.
+// Never interpolate page text into a step or persist a result across runs.
+priv struct MenuReference {
+    source: u64
+    tab: str
+    guard: crab.browser.MenuGuard
+    handle: Option<str> = .None
+}
+
+priv fn invalid_reference() -> ProviderError {
+    provider_error("invalid_reference", "Use handle_from on a run click with an earlier step, role menuitem and exact name. The source must request handle, role and name on this tab.")
+}
+
+priv fn menu_reference(steps: Vec<RunStep>, index: u64, args: Map<str,std.json.Value>,
+        grant: crab.protocol.SessionGrant) -> MenuReference fails { ProviderError } {
+    if steps[index].tool != "click" { fail invalid_reference() }
+    for key in args.keys_view() {
+        match key {
+            "tab_id" | "handle_from" | "frame_id" | "diff" | "expect" | "afterActionReturn" | "afterActionDebouncedReturn" => {}
+            _ => fail invalid_reference()
+        }
+    }
+    let raw = args.get_view("handle_from") ?? fail invalid_reference()
+    if !raw.is_object() || raw.len()!=3 { fail invalid_reference() }
+    let source = (raw.get("step") ?? fail invalid_reference()).as_u64() ?? fail invalid_reference()
+    let role = (raw.get("role") ?? fail invalid_reference()).as_str() ?? fail invalid_reference()
+    let name = (raw.get("name") ?? fail invalid_reference()).as_str() ?? fail invalid_reference()
+    if source >= index || role != "menuitem" || name.trim().is_empty() || name.contains("\x00") || name.len()>640 {
+        fail invalid_reference()
+    }
+    let prior = steps[source].arguments.clone() ?? fail invalid_reference()
+    let tab = arg_str(args,"tab_id") ?? fail invalid_reference()
+    if tab.trim().is_empty() || arg_str(prior,"tab_id") != .Some(tab.clone()) { fail invalid_reference() }
+    let scope = return_for(steps[source].tool,prior,grant)? ?? fail invalid_reference()
+    for key in ["handle","role","name"] {
+        if !scope.fields.contains(key) { fail invalid_reference() }
+    }
+    let frame = requested_frame(steps[source].tool,prior)?
+    let requested = requested_frame("click",args)?
+    if !requested.is_empty() && !frame.is_empty() && frame != requested { fail invalid_reference() }
+    let guard = crab.browser.MenuGuard { selector:scope.selector.clone(), limit:scope.limit, name }
+    MenuReference { source, tab, guard }
+}
+
+@derive(std.Json)
+priv struct MenuItem {
+    handle: str
+    name: str
+    role: str
+}
+
+@derive(std.Json)
+priv struct MenuSample {
+    status: str
+    frame_id: str
+    truncated: bool
+    items: Vec<MenuItem>
+}
+
+priv fn selected_handle(data: str, reference: MenuReference) -> Option<str> {
+    let result = std.json.Cursor.new(data)
+    if (result.opt_str("tab_id") ?? .None) != .Some(reference.tab.clone()) { return .None }
+    let projection = result.field("after_action") ?? return .None
+    let sample = projection.decode<MenuSample>() ?? return .None
+    if sample.status != "changed" || sample.truncated || !crab.browser.valid_frame_id(sample.frame_id) { return .None }
+    let selected: Option<str> = .None
+    for item in sample.items {
+        if item.role != "menuitem" || item.name != reference.guard.name { continue }
+        if selected.is_some() || crab.browser.handle_frame(item.handle) != sample.frame_id { return .None }
+        selected = .Some(item.handle.clone())
+    }
+    selected
+}
+
+priv fn bind_menu_results(mut run: RunProgress, source: u64, data: str) {
+    for index in run.references.keys() {
+        if run.references.get_view(index) is .Some(plan) && plan.source == source {
+            let reference = run.references.remove(index) ?? continue
+            reference.handle = selected_handle(data,reference)
+            run.references.insert(index,move reference)
+        }
+    }
+}

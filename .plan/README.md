@@ -1,12 +1,10 @@
 # `.plan/` — designs, contracts and records
 
-[MASTER-PLAN.md](../MASTER-PLAN.md) is the **only working plan**. It reconciles the live
-Rust browser (`rust/`), all open GitHub issues, known defects, workspace hygiene, and active
-design specs onto one document; it schedules work, orders the milestones and names their
-exits. Nothing in this folder is a queue: a document here either specifies *how* something
-must behave, records *what was done and why*, or researches what the field does. If one of
-them says "next", that sentence is history — [MASTER-PLAN.md](../MASTER-PLAN.md) §3 is the
-answer.
+[The Linux WPE WebKit guide](../docs/wpe-headless.md)
+tracks the migration to a single WebKit engine, the current Linux test results
+and the remaining release criteria. [MASTER-PLAN.md](../MASTER-PLAN.md) records
+the earlier Rust milestones. The documents below describe designs, contracts
+and the evidence behind them.
 
 Files are dated where the date matters. Where a file's own header says it was superseded, believe
 the header.

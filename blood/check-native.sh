@@ -2,6 +2,8 @@
 # Native regressions exercise production adapters in standalone executables.
 set -euo pipefail
 crab="${1:-}"
+review=false
+if [[ "$crab" == --review ]]; then review=true; crab=""; fi
 if [[ -n "$crab" && "$crab" != /* ]]; then crab="$PWD/$crab"; fi
 cd "$(dirname "$0")"
 ulimit -c 0
@@ -11,7 +13,7 @@ scratch="$(mktemp -d "$base/bloodscape.XXXXXXXX")"
 trap 'rm -rf "$scratch"' EXIT
 mkdir "$scratch/home" "$scratch/profile" "$scratch/windows"
 export MACOSX_DEPLOYMENT_TARGET=15.0
-if [[ -z "$crab" ]]; then
+if ! $review && [[ -z "$crab" ]]; then
     crab="$scratch/crab"
     (cd ..; blood build crab.app.main -o "$crab")
 fi
@@ -26,8 +28,10 @@ if grep -nE 'activateIgnoringOtherApps|activateWithOptions:|activateFromApplicat
     exit 1
 fi
 
-"${cc[@]}" "$kit/tests/secrets.m" -o "$scratch/secrets"
-"${cc[@]}" "$kit/tests/permissions.m" "$kit/native/files.m" -o "$scratch/permissions"
+if ! $review; then
+    "${cc[@]}" "$kit/tests/secrets.m" -o "$scratch/secrets"
+    "${cc[@]}" "$kit/tests/permissions.m" "$kit/native/files.m" -o "$scratch/permissions"
+fi
 (cd ..; "${cc[@]}" -Wno-deprecated-declarations blood/ui/tests/workspace.m blood/"$kit"/native/*.m \
     -framework LocalAuthentication -framework AuthenticationServices -framework AVFoundation \
     -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreGraphics \
@@ -35,11 +39,31 @@ fi
 export CRAB_TEST_MARK="$PWD/../output/imagegen/Crab.iconset/icon_256x256.png"
 
 export HOME="$scratch/home" CFFIXED_USER_HOME="$scratch/home"
-# Exercise the bundle recipe, including the small Finder and Dock icons.
-icon="$(plutil -extract CFBundleIconFile raw ui/Info.plist)"
+if $review; then
+    cd "$scratch"
+    ./fixture > hooks.json
+    ./workspace profile --review
+    exit
+fi
+# Exercise the local bundle from SIGN-IN.md in the disposable test home.
+app="$scratch/CrabScape.app/Contents"
+mkdir -p "$app/MacOS" "$app/Resources"
+cp ui/Info.plist "$app/Info.plist"
+test "$(plutil -extract CFBundlePackageType raw "$app/Info.plist")" = APPL
+test "$(plutil -extract CFBundleExecutable raw "$app/Info.plist")" = crab
+cp "$crab" "$app/MacOS/crab"
+crab="$app/MacOS/crab"
+xcrun lipo -verify_arch arm64 "$crab"
+xcrun otool -L "$crab" > "$scratch/linked"
+grep -Fq '/System/Library/Frameworks/WebKit.framework/' "$scratch/linked"
+if grep -Ei 'Chromium Embedded Framework|libcef\.' "$scratch/linked"; then
+    echo "Unexpected CEF dependency in the Blood application." >&2
+    exit 1
+fi
+icon="$(plutil -extract CFBundleIconFile raw "$app/Info.plist")"
 test "$icon" = crab-navigator.icns
-iconutil -c icns ../output/imagegen/Crab.iconset -o "$scratch/$icon"
-iconutil -c iconset "$scratch/$icon" -o "$scratch/check.iconset"
+iconutil -c icns ../output/imagegen/Crab.iconset -o "$app/Resources/$icon"
+iconutil -c iconset "$app/Resources/$icon" -o "$scratch/check.iconset"
 export CRAB_TEST_ICONSET=1
 for source in ../output/imagegen/Crab.iconset/*.png; do
     test -s "$scratch/check.iconset/${source##*/}"

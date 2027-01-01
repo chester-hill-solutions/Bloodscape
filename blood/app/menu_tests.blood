@@ -1,0 +1,230 @@
+namespace crab.app
+
+priv fn menu_run_rpc(steps: str, summary: bool = false) -> str {
+    let arguments = "{\"steps\":${std.json.encode(steps)},\"summary_only\":$summary}"
+    "{\"jsonrpc\":\"2.0\",\"id\":\"menu-run\",\"method\":\"tools/call\",\"params\":{\"name\":\"run\",\"arguments\":$arguments}}"
+}
+
+priv fn finish_menu_run(mut p: LocalProvider, mut session: McpState, request: str) -> str needs { std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Fs, kit.Native } {
+    let direct = mcp_handle_line(mut p, request, mut session, "")
+    if !direct.is_empty() { return direct }
+    for _ in 0..100 {
+        std.time.sleep(std.time.nanos(20000000))
+        if poll_page_wait(mut p, mut session, crab.state.CooperationFile {}) is .Some(reply) { return reply }
+    }
+    ""
+}
+
+priv fn run_data(reply: str) -> std.json.Value fails { std.json.Bad, std.NotFound } {
+    let message = std.json.Value.parse(reply)?
+    let result = message.get("result")?
+    std.json.Value.parse(result.get("structuredContent")?.get("data")?.as_str() ?? "")?
+}
+
+priv fn open_menu_page(mut p: LocalProvider, tab: str, script: str) needs { kit.Native } fails { crab.browser.EngineError } {
+    let _ = p.engine.open_tab(tab, "about:blank", .None)?
+    let _ = p.engine.evaluate_value(tab, script)?
+}
+
+test "one run waits for a newly shown Export menu item and clicks its fresh handle without exposing the source" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let session = mode_session(mut p, "menu-success")
+        let tab = "si_agent"
+        defer p.engine.close_tab(tab)
+        open_menu_page(mut p, tab, r#"(() => {
+            document.body.innerHTML = '<button id="options">Options</button>';
+            window.exports = 0;
+            document.querySelector('#options').onclick = () => {
+                const item = document.createElement('button');
+                item.setAttribute('role','menuitem');
+                item.setAttribute('aria-label','Export');
+                item.textContent = 'Export';
+                item.onclick = () => { window.exports++; document.querySelector('#options').textContent="Done"; };
+                setTimeout(()=>document.body.append(item),180);
+            };
+            return true;
+        })()"#)?
+        let options = input_target(p,"#options")?
+        let steps = r#"[
+            {"tool":"click","arguments":{"tab_id":"si_agent","handle":"__OPTIONS_HANDLE__","afterActionDebouncedReturn":{"selector":"[role=menuitem]","fields":["handle","role","name"],"debounce_ms":50,"timeout_ms":1500}},"keep":[]},
+            {"tool":"click","arguments":{"tab_id":"si_agent","handle_from":{"step":0,"role":"menuitem","name":"Export"}}}
+        ]"#.replace("__OPTIONS_HANDLE__", options)
+        let reply = finish_menu_run(mut p, mut session, menu_run_rpc(steps))
+        assert !reply.is_empty()
+        let data = run_data(reply)?
+        assert data.get("status")?.as_str() == .Some("ok")
+        assert data.get("completed")?.as_u64() == .Some(2)
+        let records = data.get("steps")?
+        assert records.len() == 2
+        assert records.at(0)?.get("ok")?.as_bool() == .Some(true)
+        assert records.at(0)?.get("data")?.as_str() == .Some("{}")
+        assert records.at(1)?.get("ok")?.as_bool() == .Some(true)
+        assert p.engine.evaluate_value(tab, "window.exports")?.as_u64() == .Some(1)
+        assert !reply.contains("aria-label") && !reply.contains("Export")
+    }
+}
+
+test "ambiguous role and name refuses the dependent click after only opening the menu" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let session = mode_session(mut p, "menu-ambiguous")
+        let tab = "si_agent"
+        defer p.engine.close_tab(tab)
+        open_menu_page(mut p, tab, r#"(() => {
+            document.body.innerHTML = '<button id="options">Options</button>';
+            window.exports = 0;
+            document.querySelector('#options').onclick = () => {
+                for (let i=0;i<2;i++) {
+                    const item=document.createElement('button');
+                    item.setAttribute('role','menuitem'); item.setAttribute('aria-label','Export'); item.textContent='Export';
+                    item.onclick=()=>{window.exports++; document.querySelector('#options').textContent="Done";}; document.body.append(item);
+                }
+            };
+            return true;
+        })()"#)?
+        let options = input_target(p,"#options")?
+        let steps = r#"[
+            {"tool":"click","arguments":{"tab_id":"si_agent","handle":"__OPTIONS_HANDLE__","afterActionDebouncedReturn":{"selector":"[role=menuitem]","fields":["handle","role","name"],"debounce_ms":50,"timeout_ms":1500}}},
+            {"tool":"click","arguments":{"tab_id":"si_agent","handle_from":{"step":0,"role":"menuitem","name":"Export"}}}
+        ]"#.replace("__OPTIONS_HANDLE__", options)
+        let reply = finish_menu_run(mut p, mut session, menu_run_rpc(steps))
+        let data = run_data(reply)?
+        assert data.get("status")?.as_str() == .Some("failed")
+        assert data.get("completed")?.as_u64() == .Some(2)
+        assert data.get("failed_step")?.as_u64() == .Some(1)
+        let records = data.get("steps")?
+        assert records.len() == 2
+        assert records.at(1)?.get("ok")?.as_bool() == .Some(false)
+        assert records.at(1)?.get("error")?.get("code")?.as_str().is_some()
+        assert p.engine.evaluate_value(tab, "window.exports")?.as_u64() == .Some(0)
+    }
+}
+
+test "a menu click rechecks the label, node identity, visibility, actionability and uniqueness" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let session = mode_session(mut p, "menu-stale")
+        let tab = "si_agent"
+        defer p.engine.close_tab(tab)
+        let _ = p.engine.open_tab(tab,"about:blank",.None)?
+        for mutation in ["item.setAttribute('aria-label','Download')","item.replaceWith(item.cloneNode(true))",
+                "item.disabled=true","item.after(item.cloneNode(true))","item.hidden=true",
+                "item.setAttribute('aria-labelledby','absent '.repeat(12)+'rename')"] {
+            let _ = p.engine.evaluate_value(tab,r#"(() => {
+                document.body.innerHTML = '<button id="options">Options</button><button id="rename">Rename</button>';
+                window.exports = 0;
+                document.querySelector('#options').onclick = () => {
+                    const item=document.createElement('button'); item.id='export'; item.setAttribute('role','menuitem');
+                    item.setAttribute('aria-label','Export'); item.textContent='Export';
+                    document.body.onclick = e=>{ if(e.target.matches('[role=menuitem]')) window.exports++; };
+                    document.body.append(item);
+                };
+                document.querySelector('#rename').onclick = () => {
+                    const item=document.querySelector('#export'); MUTATION
+                };
+                return true;
+            })()"#.replace("MUTATION",mutation))?
+            let options = input_target(p,"#options")?
+            let rename = input_target(p,"#rename")?
+            let steps = r#"[
+                {"tool":"click","arguments":{"tab_id":"si_agent","handle":"__OPTIONS_HANDLE__","afterActionDebouncedReturn":{"selector":"[role=menuitem]","fields":["handle","role","name"],"debounce_ms":50,"timeout_ms":1500}}},
+                {"tool":"click","arguments":{"tab_id":"si_agent","handle":"__RENAME_HANDLE__"}},
+                {"tool":"click","arguments":{"tab_id":"si_agent","handle_from":{"step":0,"role":"menuitem","name":"Export"}}}
+            ]"#.replace("__OPTIONS_HANDLE__", options).replace("__RENAME_HANDLE__", rename)
+            let reply = finish_menu_run(mut p, mut session, menu_run_rpc(steps))
+            let data = run_data(reply)?
+            assert data.get("status")?.as_str() == .Some("failed")
+            assert data.get("completed")?.as_u64() == .Some(3)
+            assert data.get("failed_step")?.as_u64() == .Some(2)
+            assert data.get("steps")?.at(2)?.get("ok")?.as_bool() == .Some(false)
+            assert p.engine.evaluate_value(tab, "window.exports")?.as_u64() == .Some(0)
+        }
+    }
+}
+
+test "a forward handle reference is rejected before an earlier Options click dispatches" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let tab = "si_agent"
+        defer p.engine.close_tab(tab)
+        open_menu_page(mut p, tab, "(() => { document.body.innerHTML='<button id=options>Options</button>'; window.optionHits=0; document.querySelector('#options').onclick=()=>window.optionHits++; return true; })()")?
+        let options = input_target(p,"#options")?
+        let steps = r#"[
+            {"tool":"click","arguments":{"tab_id":"si_agent","handle":"__OPTIONS_HANDLE__"}},
+            {"tool":"click","arguments":{"tab_id":"si_agent","handle_from":{"step":2,"role":"menuitem","name":"Export"}}}
+        ]"#.replace("__OPTIONS_HANDLE__", options)
+        let .Ok(result) = call(mut p, "run", "{\"steps\":${std.json.encode(steps)}}", "forward-reference") else { assert false; return }
+        let data = std.json.Value.parse(result.data)?
+        assert data.get("status")?.as_str() == .Some("failed")
+        assert data.get("preflight")?.as_bool() == .Some(true)
+        assert data.get("completed")?.as_u64() == .Some(0)
+        assert p.engine.evaluate_value(tab, "window.optionHits")?.as_u64() == .Some(0)
+    }
+}
+
+test "menu references fail closed for incomplete results, different tabs and malformed steps" {
+    let source = parse_args(r#"{"tab_id":"si_agent","selector":"input","value":"find","afterActionReturn":{"selector":"button"}}"#)?
+    let steps: Vec<RunStep> = [RunStep { tool:"set_field", arguments:.Some(source) },RunStep { tool:"click" }]
+    let ref_args = r#"{"tab_id":"si_agent","handle_from":{"step":0,"role":"menuitem","name":"Export"}}"#
+    for invalid in [ref_args.replace("si_agent","other"),ref_args.replace("menuitem","button"),
+            ref_args.replace("Export","  "),ref_args.replace("0","1"),ref_args.replace("0","-1"),
+            ref_args.replace("\"step\"","\"index\""),ref_args.replace("\"step\"","\"default\":1,\"step\""),
+            ref_args.replace("\"tab_id\"","\"handle\":\"literal\",\"tab_id\"")] {
+        let args = parse_args(invalid)?
+        assert (try menu_reference(steps,1,args,local_agent_grant())).is_err()
+    }
+    let reference = menu_reference(steps,1,parse_args(ref_args)?,local_agent_grant())?
+    let data = r#"{"tab_id":"si_agent","after_action":{"status":"changed","frame_id":"fr_0123456789abcdef0123456789abcdef","truncated":false,"items":[{"role":"menuitem","name":"Export","handle":"aria-ref=fr_0123456789abcdef0123456789abcdef:eh_abc"}]}}"#
+    assert selected_handle(data,reference).is_some()
+    for invalid in [data.replace("changed","unchanged"),data.replace("changed","timed_out"),data.replace("false","true"),
+            data.replace("Export","export"),data.replace("si_agent","other"),data.replace("aria-ref=fr_0","aria-ref=fr_1"),
+            data.replace("handle","other"),data.replace("role","other")] {
+        assert selected_handle(invalid,reference).is_none()
+    }
+}
+
+test "run summary uses an earlier scoped item and cancellation prevents the dependent click" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let session = mode_session(mut p,"summary")
+        let tab = "si_agent"
+        defer p.engine.close_tab(tab)
+        open_menu_page(mut p,tab,r#"(() => {
+            document.body.innerHTML = '<button id="options">Options</button><div></div>';
+            window.exports = 0;
+            window.opens = 0;
+            document.querySelector('button').onclick = () => {
+                ++window.opens;
+                const item = document.createElement('button');
+                item.setAttribute('role','menuitem');
+                item.textContent = 'Export';
+                item.onclick = () => { ++window.exports; item.remove(); };
+                document.querySelector('div').replaceChildren(item);
+            };
+            return true;
+        })()"#)?
+        let steps = r#"[
+          {"tool":"click","arguments":{"tab_id":"si_agent","handle":"SOURCE","afterActionDebouncedReturn":{"selector":"div button","debounce_ms":75}}},
+          {"tool":"click","arguments":{"tab_id":"si_agent","handle_from":{"step":0,"role":"menuitem","name":"Export"}}}
+        ]"#.replace("SOURCE",input_target(p,"#options")?)
+        let request = menu_run_rpc(steps,true)
+        assert mcp_handle_line(mut p,request,mut session,"").is_empty()
+        let cancelled = r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"menu-run"}}"#
+        assert mcp_handle_line(mut p,cancelled,mut session,"").is_empty()
+        let failure = poll_page_wait(mut p,mut session,crab.state.CooperationFile {}) ?? ""
+        assert failure.contains("cancelled") && failure.contains("delivered")
+        assert p.engine.evaluate_value(tab,"opens===1 && exports===0")?.as_bool()==.Some(true)
+        let success = finish_menu_run(mut p,mut session,request)
+        assert run_data(success)?.get("status")?.as_str()==.Some("ok")
+        assert !success.contains("aria-ref") && !success.contains("Export")
+        assert p.engine.evaluate_value(tab,"opens===2 && exports===1")?.as_bool()==.Some(true)
+        assert mcp_handle_line(mut p,request,mut session,"").is_empty()
+        let current = p.sessions.live.get(session.session_id)?
+        current.grant = crab.protocol.observer_grant(pid("pf_agent"),.Stdio)
+        p.sessions.live.insert(session.session_id.clone(),move current)
+        let revoked = poll_page_wait(mut p,mut session,crab.state.CooperationFile {}) ?? ""
+        assert revoked.contains("stale_authority") && revoked.contains("delivered")
+        assert p.engine.evaluate_value(tab,"opens===3 && exports===1")?.as_bool()==.Some(true)
+    }
+}

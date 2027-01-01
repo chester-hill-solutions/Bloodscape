@@ -14,6 +14,23 @@ test "field comparisons have an isolated typed input distinct from the selector"
     }
 }
 
+test "projection observations validate safe fields, limit, and selector shape" {
+    let base = r#"{"condition":"projection","value":"button.action","fields":["handle"],"sample":true,"timeoutMs":80}"#
+    assert web.validate(std.json.Cursor.new(base))?.is_empty()
+    for good in [
+        r#"{"condition":"projection","value":"p","fields":["role","text","checked"],"limit":20,"sample":true,"timeoutMs":80}"#,
+        r#"{"condition":"projection","value":"button","fields":["handle"],"limit":1,"sample":true,"timeoutMs":80}"#,
+    ] { assert web.validate(std.json.Cursor.new(good))?.is_empty() }
+    for bad in [
+        r#"{"condition":"projection","value":"button","sample":false,"timeoutMs":80}"#,
+        r#"{"condition":"projection","value":"button","sample":true,"timeoutMs":0}"#,
+        r#"{"condition":"projection","value":"button","fields":["value"],"sample":true,"timeoutMs":80}"#,
+        r#"{"condition":"projection","value":"button","fields":[1],"sample":true,"timeoutMs":80}"#,
+        r#"{"condition":"projection","value":"button","limit":21,"sample":true,"timeoutMs":80}"#,
+        r#"{"condition":"projection","value":"button","expected":"x","sample":true,"timeoutMs":80}"#,
+    ] { assert !web.validate(std.json.Cursor.new(bad))?.is_empty() }
+}
+
 test "only matching document handles can guard coordinate clicks" {
     let args = r#"{"x":10,"y":25,"action":"click","frameId":"fr_a","locator":"aria-ref=fr_a:eh_1"}"#
     for action in ["click","double_click"] {

@@ -1,18 +1,15 @@
 # crab-browser — agent surface
 
-> **Reconciliation status (2026-11-23):** [MASTER-PLAN.md](MASTER-PLAN.md) is the only
-> working plan. This document is the **target behavioral and wire contract** for the
-> catalogue; the Blood rewrite now ships 74 descriptors (see README.md and
-> blood/protocol/catalog.blood). Many "as built" sections below were written against the retired Swift server
-> (`d790af88`) and name deleted Swift paths/scripts. **Live Rust reality (`main` @ `bd66ab95`):**
-> `rust/crab-agent` advertises all **69 descriptors**; desktop `crabscape` executes **20**
-> tools over a `0600` Unix socket (with immutable grants, 120 s approval parking, Pause/Resume/End,
-> and fail-closed digest-only audit), `rust/crab-headless` executes **28** tools (adding frames,
-> console, non-blocking waits, downloads and uploads), and remaining catalogue tools return
-> typed `state_unavailable`. Tier 1 reaches either endpoint through the Rust `crab-mcp` proxy:
-> it reads the newest `rust-agent-*.json` discovery record, then connects to the `0600` socket
-> or the authenticated TCP bridge. Tier-2 HTTP and the Rust `crab` CLI/daemon are tracked
-> under **R5** in [MASTER-PLAN.md](MASTER-PLAN.md) §3.
+> **Current implementation:** The [Blood catalogue](blood/protocol/catalog.blood)
+> defines 75 descriptors. Use `capabilities` on the active connection for
+> the grant-filtered tool set. [Blood's local transports](blood/README.md#local-mcp-transports)
+> include direct stdio (`crab mcp`), Unix sockets, loopback TCP and HTTP.
+> The [Rust Linux service](rust/crab-headless/README.md) has a separate
+> provider and tool set. See [platforms and builds](README.md#platforms-and-builds).
+>
+> **Reading this contract:** Earlier implementation notes describe Swift
+> and Rust milestones. Use the [Blood reconciliation](blood/RECONCILIATION.md)
+> to check which behaviors are implemented in the current desktop build.
 
 Making crab-browser drivable by agents is not a bolt-on; it should shape the core, for the
 same reason the engine-abstraction boundary shapes the app layer. This document defines the surface, the safety

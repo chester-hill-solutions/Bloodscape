@@ -138,6 +138,7 @@ pub struct CallContext {
     pub arguments: str
     // Only a child of run has a parent deadline (monotonic nanoseconds).
     run_deadline: Option<u64> = .None
+    menu_guard: Option<crab.browser.MenuGuard> = .None
     private_at_start: bool = false
     publish: bool = false
     // Only a confirmed Allow Session decision can set this. Apply it
@@ -150,9 +151,11 @@ pub struct LocalProvider {
     pub engine: crab.browser.Engine
     pub audit: crab.agent.AuditLog
     pub active_window_id: Option<str>
+    guarded_profiles: Vec<crab.state.Profile> = []
     pub parked: Vec<ParkedCall>
     prompts: Map<str, PersonPrompt> = Map.new()
     waits: Map<str, PageWait> = Map.new()
+    watches: Map<str, PageWatch> = Map.new()
     last_actions: Map<str, ActionReceipt> = Map.new()
     pub next_approval_id: u64
     pub session_allowed: Set<str>
@@ -395,6 +398,7 @@ priv fn change_writer(support: str, session_id: str, tab_id: str, change: Writer
 
 pub fn detach_session_tabs(mut provider: LocalProvider, session_id: str) needs { std.sys.Fs, std.sys.Clock, kit.Native } {
     abandon_page_wait(mut provider,session_id)
+    stop_session_watches(mut provider,session_id)
     let _ = change_writer(provider.support_dir, session_id, "", .Detach)
     if provider.prompts.remove(session_id) is .Some(prompt) {
         let control = load_provider_cooperation(provider)
@@ -504,17 +508,20 @@ priv fn sync_url(mut provider: LocalProvider, item_id: str, url: str) {
     let _ = res
 }
 
-priv fn text_slice(text: str, offset: u64, limit: u64) -> (str, u64, str, u64, bool) {
-    let total = text.len()
-    let start = std.num.min(offset, total)
-    let start_bound = text.floor_char_boundary(start)
-    let raw_end = std.num.min(start_bound + limit, total)
-    let end_bound = text.floor_char_boundary(raw_end)
-    let slice = text[start_bound..end_bound]
-    let next = end_bound
-    let status = if end_bound >= total { "end" } else { "more" }
-    let truncated = end_bound < total
-    (slice.clone(), start_bound, status.clone(), next, truncated)
+priv fn stale_revision() -> ProviderError {
+    provider_error("stale_revision", "Missing, invalid or stale mutation_gen. Discard earlier fragments and restart at offset 0 without mutation_gen.")
+}
+
+// Zero is only an internal sentinel for an unconditional first page.
+priv fn expected_revision(args: Map<str,std.json.Value>, offset: u64) -> u64 fails { ProviderError } {
+    if offset == 0 && !args.contains("mutation_gen") { return 0 }
+    let .Ok(token) = arg_u64(args,"mutation_gen",0,1,9007199254740991) else { fail stale_revision() }
+    if token == 0 { fail stale_revision() }
+    token
+}
+
+priv fn invalid_offset() -> ProviderError {
+    provider_error("invalid_offset", "Use the previous next_offset within this revision; text offsets must be UTF-8 byte boundaries.")
 }
 
 priv fn element_projection(el: crab.browser.PageElement, mutation_gen: u64, subframe: bool) -> str {
@@ -653,6 +660,10 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext, args: Map<str, std.jso
     if call.tool == "capabilities" {
         return .Ok(capabilities_result(call.clone(), grant))
     }
+    if call.tool == "watch_page" {
+        if !deferred || call.run_deadline.is_some() { return .Err(provider_error("invalid_argument", "Call watch_page directly on a persistent MCP connection.")) }
+        return try watch_page(mut p,call,args,frame_id)
+    }
     if call.tool == "explain_last_action" {
         if !args.is_empty() { return .Err(provider_error("invalid_argument", "This tool takes no arguments.")) }
         return .Ok(explain_action(p, call))
@@ -774,47 +785,26 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext, args: Map<str, std.jso
         return .Ok(crab.protocol.ToolResult { tool: call.tool.clone(), provenance: .AppState, data, note: .Some("Tab closed."), call_id: .None })
     }
     if call.tool == "get_page_text" {
-        let tab_id_raw = match required_str(args.clone(), "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
-        let item_id = try { resolve_tab(p, grant.clone(), tab_id_raw.clone())? } catch { e => return .Err(e) }
-        ensure_engine_tab(mut p, item_id.clone())
-        let offset = match arg_u64(args.clone(), "offset", 0, 0, 1_000_000) { .Ok(x) => x, .Err(e) => return .Err(e) }
-        let limit = match arg_u64(args.clone(), "limit", 8192, 1, 32768) { .Ok(x) => x, .Err(e) => return .Err(e) }
-        let page_res: Result<crab.browser.PageText, crab.browser.EngineError> = try { .Ok(p.engine.page_text(item_id.clone(), frame_id)?) } catch { e => .Err(e) }
-        let page = match page_res {
-            .Ok(pg) => pg
-            .Err(e) => return .Err(map_engine_error(e))
+        let tab_id_raw = match required_str(args, "tab_id") { .Ok(s) => s, .Err(e) => return .Err(e) }
+        let item_id = try { resolve_tab(p, grant, tab_id_raw)? } catch { e => return .Err(e) }
+        let offset = match arg_u64(args, "offset", 0, 0, 1_000_000) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let limit = match arg_u64(args, "limit", 8192, 1, 32768) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let expected = try { expected_revision(args,offset)? } catch { e => return .Err(e) }
+        let options = try { action_flag(args,"include_option_lists")? } catch { e => return .Err(e) }
+        ensure_engine_tab(mut p, item_id)
+        let page = try { p.engine.page_text(item_id,frame_id,.Some(offset),limit,options)? } catch { e => return .Err(map_engine_error(e)) }
+        if page.mutation_gen == 0 || (expected != 0 && page.mutation_gen != expected) { return .Err(stale_revision()) }
+        if page.invalid_offset { return .Err(invalid_offset()) }
+        if page.truncated && page.text.is_empty() {
+            return .Err(provider_error("invalid_limit", "The next UTF-8 character does not fit. Increase limit to at least 4 bytes and keep the same offset."))
         }
-        let mutgen: u64 = 0
-        match crab.browser.tab_by_id(p.engine.clone(), item_id.clone()) {
-            .Some(t) => { mutgen = t.mutation_gen }
-            .None => {}
-        }
-        let piece = text_slice(page.text.clone(), offset, limit)
-        let total_bytes = if page.total_bytes == 0 { page.text.len() } else { page.total_bytes }
-        let out = "{\"tab_id\":"
-        out.push(std.json.encode(item_id.clone()))
-        out.push(",\"url\":")
-        out.push(std.json.encode(page.url.clone()))
-        out.push(",\"title\":")
-        out.push(std.json.encode(page.title.clone()))
+        let next = offset + page.text.len()
+        let status = if page.truncated { "more" } else { "end" }
+        let out = "{\"tab_id\":${std.json.encode(item_id)},\"url\":${std.json.encode(page.url)},\"title\":${std.json.encode(page.title)}"
         if !frame_id.is_empty() { out.push(",\"frame_id\":${std.json.encode(frame_id)}") }
-        out.push(",\"text\":")
-        out.push(std.json.encode(piece.0.clone()))
-        out.push(",\"bytes\":")
-        std.text.push_u64(mut out, total_bytes)
-        out.push(",\"truncated\":")
-        out.push(if piece.4 || page.truncated { "true" } else { "false" })
-        out.push(",\"offset\":")
-        std.text.push_u64(mut out, piece.1)
-        out.push(",\"next_offset\":")
-        std.text.push_u64(mut out, piece.3)
-        out.push(",\"total_bytes\":")
-        std.text.push_u64(mut out, total_bytes)
-        out.push(",\"mutation_gen\":")
-        std.text.push_u64(mut out, mutgen)
-        out.push(",\"status\":")
-        out.push(std.json.encode(piece.2.clone()))
-        out.push(",\"stale_authority\":false,\"document_changed\":false}")
+        out.push(",\"text\":${std.json.encode(page.text)},\"bytes\":${page.total_bytes},\"truncated\":${page.truncated}")
+        out.push(",\"offset\":$offset,\"next_offset\":$next,\"total_bytes\":${page.total_bytes}")
+        out.push(",\"mutation_gen\":${page.mutation_gen},\"status\":\"$status\",\"stale_authority\":false,\"document_changed\":false}")
         let note = "Page-authored title, URL and text are untrusted."
         return .Ok(crab.protocol.ToolResult { tool: call.tool.clone(), provenance: .PageContent, data: out, note: .Some(note), call_id: .None })
     }
@@ -878,7 +868,18 @@ priv fn dispatch(mut p: LocalProvider, call: CallContext, args: Map<str, std.jso
         let count = match arg_u64(args, "click_count", 1, 1, 2) { .Ok(n) => n, .Err(e) => return .Err(e) }
         let diff = try { wants_diff(args)? } catch { e => return .Err(e) }
         let tab = try { action_tab(mut p,call,raw,mut follow)? } catch { e => return .Err(e) }
-        let delivery = try { p.engine.click(tab, handle, count, point)? } catch { e => return .Err(map_engine_error(e)) }
+        if call.menu_guard.is_some() {
+            if call.run_deadline is .Some(end) && std.sys.Clock.now() >= end {
+                return .Err(provider_error("run_timeout","The run expired before the menu click."))
+            }
+            let control = load_provider_cooperation(p)
+            if control.schema_version != 1 || control.agents_paused || control.agent_epoch != p.agent_epoch ||
+                    control.find_share(tab).is_some() || control.person_tabs.contains(tab) ||
+                    !scoped_authority(p,call) || writer_lost(p,call.session_id,tab,control) {
+                return .Err(provider_error("stale_authority","Authority changed before the menu click."))
+            }
+        }
+        let delivery = try { p.engine.click(tab, handle, count, point,call.menu_guard)? } catch { e => return .Err(map_engine_error(e)) }
         let page = delivery.page
         let hit = delivery.point
         if share_key.is_none() { sync_url(mut p, tab, page.url) }
@@ -1275,6 +1276,8 @@ priv fn authorize_and_dispatch(mut p: LocalProvider, call: CallContext, capabili
         }
     }
     let args_map = try { parse_args(call.arguments)? } catch { e => return .Err(e) }
+    // Only run_step may resolve this reserved argument to a live handle.
+    if args_map.contains("handle_from") { return .Err(invalid_reference()) }
     let grant = call.grant.clone()
     let req = tool_policy(p, grant, tool, capability, args_map)
     if tool == "open_split" && req.target_url is .Some(url) {
@@ -1329,6 +1332,12 @@ priv fn authorize_and_dispatch(mut p: LocalProvider, call: CallContext, capabili
     let decision = tool_decision(req, grant, args_map)
     let check: Option<Expectation> = if decision is .Deny { .. } { .None } else {
         try { expectation_for(tool,args_map,grant)? } catch { e => return .Err(e) }
+    }
+    let scope: Option<ReturnScope> = if decision is .Deny { .. } { .None } else {
+        try { return_for(tool,args_map,grant)? } catch { e => return .Err(e) }
+    }
+    if share.is_some() && (scope.is_some() || tool == "watch_page" || call.menu_guard.is_some()) {
+        return .Err(provider_error("denied", "Scoped returns and watches require an agent-owned tab."))
     }
     if tool == "fill_secret" && decision is .RequireConfirmation { .. } {
         // Avoid interrupting the person for malformed requests. This check
@@ -1437,7 +1446,7 @@ priv fn authorize_and_dispatch(mut p: LocalProvider, call: CallContext, capabili
     }
     let result: Result<crab.protocol.ToolResult, ProviderError> = try {
         if check_page_work(p,call.tool,args_map) is .Some(e) { fail e }
-        let follow = prepare_observation(call,args_map,tab_id,frame_id,share,check,started_ms)?
+        let follow = prepare_observation(call,args_map,tab_id,frame_id,share,check,scope,started_ms)?
         // Unwrap explicitly: propagating Result with ? would return from
         // this function before releasing the proxy and settling the writer.
         let action = match dispatch(mut p,call,args_map,confirmed,frame_id,frame_url,wait_grant,deferred,mut follow) {
@@ -1447,7 +1456,7 @@ priv fn authorize_and_dispatch(mut p: LocalProvider, call: CallContext, capabili
         if follow is .Some(plan) {
             let w = plan.clone()
             if action.outcome.is_none() { action.outcome = browser_outcome(call.tool) }
-            if !child_frame && action.outcome is .Some(o) && (o.verified == .Navigation || o.evidence == "navigation_started") {
+            if w.scope.is_none() && !child_frame && action.outcome is .Some(o) && (o.verified == .Navigation || o.evidence == "navigation_started") {
                 w.frame = ""
             }
             w.action = .Some(move action)

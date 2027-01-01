@@ -195,7 +195,7 @@ priv fn journal_content(tool: str) -> JournalContent {
         "element_at_point" | "click" | "click_at" | "scroll" | "scroll_into_view" => .Target
         "run" | "get_journal" | "explain_last_action" | "agent_cursor" | "answer_turn" | "get_person_turns" | "select_page_session" |
         "ask_user" | "request_permission" | "report_activity" | "send_feedback" | "submit_work" |
-        "list_work" | "fill_secret" | "unknown_tool" => .Metadata
+        "list_work" | "fill_secret" | "unknown_tool" | "watch_page" => .Metadata
         _ => .Preview
     }
 }
@@ -236,6 +236,8 @@ pub fn redact_arguments(tool: str, args_json: str, stored: bool = false) -> str 
     let content = journal_content(tool)
     if content is .Metadata { return "{}" }
     let map = std.json.decode<Map<str, std.json.Value>>(args_json) ?? return "{}"
+    if crab.protocol.supports_return(tool) &&
+        (map.contains("afterActionReturn") || map.contains("afterActionDebouncedReturn")) { return "{}" }
     let keys = map.keys()
     keys.sort()
     let out = "{"

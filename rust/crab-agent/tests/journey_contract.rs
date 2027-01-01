@@ -197,6 +197,18 @@ fn tab_ownership_is_ephemeral_and_disconnect_does_not_close_or_remove_model_item
 }
 
 #[test]
+fn idle_reclamation_forgets_only_the_closed_tabs() {
+    let ownership = TabOwnership::new();
+    ownership.claim_new("a", "si_idle").unwrap();
+    ownership.claim_new("a", "si_live").unwrap();
+    ownership.claim_new("b", "si_other").unwrap();
+    ownership.forget_reclaimed(&["si_idle".into(), "si_unowned".into()]);
+    assert!(ownership.require_owner("a", "si_idle").is_err());
+    assert_eq!(ownership.detach_session("a"), vec!["si_live"]);
+    assert!(ownership.require_owner("b", "si_other").is_ok());
+}
+
+#[test]
 fn action_navigation_and_page_result_envelopes_match_swift_fixtures() {
     let open: ToolResult =
         serde_json::from_str(include_str!("fixtures/journey-open-result.json")).unwrap();

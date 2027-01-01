@@ -1,5 +1,25 @@
 namespace web
 
+// Snapshot and scoped reads must agree on the role and accessible name.
+priv const ELEMENT_SEMANTICS: str = r#"
+            const roles = {a:'link',button:'button',textarea:'textbox',select:'combobox',
+              img:'img',nav:'navigation',main:'main',li:'listitem',ul:'list',ol:'list',
+              h1:'heading',h2:'heading',h3:'heading',h4:'heading',h5:'heading',h6:'heading'};
+            const input = {checkbox:'checkbox',radio:'radio',button:'button',submit:'button',range:'slider'};
+            const roleFor = el => el.getAttribute('role') || (el.localName==='input' ? input[el.type]||'textbox' : roles[el.localName]);
+            const nameFor = (el,root,sensitive,incomplete) => {
+              const ids = (el.getAttribute('aria-labelledby') || '').trim().split(/\s+/,13);
+              if (ids.length>12) incomplete?.();
+              const label = ids.slice(0,12).map(id => {
+                const text = root.getElementById(id)?.textContent || '';
+                if (text.length>256) incomplete?.();
+                return text.slice(0,256);
+              }).join(' ').trim();
+              return (label || el.getAttribute('aria-label') || el.labels?.[0]?.innerText ||
+                el.alt || (!sensitive && el.innerText) || el.placeholder || el.title || '').trim();
+            };
+"#
+
 /// The automation scripts run in a private content world. Only the console hook,
 /// explicit evaluation and local app event delivery run with page globals.
 pub fn script(name: str) -> str {
@@ -40,6 +60,7 @@ pub fn script(name: str) -> str {
         // ask a page to identify its children by their name or src.
         "preview_frames" => r#"
             (() => {
+              /*ELEMENT_SEMANTICS*/
               const channel = globalThis.webkit.messageHandlers.bnkFrame;
               const initialDocument = document;
               const path = () => {
@@ -172,11 +193,178 @@ pub fn script(name: str) -> str {
                 if (sensitive(el)) return {error:'forbidden_field'};
                 return {el,tag,raw:fieldValue(el)};
               };
-              const observe = (condition, selector, expected) => {
+              // Compare node identity separately from the returned fields.
+              // A weak key does not retain detached nodes or page content.
+              const identities = new WeakMap();
+              let identity = 0;
+              const nodeId = el => {
+                if (!identities.has(el)) identities.set(el,++identity);
+                return identities.get(el);
+              };
+              // Incremental, length-prefixed fingerprint of the actual read.
+              // cyrb53 mixing, folded to a JSON-safe integer. The frame id
+              // rotates even on a same-URL reload or a back-forward restore.
+              const revision = (...scope) => {
+                if (!current(id)) throw Error('BNK_FRAME_GONE');
+                let a = 0xdeadbeef, b = 0x41c6ce57;
+                const mix = n => {
+                  a = Math.imul(a ^ n, 2654435761);
+                  b = Math.imul(b ^ n, 1597334677);
+                };
+                const add = value => {
+                  const s = String(value);
+                  mix(s.length);
+                  for (let i=0; i<s.length; i++) mix(s.charCodeAt(i));
+                };
+                add(id);
+                add(location.href);
+                add(document.body ? nodeId(document.body) : 0);
+                scope.forEach(add);
+                const finish = () => {
+                  a = Math.imul(a ^ a>>>16,2246822507) ^ Math.imul(b ^ b>>>13,3266489909);
+                  b = Math.imul(b ^ b>>>16,2246822507) ^ Math.imul(a ^ a>>>13,3266489909);
+                  return (b & 0x1fffff) * 4294967296 + (a >>> 0) || 1;
+                };
+                return {add,finish};
+              };
+              const tablePage = (tab_id,frame,selector,filter,handles,offset,limit,expected,columns=null) => {
+                const stale = {error:'stale_revision'};
+                const refuse = error => expected ? stale : {error};
+                const matches = columns && document.querySelectorAll(selector || 'table');
+                if (matches && matches.length>1) return refuse('unsupported_layout');
+                const table = matches ? matches[0] : document.querySelector(selector || 'table');
+                if (table?.tagName !== 'TABLE')
+                  return refuse(table ? 'not_a_table' : 'no_such_table');
+                const rev = revision(columns ? 'table-columns' : 'table',tab_id,frame,selector,filter,handles,nodeId(table));
+                const headers = [], rows = [], targets = [];
+                const tooLarge = {error:'page_too_large'};
+                let total = 0, size = 0;
+                const text = cell => (cell.innerText || '').trim();
+                // Only opt-in reads require a unique, rectangular table.
+                if (columns) {
+                  if (table.querySelector('table') || table.parentElement?.closest('table') ||
+                      table.querySelectorAll(':scope > thead').length!==1 ||
+                      table.tHead.rows.length!==1) return refuse('unsupported_layout');
+                  for (const cell of table.tHead.rows[0].cells) {
+                    if (cell.tagName!=='TH' || cell.colSpan!==1 || cell.rowSpan!==1)
+                      return refuse('unsupported_layout');
+                    headers.push(text(cell));
+                  }
+                  if (!headers.length) return refuse('unsupported_layout');
+                } else {
+                  for (const cell of table.getElementsByTagName('th')) {
+                    if (!cell.closest('thead')) continue;
+                    const value = text(cell);
+                    if ((size += value.length + 2) > 1048576) return tooLarge;
+                    headers.push(value);
+                  }
+                }
+                rev.add(headers.length);
+                headers.forEach(rev.add);
+                // Resolve once. Map source positions to output slots so each
+                // matching cell is read and fingerprinted exactly once.
+                const slots = columns && new Map();
+                if (columns) {
+                  rev.add(columns.length);
+                  for (const name of columns) {
+                    const index = headers.indexOf(name);
+                    if (index<0) return refuse('missing_column');
+                    if (index!==headers.lastIndexOf(name)) return refuse('ambiguous_column');
+                    rev.add(name);
+                    rev.add(index);
+                    slots.set(index,slots.size);
+                    size += name.length + 2;
+                  }
+                }
+                for (const body of table.tBodies) for (const row of body.rows) {
+                  if (filter && !row.matches(filter)) {
+                    // A span starting outside the filter can shift a matching row.
+                    if (columns) for (const cell of row.cells)
+                      if (cell.colSpan!==1 || cell.rowSpan!==1) return refuse('unsupported_layout');
+                    continue;
+                  }
+                  if (columns && row.cells.length!==headers.length) return refuse('unsupported_layout');
+                  const selected = total >= offset && rows.length < limit;
+                  const cells = selected ? [] : null;
+                  rev.add(nodeId(row));
+                  rev.add(row.cells.length);
+                  let index = 0;
+                  for (const cell of row.cells) {
+                    if (columns && (cell.colSpan!==1 || cell.rowSpan!==1)) return refuse('unsupported_layout');
+                    const value = text(cell);
+                    rev.add(value);
+                    if (!selected) continue;
+                    const slot = slots ? slots.get(index++) : cells.length;
+                    if (slot===undefined) continue;
+                    size += value.length + 2;
+                    if (size<=1048576) cells[slot] = value;
+                    else if (!expected) return tooLarge;
+                  }
+                  if (selected) {
+                    rows.push({cells,handle:null});
+                    if (handles) targets.push(row);
+                  }
+                  total++;
+                }
+                const mutation_gen = rev.finish();
+                if (expected && mutation_gen !== expected) return stale;
+                if (size>1048576) return tooLarge;
+                if (offset > total) return {error:'invalid_offset'};
+                targets.forEach((row,i) => rows[i].handle = remember(row,true));
+                const next_offset = offset + rows.length;
+                const page = {tab_id,headers:columns || headers,rows,total,offset,next_offset,truncated:next_offset<total,mutation_gen};
+                // Non-ASCII and JSON escapes can exceed the cheap length check.
+                if (size > 150000 && new TextEncoder().encode(JSON.stringify({value:page})).length > 1048576)
+                  return tooLarge;
+                return page;
+              };
+              const project = (selector,fields,limit) => {
+                let all;
+                try { all = document.querySelectorAll(selector); }
+                catch { throw Error('BNK_INVALID_SELECTOR'); }
+                const items = [], signature = [];
+                let truncated = all.length>limit;
+                const bounded = value => {
+                  const text = String(value).trim();
+                  if (text.length<=160) return text;
+                  truncated = true;
+                  return text.slice(0,160).replace(/[\uD800-\uDBFF]$/,'');
+                };
+                for (let i=0; i<Math.min(all.length,limit); i++) {
+                  const el = all[i];
+                  if (sensitive(el) || el.closest('script,style,template,noscript,[inert],[aria-hidden=true i]') ||
+                      !el.checkVisibility({opacityProperty:true,visibilityProperty:true})) continue;
+                  signature.push(nodeId(el));
+                  const item = {};
+                  const role = roleFor(el) || 'generic';
+                  for (const field of fields) {
+                    if (field==='handle') item.handle = remember(el,el.localName==='tr',role.slice(0,128));
+                    if (field==='role') item.role = bounded(role);
+                    if (field==='name') item.name = bounded(nameFor(el,document,false,()=>{truncated=true}));
+                    if (field==='text') item.text = bounded(el.innerText || '');
+                    if (field==='checked') item.checked = !!el.checked || el.matches('[aria-checked=true i]');
+                    if (field==='disabled') item.disabled = !!el.closest(':disabled,[aria-disabled=true i]');
+                  }
+                  items.push(item);
+                }
+                return {items,truncated,signature};
+              };
+              // Reuse the original visibility, name and identity rules. Never
+              // turn the requested label into a selector or page script.
+              const matchesMenu = (locator,options) => {
+                const {items,truncated} = project(options.menuSelector,['handle','role','name','disabled'],options.limit);
+                const found = items.filter(row=>row.role==='menuitem' && row.name===options.menuName);
+                return !truncated && found.length===1 && !found[0].disabled && found[0].handle===locator;
+              };
+              const observe = (condition, selector, expected, fields=[], limit=10) => {
                 if (!current(id)) return null;
                 const ready = document.readyState;
                 const result = {ready, parsed: parsed || ready === 'complete', documentId:id};
-                if (condition === 'content_quiet') {
+                if (condition === 'projection') {
+                  const {items,truncated,signature} = project(selector,fields,limit);
+                  result.projection = JSON.stringify({items,truncated});
+                  result.signature = JSON.stringify(signature);
+                } else if (condition === 'content_quiet') {
                   if (!observer) {
                     changed = performance.now();
                     observer = new MutationObserver(() => { generation++; changed = performance.now(); });
@@ -221,8 +409,9 @@ pub fn script(name: str) -> str {
                 return result;
               };
               const roleOf = locator => refs.get(locator?.slice(9))?.role || '';
-              const matches = (wanted, expected, locator) => {
+              const matches = (wanted, expected, locator, options) => {
                 if (!current(wanted) || (locator?.startsWith('aria-ref=') && !lookup(locator))) return false;
+                if (options?.menuSelector && !matchesMenu(locator,options)) return false;
                 const now = path();
                 return !!now && now.length===expected.length && now.every((v,i)=>v===expected[i]);
               };
@@ -261,13 +450,13 @@ pub fn script(name: str) -> str {
                 trackMarker(ticket);
                 return {x,y,scrolled};
               };
-              Object.defineProperty(globalThis,'__bnkFrame',{value:Object.freeze({current, describe, translate, remember, lookup, hit, matches, roleOf, observe, field, fieldValue, sensitive, editing, setEdited, trackMarker})});
+              Object.defineProperty(globalThis,'__bnkFrame',{value:Object.freeze({current, revision, tablePage, describe, translate, remember, lookup, hit, matches, matchesMenu, roleOf, observe, field, fieldValue, sensitive, editing, setEdited, trackMarker})});
               start();
             })();
-        "#,
+        "#.replace("/*ELEMENT_SEMANTICS*/",ELEMENT_SEMANTICS),
         "preview_wait_for" => r#"
             const {condition,value} = options;
-            if (options.sample) return globalThis.__bnkFrame?.observe(condition,value,options.expected) ?? null;
+            if (options.sample) return globalThis.__bnkFrame?.observe(condition,value,options.expected,options.fields,options.limit) ?? null;
             if (condition!=='network_idle' && !value) throw Error('Expected value');
             if (condition==='selector') return !!document.querySelector(value);
             if (condition==='text') return document.body?.innerText.includes(value) || false;
@@ -277,10 +466,7 @@ pub fn script(name: str) -> str {
               performance.getEntriesByType('resource').every(r=>performance.now()-r.responseEnd>=300);
         "#,
         "preview_snapshot" => r#"
-            const roles = {a:'link',button:'button',textarea:'textbox',select:'combobox',
-              img:'img',nav:'navigation',main:'main',li:'listitem',ul:'list',ol:'list',
-              h1:'heading',h2:'heading',h3:'heading',h4:'heading',h5:'heading',h6:'heading'};
-            const input = {checkbox:'checkbox',radio:'radio',button:'button',submit:'button',range:'slider'};
+            /*ELEMENT_SEMANTICS*/
             const interactiveElements = [], accessibilityTree = [];
             const max = Math.min(1000,options.maxHandles ?? 300);
             const selector = options.selector?.trim();
@@ -302,17 +488,14 @@ pub fn script(name: str) -> str {
                 if (!el.getClientRects().length || el.closest('[aria-hidden=true], [inert]') ||
                     getComputedStyle(el).visibility !== 'visible') continue;
                 const tag = el.localName;
-                const role = el.getAttribute('role') || (tag==='input' ? input[el.type]||'textbox' : roles[tag]);
+                const role = roleFor(el);
                 const active = selector || el.tabIndex>=0 || el.isContentEditable || el.hasAttribute('onclick') ||
                   ['button','link','textbox','radio','checkbox','combobox','slider'].includes(role);
                 if (!active && (!role || options.compact)) continue;
                 const r = el.getBoundingClientRect();
                 const box = {x:r.x,y:r.y,width:r.width,height:r.height};
-                const label = (el.getAttribute('aria-labelledby') || '').split(/\s+/).slice(0,12)
-                  .map(id => root.getElementById(id)?.textContent?.slice(0,256)).join(' ').trim();
                 const sensitive = frame ? frame.sensitive(el) : tag==='input' && ['password','file','hidden'].includes(el.type);
-                const name = (label || el.getAttribute('aria-label') || el.labels?.[0]?.innerText ||
-                  el.alt || (!sensitive && el.innerText) || el.placeholder || el.title || '').trim().slice(0,256);
+                const name = nameFor(el,root,sensitive).slice(0,256);
                 const locator = frame ? frame.remember(el,tag==='tr',role) : 'aria-ref=e'+epoch+'-'+fallback.size;
                 const ref = locator.slice(9);
                 fallback?.set(ref,{el});
@@ -335,7 +518,7 @@ pub fn script(name: str) -> str {
             if (options.compact) return {interactiveElements};
             return {visibleText:(document.body?.innerText||'').slice(0,20000),
               dom:document.documentElement.outerHTML.slice(0,64000),interactiveElements,accessibilityTree};
-        "#,
+        "#.replace("/*ELEMENT_SEMANTICS*/",ELEMENT_SEMANTICS),
         "preview_act" => r#"
             const {locator,x,y,action,text,clear,deltaX=0,deltaY=0,byLabel=false,accumulate=false} = options;
             const bound = locator?.startsWith('aria-ref=');
@@ -571,6 +754,7 @@ pub fn script(name: str) -> str {
                 // Do not scroll a coordinate under a different target. Check
                 // shadow hosts as well as the leaf against the current hit.
                 if (!currentTarget()) throw Error('BNK_MISSING_HANDLE');
+                if (options.menuSelector && !frame.matchesMenu(locator,options)) throw Error('BNK_TARGET_CHANGED');
                 if (x!=null && bound && globalThis.__bnkFrame.hit(x,y)!==el)
                   throw Error('BNK_TARGET_CHANGED');
                 for (let node=el; node; node=node.getRootNode().host) {
@@ -673,13 +857,35 @@ pub fn script(name: str) -> str {
         "#,
         "preview_text" => r#"
             const full = document.body?.innerText || '';
-            const bytes = new TextEncoder().encode(full);
             const limit = Math.max(1, Math.min(1048576, options.maxBytes ?? 65536));
-            let text = full, truncated = false;
-            if (bytes.length > limit) { text = new TextDecoder().decode(bytes.slice(0, limit)); truncated = true; }
+            const offset = options.offset ?? 0;
             const url = new URL(location.href);
             url.username = ''; url.password = '';
-            return {text, truncated, totalBytes: bytes.length, documentURL:url.href.slice(0,8192), documentTitle:document.title.slice(0,4096)};
+            const documentTitle = document.title.slice(0,4096);
+            const mutationGen = options.offset == null ? 0 : globalThis.__bnkFrame.revision(
+              'text',options.tabId,options.frameId || '',!!options.includeOptionLists,documentTitle,full).finish();
+            // innerText is already a full string. Count all its bytes but
+            // retain only the requested window and one boundary lookahead.
+            const encoder = new TextEncoder();
+            const bytes = new Uint8Array(Math.min(full.length * 3,limit + 1));
+            let totalBytes = 0;
+            for (let i=0; i<full.length;) {
+              let end = Math.min(i+32768,full.length);
+              if (end<full.length && /[\uD800-\uDBFF]/.test(full[end-1])) end--;
+              const chunk = encoder.encode(full.slice(i,end));
+              const from = Math.max(0,offset-totalBytes);
+              const to = Math.min(chunk.length,offset+bytes.length-totalBytes);
+              if (from<to) bytes.set(chunk.subarray(from,to),totalBytes+from-offset);
+              totalBytes += chunk.length;
+              i = end;
+            }
+            const split = i => (bytes[i] & 0xc0) === 0x80;
+            const invalidOffset = offset > totalBytes || split(0);
+            let length = Math.min(limit,Math.max(0,totalBytes-offset));
+            while (length && split(length)) length--;
+            const text = invalidOffset ? '' : new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes.subarray(0,length));
+            return {text, truncated:offset+length<totalBytes, totalBytes, documentURL:url.href.slice(0,8192),
+                    documentTitle, mutationGen, invalidOffset};
         "#,
         _ => "",
     }
@@ -691,6 +897,27 @@ pub fn validate(a: std.json.Cursor) -> str fails { std.json.Bad } {
     if width < 1 || height < 1 || width > 4096 || height > 4096 { return "Viewport must be in 1..4096" }
     let timeout = a.u64_or("timeoutMs", 15000)?
     let condition = a.str_or("condition","")?
+    if condition=="projection" {
+        if !a.bool_or("sample",false)? { return "Use sample for projection observations" }
+        let selector = a.str_or("value","")?
+        let limit = a.u64_or("limit",10)?
+        if selector.trim().is_empty() || selector.len()>4096 { return "Selector must be at most 4096 UTF-8 bytes" }
+        if limit<1 || limit>20 { return "Projection limit must be in 1..20" }
+        if a.get_field("expected")?.is_some() { return "Projection does not accept expected" }
+        if a.get_field("fields")? is .Some(field_cursor) {
+            let values = field_cursor.decode<std.json.Value>()?
+            if !values.is_array() || values.len()==0 || values.len()>6 { return "Projection fields must be an array of safe field names" }
+            let seen: Set<str> = Set.new()
+            for i in 0..values.len() {
+                let .Some(field) = values.at_view(i) else { return "Projection fields must be strings" }
+                let .Some(name) = field.as_str() else { return "Projection fields must be strings" }
+                if !seen.insert(name.clone()) { return "Projection fields must be unique" }
+                if name!="handle" && name!="role" && name!="name" && name!="text" && name!="checked" && name!="disabled" {
+                    return "Projection field is not allowed"
+                }
+            }
+        } else { return "Supply projection fields" }
+    }
     if (condition=="field_value") != a.get_field("expected")?.is_some() { return "Only field_value requires expected" }
     if condition=="field_value" || condition=="row_count" || condition=="title" {
         if !a.bool_or("sample",false)? { return "Use sample for this comparison" }
@@ -705,6 +932,16 @@ pub fn validate(a: std.json.Cursor) -> str fails { std.json.Bad } {
     let point = a.get_field("x")?.is_some()
     let locator = a.get_field("locator")?.is_some()
     let action = a.str_or("action", "none")?
+    if a.get_field("menuSelector")?.is_some() || a.get_field("menuName")?.is_some() {
+        let frame = a.str_or("frameId","")?
+        let selector = a.str_or("menuSelector","")?
+        let name = a.str_or("menuName","")?
+        let limit = a.u64_or("limit",0)?
+        if action!="click" || point || frame.is_empty() || !a.str_or("locator","")?.starts_with("aria-ref=$frame:") ||
+                selector.trim().is_empty() || selector.len()>4096 || name.trim().is_empty() || name.len()>640 || limit<1 || limit>20 {
+            return "A menu click requires a bound handle, selector, limit and exact name"
+        }
+    }
     if point != a.get_field("y")?.is_some() { return "Pass both x and y" }
     if point && locator {
         let frame = a.str_or("frameId", "")?

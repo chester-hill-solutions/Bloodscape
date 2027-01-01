@@ -42,7 +42,7 @@ pub fn tools_list_json_mode(revision: str, read_only: bool) -> str {
             out.push(",\"annotations\":{\"readOnlyHint\":")
             out.push(if read_only { "true" } else { "false" })
             out.push(",\"idempotentHint\":")
-            out.push(if read_only { "true" } else { "false" })
+            out.push(if read_only && d.name != "watch_page" { "true" } else { "false" })
             out.push(",\"destructiveHint\":")
             out.push(if destructive { "true" } else { "false" })
             out.push(",\"openWorldHint\":")

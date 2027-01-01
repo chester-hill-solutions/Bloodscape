@@ -1,17 +1,23 @@
 # CrabScape — the plan
 
-**Updated:** 2026-12-02. **Tree:** one Cargo workspace under [`rust/`](rust/README.md)
+**Current direction:** [One WebKit engine on Linux and macOS](docs/wpe-headless.md#stabilization-gate)
+supersedes the Rune/CEF product target below. The desktop uses Apple WebKit.
+The [WPE build](docs/wpe-headless.md) is under test for Linux. Keep the existing
+Linux release until the replacement passes the migration criteria.
+
+**Historical scope:** This plan records Rust milestones and their acceptance criteria.
+For the current Blood desktop implementation, see the [platform overview](README.md#platforms-and-builds)
+and [reconciliation against these criteria](blood/RECONCILIATION.md).
+
+**Updated:** 2026-12-02. **Rust targets:** one Cargo workspace under [`rust/`](rust/README.md)
 (9 crates), one desktop application (`crabscape`), one headless Linux service
 (`crab-headless`), one stdio MCP client (`crab-mcp`), no Swift in the tree.
 
-This is the **only working plan**. It reconciles the live Rust browser, open GitHub issues,
-active design specs, known defects, and workspace state onto one document. It owns priority,
-order, completion criteria and what gets dispatched next. Everything else in the repository is
-a contract, a design record or dated evidence, and none of them schedules work — where an
-older document says what to do next or describes the retired Swift build as current, this file
-governs. The document map (§11) says which is which.
+The remaining sections describe the Rust browser, open issues, design specs,
+known defects and workspace state as of the dates shown. See §11 for the
+document map.
 
-**Finished** means the retained CrabScape product builds, runs, persists, serves agents,
+**Finished** in this plan means the Rust product builds, runs, persists, serves agents,
 packages and releases through Rust/Rune, with accepted behavior and no active app-owned
 Swift path. A working preview is not that.
 

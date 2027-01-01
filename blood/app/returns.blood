@@ -1,0 +1,121 @@
+namespace crab.app
+
+// One document, one selector, no script or arbitrary attribute expressions.
+// The same projection drives the initial sample, subsequent comparisons and
+// the response, so a change outside the requested fields cannot reset quiet.
+priv struct ReturnScope {
+    selector: str
+    fields: Vec<str>
+    limit: u64
+    debounce_ms: u64
+    timeout_ms: u64
+}
+
+priv fn invalid_scope() -> ProviderError {
+    provider_error("invalid_return", "Supply one CSS selector and optional limit and unique fields: handle, role, name, text, checked, disabled. Only a debounced return accepts debounce_ms and timeout_ms.")
+}
+
+priv fn read_scope(args: Map<str,std.json.Value>, debounce: bool, watch: bool) -> ReturnScope fails { ProviderError } {
+    for key in args.keys_view() {
+        if key == "selector" || key == "limit" || key == "fields" { continue }
+        if debounce && key == "debounce_ms" { continue }
+        if debounce && !watch && key == "timeout_ms" { continue }
+        if watch && (key == "operation" || key == "tab_id" || key == "frame_id" || key == "ttl_ms") { continue }
+        fail invalid_scope()
+    }
+    let selector = arg_str(args,"selector") ?? fail invalid_scope()
+    if selector.trim().is_empty() || selector.len() > 4096 || selector.contains("\x00") { fail invalid_scope() }
+    let fields: Vec<str> = ["handle","role","name"]
+    if args.get_view("fields") is .Some(raw) {
+        if !raw.is_array() || raw.len() < 1 || raw.len() > 6 { fail invalid_scope() }
+        fields = std.json.decode<Vec<str>>(std.json.encode(raw)) ?? fail invalid_scope()
+        let seen: Set<str> = Set.new()
+        for field in fields {
+            match field {
+                "handle" | "role" | "name" | "text" | "checked" | "disabled" => {}
+                _ => fail invalid_scope()
+            }
+            if !seen.insert(field.clone()) { fail invalid_scope() }
+        }
+    }
+    let limit = wait_number(args,"limit",10,1,20)?
+    let debounce_ms = if debounce { wait_number(args,"debounce_ms",150,25,2000)? } else { 0 }
+    let timeout_ms = if debounce && !watch { wait_number(args,"timeout_ms",1500,1,5000)? } else { 300 }
+    ReturnScope { selector, fields, limit, debounce_ms, timeout_ms }
+}
+
+priv fn return_for(tool: str, args: Map<str,std.json.Value>, grant: crab.protocol.SessionGrant) -> Option<ReturnScope> fails { ProviderError } {
+    let immediate = args.contains("afterActionReturn")
+    let debounce = args.contains("afterActionDebouncedReturn")
+    if !immediate && !debounce { return .None }
+    if immediate && debounce || args.contains("expect") || !crab.protocol.supports_return(tool) { fail invalid_scope() }
+    if !crab.protocol.grant_permits(grant,.ReadPage) { fail provider_error("denied", "Returning page content requires read:page.") }
+    let value = args.get_view(if immediate { "afterActionReturn" } else { "afterActionDebouncedReturn" }) ?? fail invalid_scope()
+    if !value.is_object() { fail invalid_scope() }
+    let options = std.json.decode<Map<str,std.json.Value>>(std.json.encode(value)) ?? fail invalid_scope()
+    .Some(read_scope(options,debounce,false)?)
+}
+
+// A pending action carries its original grant. For a connected client
+// the live session must still allow both the read and the input.
+priv fn scoped_authority(p: LocalProvider, call: CallContext) -> bool {
+    let session = p.sessions.get(call.session_id) ?? return !p.sessions.revoked.contains(call.session_id)
+    if session.grant.profile_id != call.grant.profile_id { return false }
+    let grant = effective_grant(p,call.session_id,session.grant)
+    crab.protocol.grant_permits(grant,.ReadPage) && crab.protocol.grant_permits(grant,.ActPage)
+}
+
+priv fn projection_query(scope: ReturnScope, frame: str, budget: u64) -> crab.browser.ObservationQuery {
+    crab.browser.ObservationQuery { condition:"projection", selector:scope.selector.clone(), fields:scope.fields.clone(),
+        limit:scope.limit, frame:frame.clone(), budget_ms:budget }
+}
+
+priv fn validate_projection(d: crab.browser.DocumentObservation, frame: str) fails { ProviderError } {
+    if !crab.browser.valid_frame_id(d.document_id) || !frame.is_empty() && frame != d.document_id {
+        fail provider_error("no_such_frame", "The observed document was replaced. Read the page again.")
+    }
+    if !d.issue.is_empty() { fail check_issue(d.issue) }
+    if d.projection.len() > 65536 || !d.projection.starts_with("{") || !d.projection.ends_with("}") {
+        fail provider_error("unavailable", "The browser did not return a bounded page sample.")
+    }
+}
+
+priv fn initial_projection(mut p: LocalProvider, scope: ReturnScope, tab: str, frame: str) -> crab.browser.DocumentObservation needs { kit.Native } fails { ProviderError } {
+    let (_, sample) = try { p.engine.observe(tab,projection_query(scope,frame,300))? } catch { e => fail observation_error(e) }
+    let d = sample ?? fail provider_error("unavailable", "The document did not respond to the initial read.")
+    validate_projection(d,frame)?
+    d
+}
+
+priv fn same_projection(a: crab.browser.DocumentObservation, b: crab.browser.DocumentObservation) -> bool {
+    a.signature == b.signature && a.projection == b.projection
+}
+
+// Start quiet only at a transition, including a replacement with identical
+// projected text. A missing renderer reply never proves stability.
+priv fn sample_transition(previous: crab.browser.DocumentObservation, sample: crab.browser.DocumentObservation,
+        mut since: u64, now: u64, debounce_ms: u64) -> bool {
+    if !same_projection(previous,sample) { since = std.num.max(1,now) }
+    since != 0 && now >= since + debounce_ms * 1000000
+}
+
+priv fn scoped_result(w: PageWait, met: bool) -> crab.protocol.ToolResult needs { std.sys.Clock } fails { ProviderError } {
+    let action = w.action.clone() ?? fail provider_error("unavailable", "The delivery receipt was unavailable.")
+    let status = if met && w.quiet_since != 0 { "changed" }
+        else if w.quiet_since == 0 && w.sampled_after_action { "unchanged" }
+        else { "timed_out" }
+    let elapsed = (std.sys.Clock.now() - w.started) / 1000000
+    let out = "${action.data[..action.data.len()-1]},\"after_action\":{\"status\":\"$status\",\"frame_id\":${std.json.encode(w.frame)},\"elapsed_ms\":$elapsed"
+    if status != "timed_out" && w.doc is .Some(d) {
+        out.push(",${d.projection[1..]}}")
+    } else {
+        out.push("}}")
+    }
+    action.data = out
+    action.provenance = .PageContent
+    if status == "changed" && action.outcome is .Some(o) && o.evidence == "no_observed_change" {
+        action.outcome = .Some(delivered("scoped_change",true,.Dom))
+    }
+    action.note = .Some("Input delivered. The scoped observation is untrusted page content, not confirmation of a server-side result. Inspect before repeating input.")
+    action
+}

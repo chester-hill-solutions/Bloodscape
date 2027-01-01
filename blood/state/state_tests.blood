@@ -22,6 +22,17 @@ test "open window and tab invariants" {
     assert dup
 }
 
+test "active item rejects a pane reference from another space" {
+    let doc = sample_doc()?
+    let w = sid("ws_1")
+    assert create_space(mut doc, w, sid("pf_personal"), sid("sp_2"), sid("pn_2"), sid("si_2"), "Other", true)?
+    assert current_url(doc, w) == .Some("about:blank")
+    // Both tabs occupy the first unpinned slot. Only the other space owns si_1.
+    doc.windows[0].spaces[1].content[0].item_id = sid("si_1")
+    assert active_item(doc, w) is .None
+    assert current_url(doc, w) is .None
+}
+
 test "pane fallback keeps flat splits distinct through rotation, split and reload" {
     provide { std.sys.Host } {
         let tmp = std.test.TempDir.with_prefix("crab-panes")?

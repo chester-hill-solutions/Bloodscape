@@ -10,6 +10,8 @@ priv struct PageWait {
     share_key: Option<str>
     read_key: Option<str> = .None
     check: Option<Expectation> = .None
+    scope: Option<ReturnScope> = .None
+    sampled_after_action: bool = false
     action: Option<crab.protocol.ToolResult> = .None
     can_observe_change: bool = false
     condition: str
@@ -132,6 +134,7 @@ priv fn PageWait.result(w: PageWait, met: bool) -> crab.protocol.ToolResult need
 // Finish the quiet receipt first, then switch probes in the same pending
 // call, without dispatching again or charging the next condition for it.
 priv fn PageWait.complete(mut w: PageWait, met: bool) -> Option<crab.protocol.ToolResult> needs { std.sys.Clock } fails { ProviderError } {
+    if w.scope.is_some() { return .Some(scoped_result(w,met)?) }
     let check = w.check.clone() ?? return .Some(w.result(met))
     if w.condition == "expect" { return .Some(checked_result(w,check,met)?) }
     let action = w.result(met)
@@ -165,9 +168,10 @@ priv fn PageWait.probe(mut w: PageWait, mut p: LocalProvider) -> Option<crab.pro
     let remaining = w.deadline - now
     let budget = std.num.min(100, (remaining + 999999) / 1000000)
     let query = if w.condition == "expect" && w.check is .Some(check) { expectation_query(check,w.frame,budget) }
+        else if w.scope is .Some(scope) { projection_query(scope,w.frame,budget) }
         else { crab.browser.ObservationQuery { condition:w.condition.clone(), selector:w.selector.clone(), frame:w.frame.clone(), budget_ms:budget } }
     let (page, doc) = try { p.engine.observe(w.tab, query)? } catch { e => {
-        if w.condition == "expect" { fail observation_error(e) }
+        if w.condition == "expect" || w.scope.is_some() { fail observation_error(e) }
         fail map_engine_error(e)
     } }
     if w.condition == "expect" && doc is .Some(sample) {
@@ -181,6 +185,21 @@ priv fn PageWait.probe(mut w: PageWait, mut p: LocalProvider) -> Option<crab.pro
     // satisfy a wait. In particular, missing replies never prove DOM quiet.
     let sampled = doc.is_some() || w.condition == "loading" || w.condition == "settled"
     let end = std.sys.Clock.now()
+    if w.scope is .Some(scope) {
+        if doc is .Some(d) && w.doc is .Some(previous) {
+            validate_projection(d,w.frame)?
+            // A short final probe can miss its deadline. Keep the last
+            // post-input sample, never the baseline, for an unchanged reply.
+            w.sampled_after_action = true
+            let settled = sample_transition(previous,d,mut w.quiet_since,end,scope.debounce_ms)
+            w.doc = .Some(d.clone())
+            if end < w.deadline && (scope.debounce_ms == 0 || settled) { return w.complete(true)? }
+        }
+        if end >= w.deadline { return w.expired(end)? }
+        w.next = std.num.min(w.deadline,end + 35000000)
+        if sampled && w.quiet_since != 0 { w.next = std.num.min(w.next,w.quiet_since + scope.debounce_ms * 1000000) }
+        return .None
+    }
     if sampled || w.doc.is_none() {
         w.loading = page.loading
         w.url = page.url
@@ -236,17 +255,20 @@ priv fn run_wait(mut p: LocalProvider, request: PageWait, deferred: bool) -> Res
     }
 }
 
+priv fn writer_lost(p: LocalProvider, session: str, tab: str, coop: crab.state.CooperationFile) -> bool {
+    let writer = coop.writer(tab)
+    if writer is .Some(id) { return id != session }
+    !p.support_dir.is_empty() && p.sessions.live.contains(session)
+}
+
 priv fn wait_revoked(p: LocalProvider, w: PageWait, coop: crab.state.CooperationFile) -> bool {
     if coop.agents_paused { return true }
+    if w.scope.is_some() && !scoped_authority(p,w.call) { return true }
     if coop.find_share(w.tab) is .Some(s) {
         return coop.paused || s.taken_over || s.session_id != w.call.session_id || w.share_key != .Some(s.grant_key()) ||
             (w.read_key.is_some() && w.read_key != .Some(s.read_key()))
     }
-    if w.action.is_some() || w.check.is_some() {
-        let writer = coop.writer(w.tab)
-        if writer is .Some(id) && id != w.call.session_id { return true }
-        if !p.support_dir.is_empty() && p.sessions.live.contains(w.call.session_id) && writer.is_none() { return true }
-    }
+    if (w.action.is_some() || w.check.is_some() || w.scope.is_some()) && writer_lost(p,w.call.session_id,w.tab,coop) { return true }
     w.share_key.is_some() || coop.person_tabs.contains(w.tab) || !item_owned_by_profile(p.workspace, w.call.grant.profile_id.raw_value, w.tab)
 }
 
@@ -265,6 +287,13 @@ priv fn wait_refusal(p: LocalProvider, w: PageWait, coop: crab.state.Cooperation
 priv fn page_poll_ns(p: LocalProvider) -> u64 needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
     let interval: u64 = 200000000
+    for key in p.watches.keys_view() {
+        if p.watches.get_view(key) is .Some(w) {
+            let due = std.num.min(w.next,w.expires)
+            if due <= now { return 0 }
+            interval = std.num.min(interval,due - now)
+        }
+    }
     for key in p.prompts.keys_view() {
         if p.prompts.get_view(key) is .Some(q) {
             if q.deadline <= now { return 0 }

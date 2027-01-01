@@ -97,6 +97,8 @@ static void BindWindowCommands(CrabWindowController *ui) {
     if (!ui || ui->_retired) return;
     if (gFocusedWindow != ui) WorkspaceChanged();
     gFocusedWindow = ui;
+    gPauseMenu.menu.delegate = ui;
+    UpdateSharingCommands(ui);
     UpdatePaneCommands(ui);
     for (NSMenuItem *section in NSApp.mainMenu.itemArray) {
         for (NSMenuItem *item in section.submenu.itemArray) {

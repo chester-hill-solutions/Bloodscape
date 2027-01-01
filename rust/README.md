@@ -1,10 +1,15 @@
-# Rust application
+# CrabScape Rust workspace
 
-`crab-app` is the primary application target and builds the `crabscape` executable.
-It composes Rune/Harbour, `crab-state`, `crab-cef`, `crab-agent` and `crab-protocol`
-under one workspace document and one file-store writer. The Rune spike that
-prototyped it is retired (history at `897c114e`); this workspace is the only build.
-[MASTER-PLAN.md](../MASTER-PLAN.md) is the sole execution plan.
+For the current desktop browser and its `crab` executable, see the
+[Blood build](../blood/README.md#build-and-run). The Cargo workspace contains:
+
+- [`crab-headless`](crab-headless/README.md), the Linux Chromium service, and
+  [`crab-mcp`](crab-mcp/README.md), its stdio proxy. The
+  [Rust workflow](../.github/workflows/rust.yml) builds both on Ubuntu and
+  exercises the container with and without a virtual display.
+- `crab-app`, the earlier macOS desktop application. It builds `crabscape`
+  using Rune/Harbour, `crab-state`, `crab-cef`, `crab-agent` and `crab-protocol`.
+  The desktop instructions below apply to this executable.
 
 ## Build and package
 

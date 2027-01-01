@@ -10,10 +10,10 @@ pub struct Tool {
 priv fn kind(key: str) -> str {
     match key {
         "userPresence" | "createOnly" | "fromOrigin" | "commit" => "boolean",
-        "sample" | "isolated" | "compact" | "includeImage" | "open" | "clear" | "lockOrigin" | "save" | "preferSpeed" | "offscreen" | "marks" | "show" | "media" | "muted" | "blockAssets" | "popups" | "safari" | "native" | "byLabel" | "accumulate" | "accept" => "boolean",
-        "width" | "height" | "count" | "maxSize" | "columns" | "bitrate" | "timeoutMs" | "maxBytes" | "maxFrames" | "maxHandles" => "integer",
+        "includeOptionLists" | "sample" | "isolated" | "compact" | "includeImage" | "open" | "clear" | "lockOrigin" | "save" | "preferSpeed" | "offscreen" | "marks" | "show" | "media" | "muted" | "blockAssets" | "popups" | "safari" | "native" | "byLabel" | "accumulate" | "accept" => "boolean",
+        "offset" | "limit" | "width" | "height" | "count" | "maxSize" | "columns" | "bitrate" | "timeoutMs" | "maxBytes" | "maxFrames" | "maxHandles" => "integer",
         "x" | "y" | "deltaX" | "deltaY" | "level" => "number",
-        "seconds" | "frames" | "paths" => "array",
+        "fields" | "seconds" | "frames" | "paths" => "array",
         "message" | "cookies" => "any",
         _ => "string",
     }
@@ -24,10 +24,11 @@ priv fn property(key: str) -> str {
     match key {
         "message" => "{}",
         "cookies" => r#"{"type":"object","additionalProperties":{"type":"string"}}"#,
-        "condition" => r#"{"type":"string","enum":["selector","text","title","url","network_idle","load_state","content_quiet","rows","field_value","row_count"]}"#,
+        "condition" => r#"{"type":"string","enum":["selector","text","title","url","network_idle","load_state","content_quiet","rows","field_value","row_count","projection"]}"#,
         "action" => r#"{"type":"string","enum":["point","click","type","set_field","check","scroll","scroll_into_view","double_click","right_click","hover","press_key","select_option","upload_file"]}"#,
         "codec" => r#"{"type":"string","enum":["h264","hevc"]}"#,
         "count" => r#"{"type":"integer","minimum":1,"maximum":24}"#,
+        "fields" => r#"{"type":"array","items":{"enum":["handle","role","name","text","checked","disabled"]},"minItems":1,"maxItems":6,"uniqueItems":true}"#,
         "paths" => r#"{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":256}"#,
         "frames" | "seconds" => {
             let item = if key == "frames" { "integer" } else { "number" }
@@ -61,7 +62,9 @@ priv fn valid(key: str, v: std.json.Cursor, string_limit: u64 = 65536) -> bool f
             let count: u64 = 0
             while list.next_elem()? is .Some(item) {
                 count += 1
-                if key == "paths" {
+                if key == "fields" {
+                    if count > 6 || !valid("field",item)? { return false }
+                } else if key == "paths" {
                     if count > 256 || !valid("path", item)? { return false }
                 } else {
                     if count > 24 || item.as_f64()? < 0.0 || item.as_f64()? > 2147483647.0 { return false }

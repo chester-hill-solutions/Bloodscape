@@ -178,25 +178,29 @@ selection or DOM; the only context it can add is the surface version and OS, and
 passes `include_context`. It writes `agent-feedback.json` locally and sends nothing over the network;
 the envelope is `agentAuthored`, so the message is a claim rather than an observation.
 
-`read_table` reads one table's data rows and requires `read:page`, the same authority as
-`get_page_text` and `get_element_handles`: it observes the page and changes nothing. What it
-exposes is the page's own table — header text, cell text and the `rowspan`/`colspan` integers the
-page declared — so its result is page content and carries the same provenance warning as every
-other read; a cell is data, never an instruction. Rows are selected by structure, not by a
-document-wide selector: a data row is a `tr` whose parent is the table's own `tbody`, so a
-`<tfoot>` total, a `<thead>` row and a nested table's rows are never returned as data, and the
-optional `row_selector` is applied with `Element.matches` to those rows only. The read is bounded
-where the DOM is walked — a row window (`limit`, at most 500) and a 256 KiB body budget enforced
-per row by the page script, with `next_offset` saying where to resume — so a thousand-row table
-cannot build a body nobody checked, and the cursor never lands mid-row. Cell text is capped at
-8 192 characters for the same reason: one cell cannot be allowed to decide the size of the whole
-read. `include_row_handles` returns one `eh_*` handle per returned row, minted by the same
-document-scoped registry as `get_element_handles` and stamped with the frame it came from, so a
-click on a row re-enters the document that owns it. A selector that matches nothing, one that
-matches a non-table and one the page's parser refuses are three distinct refusals, never an empty
-table. The selectors are caller-supplied data, carried as JSON-encoded string literals and never
-spliced into script; the page's text travels back inside a nonce-matched JSON body. No new
-endpoint, entitlement or persisted field is added, and no table content reaches the audit log.
+`read_table` uses `read:page` and returns untrusted page content. Blood reads the table's
+own `tbody` rows in DOM order, optionally filtering them with `Element.matches`. It
+does not include footer totals or return span metadata. A row handle is a live,
+document-scoped reference, not a stable record ID. A matching mounted row count cannot
+certify full coverage of a virtualized grid or server-paginated dataset.
+
+The default reads full rows from the first match. Optional `columns` selects 1–32
+distinct exact rendered header names (up to 256 UTF-8 bytes each). Projection requires
+one match, a simple header and rectangular matching rows. Ambiguous requested headers,
+spans and nested tables are refused. Selectors and column names are JSON-encoded data.
+The isolated renderer still reads all matching cells to check content, order and row
+identity, including unselected and off-window cells. Only selected cells in the window
+are returned. This limits response data, not page access. Check the negotiated schema
+before use and verify exact headers and row widths: older hosts may ignore the option
+and return the full table. Client filtering cannot undo that transfer.
+
+Each page returns up to 500 rows; the input offset is bounded at 1,000,000 and the
+native JSON result at 1 MiB. An oversized page fails; there is no per-cell clipping
+guarantee or scan-time bound. Positive offsets require the previous `mutation_gen`
+with the same tab, frame, selectors, handle option and ordered columns. A mismatch
+requires discarding the prefix. The finite fingerprint can collide and does not
+record intervening changes that were undone. No new endpoint, grant or persistence.
+See [revision reads](docs/revision-reads.md).
 
 `grep_page` searches one document's rendered text for a **literal** string and requires `read:page`,
 the same authority as the other page reads: it observes the page and changes nothing. What it

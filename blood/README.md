@@ -1,6 +1,6 @@
 # CrabScape in Blood
 
-This is the greenfield rewrite of CrabScape in [Blood](https://github.com/anomalyco/blood).
+This is the desktop browser, CLI and local MCP server written in [Blood](https://github.com/anomalyco/blood).
 The workspace manifest is at the repository root ([workspace.blood](../workspace.blood)).
 It uses our [Blood Native Kit fork](https://github.com/wra-sol/native-kit) for
 embedded background WebKit — no Chromium/CEF. The fork adds `preview_text`,
@@ -10,7 +10,7 @@ its README).
 
 | Package | Path | Responsibility |
 |---|---|---|
-| `crab-protocol` | `blood/protocol` | Stable IDs, session grants/capabilities (including `use:media`), 77-tool catalogue (73 agent tools + 4 native media tools), MCP revision negotiation. |
+| `crab-protocol` | `blood/protocol` | Stable IDs, session grants/capabilities (including `use:media`), 78-tool catalogue (74 agent tools + 4 native media tools), MCP revision negotiation. |
 | `crab-state` | `blood/state` | Workspace v7 model, pane layout tree, profiles/spaces/tabs/folders transitions, history, bookmarks, downloads, settings, omnibox, atomic JSON stores. |
 | `crab-agent` | `blood/agent` | Policy engine, grant/session registry, MCP wire serialisation, digest-only audit, reading projections and validation. |
 | `crab-browser` | `blood/browser` | Native WebKit adapter over `kit.call` (`preview_*`): background tabs, navigation/stop, zoom, enriched snapshots/locators, actions, evaluate, capture, bounded page text and history metadata. |
@@ -20,8 +20,9 @@ its README).
 
 ## Build and run
 
-Blood 0.0.22 on macOS 15+ Apple Silicon, Xcode Command Line Tools 16+, a logged-in
-GUI session for WebKit, and no Rust/Python/Chromium needed. From the repository root:
+Use Blood 0.0.22, macOS 15 or later on Apple Silicon, and Xcode Command
+Line Tools 16+. Run WebKit page operations and browser tests in a logged-in
+graphical session. From the repository root:
 
 ```sh
 blood pkg lock
@@ -35,6 +36,8 @@ blood/check-native.sh ./crab
 [Blood CI](../.github/workflows/blood.yml) runs these checks on Apple Silicon
 with the pinned compiler and `package.lock`. The native checks use a temporary
 support folder, simulated Keychain entries and real AppKit field editors.
+The full run assembles a disposable app bundle, checks its Apple Silicon
+executable and WebKit linkage, and runs the CLI and MCP tests from that bundle.
 They intercept window ordering in the test process, so testing a background
 request never requires bringing a browser window forward.
 
@@ -42,8 +45,14 @@ Use `BLOOD_JOBS=1 blood test` to match macOS CI. Blood 0.0.22 then runs
 native cases one at a time, keeping concurrent WebKit launches from competing
 with short observation deadlines. The tests and product time limits are unchanged.
 
-`blood check/test/lint` compile the vendored native WebKit runtime, the native
-window host and run real background-tab tests against `about:blank` pages.
+`blood test` exercises real background WebKit tabs using `about:blank`.
+`blood build` produces one executable for the window, CLI and MCP transports.
+[The entry point](app/main.blood) provides both `kit.Native` and `crab.ui.Ui`.
+Their [runtime](native-kit/runtime/package.blood) and [UI](ui/package.blood)
+manifests supply macOS link targets only. Even a background page creates
+an `NSApplication` and a `WKWebView` in the [native host](native-kit/runtime/native/web.m).
+For a Linux VM, see the [current service](../rust/crab-headless/README.md)
+and the [opt-in WPE WebKit build](../docs/wpe-headless.md).
 
 ```sh
 ./crab --support /tmp/crab-support init
@@ -69,6 +78,12 @@ Default support directory: `$CRAB_SUPPORT_DIR` or `$HOME/.crab-blood`.
 Workspace, history, audit (JSONL, content-free SHA-256 digests) and settings live
 there. `workspace.json` uses the v7 envelope; unsupported schema versions are
 refused before decoding.
+
+The [`capabilities` response](app/provider.blood) filters the catalogue by
+the caller's grant. For example, the default CLI grant currently returns 70
+tools. `crab tool capabilities '{}' --person` returns 78 and opts into
+the person channel. An MCP client should call `capabilities` on its own
+connection to discover its actual permissions.
 
 ## Browser lock
 
@@ -311,7 +326,7 @@ reviewed text and any attached image together in the same reply.
   DOM outline, console/frames/wait/history, screenshots (inline/file/downscaled),
   tables, grep, form field read/write/check, point clicks, file staging, page
   waits, tabs/splits/pin/move/pane-width/restore/bulk-close, plus the four native
-  media tools. All 77 catalogue descriptors have a dispatch path.
+  media tools. All 78 catalogue descriptors have a dispatch path.
 - **Native surfaces**: background WKWebView tabs, AppKit window + address bar,
   NSAlert approval prompt, tab-bound JS dialogs/file-chooser/HTTP-auth surfaces,
   Local MCP over stdio, Unix, loopback TCP and authenticated HTTP/SSE, with a read-only Unix observer socket and private discovery files.

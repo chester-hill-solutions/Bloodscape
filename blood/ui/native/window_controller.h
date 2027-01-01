@@ -68,7 +68,8 @@
     NSTextField *_observationPhrase;
     NSTextField *_observationStatus;
     NSTextView *_observationText;
-    NSString *_observationWorkId;
+    NSString *_observationWorkId, *_observationGeneration, *_observationProfile;
+    NSButton *_observationCheck;
     NSString *_libraryKind;
     NSArray *_libraryRows;
     NSString *_libraryQuery;
@@ -143,7 +144,7 @@
     NSMenu *_tabMenu;
     __weak NSDictionary *_menuTab;
     NSUInteger _menuIntent;
-    BOOL _trackingTabMenu;
+    BOOL _trackingTabMenu, _trackingAgentMenu;
     NSProgressIndicator *_statusSpinner;
     NSImageView *_statusIcon;
     NSTextField *_statusLabel;

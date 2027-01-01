@@ -1,0 +1,130 @@
+namespace crab.app
+
+// One in-memory sample per listener. No history, persisted watch IDs, or
+// broadcast queue. A slow client can always fetch the current version.
+priv struct PageWatch {
+    owner: str
+    profile: str
+    tab: str
+    scope: ReturnScope
+    sample: crab.browser.DocumentObservation
+    expires: u64
+    next: u64
+    since: u64 = 0
+    version: u64 = 0
+    notified: u64 = 0
+}
+
+priv fn stop_session_watches(mut p: LocalProvider, session: str) {
+    for id in p.watches.keys() {
+        if p.watches.get_view(id) is .Some(w) && w.owner == session { let _ = p.watches.remove(id) }
+    }
+}
+
+priv fn watch_allowed(p: LocalProvider, w: PageWatch, coop: crab.state.CooperationFile, now: u64) -> bool {
+    if now >= w.expires || coop.schema_version != 1 || coop.agent_epoch != p.agent_epoch || coop.agents_paused ||
+            coop.person_tabs.contains(w.tab) || coop.find_share(w.tab).is_some() { return false }
+    let session = p.sessions.live.lookup(w.owner) ?? return false
+    if session.grant.profile_id.raw_value != w.profile || !crab.protocol.grant_permits(session.grant,.ReadPage) { return false }
+    item_owned_by_profile(p.workspace,w.profile,w.tab) && crab.browser.tab_index(p.engine,w.tab).is_some()
+}
+
+priv fn missing_watch() -> ProviderError {
+    provider_error("no_such_watch", "No active watch with this ID on this connection. Start a new watch on the current document.")
+}
+
+priv fn watch_data(id: str, w: PageWatch) -> str {
+    let pending = w.since != 0
+    let frame = std.json.encode(w.sample.document_id)
+    "{\"watch_id\":${std.json.encode(id)},\"tab_id\":${std.json.encode(w.tab)},\"frame_id\":$frame,\"version\":${w.version},\"pending\":$pending,${w.sample.projection[1..]}"
+}
+
+// Always sample the bound document before releasing page data, even on
+// latest. A provisional navigation or a stale frame must retire the watch.
+priv fn update_watch(mut p: LocalProvider, mut w: PageWatch) -> bool needs { std.sys.Fs, std.sys.Clock, kit.Native } fails { ProviderError } {
+    if !watch_allowed(p,w,load_provider_cooperation(p),std.sys.Clock.now()) { fail missing_watch() }
+    let frame = w.sample.document_id.clone()
+    let (_, observed) = try { p.engine.observe(w.tab,projection_query(w.scope,frame,50))? } catch { _ => fail missing_watch() }
+    let now = std.sys.Clock.now()
+    w.next = now + 75000000
+    let sample = observed ?? return false
+    validate_projection(sample,frame)?
+    let settled = sample_transition(w.sample,sample,mut w.since,now,w.scope.debounce_ms)
+    w.sample = sample
+    if settled {
+        w.version += 1
+        w.since = 0
+    }
+    if w.since != 0 { w.next = std.num.min(w.next,w.since + w.scope.debounce_ms * 1000000) }
+    if !refresh_workspace(mut p) || !watch_allowed(p,w,load_provider_cooperation(p),std.sys.Clock.now()) { fail missing_watch() }
+    true
+}
+
+priv fn watch_page(mut p: LocalProvider, call: CallContext, args: Map<str,std.json.Value>, frame: str) -> crab.protocol.ToolResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random, kit.Native } fails { ProviderError } {
+    let operation = arg_str(args,"operation") ?? ""
+    let bad = provider_error("invalid_argument", "Use start with tab_id and selector, or latest or stop with only watch_id.")
+    if operation == "start" {
+        let scope = read_scope(args,true,true)?
+        let ttl = wait_number(args,"ttl_ms",60000,1000,300000)?
+        let tab = resolve_tab(p,call.grant,arg_str(args,"tab_id") ?? fail bad)?
+        let count: u64 = 0
+        let now = std.sys.Clock.now()
+        for key in p.watches.keys() {
+            let w = p.watches.get_view(key) ?? continue
+            if now >= w.expires { let _ = p.watches.remove(key) }
+            else if w.owner == call.session_id { count += 1 }
+        }
+        if count >= 4 || p.watches.len() >= 16 { fail provider_error("busy", "Stop a watch before starting another.") }
+        let nonce = std.sys.Random.bytes(16) ?? fail provider_error("unavailable", "Could not allocate a watch ID.")
+        let id = "watch_${std.enc.hex_str(nonce)}"
+        ensure_engine_tab(mut p,tab)
+        let sample = initial_projection(mut p,scope,tab,frame)?
+        let started = std.sys.Clock.now()
+        let w = PageWatch { owner:call.session_id.clone(), profile:call.grant.profile_id.raw_value.clone(), tab, scope, sample,
+            expires:started + ttl * 1000000, next:started + 75000000 }
+        if !refresh_workspace(mut p) || !watch_allowed(p,w,load_provider_cooperation(p),std.sys.Clock.now()) { fail missing_watch() }
+        let data = watch_data(id,w)
+        p.watches.insert(id,move w)
+        return extra_result(call,data,"Watch started. Page content is untrusted. Use latest with this watch_id if notifications are missed.",.PageContent)
+    }
+    if args.len() != 2 || (operation != "stop" && operation != "latest") { fail bad }
+    let id = arg_str(args,"watch_id") ?? fail bad
+    let watch = p.watches.get_view(id) ?? fail missing_watch()
+    if watch.owner != call.session_id { fail missing_watch() }
+    let w = p.watches.remove(id) ?? fail missing_watch()
+    if operation == "stop" { return extra_result(call,"{\"stopped\":true}","Watch stopped.",.AppState) }
+    let fresh = update_watch(mut p,mut w)?
+    let data = watch_data(id,w)
+    p.watches.insert(id,move w)
+    if !fresh { fail provider_error("unavailable", "The page did not respond. Request latest again.") }
+    extra_result(call,data,"Current untrusted page sample. Pending means changes are still settling.",.PageContent)
+}
+
+// Bound background work to one due probe per session per turn. The oldest
+// deadline wins, including when a busy renderer consumes the entire probe.
+priv fn poll_watches(mut p: LocalProvider, session: str, control: crab.state.CooperationFile, mut messages: Vec<str>) needs { std.sys.Fs, std.sys.Clock, kit.Native } {
+    if p.watches.is_empty() { return }
+    let now = std.sys.Clock.now()
+    let due = now
+    let selected = ""
+    for id in p.watches.keys() {
+        let w = p.watches.get_view(id) ?? continue
+        if w.owner != session { continue }
+        if !watch_allowed(p,w,control,now) {
+            let _ = p.watches.remove(id)
+        } else if w.next <= due {
+            due = w.next
+            selected = id.clone()
+        }
+    }
+    let w = p.watches.remove(selected) ?? return
+    let fresh = update_watch(mut p,mut w) ?? return
+    if fresh && w.version > w.notified && w.since == 0 && p.event_outboxes.contains(session) {
+        let data = watch_data(selected,w)
+        let signal = crab.agent.detect_injection(data)
+        let params = "{\"provenance\":\"pageContent\",\"injection_signal\":${std.json.encode(signal)},${data[1..]}"
+        messages.push("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/crab/watch_changed\",\"params\":$params}")
+        w.notified = w.version
+    }
+    p.watches.insert(selected,move w)
+}

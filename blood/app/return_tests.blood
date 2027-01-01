@@ -1,0 +1,205 @@
+namespace crab.app
+
+priv fn after_action_data(result: crab.protocol.ToolResult) -> std.json.Value fails { std.json.Bad, std.NotFound } {
+    std.json.Value.parse(result.data)?.get("after_action")?
+}
+
+test "after-action return waits for delayed, replaced and initially absent selector state despite unrelated noise" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let tab = "si_agent"
+        let _ = p.engine.open_tab(tab, "about:blank", .None)?
+        defer p.engine.close_tab(tab)
+        let _ = p.engine.evaluate_value(tab, r#"(() => {
+            document.body.innerHTML = '<button id="go">Go</button><div id="replace">old</div><div id="noise"></div>';
+            window.noise = 0;
+            document.querySelector('#go').onclick = () => {
+                setTimeout(() => {
+                    document.querySelector('#replace').outerHTML = '<div id="replace">new</div>';
+                    document.body.insertAdjacentHTML('beforeend','<output role="status" aria-label="Ready">private-ready</output>');
+                }, 90);
+                const timer = setInterval(() => { document.querySelector('#noise').textContent = String(++noise); }, 15);
+                setTimeout(() => clearInterval(timer), 2000);
+            };
+            return true;
+        })()"#)?
+        let handle = input_target(p, "#go")?
+        let args = "{\"tab_id\":\"si_agent\",\"handle\":${std.json.encode(handle)},\"afterActionDebouncedReturn\":{\"selector\":\"output[role=status]\",\"fields\":[\"role\",\"name\",\"text\"],\"timeout_ms\":1200}}"
+        let result = call(mut p, "click", args, "return-delayed")?
+        let returned = after_action_data(result)?
+        assert returned.get("status")?.as_str() == .Some("changed")
+        assert returned.get("frame_id")?.as_str().is_some()
+        let items = returned.get("items")?
+        assert items.len() == 1 && returned.get("truncated")?.as_bool() == .Some(false)
+        assert items.at(0)?.get("role")?.as_str() == .Some("status")
+        assert items.at(0)?.get("name")?.as_str() == .Some("Ready")
+        assert items.at(0)?.get("text")?.as_str() == .Some("private-ready")
+        assert result.outcome is .Some(o) && o.delivered
+        assert !result.data.contains("noise")
+    }
+}
+
+test "debounced return reports unchanged at deadline, filters incidental mutations and preserves delivery" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let tab = "si_agent"
+        let _ = p.engine.open_tab(tab, "about:blank", .None)?
+        defer p.engine.close_tab(tab)
+        let _ = p.engine.evaluate_value(tab, r#"(() => {
+            document.body.innerHTML = '<button id="go">Go</button><div id="target" role="status" aria-label="Waiting">same</div><div id="noise"></div>';
+            document.querySelector('#go').onclick = () => {
+                let i = 0;
+                const timer = setInterval(() => { document.querySelector('#noise').textContent = String(++i); }, 12);
+                setTimeout(() => clearInterval(timer), 260);
+            };
+            return true;
+        })()"#)?
+        let handle = input_target(p, "#go")?
+        let args = "{\"tab_id\":\"si_agent\",\"handle\":${std.json.encode(handle)},\"afterActionDebouncedReturn\":{\"selector\":\"#target\",\"fields\":[\"role\",\"name\",\"text\",\"checked\",\"disabled\"],\"debounce_ms\":60,\"timeout_ms\":180}}"
+        let result = call(mut p, "click", args, "return-unchanged")?
+        let returned = after_action_data(result)?
+        assert returned.get("status")?.as_str() == .Some("unchanged")
+        assert returned.get("items")?.len() == 1
+        assert returned.get("items")?.at(0)?.get("text")?.as_str() == .Some("same")
+        assert result.outcome is .Some(o) && o.delivered
+    }
+}
+
+test "after-action return validation rejects malformed CSS before dispatch and requires read permission" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let tab = "si_agent"
+        let _ = p.engine.open_tab(tab, "about:blank", .None)?
+        defer p.engine.close_tab(tab)
+        let _ = p.engine.evaluate_value(tab, "window.hits=0,document.body.innerHTML='<button onclick=\"hits++\">Go</button>'")?
+        let handle = input_target(p, "button")?
+        let base = "{\"tab_id\":\"si_agent\",\"handle\":${std.json.encode(handle)},\"afterActionReturn\":{\"selector\":\"invalid-private[\"}}"
+        let .Err(css) = call(mut p, "click", base, "invalid-css") else { assert false; return }
+        assert css.code == "invalid_selector" && css.outcome.is_none()
+        assert p.engine.evaluate_value(tab, "hits")?.as_u64() == .Some(0)
+        let denied = CallContext { tool:"click", session_id:"write-only", call_id:"no-read", arguments:base.replace("invalid-private[", "button"),
+            grant:crab.protocol.grant_of([.ActPage],pid("pf_agent"),.Stdio) }
+        let .Err(no_read) = p.execute(denied) else { assert false; return }
+        assert no_read.code == "denied" && no_read.outcome.is_none()
+        assert p.engine.evaluate_value(tab, "hits")?.as_u64() == .Some(0)
+        for invalid in [
+            r#"{"selector":"button","fields":[]}"#,
+            r#"{"selector":"button","fields":["text","text"]}"#,
+            r#"{"selector":"button","fields":["value"]}"#,
+            r#"{"selector":"button","limit":0}"#,
+            r#"{"selector":"button","timeout_ms":5001}"#,
+            r#"{"selector":"button","debounce_ms":24}"#
+        ] {
+            let bad = "{\"tab_id\":\"si_agent\",\"handle\":${std.json.encode(handle)},\"afterActionDebouncedReturn\":$invalid}"
+            assert call(mut p, "click", bad, "invalid-options").is_err()
+        }
+        let exclusive = "{\"tab_id\":\"si_agent\",\"handle\":${std.json.encode(handle)},\"expect\":{\"title_contains\":\"x\"},\"afterActionReturn\":{\"selector\":\"button\"}}"
+        assert call(mut p, "click", exclusive, "exclusive").is_err()
+    }
+}
+
+test "return fields omit sensitive values and returned handles remain actionable" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let tab = "si_agent"
+        let _ = p.engine.open_tab(tab, "about:blank", .None)?
+        defer p.engine.close_tab(tab)
+        let _ = p.engine.evaluate_value(tab, r#"(() => {
+            document.body.innerHTML = '<button id="go">Go</button><input id="safe" value="public"><input type="password" value="NEVER-LEAK-RETURN">';
+            document.querySelector('#go').onclick = () => { document.querySelector('#safe').value='NEVER-RETURN-VALUE'; };
+            return true;
+        })()"#)?
+        let handle = input_target(p, "#go")?
+        let args = "{\"tab_id\":\"si_agent\",\"handle\":${std.json.encode(handle)},\"afterActionReturn\":{\"selector\":\"input\",\"fields\":[\"handle\",\"role\",\"name\",\"text\"],\"limit\":2}}"
+        let result = call(mut p, "click", args, "return-handle")?
+        assert result.outcome is .Some(o) && o.delivered
+        assert !result.data.contains("NEVER-LEAK-RETURN") && !result.data.contains("NEVER-RETURN-VALUE")
+        let item = after_action_data(result)?.get("items")?.at(0)?
+        let fresh = item.get("handle")?.as_str() ?? ""
+        assert !fresh.is_empty()
+        let clicked = call(mut p, "click", "{\"tab_id\":\"si_agent\",\"handle\":${std.json.encode(fresh)}}", "click-fresh")?
+        assert clicked.outcome is .Some(done) && done.delivered
+    }
+}
+
+test "run keeps action outcome alongside after-action return data" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let tab = "si_agent"
+        let _ = p.engine.open_tab(tab, "about:blank", .None)?
+        defer p.engine.close_tab(tab)
+        let _ = p.engine.evaluate_value(tab, "document.body.innerHTML='<button id=go onclick=\"this.textContent=\\'Done\\'\">Go</button>'")?
+        let handle = input_target(p, "#go")?
+        let steps = "[{\"tool\":\"click\",\"arguments\":{\"tab_id\":\"si_agent\",\"handle\":${std.json.encode(handle)},\"afterActionReturn\":{\"selector\":\"#go\",\"fields\":[\"text\"]}}}]"
+        let result = call(mut p, "run", "{\"steps\":${std.json.encode(steps)}}", "return-in-run")?
+        let data = std.json.Value.parse(result.data)?
+        let step = data.get("steps")?.at(0)?
+        assert step.get("ok")?.as_bool() == .Some(true)
+        assert step.get("outcome")?.get("delivered")?.as_bool() == .Some(true)
+        assert std.json.Value.parse(step.get("data")?.as_str() ?? "")?.get("after_action")?.get("status")?.as_str() == .Some("changed")
+    }
+}
+
+test "scoped comparisons require a real transition and quiet after the last replacement" {
+    let a = crab.browser.DocumentObservation { ready:"complete", parsed:true, signature:"node-a", projection:"{}" }
+    let b = a.clone()
+    b.signature = "node-b"
+    let since: u64 = 0
+    assert !sample_transition(a,a,mut since,100000000,50) && since == 0
+    assert !sample_transition(a,b,mut since,150000000,50)
+    assert !sample_transition(b,a,mut since,180000000,50)
+    assert !sample_transition(a,a,mut since,229999999,50)
+    assert sample_transition(a,a,mut since,230000000,50)
+}
+
+test "scoped returns retain delivery on cancellation, timeout and document invalidation" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let session = mode_session(mut p,"test")
+        let tab = "si_agent"
+        let _ = p.engine.open_tab(tab,"about:blank",.None)?
+        defer p.engine.close_tab(tab)
+        let _ = p.engine.evaluate_value(tab,r#"document.body.innerHTML='<input oninput="document.querySelector(\'p\').textContent=String(++hits)"><p></p>',window.hits=0"#)?
+        let request = r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"set_field","arguments":{"tab_id":"si_agent","selector":"input","value":"draft","afterActionDebouncedReturn":{"selector":"p","fields":["text"],"debounce_ms":600,"timeout_ms":500}}}}"#
+        let cancel = r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":8}}"#
+        provide { std.sys.Clock.Test } {
+            for code in ["cancelled","timed_out","no_such_frame"] {
+                assert mcp_handle_line(mut p,request,mut session,"").is_empty()
+                if code=="cancelled" { assert mcp_handle_line(mut p,cancel,mut session,"").is_empty() }
+                if code=="no_such_frame" {
+                    assert p.engine.evaluate_value(tab,"hits")?.as_u64()==.Some(3)
+                    let _ = p.engine.navigate(tab,"about:blank")?
+                }
+                std.sys.Clock.Test.advance(std.time.nanos(if code=="timed_out" { 600000000 } else { 50000000 }))
+                let reply = poll_page_wait(mut p,mut session,crab.state.CooperationFile {}) ?? ""
+                let body = std.json.Value.parse(reply)?.get("result")?.get("structuredContent")?
+                assert body.get("outcome")?.get("delivered")?.as_bool()==.Some(true)
+                if code=="timed_out" { assert (body.get("data")?.as_str() ?? "").contains(code) }
+                else { assert body.get("code")?.as_str()==.Some(code.clone()) }
+                assert !session_busy(session) && p.waits.is_empty()
+            }
+        }
+    }
+}
+
+test "shared personal pages do not grant scoped returns or live listeners" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let coop = crab.state.CooperationFile {}
+        let share = crab.state.CooperationShare { tab_id:"si_personal", profile_id:"pf_personal",
+            session_id:"writer", origin:"https://example.test", shared_at:1.25 }
+        coop.shares.push(share.clone())
+        let _ = p.shared_fresh.insert(share.read_key())
+        for (tool,args) in [
+            ("watch_page",r#"{"operation":"start","tab_id":"si_personal","selector":"p"}"#),
+            ("set_field",r#"{"tab_id":"si_personal","selector":"input","value":"x","afterActionReturn":{"selector":"p"}}"#)
+        ] {
+            let call = CallContext { session_id:"writer", grant:local_agent_grant(), call_id:"no-share",
+                tool:tool.clone(), arguments:args.clone() }
+            let .Some(capability) = crab.protocol.capability_for_tool(tool) else { assert false; return }
+            let .Err(error) = authorize_and_dispatch(mut p,call,capability,coop,.None,true,now_ms()) else { assert false; return }
+            assert error.code == "denied" && error.outcome.is_none()
+        }
+        assert p.engine.tabs.is_empty() && p.watches.is_empty() && p.waits.is_empty()
+    }
+}

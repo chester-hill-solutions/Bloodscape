@@ -68,6 +68,40 @@ priv struct CooperationSummary {
     paused: bool
     shares: Vec<ShareSummary>
     tabs: Vec<CooperationTab>
+    @std.Json(omit_empty)
+    guard: Option<CooperationGuard> = .None
+}
+
+@derive(std.Json)
+priv struct CooperationGuard {
+    session_id: str
+    tab_id: str
+    control_revision: u64
+    initial_focus: bool
+}
+
+// A predicate on the same workspace snapshot as the authority rows. Compare
+// the full focused space without returning any of its tabs or personal data.
+priv fn initial_focus(p: LocalProvider) -> bool {
+    if p.workspace.windows.len() != 1 { return false }
+    let w = p.workspace.windows[0]
+    if p.workspace.profiles != p.guarded_profiles { return false }
+    let original = default_workspace().windows[0]
+    if p.active_window_id is .Some(id) && id != w.id.raw_value { return false }
+    w.id == original.id && w.mode == original.mode && w.active_space_id == original.active_space_id &&
+        w.spaces.len() == 2 && w.spaces[0] == original.spaces[0] &&
+        w.spaces[1].id == original.spaces[1].id && w.spaces[1].profile_id == original.spaces[1].profile_id
+}
+
+priv fn cooperation_guard(p: LocalProvider, call: CallContext, coop: crab.state.CooperationFile) -> Option<CooperationGuard> {
+    if p.guarded_profiles.is_empty() || call.grant != local_agent_grant() || coop.schema_version != 1 ||
+        coop.paused || coop.agents_paused || !coop.shares.is_empty() || p.engine.tabs.len() != 1 ||
+        p.engine.permission_scope != agent_permission_scope(p.workspace) { return .None }
+    let tab = p.engine.tabs[0]
+    if tab.loading || tab.document_version != 1 || agent_address(p.workspace, tab.item_id) != .Some(tab.url.clone()) ||
+        coop.writer(tab.item_id) != .Some(call.session_id.clone()) { return .None }
+    .Some(CooperationGuard { session_id: call.session_id.clone(), tab_id: tab.item_id.clone(),
+        control_revision: coop.control_revision, initial_focus: initial_focus(p) })
 }
 
 // Both listing accounts and retrieving a value can block. Preserve the
@@ -212,7 +246,7 @@ priv fn extra_tool(mut p: LocalProvider, call: CallContext, args: Map<str, std.j
             }
             shares.push(ShareSummary { tab_id: s.tab_id.clone(), profile_id: s.profile_id.clone(), session_id: s.session_id.clone(), shared_at: s.shared_at, generation: s.generation, handback_note: authority.handback_note.clone(), taken_over: s.taken_over })
         }
-        let out = std.json.encode(CooperationSummary { paused: coop.paused, shares, tabs })
+        let out = std.json.encode(CooperationSummary { paused: coop.paused, shares, tabs, guard: cooperation_guard(p, call, coop) })
         return .Ok(.Some(extra_result(call, out, "Agent tabs and explicit shares for this session.", .AppState)))
     }
     if tool == "list_work" { return list_session_work(mut p, call, args) }
@@ -625,12 +659,14 @@ priv fn run_steps(mut p: LocalProvider, call: CallContext, args: Map<str, std.js
         return .Err(provider_error("out_of_range", "Use between 1 and 50 steps."))
     }
     let preflight: Option<ProviderError> = .None
+    let references: Map<u64,MenuReference> = Map.new()
     let first: u64 = 0
     for i in 0..steps.len() {
         let tool = steps[i].tool.trim()
         steps[i].tool = tool.clone()
         if tool.is_empty() { return .Err(provider_error("unknown_value", "Each step needs a tool name.")) }
         if tool == "run" { return .Err(provider_error("unknown_value", "run cannot call itself")) }
+        if tool == "watch_page" { return .Err(provider_error("invalid_argument", "Manage watches in separate MCP calls.")) }
         if tool == "get_person_turns" {
             // A run can omit a payload or stop before returning it. Only a
             // direct call can deliver a reviewed image alongside the request.
@@ -655,11 +691,18 @@ priv fn run_steps(mut p: LocalProvider, call: CallContext, args: Map<str, std.js
             }
         }
         if preflight.is_none() && (try expectation_for(tool,params,grant)) is .Err(e) { preflight = .Some(e) }
+        if preflight.is_none() && (try return_for(tool,params,grant)) is .Err(e) { preflight = .Some(e) }
+        if preflight.is_none() && params.contains("handle_from") {
+            match (try menu_reference(steps,i,params,grant)) {
+                .Ok(reference) => references.insert(i,move reference)
+                .Err(e) => { preflight = .Some(e) }
+            }
+        }
         if preflight.is_some() { first = i }
     }
     let started = std.sys.Clock.now()
     let run = RunProgress { call:call.clone(), steps, summary_only, started, deadline:started + timeout_ms * 1000000,
-        private_batch:call.private_at_start, index:first, preflight, remaining:MAX_OUTBOX - 1024 * 1024 }
+        private_batch:call.private_at_start, index:first, preflight, references, remaining:MAX_OUTBOX - 1024 * 1024 }
     advance_run(mut p, move run, deferred)
 }
 
@@ -668,6 +711,7 @@ priv fn run_steps(mut p: LocalProvider, call: CallContext, args: Map<str, std.js
 priv struct RunProgress {
     call: CallContext
     steps: Vec<RunStep>
+    references: Map<u64,MenuReference> = Map.new()
     summary_only: bool
     started: u64
     deadline: u64
@@ -727,6 +771,18 @@ priv fn run_step(mut p: LocalProvider, mut run: RunProgress, deferred: bool) -> 
         record_failure(mut p, call, err, now_ms())
         return .Err(err.clone())
     }
+    if run.references.remove(run.index) is .Some(reference) {
+        let handle = reference.handle.clone() ?? {
+            let error = provider_error("unresolved_reference", "The earlier result did not identify exactly one menu item in a complete changed sample. No dependent click was sent.")
+            record_failure(mut p,call,error,now_ms())
+            return .Err(error)
+        }
+        let args = step.arguments.clone() ?? Map.new()
+        let _ = args.remove("handle_from")
+        args.insert("handle",.Str { value:handle })
+        call.arguments = std.json.encode(args)
+        call.menu_guard = .Some(reference.guard.clone())
+    }
     p.execute(call,run.call.publish,deferred)
 }
 
@@ -756,6 +812,7 @@ priv fn advance_run(mut p: LocalProvider, move run: RunProgress, deferred: bool,
                 return .Err(e.clone())
             }
         }
+        if res is .Ok(tr) && !run.references.is_empty() { bind_menu_results(mut run,i,tr.data) }
         let step = run.steps[i]
         if run.preflight.is_none() {
             if i > 0 { run.out.push(",") }

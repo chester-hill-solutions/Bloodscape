@@ -273,6 +273,16 @@ impl ReadEndpoint {
     /// authority and explicit page-action grant as the interaction preview but
     /// a production discovery label.
     pub fn start_headless(support: &Path, grant: SessionGrant) -> io::Result<Self> {
+        Self::start_headless_with_tools(support, grant, None)
+    }
+
+    /// Limit discovery to the current build's provider. Execution still checks
+    /// the exact session grant and the live provider on every request.
+    pub fn start_headless_with_tools(
+        support: &Path,
+        grant: SessionGrant,
+        tools: Option<&[&str]>,
+    ) -> io::Result<Self> {
         let expected =
             crate::interaction::headless_grant(grant.profile_id.clone(), grant.transport);
         if grant != expected {
@@ -280,10 +290,21 @@ impl ReadEndpoint {
                 "headless endpoint requires the exact headless grant",
             ));
         }
-        Self::start_inner(support, grant, EndpointMode::Headless)
+        Self::start_filtered(support, grant, EndpointMode::Headless, tools)
     }
 
     fn start_inner(support: &Path, grant: SessionGrant, mode: EndpointMode) -> io::Result<Self> {
+        Self::start_filtered(support, grant, mode, None)
+    }
+
+    fn start_filtered(
+        support: &Path,
+        grant: SessionGrant,
+        mode: EndpointMode,
+        tools: Option<&[&str]>,
+    ) -> io::Result<Self> {
+        let tools = tools
+            .map(|names| Arc::new(names.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>()));
         let endpoint_nonce = nonce()?;
         // macOS sockaddr_un has a short path limit; keep the credential in a private short directory.
         let short_root = if cfg!(target_os = "macos") {
@@ -391,9 +412,10 @@ impl ReadEndpoint {
                             let stop = stop.clone();
                             let clients = clients.clone();
                             let sockets = sockets.clone();
+                            let tools = tools.clone();
                             thread::spawn(move || {
                                 let socket_id = id.clone();
-                                serve(stream, read, id, commands, stop, clients, mode);
+                                serve(stream, read, id, commands, stop, clients, mode, tools);
                                 sockets.lock().unwrap().remove(&socket_id);
                             });
                         }
@@ -1115,6 +1137,7 @@ fn serve(
     stop: Arc<AtomicBool>,
     clients: Arc<AtomicUsize>,
     mode: EndpointMode,
+    tools: Option<Arc<BTreeSet<String>>>,
 ) {
     let alive = Arc::new(AtomicBool::new(true));
     let (lines, requests) = mpsc::sync_channel(8);
@@ -1221,7 +1244,17 @@ fn serve(
                 }
             }
             "ping" => Ok(json!({})),
-            "tools/list" if initialized => Ok(crate::wire::tools_list(revision)),
+            "tools/list" if initialized => {
+                let mut list = crate::wire::tools_list(revision);
+                if let (Some(allowed), Some(entries)) = (&tools, list["tools"].as_array_mut()) {
+                    entries.retain(|entry| {
+                        entry["name"]
+                            .as_str()
+                            .is_some_and(|name| name == "capabilities" || allowed.contains(name))
+                    });
+                }
+                Ok(list)
+            }
             "tools/call" if initialized => {
                 let budget = call_budget(&params);
                 let action = params
@@ -1327,6 +1360,7 @@ fn is_tab_action(tool: &str) -> bool {
             | "select_option"
             | "scroll"
             | "scroll_into_view"
+            | "upload_file"
             | "click_at"
     )
 }
@@ -1420,6 +1454,7 @@ mod call_budget_tests {
 
     #[test]
     fn page_actions_get_seven_seconds_without_changing_other_budgets() {
+        assert!(super::is_tab_action("upload_file"));
         assert_eq!(
             call_budget(&json!({"name":"click"})),
             Duration::from_secs(7)

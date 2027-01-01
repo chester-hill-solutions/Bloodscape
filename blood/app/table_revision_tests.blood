@@ -1,0 +1,223 @@
+namespace crab.app
+
+priv fn table_args(offset: u64, limit: u64, token: str = "", options: str = "") -> str {
+    let out = "{\"tab_id\":\"si_agent\",\"selector\":\"#records\",\"offset\":$offset,\"limit\":$limit"
+    if !token.is_empty() { out.push(",\"mutation_gen\":$token") }
+    if !options.is_empty() { out.push(",$options") }
+    out.push("}")
+    out
+}
+
+priv fn table_token(data: str) -> str fails { std.json.Bad } {
+    let token = std.json.Cursor.new(data).field("mutation_gen")?.as_u64()?
+    assert token > 0 && token <= 9007199254740991
+    "$token"
+}
+
+priv fn table_fixture(p: LocalProvider) needs { kit.Native } fails { crab.browser.EngineError } {
+    let _ = p.engine.evaluate_value("si_agent", r#"document.body.innerHTML = `
+        <table id="records"><thead><tr><th>Key</th><th>Value</th></tr></thead><tbody>
+        <tr><td>one</td><td>A</td></tr><tr><td>two</td><td>B</td></tr>
+        <tr><td>three</td><td>C</td></tr><tr id="r4"><td>four</td><td>D</td></tr>
+        </tbody></table><div id="outside">unchanged</div>`"#)?
+}
+
+priv fn expect_stale(result: Result<crab.protocol.ToolResult, ProviderError>) {
+    let .Err(error) = result else { assert false; return }
+    assert error.code == "stale_revision" && error.message.contains("restart")
+}
+
+priv fn expect_table_error(result: Result<crab.protocol.ToolResult, ProviderError>, code: str) {
+    let .Err(error) = result else { assert false; return }
+    assert error.code == code
+}
+
+priv fn selected_args(offset: u64, limit: u64, columns: str, token: str = "", extra: str = "") -> str {
+    let options = "\"columns\":$columns"
+    if !extra.is_empty() { options.push(",$extra") }
+    table_args(offset, limit, token, options)
+}
+
+priv fn selected_fixture(p: LocalProvider) needs { kit.Native } fails { crab.browser.EngineError } {
+    let _ = p.engine.evaluate_value("si_agent", r#"document.body.innerHTML = `
+        <table id="records"><thead><tr><th> ID </th><th>État &amp; &lt;tag&gt;</th><th>Unused</th></tr></thead><tbody>
+        <tr><td>A&amp;1</td><td>OK &lt;now&gt;</td><td>private-1</td></tr>
+        <tr><td>B</td><td></td><td>private-2</td></tr>
+        <tr><td>C</td><td>待機</td><td>private-3</td></tr>
+        </tbody></table>`"#)?
+}
+
+test "selected table columns preserve exact requested order, rendered header text, cells, and page behavior" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let tab = "si_agent"
+        let _ = p.engine.open_tab(tab,"about:blank",.None)?
+        defer p.engine.close_tab(tab)
+        selected_fixture(p)?
+        let columns = "[\"État & <tag>\",\"ID\"]"
+        let first = call(mut p,"read_table",selected_args(0,1,columns),"selected-first")?
+        assert first.data.contains("\"headers\":[\"État & <tag>\",\"ID\"]")
+        assert first.data.contains("\"cells\":[\"OK <now>\",\"A&1\"]")
+        assert !first.data.contains("private-1") && first.data.contains("\"total\":3")
+        let token = table_token(first.data)?
+        let second = call(mut p,"read_table",selected_args(1,1,columns,token),"selected-second")?
+        assert table_token(second.data)? == token && second.data.contains("\"cells\":[\"\",\"B\"]")
+        let reversed = call(mut p,"read_table",selected_args(0,2,"[\"ID\",\"État & <tag>\"]"),"selected-reversed")?
+        assert reversed.data.contains("\"cells\":[\"A&1\",\"OK <now>\"]")
+        let filtered = call(mut p,"read_table",selected_args(0,10,columns,"","\"row_selector\":\"tr:not(:nth-child(2))\""),"selected-filter")?
+        assert filtered.data.contains("\"total\":2") && filtered.data.contains("待機")
+        assert !filtered.data.contains("private-")
+        let empty = call(mut p,"read_table",selected_args(3,10,columns,token),"selected-empty")?
+        assert empty.data.contains("\"rows\":[]") && empty.data.contains("\"total\":3")
+    }
+}
+
+test "selected columns reject invalid names and unsupported layouts without fallback" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let tab = "si_agent"
+        let _ = p.engine.open_tab(tab,"about:blank",.None)?
+        defer p.engine.close_tab(tab)
+        selected_fixture(p)?
+        let names: Vec<str> = []
+        for i in 0..33 { names.push("Column$i") }
+        let boundary = ""
+        for _i in 0..64 { boundary.push("🦀") }
+        let long = "$boundary!"
+        for columns in ["null","false","\"ID\"","[]","[\"\"]","[\"   \"]","[\"\\u3000\\u00a0\"]","[\"ID\",\"ID\"]","[null]",
+                        std.json.encode(names), "[\"$long\"]"] {
+            expect_table_error(call(mut p,"read_table",selected_args(0,5,columns),"invalid-columns"),"invalid_columns")
+        }
+        for missing in ["missing","id"," ID ",boundary] {
+            expect_table_error(call(mut p,"read_table",selected_args(0,5,"[\"$missing\"]"),"missing-column"),"missing_column")
+        }
+        let _ = p.engine.evaluate_value(tab,"document.querySelector('tbody td').rowSpan=2")?
+        let filtered = selected_args(0,1,"[\"ID\"]","","\"row_selector\":\"tr:nth-child(2)\"")
+        expect_table_error(call(mut p,"read_table",filtered,"filtered-span"),"unsupported_layout")
+        selected_fixture(p)?
+        let _ = p.engine.evaluate_value(tab,"document.querySelector('thead th:last-child').textContent='ID'")?
+        expect_table_error(call(mut p,"read_table",selected_args(0,5,"[\"ID\"]"),"ambiguous-column"),"ambiguous_column")
+        for edit in ["t.tHead.remove()", "t.tHead.insertRow()", "b.rows[2].deleteCell(1)",
+                     "b.rows[0].cells[0].rowSpan=0", "t.tHead.rows[0].cells[0].colSpan=2",
+                     "b.rows[2].cells[2].innerHTML='<table></table>'"] {
+            selected_fixture(p)?
+            let _ = p.engine.evaluate_value(tab,"(() => { const t=document.querySelector('table'),b=t.tBodies[0]; $edit; return true })()")?
+            expect_table_error(call(mut p,"read_table",selected_args(0,1,"[\"ID\"]"),"unsupported-layout"),"unsupported_layout")
+        }
+        selected_fixture(p)?
+        let _ = p.engine.evaluate_value(tab,"document.body.append(document.createElement('table')),true")?
+        let both = table_args(0,1).replace("#records","table")
+        assert call(mut p,"read_table",both,"first-match")?.data.contains("private-1")
+        let multi = selected_args(0,1,"[\"ID\"]").replace("#records","table")
+        expect_table_error(call(mut p,"read_table",multi,"multiple-tables"),"unsupported_layout")
+    }
+}
+
+test "projection encodes header names and applies the output budget to the selected page" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let tab = "si_agent"
+        let _ = p.engine.open_tab(tab,"about:blank",.None)?
+        defer p.engine.close_tab(tab)
+        selected_fixture(p)?
+        let name = "A\"B\\C"
+        let _ = p.engine.evaluate_value(tab,"document.querySelector('thead th').textContent=${std.json.encode(name)}")?
+        let _ = p.engine.evaluate_value(tab,"document.querySelector('tbody td:last-child').textContent='語'.repeat(350000),true")?
+        let columns = "[${std.json.encode(name)}]"
+        let small = call(mut p,"read_table",selected_args(0,1,columns),"small")?
+        assert small.data.contains(columns) && small.data.contains("\"cells\":[\"A&1\"]")
+        let big = selected_args(0,1,"[\"Unused\"]")
+        expect_table_error(call(mut p,"read_table",big,"large"),"page_too_large")
+        for args in [selected_args(0,501,columns),selected_args(1000001,1,columns)] {
+            expect_table_error(call(mut p,"read_table",args,"limit"),"out_of_range")
+        }
+    }
+}
+
+test "projected continuations bind column order, full row content and layout" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let tab = "si_agent"
+        let _ = p.engine.open_tab(tab,"about:blank",.None)?
+        defer p.engine.close_tab(tab)
+        let columns = "[\"ID\",\"État & <tag>\"]"
+        for edit in ["b.rows[2].cells[2].textContent='off-window'", "h.cells[0].textContent='Changed'",
+                     "h.prepend(h.cells[1])", "h.cells[2].textContent='ID'", "b.rows[2].cells[1].rowSpan=2",
+                     "b.rows[0].cells[0].textContent='recycled'", "b.replaceWith(b.cloneNode(true))"] {
+            selected_fixture(p)?
+            let token = table_token(call(mut p,"read_table",selected_args(0,1,columns),"before")?.data)?
+            let _ = p.engine.evaluate_value(tab,"(() => { const t=document.querySelector('table'),b=t.tBodies[0],h=t.tHead.rows[0]; $edit; return true })()")?
+            expect_stale(call(mut p,"read_table",selected_args(1,1,columns,token),"after"))
+        }
+        selected_fixture(p)?
+        let token = table_token(call(mut p,"read_table",selected_args(0,1,columns),"before")?.data)?
+        expect_stale(call(mut p,"read_table",selected_args(1,1,"[\"État & <tag>\",\"ID\"]",token),"reorder"))
+        expect_stale(call(mut p,"read_table",table_args(1,1,token),"omitted"))
+        let _ = p.engine.evaluate_value(tab,"document.querySelector('tbody').replaceChildren(),true")?
+        let empty = call(mut p,"read_table",selected_args(0,500,columns),"zero-rows")?
+        assert empty.data.contains("\"rows\":[]") && empty.data.contains("\"total\":0")
+    }
+}
+
+test "table continuation spans page sizes and ignores edits outside its projection" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let tab = "si_agent"
+        let _ = p.engine.open_tab(tab,"about:blank",.None)?
+        defer p.engine.close_tab(tab)
+        table_fixture(p)?
+        let first = call(mut p,"read_table",table_args(0,2),"first")?
+        let token = table_token(first.data)?
+        assert first.data.contains("Key") && first.data.contains("two") && !first.data.contains("three")
+        let _ = p.engine.evaluate_value(tab,"document.querySelector('#outside').textContent='edited elsewhere'")?
+        let middle = call(mut p,"read_table",table_args(2,1,token),"middle")?
+        assert table_token(middle.data)? == token && middle.data.contains("three") && !middle.data.contains("four")
+        let last = call(mut p,"read_table",table_args(3,4,token),"last")?
+        assert table_token(last.data)? == token && last.data.contains("four")
+        let filter = "\"row_selector\":\"tr:not(#r4)\",\"include_row_handles\":true"
+        let filtered = call(mut p,"read_table",table_args(0,1,"",filter),"filter")?
+        let revision = table_token(filtered.data)?
+        let _ = p.engine.evaluate_value(tab,"document.querySelector('#r4 td:last-child').textContent='Z'")?
+        let safe = call(mut p,"read_table",table_args(1,1,revision,filter),"outside")?
+        assert table_token(safe.data)? == revision && safe.data.contains("ehrow_")
+        expect_stale(call(mut p,"read_table",table_args(1,1,token),"unfiltered"))
+    }
+}
+
+test "table continuation rejects reorder, equal-length edits, header changes and identical replacements" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let tab = "si_agent"
+        let _ = p.engine.open_tab(tab,"about:blank",.None)?
+        defer p.engine.close_tab(tab)
+        for edit in ["b.prepend(b.lastElementChild)","[...b.rows].reverse().forEach(r=>b.append(r))",
+                "b.rows[3].cells[1].textContent='Z'","t.querySelector('th').textContent='New'",
+                "t.replaceWith(t.cloneNode(true))","t.remove()","t.style.textTransform='uppercase'"] {
+            table_fixture(p)?
+            let token = table_token(call(mut p,"read_table",table_args(0,1),"before")?.data)?
+            let _ = p.engine.evaluate_value(tab,"(() => {const t=document.querySelector('table'),b=t.tBodies[0]; $edit; return true})()")?
+            expect_stale(call(mut p,"read_table",table_args(1,1,token),"after"))
+        }
+    }
+}
+
+test "table continuation validates options and fails closed for missing or malformed tokens" {
+    provide { std.sys.Host, kit.Native } {
+        let p = LocalProvider.new(test_workspace())
+        let _ = p.engine.open_tab("si_agent","about:blank",.None)?
+        defer p.engine.close_tab("si_agent")
+        table_fixture(p)?
+        let token = table_token(call(mut p,"read_table",table_args(0,1),"before")?.data)?
+        expect_stale(call(mut p,"read_table",table_args(0,1,"0"),"bad-first"))
+        for bad in ["","null","false","0","-1","1.5","\"$token\"","9007199254740992"] {
+            expect_stale(call(mut p,"read_table",table_args(1,1,bad),"bad"))
+        }
+        for options in ["\"include_row_handles\":true","\"row_selector\":\"tr\""] {
+            expect_stale(call(mut p,"read_table",table_args(1,1,token,options),"options"))
+        }
+        expect_stale(call(mut p,"read_table",table_args(1,1,token).replace("#records","table#records"),"selector"))
+        let _ = p.engine.navigate("si_agent","about:blank")?
+        table_fixture(p)?
+        expect_stale(call(mut p,"read_table",table_args(1,1,token),"replacement"))
+    }
+}

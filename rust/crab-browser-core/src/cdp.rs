@@ -24,17 +24,7 @@ pub struct Cdp {
     events: Vec<Value>,
 }
 
-/// Stable surfaces a browser presents to a page. They are launch-time and
-/// per-session overrides, not stealth patches: the point is a consistent
-/// identity (the same locale, clock and address across a conversation), not a
-/// forged one.
-#[derive(Clone, Debug, Default)]
-pub struct Identity {
-    pub locale: Option<String>,
-    pub timezone: Option<String>,
-    pub user_agent: Option<String>,
-    pub proxy: Option<String>,
-}
+pub use crate::Identity;
 
 impl Cdp {
     pub fn launch(

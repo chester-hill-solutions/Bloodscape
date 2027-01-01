@@ -196,6 +196,7 @@ static NSMutableDictionary *gPrivateQuestions;
 static BOOL WakePrivateRecipients(void);
 static NSDictionary *gCooperation;
 static void RefreshCooperation(void);
+static void UpdateSharingCommands(CrabWindowController *ui);
 static NSArray *ConnectedAgentSessions(void);
 static BOOL CanAnswerQuestions(NSDictionary *session);
 static NSNumber *ConversationNumber(NSDictionary *dict, NSString *key);
@@ -436,6 +437,16 @@ static CrabWindowController *ControllerForTab(NSString *tab) {
 }
 
 static void RefreshObservationPanel(CrabWindowController *ui);
+static void UpdateWorkDetail(CrabWindowController *ui);
+static void UpdateSideWork(CrabWindowController *ui);
+static void RefreshCheckViews(void) {
+    for (CrabWindowController *ui in gWindows) {
+        if (ui->_observationPanel.visible) RefreshObservationPanel(ui);
+        if ([ui->_libraryKind isEqual:@"work"]) UpdateWorkDetail(ui);
+        if (ui->_workSwitcher.selectedSegment == 1) UpdateSideWork(ui);
+    }
+}
+static NSString *WorkStatus(NSDictionary *item);
 static void InvalidateWorkObservation(CrabWindowController *ui, NSString *wid) {
     if (!wid.length) return;
     if (!gWorkObservationTokens) gWorkObservationTokens = [NSMutableDictionary dictionary];
@@ -463,9 +474,7 @@ static void MarkObservationsForTabChanged(NSString *tabId, NSString *reason) {
         }
         obs[@"pages"] = updated;
     }
-    if (changed) {
-        for (CrabWindowController *other in gWindows) if (other->_observationPanel.visible) RefreshObservationPanel(other);
-    }
+    if (changed) RefreshCheckViews();
 }
 
 static NSString *TruncateText(NSString *text, NSUInteger maxChars) {
@@ -489,60 +498,79 @@ static NSString *ObservationTime(id value) {
     return FormatWhen(value);
 }
 
+static NSString *const WorkAdvice = @"A request may have reached the site. Don’t submit again. Check the site’s history for missing or duplicate entries.";
+
+// Work has no transaction receipt. Keep the person's local capture bound
+// to its claim, profile and window, independently of any agent grant.
+static NSDictionary *LocalCheck(CrabWindowController *ui, NSDictionary *item) {
+    NSDictionary *obs = WorkObservationForWork(item);
+    return [obs[@"window"] isEqual:ui->_windowId] && [obs[@"profile"] isEqual:ui->_space[@"profileId"]] &&
+        !ActiveProfileIncognito(ui) && ![item[@"isPrivate"] boolValue] ? obs : nil;
+}
+
+static NSDictionary *ReviewedClaim(CrabWindowController *ui) {
+    NSDictionary *item = FindWorkItem(ui->_observationWorkId);
+    if (gLocked || gClosed || ui->_retired || gWorkLoadError || !item || [item[@"isPrivate"] boolValue] ||
+        ActiveProfileIncognito(ui) || ![ui->_observationProfile isEqual:ui->_space[@"profileId"]] ||
+        ![ui->_observationGeneration isEqual:WorkGeneration(item)]) return nil;
+    return item;
+}
+
+static NSString *CaptureStatus(NSDictionary *obs) {
+    NSUInteger captured = 0;
+    BOOL historical = NO, partial = NO;
+    for (NSDictionary *page in obs[@"pages"]) {
+        if (![page[@"status"] isEqual:@"captured"]) continue;
+        captured++;
+        historical |= [page[@"historical"] boolValue];
+        partial |= [page[@"truncated"] boolValue];
+    }
+    if (!captured) return @"Page text unavailable";
+    NSString *status = partial || captured < [obs[@"referencedCount"] unsignedIntegerValue] ?
+        @"Partial page text" : @"Page text captured";
+    return historical ? [status stringByAppendingString:@" · historical capture (page changed after the check)"] : status;
+}
+
 static void RefreshObservationPanel(CrabWindowController *ui) {
     if (!ui->_observationPanel) return;
-    NSDictionary *item = FindWorkItem(ui->_observationWorkId ?: @"");
+    NSDictionary *item = ReviewedClaim(ui);
+    BOOL canRead = [item[@"tabIDs"] count] > 0;
+    ui->_observationCheck.enabled = ui->_observationPhrase.enabled = canRead;
+    ui->_observationStatus.stringValue = @"Local only · Check tab sharing for current control.";
     if (!item) {
-        ui->_observationClaim.stringValue = @"Work item is no longer available.";
-        ui->_observationStatus.stringValue = @"Session-only check · nothing is saved to the workspace, agent or audit log";
-        ui->_observationText.string = @"Select a work item to inspect its claim.";
+        ui->_observationClaim.stringValue = @"Review expired · Site outcome unverified";
+        ui->_observationPhrase.stringValue = @"";
+        ui->_observationText.string = [WorkAdvice stringByAppendingString:@"\n\nReopen the current claim in Work."];
         return;
     }
-    NSString *title = [item[@"title"] isKindOfClass:NSString.class] ? item[@"title"] : @"Work";
-    NSString *summary = [item[@"summary"] isKindOfClass:NSString.class] ? item[@"summary"] : @"";
-    if (summary.length > 400) summary = [[summary substringToIndex:400] stringByAppendingString:@"…"];
-    NSString *author = [item[@"authorSessionID"] isKindOfClass:NSString.class] && ((NSString *)item[@"authorSessionID"]).length ? item[@"authorSessionID"] : @"unknown";
-    NSString *state = [item[@"state"] isKindOfClass:NSString.class] && ((NSString *)item[@"state"]).length ? item[@"state"] : @"readyForReview";
-    ui->_observationClaim.stringValue = [NSString stringWithFormat:@"Agent claim (not verified): %@\n%@\n%@ · revision %@ · author %@ · state %@",
-        title, summary, item[@"id"] ?: @"", item[@"revision"] ?: @0, author, state];
-    ui->_observationStatus.stringValue = @"Session-only check · never saved to the workspace, agent or audit log";
-    NSMutableDictionary *obs = WorkObservationForWork(item);
+    ui->_observationClaim.stringValue = [NSString stringWithFormat:@"Site outcome unverified · Claim %@ · %@\n%@",
+        item[@"claimRevision"] ?: item[@"revision"] ?: @0,
+        [item[@"state"] isEqual:@"readyForReview"] ? @"Awaiting your review" : WorkStatus(item), WorkAdvice];
+    NSDictionary *obs = LocalCheck(ui,item);
+    NSString *claim = [NSString stringWithFormat:@"\n\nAgent report · Unverified\n%@\n%@\n\n",
+        TruncateText(item[@"title"] ?: @"Work", 90), TruncateText(item[@"summary"] ?: @"", 400)];
     NSMutableString *out = [NSMutableString string];
     if (!obs) {
-        [out appendString:@"No check has been run for this work generation in this browser session.\n\n"];
-        [out appendString:@"Choose Check Result to read the referenced pages that are already open in this window. Nothing is fetched, created or shared.\n\n"];
-        [out appendString:@"Only rendered page text is read. A check cannot verify form values, payments, server-side saves or submissions."];
+        [out appendString:canRead ?
+            @"No local check yet. Check Result reads text from eligible pages already open in this window. It cannot confirm a save, payment or submission." :
+            @"Page text unavailable. This work item has no referenced pages to check."];
+        [out appendString:claim];
         ui->_observationText.string = out;
         return;
     }
-    NSArray *pages = [obs[@"pages"] isKindOfClass:NSArray.class] ? obs[@"pages"] : @[];
+    NSArray *pages = obs[@"pages"];
     NSInteger referenced = [obs[@"referencedCount"] integerValue];
-    NSUInteger captured = 0, found = 0, missing = 0, unavailable = 0, changed = 0;
-    BOOL historical = NO;
+    NSUInteger captured = 0, found = 0, missing = 0;
     for (NSDictionary *page in pages) {
-        NSString *status = page[@"status"] ?: @"";
-        if ([status isEqual:@"captured"]) {
-            captured += 1;
-            if ([page[@"matched"] isKindOfClass:NSNumber.class]) {
-                if ([page[@"matched"] boolValue]) found += 1; else missing += 1;
-            }
-            if ([page[@"historical"] boolValue]) historical = YES;
-        } else if ([status isEqual:@"changed"]) {
-            changed += 1;
-            historical = YES;
-        } else {
-            unavailable += 1;
+        if (![page[@"status"] isEqual:@"captured"]) continue;
+        captured++;
+        if ([page[@"matched"] isKindOfClass:NSNumber.class]) {
+            if ([page[@"matched"] boolValue]) found++; else missing++;
         }
     }
-    NSString *phrase = [obs[@"checkedPhrase"] isKindOfClass:NSString.class] ? obs[@"checkedPhrase"] : @"";
-    NSString *stateText = @"Unavailable";
-    if (captured > 0) {
-        if (captured < (NSUInteger)MAX(referenced, 1) || changed > 0 || unavailable > 0) stateText = @"Partial";
-        else stateText = @"Complete";
-    }
-    if (historical && captured > 0) stateText = [stateText stringByAppendingString:@" · historical capture (page changed after the check)"];
-    [out appendFormat:@"Result: %@\n", stateText];
-    [out appendFormat:@"Checked: %@\n", ObservationTime(obs[@"checkedAt"])];
+    NSString *phrase = obs[@"checkedPhrase"];
+    [out appendFormat:@"Check Result · %@\n%@. This check cannot confirm a server-side change.\n",
+        ObservationTime(obs[@"checkedAt"]), CaptureStatus(obs)];
     if (phrase.length) [out appendFormat:@"Checked phrase: “%@”\n", phrase];
     else [out appendString:@"Checked phrase: none entered\n"];
     if (captured > 0) {
@@ -551,26 +579,20 @@ static void RefreshObservationPanel(CrabWindowController *ui) {
         } else {
             [out appendFormat:@"Captured pages: %lu of %ld referenced\n", (unsigned long)captured, (long)referenced];
         }
-        if (historical) [out appendString:@"The capture is historical and may not match the live page.\n"];
     }
     NSString *note = [obs[@"note"] isKindOfClass:NSString.class] ? obs[@"note"] : @"";
     if (note.length) [out appendFormat:@"Note: %@\n", note];
-    [out appendString:@"\n"];
+    [out appendString:claim];
     NSUInteger idx = 0;
     for (NSDictionary *page in pages) {
         idx += 1;
-        NSString *tabId = page[@"tabId"] ?: @"";
         NSString *status = page[@"status"] ?: @"unavailable";
         if ([status isEqual:@"captured"]) {
-            NSString *pageUrl = page[@"url"] ?: @"";
-            NSString *pageTitle = page[@"title"] ?: @"";
-            [out appendFormat:@"Page %lu · %@ · Captured\n", (unsigned long)idx, tabId];
-            [out appendFormat:@"Address: %@\n", pageUrl.length ? pageUrl : @"(no address)"];
-            [out appendFormat:@"Title: %@\n", pageTitle.length ? pageTitle : @"(untitled)"];
+            [out appendFormat:@"Page %lu · %@ · Captured\n", (unsigned long)idx, page[@"origin"] ?: @"Website"];
             [out appendFormat:@"Captured: %@\n", ObservationTime(page[@"capturedAt"])];
             if (phrase.length) {
                 BOOL matched = [page[@"matched"] isKindOfClass:NSNumber.class] && [page[@"matched"] boolValue];
-                [out appendFormat:@"Confirmation phrase: %@\n", matched ? @"found in capture" : @"missing from capture"];
+                [out appendFormat:@"Page text match: %@\n", matched ? @"found in capture" : @"missing from capture"];
             }
             if ([page[@"historical"] boolValue]) {
                 [out appendFormat:@"Changed after capture: %@\n", page[@"historicalReason"] ?: @"Page changed after the check."];
@@ -583,11 +605,11 @@ static void RefreshObservationPanel(CrabWindowController *ui) {
             if (![text hasSuffix:@"\n"]) [out appendString:@"\n"];
             [out appendString:@"--- end capture ---\n\n"];
         } else if ([status isEqual:@"changed"]) {
-            [out appendFormat:@"Page %lu · %@ · Changed page\n", (unsigned long)idx, tabId];
+            [out appendFormat:@"Page %lu · Changed page\n", (unsigned long)idx];
             [out appendFormat:@"Reason: %@\n", page[@"reason"] ?: @"The page changed while it was being read."];
             [out appendFormat:@"Checked: %@\n\n", ObservationTime(page[@"capturedAt"])];
         } else {
-            [out appendFormat:@"Page %lu · %@ · Unavailable\n", (unsigned long)idx, tabId];
+            [out appendFormat:@"Page %lu · Unavailable\n", (unsigned long)idx];
             [out appendFormat:@"Reason: %@\n", page[@"reason"] ?: @"The page could not be read."];
             [out appendFormat:@"Checked: %@\n\n", ObservationTime(page[@"capturedAt"])];
         }
@@ -2122,6 +2144,7 @@ static void RefreshCooperation(void) {
             BNKClearAgentMarker(tid);
     }
     gCooperation = latest;
+    UpdateSharingCommands(FrontWindow());
     for (CrabWindowController *browser in gWindows) RefreshTabRows(browser,nil);
 }
 
@@ -2159,6 +2182,8 @@ static NSString *CooperationBadgeForTab(NSString *tid) {
     return [NSString stringWithFormat:@"%@ · #%lu", state, (unsigned long)CooperationGeneration(share)];
 }
 
+static NSString *const SiteEffectWarning = @"Actions already sent to a website may continue. Check the site’s history. Don’t submit again.";
+
 static NSString *CooperationDetailForTab(NSString *tid) {
     NSDictionary *share = ShareInRoot(gCooperation, tid);
     if (!share) return @"";
@@ -2166,8 +2191,12 @@ static NSString *CooperationDetailForTab(NSString *tid) {
     NSMutableArray *lines = [NSMutableArray arrayWithObjects:CooperationBadgeForTab(tid),
         [NSString stringWithFormat:@"Session: %@", ConversationString(share, @"sessionID")],
         ConversationString(share, @"origin"), nil];
-    if ([share[@"takenOver"] boolValue]) [lines addObject:@"You have control. Hand the tab back to allow access."];
-    if ([gCooperation[@"paused"] boolValue] || [gCooperation[@"agentsPaused"] boolValue]) [lines addObject:@"Agent sharing is paused."];
+    BOOL held = [share[@"takenOver"] boolValue];
+    BOOL paused = [gCooperation[@"paused"] boolValue] || [gCooperation[@"agentsPaused"] boolValue];
+    if (held) [lines addObject:@"You control this tab. Hand back to restore sharing or stop sharing."];
+    if (paused) [lines addObject:@"Agent access is paused."];
+    if (!held && !paused) [lines addObject:@"Shared with this session within its permissions. You can take over."];
+    [lines addObject:SiteEffectWarning];
     if (note.length) [lines addObject:[NSString stringWithFormat:@"Handback note: %@", note]];
     return [lines componentsJoinedByString:@"\n"];
 }
@@ -2685,20 +2714,23 @@ static NSAttributedString *WorkDetail(CrabWindowController *ui, NSDictionary *it
             @"Work appears here when an agent submits a draft or a result.";
         AppendChatBlock(body, (!side && ui->_libraryRows.count) ? @"Work inbox" : @"No work to show", help, NSColor.secondaryLabelColor);
     } else {
-        if (side) AppendChatBlock(body, WorkStatus(item), ConversationString(item, @"title"), NSColor.labelColor);
         BOOL private = [item[@"isPrivate"] boolValue];
-        NSString *headline = [NSString stringWithFormat:@"%@Agent’s claim · Revision %@ · Unverified",
-            private ? @"Private · " : @"", item[@"claimRevision"] ?: item[@"revision"]];
-        AppendChatBlock(body, headline, ConversationString(item, @"summary"), NSColor.secondaryLabelColor);
-        if (private) AppendChatBlock(body, @"Only in this tab", @"Closing this private tab discards the work and your review. Page checks are unavailable.", NSColor.systemPurpleColor);
+        NSDictionary *check = LocalCheck(ui,item);
+        NSString *evidence = check ? [NSString stringWithFormat:@"%@ · %@", CaptureStatus(check), ObservationTime(check[@"checkedAt"])] :
+            private ? @"Private · Page checks are unavailable." : [item[@"tabIDs"] count] ?
+            @"No local check yet · Check Result reads open pages only" : @"No referenced pages to check";
+        AppendChatBlock(body, [@"Site outcome unverified · " stringByAppendingString:evidence], WorkAdvice, NSColor.labelColor);
+        if (side && ![item[@"state"] isEqual:@"readyForReview"])
+            AppendChatBlock(body, WorkStatus(item), ConversationString(item, @"title"), NSColor.labelColor);
+        NSString *headline = [NSString stringWithFormat:@"%@Agent report · Claim %@ · Unverified",
+            private ? @"Private · " : @"", item[@"claimRevision"] ?: item[@"revision"] ?: @0];
+        NSString *report = ConversationString(item, @"summary");
+        AppendChatBlock(body, headline, report.length ? report : @"No summary provided.", NSColor.secondaryLabelColor);
+        if ([item[@"state"] isEqual:@"readyForReview"])
+            AppendChatBlock(body, @"Your decision", @"Approve, request changes or discard this claim. Approval records your review; it does not save or submit anything on the site.", NSColor.labelColor);
+        if (private) AppendChatBlock(body, @"Only in this tab", @"Closing this private tab discards the work and your review.", NSColor.systemPurpleColor);
         if (ConversationString(item, @"reviewComment").length) AppendChatBlock(body, @"Your note", item[@"reviewComment"], NSColor.systemBlueColor);
-        NSString *sid = ConversationString(item, @"authorSessionID");
-        NSString *author = nil;
-        for (NSDictionary *session in gAgentRows) {
-            if ([session[@"id"] isEqual:sid]) { author = AgentName(session); break; }
-        }
-        AppendChatBlock(body, author ? @"Submitted by" : @"Previous session",
-            author ? [NSString stringWithFormat:@"%@\n%@", author, sid] : sid, NSColor.secondaryLabelColor);
+        if (!private) AppendChatBlock(body, @"Sharing", @"Use the browser’s Agent menu to take over the current tab or pause sharing across tabs. Neither cancels a website action.", NSColor.secondaryLabelColor);
     }
     return body;
 }
@@ -2838,7 +2870,7 @@ static void UpdateLibraryButtons(CrabWindowController *ui) {
     if (workKind && gWorkLoadError.length) has = NO;
     if (ui->_workCheckButton) {
         ui->_workCheckButton.hidden = !workKind;
-        ui->_workCheckButton.enabled = workKind && has && ![DisplayedWork(ui)[@"isPrivate"] boolValue];
+        ui->_workCheckButton.enabled = workKind && has && !ActiveProfileIncognito(ui) && CurrentScopedWork(ui,DisplayedWork(ui));
     }
     if (ui->_libraryClearButton) ui->_libraryClearButton.hidden = !gHistory || ActiveProfileIncognito(ui) || ![ui->_libraryKind isEqual:@"history"];
     NSString *notice = savedKind ? gConversationsArchiveError : nil;
@@ -2910,6 +2942,7 @@ static void SyncWorkInbox(CrabWindowController *ui, BOOL acknowledge) {
 }
 
 static void RefreshWorkScope(CrabWindowController *ui) {
+    if (ui->_observationPanel.visible) RefreshObservationPanel(ui);
     UpdateSideWork(ui);
     if ([ui->_libraryKind isEqual:@"work"]) RefreshLibraryTable(ui);
 }
@@ -2934,7 +2967,6 @@ static void PresentWorkInbox(CrabWindowController *ui, NSDictionary *reply) {
                 if (![WorkGeneration(FindWorkItem(wid)) isEqual:gWorkObservations[wid][@"generation"]]) InvalidateWorkObservation(ui, wid);
             }
             for (CrabWindowController *other in gWindows) {
-                if (other->_observationPanel.visible) RefreshObservationPanel(other);
                 RefreshWorkScope(other);
             }
         } else if (ui->_libraryPanel.visible) UpdateLibraryButtons(ui);
@@ -3918,6 +3950,7 @@ static void UpdateReload(CrabWindowController *ui) {
     button.enabled = loading || NavigationAvailable(ui,@selector(reload:));
 }
 static void UpdateControlAvailability(CrabWindowController *ui) {
+    UpdateSharingCommands(ui);
     RefreshSiteRequests(ui);
     UpdateSiteButton(ui);
     WKWebView *web = ui->_activeTab ? gViews[ui->_activeTab] : nil;
@@ -4175,6 +4208,7 @@ static NSString *MediaCommand(CrabWebView *web) {
 // The caller, RPC id, arguments and action stay in the process that parked them.
 static NSSet *gCatalogueNames;
 static NSMenuItem *gPauseMenu, *gEndMenu, *gReviewMenu, *gQuestionMenu;
+static NSMenuItem *gTakeTab, *gPauseSharing;
 
 static NSString *AgentApprovalPath(void) {
     return [gSupportPath stringByAppendingPathComponent:@"agent-approvals.json"];
@@ -4771,6 +4805,8 @@ static void RefreshAgentMode(CrabWindowController *ui) {
     NSString *badge = total ? @(total).stringValue : nil;
     if (![NSApp.dockTile.badgeLabel isEqual:badge] && (badge || NSApp.dockTile.badgeLabel)) NSApp.dockTile.badgeLabel = badge;
     gPauseMenu.title = paused ? @"Resume Agents" : @"Pause Agents";
+    gPauseMenu.accessibilityHelp = paused ? @"Allow agent sessions to continue within their existing permissions." :
+        [@"Pause all agent sessions. " stringByAppendingString:SiteEffectWarning];
     BOOL launched = [NSFileManager.defaultManager fileExistsAtPath:[gSupportPath stringByAppendingPathComponent:@"blood-agent.json"]] ||
         [NSFileManager.defaultManager fileExistsAtPath:[gSupportPath stringByAppendingPathComponent:@"tcp.json"]];
     gPauseMenu.enabled = paused || n > 0 || launched || httpPort > 0;
@@ -4783,6 +4819,7 @@ static void RefreshAgentMode(CrabWindowController *ui) {
         ui->_agentSummary.stringValue = paused ? @"Agent access is paused" : n ? [NSString stringWithFormat:@"%@ · this Mac", count] : @"No agent connected";
         if (httpPort) ui->_agentSummary.stringValue = [NSString stringWithFormat:@"Local HTTP :%lu · %@", (unsigned long)httpPort, count];
         ui->_agentPause.title = gPauseMenu.title;
+        ui->_agentPause.accessibilityHelp = ui->_agentPause.toolTip = gPauseMenu.accessibilityHelp;
         ui->_agentPause.enabled = gPauseMenu.enabled;
         ui->_agentEnd.enabled = gEndMenu.enabled;
         if (changed || ui->_agentPicker.numberOfItems != (NSInteger)MAX(1, n)) {
@@ -4848,7 +4885,8 @@ static void ShowNextApproval(CrabWindowController *ui, id sender) {
     alert.messageText = [NSString stringWithFormat:@"Allow %@ to %@?", TruncateText(name, 40), verb];
     NSString *why = sensitive ? @"This site is sensitive. Every action here needs your approval." : [origin isEqual:@"file://"] ? @"The agent wants to open a local file. A session approval covers local files until this agent disconnects." : reason;
     NSString *place = origin.length ? origin : @"No verified origin";
-    alert.informativeText = [NSString stringWithFormat:@"%@\n%@\n\n%@\n\nTool: %@\nSession: %@", place, title.length ? title : @"Untitled page", why, tool, sid];
+    alert.informativeText = [NSString stringWithFormat:@"Origin: %@\nPage title: %@\n\n%@\n\nRequested action: %@\nExact target and site outcome unavailable.\nSession: %@\nAllow Once permits a single attempt.",
+        place, title.length ? title : @"Unavailable", why, tool, sid];
     NSButton *once = [alert addButtonWithTitle:@"Allow Once"];
     once.keyEquivalent = credential ? @"" : @"\r";
     if (remember) [alert addButtonWithTitle:@"Allow for This Session"];
@@ -5055,6 +5093,19 @@ static void NewBrowserTab(CrabWindowController *ui, NSString *address, BOOL back
 #import "attention.h"
 #import "agent_tabs.h"
 #import "cooperation.h"
+
+static void UpdateSharingCommands(CrabWindowController *ui) {
+    if (!ui || ui != FrontWindow() || ui->_trackingAgentMenu || !gTakeTab) return;
+    NSString *tid = ui->_activeTab;
+    BOOL ready = !gLocked && !gClosed && !ui->_retired && tid.length && !ActiveProfileIncognito(ui);
+    NSDictionary *share = ready ? ShareInRoot(gCooperation,tid) : nil;
+    gTakeTab.enabled = share && !gRevokedShares[tid] && ![share[@"takenOver"] boolValue] &&
+        [share[@"profileID"] isEqual:ui->_space[@"profileId"]];
+    gTakeTab.representedObject = gTakeTab.enabled ? TabControlRequest(@"takeover",share) : nil;
+    gPauseSharing.enabled = ready && [gCooperation[@"shares"] count] && ![gCooperation[@"paused"] boolValue];
+    gPauseSharing.representedObject = gPauseSharing.enabled ? TabControlRequest(@"pause",nil) : nil;
+}
+
 #import "popups.h"
 
 static BOOL LibraryReady(CrabWindowController *ui) {
@@ -5783,6 +5834,10 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     return cell;
 }
 - (void)menuNeedsUpdate:(NSMenu *)menu {
+    if (menu == gPauseMenu.menu && !_trackingAgentMenu) {
+        RefreshCooperation();
+        UpdateSharingCommands(self);
+    }
     // A repeat update during tracking must keep the exact row and grant
     // that were shown, even if the sidebar has since been reordered.
     if (menu == _tabMenu && !_trackingTabMenu) {
@@ -5829,7 +5884,7 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
                 item.title = pinned ? @"Unpin Tab" : @"Pin Tab";
             } else if (item.tag == 900) {
                 item.hidden = !share;
-                item.title = share ? CooperationBadgeForTab(tid) : @"";
+                item.title = share ? [NSString stringWithFormat:@"%@ · Website actions may continue", CooperationBadgeForTab(tid)] : @"";
                 item.toolTip = share ? CooperationDetailForTab(tid) : nil;
                 item.enabled = NO;
             } else if (item.action == @selector(shareTabWithAgent:)) {
@@ -5838,9 +5893,11 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
                 item.title = share ? @"Share with Another Session…" : @"Share with Agent Session…";
             } else if (item.action == @selector(takeOverTab:)) {
                 item.hidden = !share || taken;
+                item.toolTip = item.accessibilityHelp = [@"Block agent access to this tab. " stringByAppendingString:SiteEffectWarning];
                 item.representedObject = TabControlRequest(@"takeover",share);
             } else if (item.action == @selector(stopSharingTab:)) {
                 item.hidden = !share;
+                item.toolTip = item.accessibilityHelp = [@"End this tab’s share. Access requires a new share. " stringByAppendingString:SiteEffectWarning];
                 item.representedObject = TabControlRequest(@"stop",share);
             } else if (item.action == @selector(handbackTabWithNote:)) {
                 item.hidden = !selected || !share;
@@ -5848,6 +5905,7 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
                     [WebOrigin(page.URL) isEqual:share[@"origin"]];
             } else if (item.action == @selector(togglePauseAgentShares:)) {
                 item.title = paused ? @"Resume Agent Sharing" : @"Pause Agent Sharing";
+                item.toolTip = item.accessibilityHelp = paused ? @"Restore sharing on eligible tabs. Tabs you took over stay under your control." : gPauseSharing.accessibilityHelp;
                 item.representedObject = TabControlRequest(paused ? @"resume" : @"pause",nil);
                 item.hidden = !paused && ![gCooperation[@"shares"] count];
             }
@@ -5856,6 +5914,7 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     }
 }
 - (void)menuWillOpen:(NSMenu *)menu {
+    if (menu == gPauseMenu.menu) _trackingAgentMenu = YES;
     if (menu == _tabMenu) _trackingTabMenu = YES;
     if (menu == self->_profilePopup.menu) {
         self->_updating = YES;
@@ -5864,6 +5923,7 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
     }
 }
 - (void)menuDidClose:(NSMenu *)menu {
+    if (menu == gPauseMenu.menu) _trackingAgentMenu = NO;
     // AppKit can dispatch the chosen action after closing its menu.
     if (menu == _tabMenu) _trackingTabMenu = NO;
     if (menu == self->_profilePopup.menu) SyncTabSelection(self,NO);
@@ -6204,6 +6264,9 @@ static void SubmitWork(CrabWindowController *ui, NSWindow *host, NSDictionary *r
         self->_workDiscardButton = [NSButton buttonWithTitle:@"Discard" target:self action:@selector(workDiscard:)];
         self->_workDoneButton = [NSButton buttonWithTitle:@"Done" target:self action:@selector(workDone:)];
         self->_workCheckButton = [NSButton buttonWithTitle:@"Check Result…" target:self action:@selector(workCheckResult:)];
+        _workCheckButton.accessibilityHelp = _workCheckButton.toolTip = @"Review the claim first. Reading open pages takes a separate action.";
+        _workCheckButton.keyEquivalent = @"i";
+        _workCheckButton.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagOption;
         NSArray *buttons = @[_libraryOpenButton, _libraryRenameButton, _libraryCancelButton, _libraryRemoveButton,
             _workApproveButton, _workChangesButton, _workDiscardButton, _workDoneButton];
         for (NSButton *b in [buttons arrayByAddingObjectsFromArray:@[_libraryClearButton,_workCheckButton]])
@@ -7226,6 +7289,13 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
     NSDictionary *item = [self->_sideWorkPicker.selectedItem.representedObject copy];
     if (!item || !CurrentScopedWork(self,item) || gWorkLoadError) return nil;
     NSMenu *menu = [NSMenu new];
+    if (![item[@"isPrivate"] boolValue]) {
+        NSMenuItem *check = [menu addItemWithTitle:@"Check Result…" action:@selector(workCheckResult:) keyEquivalent:@""];
+        check.target = self;
+        check.representedObject = item;
+        check.accessibilityHelp = @"Review the claim first. Reading open pages takes a separate action.";
+        [menu addItem:NSMenuItem.separatorItem];
+    }
     for (NSArray *choice in @[@[@"Approve", @"approved"],
             @[@"Request Changes…", @"changesRequested"], @[@"Discard…", @"discarded"], @[@"Done", @"done"]]) {
         if (!WorkCanPersonTransition(item, choice[1])) continue;
@@ -7318,7 +7388,9 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
     sheet.window.initialFirstResponder = note;
     NSButton *confirm = [sheet addButtonWithTitle:label];
     if ([decision isEqual:@"discarded"]) confirm.hasDestructiveAction = YES;
-    [sheet addButtonWithTitle:@"Cancel"];
+    sheet.informativeText = [sheet.informativeText stringByAppendingFormat:@"\n\nSite outcome unverified. %@", WorkAdvice];
+    confirm.keyEquivalent = @"";
+    [sheet addButtonWithTitle:@"Cancel"].keyEquivalent = @"\e";
     [sheet beginSheetModalForWindow:host completionHandler:^(NSModalResponse result) {
         self->_reviewSheet = nil;
         if (result != NSAlertFirstButtonReturn) return;
@@ -7337,13 +7409,14 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
     }];
 }
 - (void)workCheckResult:(id)sender {
-    if ([DisplayedWork(self)[@"isPrivate"] boolValue]) return;
-    NSInteger row = self->_libraryTable.selectedRow;
-    if (row < 0 || (NSUInteger)row >= self->_libraryRows.count) return;
-    NSDictionary *item = self->_libraryRows[(NSUInteger)row];
-    NSString *wid = [item[@"id"] isKindOfClass:NSString.class] ? item[@"id"] : @"";
-    if (!wid.length) return;
-    self->_observationWorkId = wid;
+    BOOL side = [sender isKindOfClass:NSMenuItem.class];
+    NSDictionary *item = side ? [sender representedObject] : DisplayedWork(self);
+    if (!item || gLocked || gClosed || _retired || gWorkLoadError || ActiveProfileIncognito(self) ||
+        !CurrentScopedWork(self,item) || (side && (!BrowserWindowReady(self) || ComposingText(_window) ||
+        ![item isEqual:_sideWorkPicker.selectedItem.representedObject]))) return;
+    _observationWorkId = item[@"id"];
+    _observationGeneration = WorkGeneration(item);
+    _observationProfile = _space[@"profileId"];
     if (!self->_observationPanel) {
         self->_observationPanel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 580, 520)
             styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable)
@@ -7364,10 +7437,13 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
         [root addSubview:self->_observationClaim];
         self->_observationPhrase = [[NSTextField alloc] initWithFrame:NSZeroRect];
         self->_observationPhrase.translatesAutoresizingMaskIntoConstraints = NO;
-        self->_observationPhrase.placeholderString = @"Exact confirmation phrase (optional)";
-        [self->_observationPhrase setAccessibilityLabel:@"Exact confirmation phrase"];
+        self->_observationPhrase.placeholderString = @"Find text on the page (optional)";
+        [self->_observationPhrase setAccessibilityLabel:@"Find text on the page"];
+        self->_observationPhrase.accessibilityHelp = @"A match only means the words appeared on the page.";
         [root addSubview:self->_observationPhrase];
         NSButton *checkButton = [NSButton buttonWithTitle:@"Check Result" target:self action:@selector(runWorkCheck:)];
+        _observationCheck = checkButton;
+        checkButton.accessibilityHelp = checkButton.toolTip = @"Read rendered text in open pages in this window. This cannot confirm what the site saved.";
         checkButton.bezelStyle = NSBezelStyleTexturedRounded;
         checkButton.translatesAutoresizingMaskIntoConstraints = NO;
         checkButton.keyEquivalent = @"\r";
@@ -7391,13 +7467,18 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
         self->_observationText.textColor = NSColor.labelColor;
         self->_observationText.backgroundColor = NSColor.textBackgroundColor;
         self->_observationText.textContainerInset = NSMakeSize(8, 8);
-        [self->_observationText setAccessibilityLabel:@"Check result observations"];
+        [self->_observationText setAccessibilityLabel:@"Check Result · Local page text"];
         [root addSubview:scroll];
         NSButton *closeButton = [NSButton buttonWithTitle:@"Close" target:self action:@selector(closeObservation:)];
         closeButton.bezelStyle = NSBezelStyleTexturedRounded;
         closeButton.translatesAutoresizingMaskIntoConstraints = NO;
         closeButton.keyEquivalent = @"\e";
         [root addSubview:closeButton];
+        _observationPanel.initialFirstResponder = _observationText;
+        _observationText.nextKeyView = _observationPhrase;
+        _observationPhrase.nextKeyView = checkButton;
+        checkButton.nextKeyView = closeButton;
+        closeButton.nextKeyView = _observationText;
         [NSLayoutConstraint activateConstraints:@[
             [self->_observationClaim.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:16],
             [self->_observationClaim.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-16],
@@ -7421,19 +7502,20 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
             [closeButton.widthAnchor constraintEqualToConstant:80],
         ]];
     }
-    NSDictionary *work = FindWorkItem(wid);
-    NSMutableDictionary *existing = WorkObservationForWork(work);
+    NSDictionary *existing = LocalCheck(self,item);
     NSString *existingPhrase = [existing[@"checkedPhrase"] isKindOfClass:NSString.class] ? existing[@"checkedPhrase"] : @"";
     self->_observationPhrase.stringValue = existingPhrase;
     RefreshObservationPanel(self);
+    [_observationText scrollRangeToVisible:NSMakeRange(0,0)];
     [self->_observationPanel center];
     ShowWithoutActivation(self->_observationPanel);
 }
 - (void)runWorkCheck:(id)sender {
     NSString *wid = self->_observationWorkId ?: @"";
     if (!wid.length) return;
-    NSDictionary *item = FindWorkItem(wid);
-    if (!item) { RefreshObservationPanel(self); return; }
+    NSDictionary *item = ReviewedClaim(self);
+    if (!item || ![item[@"tabIDs"] count]) { RefreshObservationPanel(self); return; }
+    if (!PanelReady(self,_observationPanel) || ComposingText(_observationPanel)) return;
     NSString *generation = WorkGeneration(item);
     if (!gWorkObservationTokens) gWorkObservationTokens = [NSMutableDictionary dictionary];
     NSNumber *token = @([gWorkObservationTokens[wid] integerValue] + 1);
@@ -7442,7 +7524,7 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
     NSString *phrase = rawPhrase.length > 500 ? TruncateText(rawPhrase, 500) : rawPhrase;
     NSNumber *now = @([[NSDate date] timeIntervalSince1970]);
     NSMutableDictionary *obs = [@{
-        @"workId": wid,
+        @"workId": wid, @"window":_windowId, @"profile":_observationProfile,
         @"generation": generation,
         @"checkedPhrase": phrase,
         @"checkedAt": now,
@@ -7450,12 +7532,6 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
         @"pages": [NSMutableArray array],
         @"note": @""
     } mutableCopy];
-    if ([item[@"isPrivate"] boolValue]) {
-        obs[@"note"] = @"Private work items are not checked.";
-        StoreWorkObservation(wid, obs);
-        RefreshObservationPanel(self);
-        return;
-    }
     NSArray *rawRefs = [item[@"tabIDs"] isKindOfClass:NSArray.class] ? item[@"tabIDs"] : @[];
     NSMutableArray<NSString *> *tabIds = [NSMutableArray array];
     for (id ref in rawRefs) {
@@ -7480,19 +7556,20 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
         finished = YES;
         if (![gWorkObservationTokens[wid] isEqual:token]) return;
         NSDictionary *latest = FindWorkItem(wid);
-        if (!latest || ![WorkGeneration(latest) isEqual:generation]) return;
+        if (!latest || ![WorkGeneration(latest) isEqual:generation] || self->_retired || gLocked || gClosed ||
+            gWorkLoadError || ActiveProfileIncognito(self) || ![obs[@"profile"] isEqual:self->_space[@"profileId"]]) return;
         NSMutableArray *finalPages = [NSMutableArray array];
         for (id page in slots) if ([page isKindOfClass:NSDictionary.class]) [finalPages addObject:page];
         obs[@"pages"] = finalPages;
         StoreWorkObservation(wid, obs);
-        if (self->_observationPanel.visible && [self->_observationWorkId isEqual:wid]) RefreshObservationPanel(self);
+        RefreshCheckViews();
     };
-    NSString *script = @"(function(){var t=document.body?(document.body.innerText||''):'';var cap=t.slice(0,8000);return JSON.stringify({url:location.href||'',title:document.title||'',text:cap,truncated:t.length>8000,total:t.length,ready:document.readyState||''});})()";
+    NSString *script = @"(function(){var t=document.body?(document.body.innerText||''):'';var cap=t.slice(0,8000);return JSON.stringify({url:location.href||'',text:cap,truncated:t.length>8000,total:t.length,ready:document.readyState||''});})()";
     for (NSUInteger i = 0; i < limit; i++) {
         NSString *tid = tabIds[i];
         NSNumber *capturedAt = @([[NSDate date] timeIntervalSince1970]);
         NSDictionary *owner = FindTabOwner(tid);
-        if (!owner) {
+        if (![owner[@"windowId"] isEqual:_windowId] || ![owner[@"profileId"] isEqual:_observationProfile]) {
             slots[i] = @{@"tabId": tid, @"status": @"unavailable", @"reason": @"The tab is not available in this window.", @"capturedAt": capturedAt};
             pending -= 1;
             continue;
@@ -7503,22 +7580,22 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
             continue;
         }
         WKWebView *web = gViews[tid];
-        if (!web) {
-            slots[i] = @{@"tabId": tid, @"status": @"unavailable", @"reason": @"The page is not loaded in this window.", @"capturedAt": capturedAt};
+        if (!WebDestination(web.URL.absoluteString) || TransientAddress(web.URL.absoluteString) || web.loading) {
+            slots[i] = @{@"tabId": tid, @"status": @"unavailable", @"reason": @"No eligible web page is loaded.", @"capturedAt": capturedAt};
             pending -= 1;
             continue;
         }
         NSString *expectedProfile = owner[@"profileId"] ?: @"";
         NSString *expectedSpace = owner[@"spaceId"] ?: @"";
         NSString *beforeURL = web.URL.absoluteString ?: @"";
-        BOOL wasLoading = web.loading;
-        [web evaluateJavaScript:script completionHandler:^(id result, NSError *error) {
+        NSNumber *document = gTabDocumentVersions[tid] ?: @0;
+        [web evaluateJavaScript:script inFrame:nil inContentWorld:WKContentWorld.defaultClientWorld completionHandler:^(id result, NSError *error) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 NSNumber *doneAt = @([[NSDate date] timeIntervalSince1970]);
                 NSDictionary *page = nil;
                 NSDictionary *nowOwner = FindTabOwner(tid);
                 WKWebView *nowWeb = gViews[tid];
-                BOOL sameOwner = nowOwner && [nowOwner[@"profileId"] ?: @"" isEqual:expectedProfile] &&
+                BOOL sameOwner = [nowOwner[@"windowId"] isEqual:self->_windowId] && [nowOwner[@"profileId"] ?: @"" isEqual:expectedProfile] &&
                     [nowOwner[@"spaceId"] ?: @"" isEqual:expectedSpace] && ![nowOwner[@"isIncognito"] boolValue];
                 if (error) {
                     page = @{@"tabId": tid, @"status": @"unavailable", @"reason": @"The page could not be read.", @"capturedAt": doneAt};
@@ -7533,13 +7610,12 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
                         page = @{@"tabId": tid, @"status": @"unavailable", @"reason": @"The page returned no readable text.", @"capturedAt": doneAt};
                     } else {
                         NSString *url = [parsed[@"url"] isKindOfClass:NSString.class] ? parsed[@"url"] : @"";
-                        NSString *title = PageTitle(parsed[@"title"]);
                         NSString *text = [parsed[@"text"] isKindOfClass:NSString.class] ? parsed[@"text"] : @"";
                         NSString *nowURL = nowWeb.URL.absoluteString ?: @"";
                         BOOL readyLoading = [parsed[@"ready"] isEqual:@"loading"];
                         BOOL urlChanged = (beforeURL.length && url.length && ![beforeURL isEqualToString:url]) ||
                             (beforeURL.length && nowURL.length && ![beforeURL isEqualToString:nowURL]);
-                        if (wasLoading || nowWeb.loading || readyLoading || urlChanged) {
+                        if (![document isEqual:gTabDocumentVersions[tid] ?: @0] || nowWeb.loading || readyLoading || urlChanged) {
                             page = @{@"tabId": tid, @"status": @"changed", @"reason": @"The page was loading or changed address while it was being read.", @"capturedAt": doneAt};
                         } else {
                             if (text.length > 8000) text = TruncateText(text, 8000);
@@ -7549,8 +7625,7 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
                             NSMutableDictionary *pm = [@{
                                 @"tabId": tid,
                                 @"status": @"captured",
-                                @"url": url,
-                                @"title": title,
+                                @"origin": WebOrigin(web.URL),
                                 @"text": text,
                                 @"truncated": @(truncated),
                                 @"total": [parsed[@"total"] isKindOfClass:NSNumber.class] ? parsed[@"total"] : @(text.length),
@@ -7580,6 +7655,8 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
     if ([TabForAction(self,sender) isEqual:_activeTab]) ReviewTabConsent(self, NO);
 }
 - (void)takeOverTab:(id)sender {
+    if (sender == gTakeTab && (!gTakeTab.enabled || ActiveProfileIncognito(self) || !_activeTab.length || gRevokedShares[_activeTab] ||
+        ![gTakeTab.representedObject[@"previous"] isEqual:ShareInRoot(LoadCooperationRoot(),_activeTab)])) return;
     ApplyTabControl(self, sender, @"takeover");
 }
 - (void)stopSharingTab:(id)sender {
@@ -7589,6 +7666,8 @@ static void LoadPermissionProfiles(CrabWindowController *ui) {
     if ([TabForAction(self,sender) isEqual:_activeTab]) ReviewTabConsent(self, YES);
 }
 - (void)togglePauseAgentShares:(id)sender {
+    if (sender == gPauseSharing && (!gPauseSharing.enabled || ActiveProfileIncognito(self) ||
+        ![gPauseSharing.representedObject[@"action"] isEqual:@"pause"])) return;
     ApplyTabControl(self, sender, nil);
 }
 - (void)closePageThread:(id)sender {
@@ -8963,7 +9042,17 @@ static void InstallBrowserMenus(CrabWindowController *ui) {
     gReviewMenu = [agentMenu addItemWithTitle:@"Review Request…" action:@selector(reviewAgent:) keyEquivalent:@""];
     gReviewMenu.target = ui;
     [agentMenu addItemWithTitle:@"Keep Agent Tab…" action:@selector(keepAgentTab:) keyEquivalent:@""].target = ui;
-    [agentMenu addItemWithTitle:@"Review Work…" action:@selector(showWork:) keyEquivalent:@""].target = ui;
+    NSMenuItem *work = [agentMenu addItemWithTitle:@"Review Work…" action:@selector(showWork:) keyEquivalent:@"w"];
+    work.accessibilityHelp = @"Open the Work inbox. This does not approve a claim or grant control.";
+    gTakeTab = [agentMenu addItemWithTitle:@"Take Over Current Tab" action:@selector(takeOverTab:) keyEquivalent:@"t"];
+    gTakeTab.accessibilityHelp = gTakeTab.toolTip = [@"Block agent access to the current shared tab. " stringByAppendingString:SiteEffectWarning];
+    gPauseSharing = [agentMenu addItemWithTitle:@"Pause Agent Sharing" action:@selector(togglePauseAgentShares:) keyEquivalent:@"p"];
+    gPauseSharing.accessibilityHelp = gPauseSharing.toolTip = [@"Pause agent access across shared tabs. " stringByAppendingString:SiteEffectWarning];
+    for (NSMenuItem *item in @[work,gTakeTab,gPauseSharing]) {
+        item.target = ui;
+        item.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagOption;
+    }
+    gTakeTab.enabled = gPauseSharing.enabled = NO;
     gDismissWork = [agentMenu addItemWithTitle:@"Dismiss Agent Alert" action:@selector(dismissWork:) keyEquivalent:@""];
     gDismissWork.target = ui;
     gDismissWork.enabled = NO;
@@ -9127,6 +9216,7 @@ static BOOL OpenBrowserWindow(CrabWindowController *ui, NSString *activeSpace) {
         ui->_sideWorkPicker.action = @selector(selectSideWork:);
         [ui->_sideWorkPicker setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
         ui->_sideReview = [NSButton buttonWithTitle:@"Review Work…" target:ui action:@selector(reviewSideWork:)];
+        ui->_sideReview.accessibilityHelp = @"Open review options for the selected claim. No decision is made.";
         NSScrollView *detail = [NSTextView scrollableTextView];
         detail.borderType = NSNoBorder;
         detail.drawsBackground = NO;

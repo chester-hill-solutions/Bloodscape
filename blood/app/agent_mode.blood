@@ -191,6 +191,7 @@ priv fn mcp_background(mut p: LocalProvider, mut state: McpState, coop: crab.sta
     if poll_page_wait(mut p, mut state, coop) is .Some(reply) { messages.push(reply) }
     if poll_person_prompt(mut p, mut state, coop) is .Some(reply) { messages.push(reply) }
     if poll_approval(mut p, mut state, coop) is .Some(reply) { messages.push(reply) }
+    poll_watches(mut p,state.session_id,coop,mut messages)
     drain_notices(mut p, state.session_id, coop, mut messages)
     if coop.schema_version == 1 && !coop.agents_paused && coop.agent_epoch == p.agent_epoch && p.sessions.live.contains(state.session_id) {
         notify_turns(p, mut state, mut messages, coop)

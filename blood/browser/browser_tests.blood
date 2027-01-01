@@ -65,6 +65,43 @@ test "native WebKit page engine" {
     }
 }
 
+test "projection returns safe bounded fields and stable actionable node identities" {
+    provide { kit.Native } {
+        let engine = Engine.new()
+        let _ = engine.open_tab("si_projection", "about:blank", .None)?
+        let _ = engine.evaluate_value("si_projection", r#"(() => {
+            document.body.innerHTML='<button class="action">Same text</button><div role="menuitem" aria-label="Open menu">Menu</div><p aria-label="'+ 'x'.repeat(161) +'">Long label</p><input type="password" aria-label="Secret"><script>doNotExpose()</script>';
+            return 1;
+        })()"#)?
+        let query = ObservationQuery { condition:"projection", selector:"button.action,[role=menuitem],p,input[type=password],script",
+            expected:.None, frame:"", budget_ms:80, fields:["handle","role","name","text","checked","disabled"], limit:10 }
+        let (_, first) = engine.observe("si_projection", query)?
+        let .Some(a) = first else { assert false; return }
+        assert a.projection.contains("Same text") && !a.projection.contains("Secret")
+        assert !a.projection.contains("doNotExpose") && !a.signature.is_empty()
+        assert a.projection.contains("menuitem") && a.projection.contains("Open menu")
+        assert a.projection.contains("\"truncated\":true")
+        let data = std.json.decode<std.json.Value>(a.projection)?
+        let items = data.get("items")?
+        let handle = items.at(0)?.get("handle")?.as_str() ?? ""
+        assert !handle.is_empty()
+        let click = Engine.click(mut engine, "si_projection", handle)?
+        assert click.point.role == "button"
+        let _ = engine.evaluate_value("si_projection", "document.querySelector('button').replaceWith(document.querySelector('button').cloneNode(true)),true")?
+        let (_, second) = engine.observe("si_projection", query)?
+        let .Some(b) = second else { assert false; return }
+        assert a.signature != b.signature
+        let empty = query.clone()
+        empty.selector = ".absent"
+        let (_, empty_sample) = engine.observe("si_projection", empty)?
+        let .Some(c) = empty_sample else { assert false; return }
+        assert c.projection.contains("\"items\":[]") && c.projection.contains("\"truncated\":false")
+        query.selector = "["
+        assert (try engine.observe("si_projection", query)).is_err()
+        assert engine.close_tab("si_projection")
+    }
+}
+
 test "select_option matches labels and supports accumulate on multi-select" {
     provide { kit.Native } {
         let e = Engine.new()

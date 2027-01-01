@@ -404,16 +404,23 @@ pub fn mcp_serve(support: str, rest: Vec<str>) -> u8 needs { std.sys.Random, std
     let person = false
     let questions = false
     let read_only = false
+    let guarded = false
     for arg in rest {
         if arg == "--person" { person = true }
         else if arg == "--questions" { questions = true }
         else if arg == "--read-only" { read_only = true }
+        else if arg == "--guarded-cooperation" { guarded = true }
         else {
             std.sys.Stdio.eprintln("crab: unknown mcp option $arg")
             return 2
         }
     }
     if questions && (person || read_only) { std.sys.Stdio.eprintln("crab: choose only one mcp grant"); return 2 }
+    // A disposable stdio workspace only. Never attest focus for an existing profile.
+    if guarded && (person || questions || read_only || (std.sys.Fs.exists(workspace_path(support)) ?? true)) {
+        std.sys.Stdio.eprintln("crab: guarded cooperation requires a fresh default workspace")
+        return 2
+    }
     let p_res: Result<LocalProvider, ()> = try { .Ok(make_provider(support.clone())?) } catch { _ => .Err(()) }
     let provider = match p_res {
         .Ok(p) => p,
@@ -424,6 +431,11 @@ pub fn mcp_serve(support: str, rest: Vec<str>) -> u8 needs { std.sys.Random, std
         }
     }
     let state = McpState.new()
+    if guarded {
+        // Storage IDs are random per workspace. Pin the identities minted at startup.
+        provider.guarded_profiles = provider.workspace.profiles.clone()
+        provider.engine.guarded_outline = true
+    }
     state.person = person && !read_only
     state.questions = questions
     state.read_only = read_only

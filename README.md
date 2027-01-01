@@ -1,13 +1,25 @@
-# Bloodscape — CrabScape in Blood
+# CrabScape
 
-**CrabScape** is the native Mac browser in this repository. Its command-line executable is `crab`.
+CrabScape is a browser for people and agents. Work side by side in split
+panes, send an agent a passage or an annotated screenshot, or share control
+of a single tab and take it back when you want.
 
-This repository has been rewritten from scratch in [Blood](https://github.com/anomalyco/blood).
-The Blood workspace lives at the root:
+## Platforms and builds
 
-- [`workspace.blood`](workspace.blood) — workspace members and toolchain pin
-- [`blood/`](blood/README.md) — the CrabScape packages, vendored Blood Native Kit runtime, tests and notes
-- `rust/` — the previous Rust implementation, kept as reference only
+| Use case | What to run | Platform and engine |
+|---|---|---|
+| Desktop browsing and local agents | [Build `crab` in Blood](blood/README.md#build-and-run). Run `crab ui` for the workspace or `crab mcp` for a local MCP client. | Apple Silicon, macOS 15+, AppKit and WebKit |
+| Browser automation on a Linux host or VM | [Run `crab-headless`](rust/crab-headless/README.md). Connect a stdio client through [`crab-mcp`](rust/crab-mcp/README.md). | Separate Rust service running Chromium, with a container build |
+
+The screenshots and features below cover the [Blood workspace](workspace.blood).
+Its command line and MCP server use the same macOS executable as the desktop
+app. The Linux service has its own tool set and runs without the desktop
+workspace. The [earlier Rust desktop app](rust/README.md) uses Rune and CEF.
+
+For Linux WebKit testing, use the [opt-in WPE build](docs/wpe-headless.md).
+It supports display-free operation and a Wayland display. Each binary uses
+one engine. The WPE build refuses unsupported operations and never starts
+Chromium as a fallback. The published container still uses Chromium.
 
 ## Screenshots
 
@@ -40,7 +52,7 @@ Sending a snapshot grants no live tab access. An agent can retain what you send.
 |---|---|
 | ![A compact Share with Agent popover with an optional note](docs/screenshots/share.png) | ![Snip showing an arrow, box and solid redaction over a selected area](docs/screenshots/snip.png) |
 
-## What runs today
+## Desktop browser and local agents
 
 `crab` is an own-tab browser and agent surface built in Blood on embedded WebKit
 through our [Blood Native Kit fork](https://github.com/wra-sol/native-kit) — **no Chromium, CEF or Electron**.
@@ -77,8 +89,9 @@ through our [Blood Native Kit fork](https://github.com/wra-sol/native-kit) — *
 - **Media tools** — `media_probe`, `film_frames`, `media_transcode` and
   `image_thumbnails` are mapped into the tool catalogue under `use:media`.
 - **Keyboard and media** — [⌘K, address suggestions, Find and printing](blood/README.md#finding-a-page-or-a-command), a local start page and per-tab playback controls.
-- **Agent surface** — 75-tool catalogue with a dispatchable implementation for
-  every descriptor: page capture/text/table/grep/form/upload/waits, tab and
+- **Agent surface** — the [catalogue](blood/protocol/catalog.blood) defines
+  75 tools. Call `capabilities` in a session to see which tools its grant
+  permits. Tools cover page capture/text/table/grep/form/upload/waits, tab and
   split-pane operations, pinned/moved tabs, pane widths and restore-last-closed,
   plus immutable grants, policy evaluation, session registry, SHA-256 digest
   audit and profile-scoped reads. **Agent → Agent Sessions…** shows connected
@@ -116,7 +129,7 @@ through our [Blood Native Kit fork](https://github.com/wra-sol/native-kit) — *
 
 ## Build, test, run
 
-Requires Blood 0.0.22 on macOS 15+ Apple Silicon with Xcode Command Line Tools and
+Requires Blood 0.0.22 on Apple Silicon with macOS 15+, Xcode Command Line Tools and
 a logged-in GUI session for WebKit (see [blood/README.md](blood/README.md)):
 
 ```sh
