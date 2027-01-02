@@ -19,7 +19,7 @@ test -r /usr/share/X11/xkb/rules/evdev
         fi
     done
     for name in bash sh dash env busybox mkdir chmod chown mount cat ls echo cp rm ln uname id date true false timeout \
-        dbus-daemon dbus-uuidgen dbus-run-session xdg-dbus-proxy bwrap setpriv readlink dirname basename head tail sleep \
+        dbus-daemon dbus-uuidgen dbus-run-session xdg-dbus-proxy bwrap setpriv unshare readlink dirname basename head tail sleep \
         printf tr sort grep getent mktemp cut wc stat awk mawk gzip sed find dd od base64; do
         if [ -e "usr/bin/$name" ]; then echo "usr/bin/$name"; fi
     done

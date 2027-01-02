@@ -33,13 +33,13 @@ def transcripts(lines):
         elif line == "WPE_GUEST_BEGIN":
             require(not guest and hashes.keys() == FILES, "incomplete hashes or nested boot")
             guest.append(line)
+        elif line.startswith("TESTBOX_EXIT "):
+            require(not guest and line == "TESTBOX_EXIT 0", "unsuccessful or misplaced host exit")
         elif guest:
             guest.append(line)
             if line == "WPE_GUEST_STOP":
                 yield hashes, guest
                 hashes, guest = {}, []
-        elif line.startswith("TESTBOX_EXIT "):
-            require(line == "TESTBOX_EXIT 0", "unsuccessful host job")
         elif line.startswith("WPE_"):
             raise ValueError(f"orphan guest record: {line}")
     require(not hashes and not guest, "truncated attempt")
@@ -79,6 +79,22 @@ def cadence(row, documents):
     return client
 
 
+def verify_network(row, isolation):
+    # The network service can run outside the web process sandbox. Validate
+    # the observation here; deployment needs separate egress-policy tests.
+    prefix = "nonroot no_caps "
+    require(row.startswith(prefix), "network process privileges")
+    processes = json.loads(row[len(prefix):])
+    require(isinstance(processes, list) and processes, "missing network process")
+    require(isolation == f"network_loopback_only no_new_privs {len(processes)}",
+            "network isolation count or policy")
+    for process in processes:
+        require(isinstance(process, dict)
+                and all(type(process.get(k)) is int for k in ("NoNewPrivs", "Seccomp", "pid_depth"))
+                and process["NoNewPrivs"] == 1 and process["Seccomp"] in (0, 1, 2)
+                and process["pid_depth"] > 0, "invalid network process observation")
+
+
 def verify(lines, documents):
     def records(prefix):
         return [line[len(prefix):] for line in lines if line.startswith(prefix)]
@@ -86,6 +102,8 @@ def verify(lines, documents):
     modes = records("WPE_GUEST_MODE ")
     require(len(modes) == 1 and modes[0] in MODES, "guest mode")
     mode = modes[0]
+    require(records("RENDERER ") == ["llvmpipe skia_cpu=1 gallivm_perf=nopt"],
+            "unexpected guest renderer")
     require(records("WPE_") == ["GUEST_BEGIN", f"GUEST_MODE {mode}", "TEST_START",
                                 "REAPED no_children=1 rc=0", "MISSING_RUNTIME_EXIT 127",
                                 "GUEST_PASS", "GUEST_STOP"], "guest failure or incomplete teardown")
@@ -111,9 +129,15 @@ def verify(lines, documents):
     require(len(web) == n and all(re.fullmatch(
         r"nonroot no_caps no_new_privs seccomp nested_pid [1-9]\d*", row) for row in web),
         "web sandbox")
-    network = records("NETWORK nonroot no_caps ")
-    require(len(network) == n and all(json.loads(row) for row in network),
-            "network process observation")
+    network, isolation = records("NETWORK "), records("ISOLATION ")
+    require(len(network) == len(isolation) == n, "network process observation count")
+    for row, policy in zip(network, isolation):
+        verify_network(row, policy)
+    require(records("OBSERVATION ") == ["main errors=1 seen=21 dropped=5 children=1->0 reset=1"],
+            "missing or inconsistent document observations")
+    transfers = [line for line in lines if re.match(r"^(?:\w+ )?TRANSFER ", line)]
+    require(transfers == ["cold TRANSFER 6 cancelled=1 destination=0 bytes=0"],
+            "unexpected transfer or missing cancellation")
     quiet, traces = records("QUIET_TRACE "), records("WHEEL_TRACE ")
     require(len(quiet) == len(traces) == 2, "missing transport traces")
     for transport, edits, wheel in zip(("unix:", "stdio:"), quiet, traces):
@@ -156,7 +180,9 @@ def score(logs):
                 candidate = hashes
             require(hashes == candidate, "changed candidate")
             try:
-                counts[verify(lines, documents)] += 1
+                mode = verify(lines, documents)
+                require(counts.total() != 1 or not counts[mode], "first pair must cover both modes")
+                counts[mode] += 1
             except ValueError as error:
                 raise ValueError(f"attempt {counts.total()+1}: {error}") from error
         require(attempts, "empty guest log")

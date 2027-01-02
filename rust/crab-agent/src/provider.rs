@@ -59,6 +59,11 @@ impl ApprovalSubject {
 /// Implementations validate current profile/ownership before effects and again after async reads.
 /// Pending IDs are provider-local; cancellation must make late results unusable.
 pub trait BrowserProvider {
+    /// A stop can arrive while a synchronous browser call is pumping events.
+    /// Do not publish its result or start another operation after that point.
+    fn stop_requested(&self) -> bool {
+        false
+    }
     fn implemented_tools(&self) -> &[&str];
     fn known_ids(&self) -> BTreeSet<String>;
     fn begin(&mut self, call: &ProviderCall) -> ProviderStart;

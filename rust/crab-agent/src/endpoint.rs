@@ -563,6 +563,7 @@ impl ReadEndpoint {
     }
 
     pub fn stop_provider(&mut self, provider: &mut dyn BrowserProvider) {
+        self.stop.store(true, Ordering::Release);
         for parked in std::mem::take(&mut self.approvals) {
             let answer = self.finish(
                 &parked.call,
@@ -596,7 +597,7 @@ impl ReadEndpoint {
             self.sessions.disconnect(&id);
         }
         self.connections.clear();
-        self.stop.store(true, Ordering::Release);
+        self.session_allowed.clear();
         for socket in self
             .sockets
             .lock()
@@ -609,6 +610,9 @@ impl ReadEndpoint {
 
     /// Bounded main-thread dispatch. No call blocks the CEF pump while awaiting a renderer.
     pub fn poll_provider(&mut self, provider: &mut dyn BrowserProvider) {
+        if self.stop.load(Ordering::Acquire) {
+            return;
+        }
         self.expire_approvals(provider);
         let ended = self
             .connections
@@ -623,7 +627,8 @@ impl ReadEndpoint {
         }
         let pending = std::mem::take(&mut self.pending);
         for pending in pending {
-            if !self.connection_live(&pending.call.session_id, &pending.alive)
+            if provider.stop_requested()
+                || !self.connection_live(&pending.call.session_id, &pending.alive)
                 || self.sessions.get(&pending.call.session_id).is_none()
             {
                 provider.cancel(pending.ticket);
@@ -651,6 +656,13 @@ impl ReadEndpoint {
                 provider.poll(&pending.call, pending.ticket)
             };
             if let Some(value) = value {
+                let value = self.guard_completion(
+                    &pending.call,
+                    &pending.alive,
+                    pending.deadline,
+                    provider,
+                    value,
+                );
                 let answer = self.finish(&pending.call, value, provider);
                 if self.connection_live(&pending.call.session_id, &pending.alive) {
                     let _ = pending.reply.send(answer);
@@ -660,6 +672,9 @@ impl ReadEndpoint {
             }
         }
         for _ in 0..16 {
+            if provider.stop_requested() {
+                break;
+            }
             let Ok(command) = self.commands.try_recv() else {
                 break;
             };
@@ -867,7 +882,10 @@ impl ReadEndpoint {
         provider: &mut dyn BrowserProvider,
     ) {
         let id = call.session_id.clone();
-        if !self.connection_live(&id, &alive) || Instant::now() >= deadline {
+        if provider.stop_requested()
+            || !self.connection_live(&id, &alive)
+            || Instant::now() >= deadline
+        {
             let answer = self.finish(
                 &call,
                 Err(ProviderError::new(
@@ -895,24 +913,7 @@ impl ReadEndpoint {
         };
         match started {
             ProviderStart::Complete(value) => {
-                let value = if is_tab_action(&call.tool)
-                    && (!self.connection_live(&id, &alive) || Instant::now() >= deadline)
-                {
-                    let mut error=ProviderError::new("outcome_unknown","The action may have completed after its connection or deadline ended. Inspect current tabs before retrying.");
-                    if let Ok(tool) = &value {
-                        error.target =
-                            serde_json::from_str::<Value>(&tool.data)
-                                .ok()
-                                .and_then(|data| {
-                                    data.get("tab_id")
-                                        .and_then(Value::as_str)
-                                        .map(str::to_string)
-                                });
-                    }
-                    Err(error)
-                } else {
-                    value
-                };
+                let value = self.guard_completion(&call, &alive, deadline, provider, value);
                 let answer = self.finish(&call, value, provider);
                 if self.connection_live(&id, &alive) {
                     let _ = reply.send(answer);
@@ -930,6 +931,51 @@ impl ReadEndpoint {
                 ticket,
             }),
         }
+    }
+
+    fn guard_completion(
+        &self,
+        call: &ProviderCall,
+        alive: &AtomicBool,
+        deadline: Instant,
+        provider: &dyn BrowserProvider,
+        value: ProviderResult,
+    ) -> ProviderResult {
+        let live = !provider.stop_requested()
+            && self.connection_live(&call.session_id, alive)
+            && self.sessions.get(&call.session_id).is_some();
+        let expired = Instant::now() >= deadline;
+        if live && !expired {
+            return value;
+        }
+
+        let code = if is_tab_action(&call.tool) {
+            "outcome_unknown"
+        } else if !live {
+            "session_ended"
+        } else {
+            "timed_out"
+        };
+        let message = match code {
+            "outcome_unknown" => {
+                "The action may have completed after its connection or deadline ended. Inspect current tabs before retrying."
+            }
+            "session_ended" => "The session ended before the provider result could be returned.",
+            _ => "The provider budget elapsed before the result could be returned.",
+        };
+        let mut error = ProviderError::new(code, message);
+        if live && code == "outcome_unknown" {
+            error.target = value.ok().and_then(|tool| {
+                serde_json::from_str::<Value>(&tool.data)
+                    .ok()
+                    .and_then(|data| {
+                        data.get("tab_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
+            });
+        }
+        Err(error)
     }
 
     fn prepare(&mut self, id: &str, params: Value) -> Result<ProviderCall, Reply> {
@@ -1353,6 +1399,7 @@ fn is_tab_action(tool: &str) -> bool {
     matches!(
         tool,
         "open_tab"
+            | "close_tab"
             | "navigate"
             | "click"
             | "fill"

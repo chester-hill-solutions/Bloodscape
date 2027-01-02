@@ -17,7 +17,7 @@ enum Input {
 extern "C" {
     fn crab_runtime_new(headed: c_int, error: ErrorOut) -> Ptr;
     fn crab_runtime_free(runtime: Ptr);
-    fn crab_view_new(runtime: Ptr) -> Ptr;
+    fn crab_view_new(runtime: Ptr, observer: *const c_char) -> Ptr;
     fn crab_view_free(view: Ptr);
     fn crab_uri(view: Ptr) -> *const c_char;
     fn crab_title(view: Ptr) -> *const c_char;
@@ -91,11 +91,33 @@ fn unavailable(error: impl Into<String>) -> CoreError {
     CoreError::new("state_unavailable", error)
 }
 
+fn loopback_only(devices: &str) -> bool {
+    let mut names = devices
+        .lines()
+        .skip(2)
+        .map(|line| line.split_once(':').map(|(name, _)| name.trim()));
+    names.next() == Some(Some("lo")) && names.next().is_none()
+}
+
 fn sandbox_preflight() -> Result<(), String> {
     if unsafe { libc::geteuid() } == 0
         || std::env::var_os("WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS").is_some()
     {
         return Err("WPE requires a non-root account and the WebKit sandbox".into());
+    }
+    // The network helper does not use the web process's bubblewrap sandbox.
+    // Inherit no-new-privileges from the launcher before creating any threads.
+    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+        return Err("WPE could not set no-new-privileges".into());
+    }
+    // This is a prerequisite check. The enclosing VM or network namespace
+    // must enforce isolation throughout the lifetime of the service.
+    if let Some(policy) = std::env::var_os("CRAB_WPE_NETWORK") {
+        if policy != "loopback"
+            || !std::fs::read_to_string("/proc/net/dev").is_ok_and(|s| loopback_only(&s))
+        {
+            return Err("WPE requires a loopback-only network namespace".into());
+        }
     }
     // WebKit 2.0 enables its sandbox by default, but some containers prohibit
     // namespace creation. Refuse those hosts before creating a WebKit process.
@@ -280,6 +302,16 @@ fn document_complete(
     true
 }
 
+#[test]
+fn isolated_network_requires_exactly_loopback() {
+    let devices = "Inter-| Receive\n face |bytes\n lo: 0 0\n";
+    assert!(loopback_only(devices));
+    for bad in ["", "a\nb\n", "a\nb\n lo", "a\nb\n eth0: 0"] {
+        assert!(!loopback_only(bad));
+    }
+    assert!(!loopback_only(&format!("{devices} eth0: 0\n")));
+}
+
 #[cfg(test)]
 mod navigation_tests {
     use super::*;
@@ -413,7 +445,8 @@ impl HeadlessBrowser {
     }
 
     fn new_tab(&self, id: &str, url: &str) -> Result<TabState, String> {
-        let raw = unsafe { crab_view_new(self.runtime.0.as_ptr()) };
+        let raw =
+            unsafe { crab_view_new(self.runtime.0.as_ptr(), wpe_dom::DOCUMENT_OBSERVER.as_ptr()) };
         let view = View(NonNull::new(raw).ok_or("No WPE view")?);
         view.load(Some(url), 0)?;
         let mut tab = TabState {
@@ -450,6 +483,12 @@ impl HeadlessBrowser {
             .view
             .eval(script)
     }
+    pub fn settled_generation(&self, item: &SidebarItemID) -> Option<u64> {
+        let tab = self.tabs.get(item.as_str())?;
+        let generation = unsafe { crab_settled_generation(tab.view.0.as_ptr()) };
+        (generation != 0).then_some(generation)
+    }
+
     /// Return (timed_out, is_loading) when this navigation wait is complete.
     pub fn poll_navigation(
         &mut self,

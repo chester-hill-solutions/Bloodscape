@@ -9,11 +9,13 @@ def boot(number, headed=False):
     mode = "headed" if headed else "display-free"
     lines = [f"{i:064x}  /tmp/run/{name}" for i, name in enumerate(
         ("crab-headless", "crab-mcp", "test-wpe.py", "SOURCE.sha256"))]
-    lines += ["WPE_GUEST_BEGIN", f"WPE_GUEST_MODE {mode}", "WPE_TEST_START"]
+    lines += ["WPE_GUEST_BEGIN", "RENDERER llvmpipe skia_cpu=1 gallivm_perf=nopt",
+              f"WPE_GUEST_MODE {mode}", "WPE_TEST_START"]
 
     def click(phase, colour):
         lines.extend(["SANDBOX nonroot no_caps no_new_privs seccomp nested_pid 2",
-                      'NETWORK nonroot no_caps [{"NoNewPrivs":0,"Seccomp":0,"pid_depth":1}]'])
+                      'NETWORK nonroot no_caps [{"NoNewPrivs":1,"Seccomp":0,"pid_depth":1}]',
+                      "ISOLATION network_loopback_only no_new_privs 1"])
         if headed:
             lines.append(f"FIRST_PIXEL {colour} 420")
         events = [[name, True, True, True] for name in ("mousedown", "mouseup", "click")]
@@ -33,9 +35,11 @@ def boot(number, headed=False):
         "QUIET property edits reset interval; stopped edits settled",
         "KEYBOARD trusted editing and selection effects",
         "UPLOAD regular file, exact readback, refusals and replacement"]
-    lines += interactions + ["REVOCATION session tabs retired, survivor live"]
+    lines += interactions + ["OBSERVATION main errors=1 seen=21 dropped=5 children=1->0 reset=1",
+                             "REVOCATION session tabs retired, survivor live"]
     lines += ["WHEEL trusted=1 delta=120 first_y= 120 read_y= 120"] * 2
     lines += interactions + ["STDIO interaction and wheel passed"]
+    lines.append("cold TRANSFER 6 cancelled=1 destination=0 bytes=0")
     if headed:
         click("presented", "0xdd5914")
     lines += [json.dumps({"result": "pass", "checks": [
@@ -51,7 +55,9 @@ class AcceptanceTests(unittest.TestCase):
         logs = [boot(i) + boot(i, True) for i in range(10)]
         logs[0] = "f"*64 + "  SOURCE.sha256\n" + logs[0]
         self.assertFalse(score(logs[:-1] + [boot(9)])["passed"])
-        self.assertFalse(score([boot(i) for i in range(20)])["passed"])
+        self.assertFalse(score([boot(0, True)] + [boot(i) for i in range(20)])["passed"])
+        with self.assertRaisesRegex(ValueError, "first pair"):
+            score([boot(0), boot(1), boot(2, True)])
         result = score(logs)
         self.assertTrue(result["passed"])
         self.assertEqual(result["distinct_documents"], 110)
@@ -76,6 +82,15 @@ class AcceptanceTests(unittest.TestCase):
             ("WPE_GUEST_PASS", "WPE_GUEST_LEAK"), ("EXIT 127", "EXIT 0"),
             ("no_children=1", "no_children=0"), ("nested_pid 2", "nested_pid 0"),
             ("seccomp", "absent"), ("cold ok", "cold outcome_unknown"),
+            ("gallivm_perf=nopt", "gallivm_perf=default"),
+            ("RENDERER ", "MISSING "), ("RENDERER ", "RENDERER other\nRENDERER "),
+            ("WPE_TEST_START", "WPE_TEST_START\nTESTBOX_EXIT 1"),
+            ("ISOLATION ", "ABSENT "), ("no_new_privs 1", "no_new_privs 2"),
+            ("network_loopback_only", "unrestricted"), ("dropped=5", "dropped=0"),
+            ("reset=1", "reset=0"), ("children=1->0", "children=1->1"),
+            ("cold TRANSFER", "presented TRANSFER"), ("TRANSFER 6", "TRANSFER 5"),
+            ("cancelled=1", "cancelled=0"), ("destination=0", "destination=1"),
+            ("bytes=0", "bytes=1"), ("bytes=0", "bytes=0\ncold TRANSFER 7"),
             ('"mousedown", true', '"mousedown", false'), ('"click"', '"mousedown"'),
             ("Pressed", "ready"), ("first_y= 120", "first_y= 3200"),
             ("read_y= 120", "read_y= 119"), ("QUIET", "SKIPPED"),
@@ -89,3 +104,20 @@ class AcceptanceTests(unittest.TestCase):
         ]:
             with self.subTest(old=old, new=new), self.assertRaises(ValueError):
                 score([log.replace(old, new, 1)])
+
+    def test_network_observations_are_per_process(self):
+        log = boot(1)
+        row = next(line for line in log.splitlines() if line.startswith("NETWORK "))
+        prefix = "NETWORK nonroot no_caps "
+        process = {"NoNewPrivs": 1, "Seccomp": 2, "pid_depth": 2}
+        two = log.replace("no_new_privs 1", "no_new_privs 2")
+        score([two.replace(row, prefix + json.dumps([process, process]))])
+        for invalid in [[], process, True, [None], [process, {}],
+                        [process, process | {"pid_depth": 0}],
+                        [process, process | {"NoNewPrivs": 0}],
+                        [process | {"NoNewPrivs": True}], [process | {"Seccomp": 3}]]:
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "network"):
+                base = two if isinstance(invalid, list) and len(invalid) == 2 else log
+                score([base.replace(row, prefix + json.dumps(invalid))])
+        with self.assertRaisesRegex(ValueError, "network"):
+            score([log.replace(row, row + "\nNETWORK root")])
