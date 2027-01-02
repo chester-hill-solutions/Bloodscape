@@ -6,20 +6,32 @@ of a single tab and take it back when you want.
 
 ## Platforms and builds
 
+Run `make` at the repository root to build with WebKit. The build stops if
+the selected platform's WebKit dependencies are missing. It never switches
+to another engine.
+
 | Use case | What to run | Platform and engine |
 |---|---|---|
-| Desktop browsing and local agents | [Build `crab` in Blood](blood/README.md#build-and-run). Run `crab ui` for the workspace or `crab mcp` for a local MCP client. | Apple Silicon, macOS 15+, AppKit and WebKit |
-| Browser automation on a Linux host or VM | [Run `crab-headless`](rust/crab-headless/README.md). Connect a stdio client through [`crab-mcp`](rust/crab-mcp/README.md). | Separate Rust service running Chromium, with a container build |
+| Desktop browsing and local agents | [Install the Blood toolchain](blood/README.md#build-and-run). After `make`, run `./crab ui` or `./crab mcp`. | Apple Silicon, macOS 15+, AppKit and `WKWebView` |
+| Browser automation in an isolated Linux guest | [Prepare the WPE dependencies](docs/wpe-headless.md#build-and-exercise-it). `make` builds `crab-headless` and `crab-mcp` under `dist/wpe/release/`. | Linux, WPE WebKit 2.54+, display-free or Wayland |
 
 The screenshots and features below cover the [Blood workspace](workspace.blood).
 Its command line and MCP server use the same macOS executable as the desktop
 app. The Linux service has its own tool set and runs without the desktop
 workspace. The [earlier Rust desktop app](rust/README.md) uses Rune and CEF.
 
-For Linux WebKit testing, use the [opt-in WPE build](docs/wpe-headless.md).
-It supports display-free operation and a Wayland display. Each binary uses
-one engine. The WPE build refuses unsupported operations and never starts
-Chromium as a fallback. The published container still uses Chromium.
+For a Linux smoke check, use a non-root account in a disposable VM with
+only loopback enabled and with the WebKit sandbox available:
+
+```sh
+make
+CRAB_WPE_NETWORK=loopback dbus-run-session -- dist/wpe/release/crab-headless \
+    --once --sandbox --support-dir "$HOME/wpe-test" --url about:blank
+```
+
+The [Linux WebKit build](docs/wpe-headless.md#scope-and-limits) is for
+engineering use. It exposes 25 of 28 tools. The published container,
+installer and plain Cargo build without `wpe` still use Chromium.
 
 ## Screenshots
 

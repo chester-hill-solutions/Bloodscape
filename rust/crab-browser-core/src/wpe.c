@@ -35,8 +35,32 @@ void crab_pump(void)
     for (unsigned i = 0; i < 64 && g_main_context_iteration(NULL, FALSE); i++) {}
 }
 
+// A download can outlive its view. Keep only the synthetic view number on
+// the transfer, never the view pointer, URI, suggested name or destination.
+static void download_failed(WebKitDownload *download, GError *error, gpointer data G_GNUC_UNUSED)
+{
+    g_object_set_data(G_OBJECT(download), "crab-failure", GINT_TO_POINTER(
+        g_error_matches(error, WEBKIT_DOWNLOAD_ERROR, WEBKIT_DOWNLOAD_ERROR_CANCELLED_BY_USER) ? 1 : 2));
+}
+
+static void download_finished(WebKitDownload *download, gpointer trace)
+{
+    int failure = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(download), "crab-failure"));
+    g_printerr("TRANSFER %u cancelled=%d destination=%d bytes=%" G_GUINT64_FORMAT "\n",
+               GPOINTER_TO_UINT(trace), failure == 1, webkit_download_get_destination(download) != NULL,
+               webkit_download_get_received_data_length(download));
+}
+
 static void cancel_download(WebKitNetworkSession *session G_GNUC_UNUSED, WebKitDownload *download, gpointer data G_GNUC_UNUSED)
 {
+    WebKitWebView *web = webkit_download_get_web_view(download);
+    gpointer trace = web ? g_object_get_data(G_OBJECT(web), "crab-trace") : NULL;
+    if (trace) {
+        g_signal_connect(download, "failed", G_CALLBACK(download_failed), NULL);
+        g_signal_connect(download, "finished", G_CALLBACK(download_finished), trace);
+    }
+    // Orphan and late transfers take the same unconditional refusal path.
+    webkit_download_set_allow_overwrite(download, FALSE);
     webkit_download_cancel(download);
 }
 
@@ -171,14 +195,14 @@ static void surface_closed(WPEView *surface G_GNUC_UNUSED, View *view)
     view->terminated = TRUE;
 }
 
-View *crab_view_new(Runtime *runtime)
+View *crab_view_new(Runtime *runtime, const char *observer)
 {
     // Evaluation alone only looks up a weakly held named world in WebKit 2.54.
     // Keep that world registered for this view. Each document still gets its
     // own global object, with no handler or function exposed to page scripts.
     g_autoptr(WebKitUserContentManager) manager = webkit_user_content_manager_new();
     WebKitUserScript *anchor = webkit_user_script_new_for_world(
-        "void 0;", WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
+        observer, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
         WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, script_world, NULL, NULL);
     if (!anchor)
         return NULL;
@@ -199,6 +223,7 @@ View *crab_view_new(Runtime *runtime)
     live_views++;
     if (!g_strcmp0(g_getenv("CRAB_WPE_SYNTHETIC_TIMING"), "1"))
         view->trace_id = ++next_trace_id;
+    g_object_set_data(G_OBJECT(view->web), "crab-trace", GUINT_TO_POINTER(view->trace_id));
     if (runtime->headed)
         g_signal_connect(surface, "closed", G_CALLBACK(surface_closed), view);
     g_signal_connect_after(surface, "buffer-rendered", G_CALLBACK(rendered), view);
@@ -219,6 +244,7 @@ View *crab_view_new(Runtime *runtime)
 void crab_view_free(View *view)
 {
     milestone(view, "close", 0);
+    g_object_set_data(G_OBJECT(view->web), "crab-trace", NULL);
     live_views--;
     g_signal_handlers_disconnect_by_data(webkit_web_view_get_wpe_view(view->web), view);
     g_signal_handlers_disconnect_by_data(view->web, view);

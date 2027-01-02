@@ -272,17 +272,47 @@ addEventListener('wheel', e => {
 }, {passive:true});</script>"""
 
 
+OBSERVATION_FIXTURE = b"""<!doctype html><title>Observation</title>
+<button id=detach>Detach child</button>
+<iframe sandbox="allow-scripts" srcdoc="<script>throw Error('child-only')</script>"></iframe>
+<script>
+// Neither a page-world function nor a synthetic error is authoritative.
+window.__crabObserve = () => ({seen:9000});
+dispatchEvent(new ErrorEvent('error', {message:'forged'}));
+for (let i=0; i<20; i++) document.dispatchEvent(new Event('input'));
+document.getElementById('detach').onclick = () => {
+    // Only browser lifecycle events may retire the document's loss record.
+    dispatchEvent(new PageTransitionEvent('pagehide', {persisted:true}));
+    dispatchEvent(new PageTransitionEvent('pageshow', {persisted:true}));
+    document.querySelector('iframe').remove();
+    const a = document.createElement('a');
+    a.href = '/blocked'; a.download = 'untrusted'; a.click();
+    document.title = 'Detached';
+};
+throw Error('top-only');
+</script>"""
+
+
 class FixtureHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.partition("?")[0]
-        if path not in ("/fixture", "/interactions", "/wheel"):
+        if path == "/blocked":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Disposition", 'attachment; filename="../../untrusted"')
+            self.send_header("Content-Length", "1")
+            self.end_headers()
+            self.wfile.write(b"x")
+            return
+        if path not in ("/fixture", "/interactions", "/wheel", "/observation"):
             self.send_error(404)
             return
         with self.server.fixture_lock:
             self.server.fixture_gets += 1
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
-        body = {"/fixture": FIXTURE, "/interactions": INTERACTION_FIXTURE, "/wheel": WHEEL_FIXTURE}[path]
+        body = {"/fixture": FIXTURE, "/interactions": INTERACTION_FIXTURE,
+                "/wheel": WHEEL_FIXTURE, "/observation": OBSERVATION_FIXTURE}[path]
         if path == "/wheel" and "?" in self.path:
             # Separate read-only paint controls. Never change the wheel gate.
             variant = self.path.split("?", 1)[1]
@@ -329,6 +359,25 @@ def refused(client, name, arguments, codes):
     require(detail.get("code") in codes, f"{name} returned an unexpected typed error", detail)
     require(isinstance(detail.get("hint"), str) and "retryable" in detail,
             f"{name} error omitted endpoint contract fields", detail)
+    return detail
+
+
+def unimplemented(client, name, arguments):
+    answer = client.tool(name, arguments)
+    detail = answer.get("structuredContent", {})
+    message = "This tool is not implemented by the Rust preview."
+    require(answer.get("isError") is True, f"{name} was not refused", answer)
+    require(answer.get("content") == [{"type": "text", "text": message}],
+            f"{name} returned unexpected error content", answer)
+    require(detail.get("code") == "state_unavailable" and detail.get("hint") == message
+            and detail.get("retryable") is False and detail.get("tool") == name
+            and detail.get("provenance") == "appState",
+            f"{name} returned an unexpected typed failure", detail)
+    require(set(detail) == {"code", "hint", "retryable", "tool", "provenance", "data"},
+            f"{name} error disclosed unexpected fields", detail)
+    require(json.loads(detail.get("data", "{}")) == {
+        "code": "state_unavailable", "hint": message, "retryable": False,
+    }, f"{name} error data contained unexpected content", detail)
     return detail
 
 
@@ -380,14 +429,19 @@ def journey(binary, support):
 
 def sandbox_witness():
     """Only in the isolated test guest, inspect the synthetic web processes."""
+    require([name for _, name in socket.if_nameindex()] == ["lo"], "unexpected guest interface")
     seen = 0
     network = []
     for status in Path("/proc").glob("[0-9]*/status"):
         try:
             fields = dict(line.split(":", 1) for line in status.read_text().splitlines() if ":" in line)
             if fields["Name"].strip().startswith("WPENetworkProce"):
-                require(int(fields["Uid"].split()[0]) != 0 and int(fields["CapEff"], 16) == 0,
+                require(all(int(uid) == os.getuid() != 0 for uid in fields["Uid"].split())
+                        and int(fields["CapEff"], 16) == 0 and int(fields["NoNewPrivs"]) == 1,
                         "unexpected network process privileges")
+                devices = (status.parent / "net/dev").read_text().splitlines()[2:]
+                require([row.split(":")[0].strip() for row in devices] == ["lo"],
+                        "network process can see non-loopback interfaces")
                 network.append({k:int(fields[k]) for k in ("NoNewPrivs", "Seccomp")} |
                                {"pid_depth":len(fields["NSpid"].split())})
             if fields["Name"].strip() != "WPEWebProcess":
@@ -402,6 +456,7 @@ def sandbox_witness():
     print("SANDBOX nonroot no_caps no_new_privs seccomp nested_pid", seen, flush=True)
     require(network, "missing network process")
     print("NETWORK nonroot no_caps", json.dumps(network), flush=True)
+    print("ISOLATION network_loopback_only no_new_privs", len(network), flush=True)
 
 
 def presented():
@@ -603,11 +658,8 @@ def agent(binary, support, fixture, guest, phase="cold"):
                 {"missing": sorted(WPE_TOOLS - implemented),
                  "unexpected": sorted(implemented - WPE_TOOLS)})
 
-        # A catalogued but unimplemented command must fail explicitly, not fall
-        # through to another engine or appear to succeed.
-        refused(client, "get_console", {"tab_id": "si_missing"},
-                {"state_unavailable"})
-
+        refused(client, "get_console", {"tab_id": "si_missing"}, {"state_unavailable"})
+        refused(client, "list_downloads", {}, {"state_unavailable"})
         refused(client, "open_tab", {"url": "data:text/plain,unsupported"}, {"denied", "unknown_value"})
         refused(client, "open_tab", {"space_id": "sp_elsewhere"}, {"foreign_space"})
         if guest and os.environ.get("CRAB_HEADLESS_HEADED") == "1":
@@ -618,8 +670,11 @@ def agent(binary, support, fixture, guest, phase="cold"):
         tab = client.open_fixture(url, "WPE Fixture")
         if guest:
             sandbox_witness()
-        for tool, args in (("list_frames", {"tab_id":tab}), ("list_downloads", {})):
-            refused(client, tool, args, {"state_unavailable"})
+        # These catalogued tools are intentionally hidden from WPE discovery.
+        # Call them directly on a real owned tab and require the endpoint's
+        # exact unsupported-tool refusal, with no page-derived payload.
+        for tool in ("get_console", "list_frames", "list_downloads"):
+            unimplemented(client, tool, {"tab_id": tab})
         other = Client(discovery)
         try:
             refused(other, "get_page_text", {"tab_id": tab}, {"foreign_item"})
@@ -739,11 +794,45 @@ def agent(binary, support, fixture, guest, phase="cold"):
         log.close()
         if guest:
             for line in (support / "service.log").read_text(errors="replace").splitlines():
-                if line.startswith("NAV_US "):
+                if line.startswith(("NAV_US ", "TRANSFER ")):
                     print(phase, line, flush=True)
+            if phase == "cold" and sys.exc_info()[0] is None:
+                transfers = [line for line in (support / "service.log").read_text(errors="replace").splitlines()
+                             if line.startswith("TRANSFER ")]
+                require(transfers == ["TRANSFER 6 cancelled=1 destination=0 bytes=0"],
+                        "expected exactly one cancelled transfer on the survivor view", transfers)
         if process is not None:
             require(process.returncode == 0 and not discovery_path.exists(), "unclean service shutdown")
     return client.open_unknown
+
+
+def observation_fixture(client, foreign, tab, fixture):
+    def navigate(path):
+        url = fixture.url.replace("/fixture", path)
+        client.success("navigate", {"tab_id":tab, "url":url})
+        status = client.success("wait_for_navigation", {"tab_id":tab, "timeout_ms":5000})
+        require(status["tab_id"] == tab and status["url"] == url and
+                not status["is_loading"] and not status["timed_out"], "observation navigation", status)
+        page = client.success("get_page_text", {"tab_id":tab})
+        require(page["url"] == url and page["tab_id"] == tab, "observation readback target")
+        return page["observation"]
+
+    first = navigate("/observation")
+    require(first and first["scope"] == "main" and first["document_id"] and first["child_contexts"] == 1
+            and first["seen"] == 21 and first["script_errors"] == 1 and first["dropped"] == 5
+            and first["recent"] == [{"kind":"input","trusted":False}] * 15 + [{"kind":"error","trusted":True}],
+            "incorrect top-frame signals, attribution or loss", first)
+    refused(foreign, "get_page_text", {"tab_id":tab}, {"foreign_item"})
+    refused(client, "get_page_text", {"tab_id":tab, "frame_id":"fr_child"}, {"state_unavailable"})
+    handles = client.success("get_element_handles", {"tab_id":tab, "selector":"#detach"})
+    client.success("click", {"tab_id":tab, "handle":handles["elements"][0]["handle"]})
+    after = client.success("get_page_text", {"tab_id":tab})
+    require(after["title"] == "Detached" and after["observation"] == dict(first, child_contexts=0),
+            "detachment or loss readback failed", after)
+    fresh = navigate("/fixture?restored")
+    require(fresh["document_id"] != first["document_id"] and fresh["seen"] == fresh["dropped"] == 0
+            and not fresh["recent"] and not fresh["child_contexts"], "stale observation", fresh)
+    print("OBSERVATION main errors=1 seen=21 dropped=5 children=1->0 reset=1", flush=True)
 
 
 def session_revocation_fixture(discovery, fixture):
@@ -805,6 +894,7 @@ def session_revocation_fixture(discovery, fixture):
         })
         require(survivor.success("get_page_text", {"tab_id":survivor_tab})["title"] == "Pressed",
                 "surviving tab lost its action target")
+        observation_fixture(survivor, foreign, survivor_tab, fixture)
     finally:
         if retiring is not None:
             retiring.close()

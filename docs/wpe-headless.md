@@ -1,6 +1,6 @@
 # Linux WPE WebKit migration build
 
-`crab-headless` can be built with WPE WebKit for a disposable Linux guest without an X or Wayland server. This is an opt-in engineering build. Chromium remains the default Linux build. Its headed option, container entrypoint and the Apple WebKit application keep their existing paths. The shared agent endpoint now treats a late or disconnected file assignment as an ambiguous write. Neither binary switches engines at runtime.
+`crab-headless` can be built with WPE WebKit for a disposable Linux guest without an X or Wayland server. The repository’s `make` command selects WPE on Linux and writes to `dist/wpe/release/`. This is an engineering build. The existing container and a plain Cargo build without `wpe` still select Chromium. Neither binary switches engines at runtime.
 
 **Status:** The Linux service exposes 25 of the 28 current tools in this build. Use the [qualification procedure](#stabilization-gate) on one exact candidate before merging. A release also requires the [remaining capabilities and deployment checks](#scope-and-limits).
 
@@ -26,7 +26,7 @@ cargo test --locked --offline -p crab-browser-core -p crab-headless --features w
 cargo build --locked --offline --release -p crab-headless -p crab-mcp --features wpe
 ```
 
-Within a Cargo profile, both engines use the same output name. Build WPE last or give each build its own `CARGO_TARGET_DIR`. A WPE build rejects `--chrome`, locale, timezone, user agent and proxy overrides, including their environment settings. It will refuse to launch as root, with a WebKit sandbox override, or if `/usr/bin/bwrap` cannot create the required namespaces. The startup check targets the Debian guest's merged `/usr` layout. A successful preflight only establishes that namespace creation works. Inspect the running web process separately for isolation, seccomp and no-new-privileges; inspect the network process separately too.
+When invoking Cargo directly, both engines use the same output name within a profile. Build WPE last or give each build its own `CARGO_TARGET_DIR`. The root `make` command supplies a dedicated target directory. A WPE build rejects `--chrome`, locale, timezone, user agent and proxy overrides, including their environment settings. It will refuse to launch as root, with a WebKit sandbox override, or if `/usr/bin/bwrap` cannot create the required namespaces. The startup check targets the Debian guest's merged `/usr` layout. A successful preflight only establishes that namespace creation works. Inspect the running web process separately for isolation, seccomp and no-new-privileges; inspect the network process separately too.
 
 Run in the guest as the named account, with a private writable home and runtime directory, Python 3 and no display environment:
 
@@ -52,7 +52,7 @@ The test checks the binary identity first. It consumes the discovery file only a
 
 Use a disposable x86-64 Linux builder with Docker BuildKit, Cargo, `uv`, Python 3.11+ and the locked registry packages cached. The [context script](../rust/crab-headless/wpe/context.sh) copies the six browser crates and synthetic contract fixtures, drops unrelated desktop dependencies from a copy of the lockfile, verifies every registry package's name, version, source and checksum against `rust/Cargo.lock`, and vendors them offline. Keep this directory private. Only SDK and VM preparation require package network access.
 
-From the repository root, run the following in a shell with `set -eu`. The VM has no network card or host mount. The two commands at the end boot fresh guests from the same binary carrier. Each creates a private home, enables only loopback, starts a non-root D-Bus session, runs the Unix and stdio checks, then requires clean child reaping. Headed validation uses Weston inside Xvfb and inspects the X11 framebuffer separately from the browser screenshot. Each guest reports the network process separately from the sandboxed web processes. The network processes observed in this exercise had no effective capabilities, but they lacked the web processes’ seccomp filter, no-new-privileges flag and nested PID namespace. This matches [WebKit’s network-process launch path](https://github.com/WebKit/WebKit/blob/wpewebkit-2.54.6/Source/WebKit/UIProcess/Launcher/glib/BubblewrapLauncher.cpp#L807-L811). Network isolation must be verified separately in the deployment environment. Keep the VM network adapter absent. After the service exits, guest PID 1 withholds the WebKit runtime in its disposable filesystem and requires a loader error with exit status 127.
+From the repository root, run the following in a shell with `set -eu`. The VM has no network card or host mount. The two commands at the end boot fresh guests from the same binary carrier. Each creates a private home and a private network namespace with only loopback, starts a non-root D-Bus session, runs the Unix and stdio checks, then requires clean child reaping. Headed validation uses Weston inside Xvfb and inspects the X11 framebuffer separately from the browser screenshot. Each guest reports the network process separately from the sandboxed web processes. The service sets no-new-privileges before launching WebKit. The fixture checks each network process for that flag, the expected non-root identity, zero effective capabilities and a loopback-only device list. It reports seccomp mode and PID namespace depth separately. A network process may still lack the web process’s seccomp filter and nested PID namespace. This matches [WebKit’s network-process launch path](https://github.com/WebKit/WebKit/blob/wpewebkit-2.54.6/Source/WebKit/UIProcess/Launcher/glib/BubblewrapLauncher.cpp#L807-L811). Network isolation must be verified separately in the deployment environment. Keep the VM network adapter absent. After the service exits, guest PID 1 withholds the WebKit runtime in its disposable filesystem and requires a loader error with exit status 127.
 
 ```sh
 set -eu
@@ -77,11 +77,31 @@ sh wpe/accept.sh "$vm" "$carrier" headed
 
 The carrier contains binaries, the fixture, guest scripts and a source manifest. It has no runnable system of its own. The [VM recipe](../rust/crab-headless/wpe/vm.Dockerfile) supplies that system. Match the SDK to the runtime; record the printed versions and digests. Debian sid and its package indexes move, so a fresh provision can change the toolchain and output bytes. Cargo builds and tests run without network access. On a non-Linux host the native WPE build steps are gated off even with all Cargo features selected. Running `crab-headless` with WPE requested on such a host explicitly refuses the engine mismatch.
 
+## Check the opt-in runtime image
+
+The [runtime recipe](../rust/crab-headless/wpe/runtime.Dockerfile) packages the WPE service on the same SDK base, including its build tools. It is for isolated engineering checks. Use it only with a trusted matching SDK and carrier. It omits the test fixture and the MCP client. The build checks the Cargo dependency graph, linked libraries and WPE symbols, rejects conflicting engine options, and checks that the runtime contains the expected helper processes and keyboard data.
+
+To try the image, insert these commands **after** `sh wpe/build.sh "$sdk" "$carrier"` in the block above, before the cleanup trap runs. Run them on a disposable Linux machine. The probe exits after one launch. Keep its status and diagnostic.
+
+```sh
+runtime=crab-wpe-runtime:$suffix
+if docker image inspect "$runtime" >/dev/null 2>&1; then exit 1; fi
+docker build --network=none --build-arg SDK="$sdk" --build-arg CARRIER="$carrier" \
+    -f wpe/runtime.Dockerfile -t "$runtime" .
+trap 'docker image rm "$runtime" "$carrier" "$vm" "$sdk" || :; rm -rf "$work"' EXIT
+docker run --rm --init --network=none --cap-drop=ALL --security-opt=no-new-privileges \
+    "$runtime" --once --sandbox --support-dir /home/crab/support
+```
+
+The image runs as UID 10001 with `CRAB_WPE_NETWORK=loopback`. When this variable is set, the service accepts only `loopback` and requires `lo` to be the sole interface in `/proc/net/dev`. This preflight inspects the current namespace; the enclosing environment must maintain isolation. A standalone binary leaves this interface check off when the variable is absent. Both paths require no-new-privileges and the WebKit sandbox.
+
+Container policies can prevent Bubblewrap from creating namespaces. Treat a refusal as a failed startup and keep the restrictions in place. A clean refusal demonstrates that the service stopped safely. Only a successful probe and a separate live endpoint check can establish runtime availability. The QEMU guests exercise the same browser executable in a separate userspace.
+
 ## Stabilization gate
 
 Record the launch order, hashes and outcome for each guest. A candidate includes the fixture and guest scripts. Run one complete fresh guest in each mode before extending the sequence. Count only consecutive passes with identical source, fixture and executable hashes, ten per mode including the first pair. Stop at the first unsuccessful guest, preserve the full log and investigate. Any candidate change resets both counts. This is a synthetic engineering gate; independent acceptance and production deployment checks remain separate.
 
-From the repository root, run `uv run --offline --no-project python -B scripts/wpe_acceptance.py LOG...` with complete logs in launch order. The [checker](../scripts/wpe_acceptance.py) compares the four artifact digests, verifies the original document and input effects, reconstructs edit cadence, and requires both transports, sandbox evidence, teardown and a missing-runtime refusal. Verify the host job history and guest image separately. A partial transcript or an interleaved pixel record invalidates the attempt even when the guest exits successfully.
+From the repository root, run `uv run --offline --no-project python -B scripts/wpe_acceptance.py LOG...` with complete logs in launch order. The [checker](../scripts/wpe_acceptance.py) checks that the first pair covers both modes, compares the four artifact digests and renderer settings, verifies the original document and input effects, reconstructs edit cadence, and requires both transports, sandbox evidence, teardown and a missing-runtime refusal. It also requires the loopback and no-new-privileges report for each group of network processes, the observation fixture’s loss and reset checks, and one cancelled transfer with no destination or received bytes. Use the checker from the same revision as the guest. Verify the host job history and guest image separately. A partial transcript or an interleaved pixel record invalidates the attempt even when the guest exits successfully.
 
 Guests use `WEBKIT_SKIA_ENABLE_CPU_RENDERING=1` with Mesa llvmpipe for both modes of the GPU-less VM. [WebKit 2.54.6 reads this variable in its web process](https://github.com/WebKit/WebKit/blob/wpewebkit-2.54.6/Source/WebKit/WebProcess/glib/WebProcessGLib.cpp#L215-L219) to disable accelerated buffers. `NAVIGATION_MS` gives the synthetic connection, tab, monotonic start time, navigation call duration and subsequent readiness wait in milliseconds.
 
@@ -119,7 +139,7 @@ The WPE build uses the existing `BrowserCore`, workspace, agent grant, policy, a
 | Main document | `get_page_text`, `get_element_handles`, `get_dom_outline`, `screenshot` |
 | Interaction | `click`, `click_at`, `press_key`, `fill`, `select_option`, `scroll`, `scroll_into_view`, `upload_file` |
 
-Each view registers a top-frame document-start user script in the same named world used for evaluation. Its body is `void 0;`. In [WebKit 2.54.6](https://github.com/WebKit/WebKit/blob/wpewebkit-2.54.6/Source/WebKit/UIProcess/API/APIContentWorld.cpp#L91-L132), the lookup by name is weak. [User script registration](https://github.com/WebKit/WebKit/blob/wpewebkit-2.54.6/Source/WebKit/UIProcess/API/glib/WebKitUserContent.cpp#L31-L37) keeps the world alive across calls. Each document retains its own global object. A first `pageshow` preserves fresh handles; `pagehide` and back-forward cache restoration invalidate them. The adapter discards a disconnected node on lookup, even when its replacement has the same ID.
+Each view registers a top-frame document-start user script in the same named world used for evaluation. In [WebKit 2.54.6](https://github.com/WebKit/WebKit/blob/wpewebkit-2.54.6/Source/WebKit/UIProcess/API/APIContentWorld.cpp#L91-L132), the lookup by name is weak. [User script registration](https://github.com/WebKit/WebKit/blob/wpewebkit-2.54.6/Source/WebKit/UIProcess/API/glib/WebKitUserContent.cpp#L31-L37) keeps the world alive across calls. Each document retains its own global object. A first `pageshow` preserves fresh handles; `pagehide` and back-forward cache restoration invalidate them. The adapter discards a disconnected node on lookup, even when its replacement has the same ID.
 
 The isolated script world keeps up to 1,024 element references per document and returns at most 200 handles per scan. Before any native input the service requires a rendered buffer after document commit. Handle clicks recheck the live center point and send one primary WPE pointer click. The adapter waits for a trusted click on the original node’s event path and lets synchronous page handlers finish before returning. If delivery cannot be confirmed, it reports `outcome_unknown`. Check the effect with a fresh read before taking any further action. Text is bounded to 32 KiB without continuation. Capture uses asynchronous PNG encoding and returns an inline viewport image. The quiet wait samples a document-local mutation revision and bounded text projection with a host monotonic clock. Input, change, pagehide and pageshow events advance that revision without reading field values. A silent property assignment can still go unnoticed. Quiet indicates a sampled interval, not a complete event history. The service pumps GLib while waiting for loading, evaluation, snapshot and PNG encoding callbacks. A slow operation can outlast an MCP budget; inspect the tab before retrying a timed-out action.
 
@@ -131,6 +151,25 @@ The WPE implementation supports a subset of the common catalog's argument combin
 - `scroll` targets the center of the viewport. The adapter installs a listener, waits for two animation frames, and rechecks the original hit. It sends one precise wheel tick and ends the gesture at the same input timestamp. A one-millisecond separation caused large overshoot on the test page; [WebCore computes a velocity from that interval](https://github.com/WebKit/WebKit/blob/wpewebkit-2.54.6/Source/WebCore/platform/ScrollAnimationKinetic.cpp#L135-L154). A trusted event must match the target, position and delta. The adapter samples top-document offsets at the first document scroll event or after 600 ms, whichever comes first. They may still change; a nested scroller, cancellation or document edge can leave them unchanged. Zero deltas read offsets without sending input. An unconfirmed dispatch is `outcome_unknown`; never replay it.
 - `upload_file` requires the existing `upload:file` grant and an owned tab. Place only intended files in the private support directory's `agent-uploads` inbox. Provide a plain name and a selector matching one enabled main-document file input. The service refuses links, multiple hard links, non-regular files and files over 1 MiB. It passes bytes as an isolated function argument, assigns a DOM FileList on the bound input and checks the same File object through input and change events. The page receives the file contents. Selection does not prove submission to a server. The native chooser stays disabled.
 
+### Reading the observation record
+
+For an owned tab, `get_page_text` includes `observation` from the isolated main document. A missing or `null` record means observation is unavailable. The object contains:
+
+| Field | Meaning |
+| --- | --- |
+| `scope`, `document_id` | `main` and an opaque identifier for this observation period. Navigation and restoration from the back-forward cache start a new period. |
+| `child_contexts` | Current count of direct child browsing contexts. It gives no frame IDs or permission to inspect them. |
+| `script_errors` | Count of trusted `ErrorEvent` signals targeted at the top window. Page code can cause these errors. |
+| `seen`, `recent`, `dropped` | Total recorded events, the last 16 in order, and the cumulative count evicted for this period. Entries contain only `kind` and `trusted`. |
+
+The observer records `input` and `change` events, including synthetic ones, and qualifying errors. Browser trust describes how the event was dispatched. It does not establish who initiated it or whether a task succeeded. The record omits messages, field values and child-frame contents. Page text itself remains untrusted and can contain sensitive information.
+
+Compare reads only within the same authorized tab and `document_id`. If `seen` advanced by more than the length of `recent`, some intervening events are unavailable. Reading again does not clear `dropped` or recover lost events. After a gap, inspect the current state with a fresh authorized read. Stop if authority or identity changed, and never automatically repeat an action whose outcome is uncertain. The observer cannot detect silent property assignments or provide a complete console history.
+
+Selector and quiet waits are bound to the call and settled document generation. The shared endpoint withholds completed reads after the provider deadline or operator stop. An action that may already have run can return `outcome_unknown`, including a tab close. Shutdown cancels outstanding waits and retires session authority.
+
+### Remaining tools
+
 Three tools remain outside the candidate:
 
 - `get_console`: the [page-level console signal](https://github.com/WebKit/WebKit/blob/wpewebkit-2.54.6/Source/WebKit/WebProcess/InjectedBundle/API/glib/WebKitWebPage.cpp#L620-L639) lacks document and frame identity. A main-world wrapper can be altered by the page and misses engine diagnostics. Require a trusted producer that stamps the originating frame and document at emission, bounded records with explicit loss reporting, and tests for child frames, navigation, late messages and session teardown.
@@ -139,6 +178,6 @@ Three tools remain outside the candidate:
 
 For deployment, isolate each workload in a disposable VM without host mounts, ambient credentials or unrelated sockets. Keep the dedicated non-root account and WebKit sandbox. Enforce inbound denial and outbound destination policy outside the guest, including DNS resolution, redirects and private, link-local and metadata addresses. On the actual deployment image verify allowed and denied synthetic traffic, record controls by process role and confirm clean teardown. The NIC-less engineering guest cannot establish those external guarantees.
 
-Subframes, full-page capture, persistent profiles and identity overrides remain outside this build. The adapter cancels downloads and file choosers and denies permission prompts. The existing container assumes Chromium; do not replace its binary with this test artifact.
+Subframes, full-page capture, persistent profiles and identity overrides remain outside this build. The adapter cancels downloads and file choosers and denies permission prompts. The default container assumes Chromium; do not replace its binary with this test artifact.
 
 A default switch still requires full Linux parity, including headed operation, observation and recovery semantics, isolation, revocation, redirect and transfer policy, crash handling and verified cleanup.

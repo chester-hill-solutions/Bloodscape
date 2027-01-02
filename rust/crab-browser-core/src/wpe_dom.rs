@@ -6,6 +6,43 @@
 const MAX_TEXT_CHARS: usize = 32 * 1024;
 const MAX_HANDLES: usize = 200;
 
+/// Top-frame, isolated-world journal. Never retain event objects, messages,
+/// URLs, field values or child-frame contents. A read does not consume loss.
+pub(crate) const DOCUMENT_OBSERVER: &std::ffi::CStr = cr#"(() => {
+  const doc = document;
+  let id, seen, recent, errors, active;
+  const reset = () => {
+    id = crypto.getRandomValues(new Uint32Array(4)).join('-');
+    seen = errors = 0;
+    recent = [];
+    active = true;
+  };
+  reset();
+  const record = event => {
+    if (!active || document !== doc) return;
+    if (event.type === 'error') {
+      if (!event.isTrusted || event.target !== window || !(event instanceof ErrorEvent)) return;
+      errors++;
+    }
+    if (recent.length === 16) recent.shift();
+    recent.push({kind:event.type, trusted:event.isTrusted});
+    seen++;
+  };
+  for (const kind of ['error','input','change']) addEventListener(kind, record, true);
+  addEventListener('pagehide', e => {
+    if (!e.isTrusted) return;
+    active = false;
+    recent = [];
+  }, true);
+  addEventListener('pageshow', e => {
+    if (e.isTrusted && e.persisted) reset();
+  }, true);
+  Object.defineProperty(globalThis, '__crabObserve', {value: () =>
+    active && document === doc && Number.isSafeInteger(seen) ?
+    {scope:'main', document_id:id, child_contexts:window.length, script_errors:errors,
+     seen, dropped:seen-recent.length, recent:recent.slice()} : null});
+})()"#;
+
 /// Build a bounded page-text expression. Form-control values are deliberately
 /// excluded; text, title, and URL are still page-provided content.
 pub(crate) fn text(limit: usize) -> String {
@@ -17,7 +54,9 @@ pub(crate) fn text(limit: usize) -> String {
   const raw = body ? String(body.innerText || '') : '';
   const cut = raw.charCodeAt(limit-1);
   const text = raw.slice(0, cut >= 0xd800 && cut <= 0xdbff ? limit-1 : limit);
-  return {{text, title: String(document.title || '').slice(0, 512), url: String(location.href || '').slice(0, 2048), truncated: raw.length > text.length}};
+  return {{text, title: String(document.title || '').slice(0, 512), url: String(location.href || '').slice(0, 2048),
+    observation:typeof globalThis.__crabObserve === 'function' ? globalThis.__crabObserve() : null,
+    truncated: raw.length > text.length}};
 }})()"#
     )
 }
@@ -40,8 +79,8 @@ pub(crate) const REGISTRY: &str = r#"
         current.byElement = new WeakMap();
       }
     };
-    window.addEventListener('pagehide', invalidate);
-    window.addEventListener('pageshow', event => { if (event.persisted) invalidate(); });
+    window.addEventListener('pagehide', event => { if (event.isTrusted) invalidate(); });
+    window.addEventListener('pageshow', event => { if (event.isTrusted && event.persisted) invalidate(); });
     reg.lifecycleInstalled = true;
   }
 "#;
@@ -355,7 +394,7 @@ mod tests {
         assert!(
             script.contains("addEventListener('pagehide'")
                 && script.contains(
-                    "addEventListener('pageshow', event => { if (event.persisted) invalidate(); }"
+                    "addEventListener('pageshow', event => { if (event.isTrusted && event.persisted) invalidate(); }"
                 )
         );
     }

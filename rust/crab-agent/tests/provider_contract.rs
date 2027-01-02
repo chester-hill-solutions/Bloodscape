@@ -42,9 +42,16 @@ struct FakeProvider {
     polls_after_cancel: usize,
     next_ticket: u64,
     slow_open: bool,
+    slow_read: bool,
+    stop_during_call: bool,
+    stop_on_completion: bool,
 }
 
 impl BrowserProvider for FakeProvider {
+    fn stop_requested(&self) -> bool {
+        self.stop_during_call && !self.begins.is_empty()
+    }
+
     fn implemented_tools(&self) -> &[&str] {
         TOOLS
     }
@@ -54,7 +61,9 @@ impl BrowserProvider for FakeProvider {
 
     fn begin(&mut self, call: &ProviderCall) -> ProviderStart {
         self.begins.push(call.clone());
-        if call.tool == "open_tab" && self.slow_open {
+        if (call.tool == "open_tab" && self.slow_open)
+            || (call.tool == "list_tabs" && self.slow_read)
+        {
             thread::sleep(Duration::from_millis(3_200));
         }
         if call.tool == "wait_for_navigation" {
@@ -107,6 +116,7 @@ impl BrowserProvider for FakeProvider {
             return Some(Err(ProviderError::new("late", "late provider completion")));
         }
         if let Some(result) = self.completions.remove(&ticket) {
+            self.stop_during_call = self.stop_on_completion;
             return Some(result);
         }
         assert_eq!(
@@ -445,7 +455,98 @@ fn slow_synchronous_action_reports_unknown_then_allows_inspection_and_audits_fai
 }
 
 #[test]
+fn stop_during_dispatch_withholds_results_and_does_not_replay() {
+    let _guard = TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    for (name, code) in [
+        ("list_tabs", "session_ended"),
+        ("open_tab", "outcome_unknown"),
+    ] {
+        let support = support_dir(name);
+        let grant = own_tab_grant(
+            EngineProfileId {
+                raw_value: "pf_agent_test".into(),
+            },
+            Transport::Stdio,
+        );
+        let mut endpoint = ReadEndpoint::start_journey(&support, grant).unwrap();
+        let mut provider = FakeProvider {
+            stop_during_call: true,
+            ..FakeProvider::default()
+        };
+        let mut stream = connect(&support);
+        initialize(&mut endpoint, &mut provider, &mut stream);
+        let response = exchange(
+            &mut endpoint,
+            &mut provider,
+            &mut stream,
+            request(2, "tools/call", json!({"name":name,"arguments":{}})),
+        );
+        assert_eq!(response["result"]["structuredContent"]["code"], code);
+        assert_eq!(response["result"]["structuredContent"]["retryable"], false);
+        assert!(!response.to_string().contains("si_generated"));
+        endpoint.stop_provider(&mut provider);
+        assert_eq!(provider.begins.len(), 1);
+        drop(stream);
+        drop(endpoint);
+        fs::remove_dir_all(support).unwrap();
+    }
+}
+
+#[test]
+fn expired_synchronous_read_does_not_release_provider_result() {
+    let _guard = TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let support = support_dir("slow-read");
+    let grant = own_tab_grant(
+        EngineProfileId {
+            raw_value: "pf_agent_test".into(),
+        },
+        Transport::Stdio,
+    );
+    let mut endpoint = ReadEndpoint::start_journey(&support, grant).unwrap();
+    let mut provider = FakeProvider {
+        slow_read: true,
+        ..FakeProvider::default()
+    };
+    let mut stream = connect(&support);
+    initialize(&mut endpoint, &mut provider, &mut stream);
+
+    let response = exchange(
+        &mut endpoint,
+        &mut provider,
+        &mut stream,
+        request(2, "tools/call", json!({"name":"list_tabs","arguments":{}})),
+    );
+    assert_eq!(response["result"]["isError"], true);
+    assert_eq!(
+        response["result"]["structuredContent"]["code"], "timed_out",
+        "a stale read is withheld without turning it into an action ambiguity"
+    );
+    // The socket also times out independently. Verify the provider did not
+    // record a successful late disclosure after the socket stopped waiting.
+    assert_eq!(endpoint.activity().first().unwrap().outcome, "failed");
+    assert!(!response.to_string().contains("si_generated"));
+    assert_eq!(provider.begins.len(), 1);
+    drop(stream);
+    endpoint.poll_provider(&mut provider);
+    drop(endpoint);
+    fs::remove_dir_all(support).unwrap();
+}
+
+#[test]
 fn pending_wait_completion_uses_same_wire_and_audit_call_identity() {
+    complete_wait(false);
+}
+
+#[test]
+fn stop_during_pending_completion_withholds_page_data() {
+    complete_wait(true);
+}
+
+fn complete_wait(stop_on_completion: bool) {
     let _guard = TEST_LOCK
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
@@ -476,6 +577,7 @@ fn pending_wait_completion_uses_same_wire_and_audit_call_identity() {
     assert_eq!(provider.pending.len(), 1);
     let ticket = *provider.pending.keys().next().unwrap();
     let call = provider.pending.get(&ticket).unwrap().clone();
+    provider.stop_on_completion = stop_on_completion;
     provider.completions.insert(
         ticket,
         Ok(navigation_wait_result(
@@ -492,13 +594,23 @@ fn pending_wait_completion_uses_same_wire_and_audit_call_identity() {
     endpoint.poll_provider(&mut provider);
     let response =
         read_response(&mut stream, Duration::from_secs(2)).expect("pending reply after completion");
-    let tool = envelope(&response);
-    assert_eq!(tool["tool"], "wait_for_navigation");
-    assert_eq!(tool["call_id"], call.call_id);
-    assert_eq!(response["result"]["structuredContent"], tool);
     let audit = fs::read_to_string(support.join("rust-agent-audit.jsonl")).unwrap();
     assert!(audit.contains(&call.call_id));
-    assert!(audit.contains("\"outcome\":\"allowed\""));
+    if stop_on_completion {
+        assert_eq!(
+            response["result"]["structuredContent"]["code"],
+            "session_ended"
+        );
+        assert!(!response.to_string().contains("example.test"));
+        assert!(audit.contains("\"outcome\":\"denied\""));
+        endpoint.stop_provider(&mut provider);
+    } else {
+        let tool = envelope(&response);
+        assert_eq!(tool["tool"], "wait_for_navigation");
+        assert_eq!(tool["call_id"], call.call_id);
+        assert_eq!(response["result"]["structuredContent"], tool);
+        assert!(audit.contains("\"outcome\":\"allowed\""));
+    }
     drop(stream);
     endpoint.poll_provider(&mut provider);
     drop(endpoint);
@@ -507,6 +619,15 @@ fn pending_wait_completion_uses_same_wire_and_audit_call_identity() {
 
 #[test]
 fn disconnect_cancels_pending_wait_and_drops_late_completion_without_reply() {
+    cancel_pending(false);
+}
+
+#[test]
+fn operator_stop_cancels_pending_wait_and_retires_authority() {
+    cancel_pending(true);
+}
+
+fn cancel_pending(operator_stop: bool) {
     let _guard = TEST_LOCK
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
@@ -537,7 +658,12 @@ fn disconnect_cancels_pending_wait_and_drops_late_completion_without_reply() {
     assert_eq!(provider.pending.len(), 1);
     let call = provider.pending.values().next().unwrap().clone();
     let ticket = *provider.pending.keys().next().unwrap();
-    stream.shutdown(std::net::Shutdown::Both).unwrap();
+    if operator_stop {
+        endpoint.stop_provider(&mut provider);
+        assert_eq!(endpoint.connection_count(), 0);
+    } else {
+        stream.shutdown(std::net::Shutdown::Both).unwrap();
+    }
     drop(stream);
     let deadline = Instant::now() + Duration::from_secs(2);
     while !provider.cancelled.contains(&ticket) && Instant::now() < deadline {

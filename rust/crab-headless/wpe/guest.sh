@@ -22,7 +22,7 @@ chmod 644 /extra/*.py
 chmod 700 /run/user/10001
 chown 10001:10001 /run/user/10001 /home/crab
 dbus-uuidgen --ensure=/etc/machine-id
-busybox ip link set lo up
+export CRAB_WPE_NETWORK=loopback
 
 export HOME=/home/crab XDG_RUNTIME_DIR=/run/user/10001
 export LANG=C.UTF-8 PYTHON_COLORS=0 WPE_PLATFORM=headless
@@ -52,7 +52,10 @@ fi
 
 cd "$HOME"
 echo WPE_TEST_START
-/usr/bin/setpriv --reuid=10001 --regid=10001 --init-groups \
+# Keep the fixture and the network helper together on private loopback.
+# The enclosing VM also has no network adapter.
+/usr/bin/unshare --net sh -ec 'busybox ip link set lo up; exec "$@"' guest \
+    /usr/bin/setpriv --reuid=10001 --regid=10001 --init-groups \
     dbus-run-session -- /usr/bin/python3 -Bu /extra/supervise.py \
     /usr/bin/python3 -Bu /extra/test-wpe.py --binary /extra/crab-headless --guest
 

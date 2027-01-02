@@ -24,14 +24,26 @@ RUN set -eu; \
     if ldd "$b" | grep -i webkit; then exit 1; fi; \
     if "$b" --once --chrome /missing >/tmp/fail 2>&1; then exit 1; fi; grep 'Chromium was not found' /tmp/fail
 RUN set -eu; cargo build --locked --offline -j2 -p crab-headless --features wpe --release -p crab-mcp; \
-    b=target/release/crab-headless; "$b" --help | grep 'Linux WPE'; \
+    b=target/release/crab-headless; \
+    cargo tree --locked --offline --edges normal,build --target x86_64-unknown-linux-gnu --prefix none -p crab-headless -p crab-mcp --features wpe > /tmp/wpe-tree; \
+    for crate in crab-browser-core crab-headless crab-mcp; do grep "^$crate " /tmp/wpe-tree; done; \
+    if grep -Eq '^(crab-cef[^ ]*|crab-app|rune(-[^ ]+)?|cef(-[^ ]+)?|chromium[^ ]*) ' /tmp/wpe-tree; then echo 'alternate engine in WPE dependency graph' >&2; exit 1; fi; \
+    "$b" --help | grep 'Linux WPE'; \
     if env -u WAYLAND_DISPLAY "$b" --once --headed >/tmp/fail 2>&1; then exit 1; fi; grep 'requires WAYLAND_DISPLAY' /tmp/fail; \
-    for option in '--chrome /missing' '--locale en-US'; do \
-      if "$b" --once $option >/tmp/fail 2>&1; then exit 1; fi; grep 'WPE does not support' /tmp/fail; \
+    reject() { expected="$1"; shift; if "$@" >/tmp/fail 2>&1; then exit 1; fi; grep -Fx "crab-headless: $expected" /tmp/fail; }; \
+    conflict='WPE does not support Chromium paths or identity overrides'; \
+    reject "$conflict" "$b" --once --chrome /missing; reject "$conflict" "$b" --once --locale en-US; \
+    for key in CRAB_CHROME CRAB_LOCALE CRAB_TIMEZONE CRAB_USER_AGENT CRAB_PROXY; do \
+      reject "$conflict" env "$key=unsupported" "$b" --once; \
     done; \
+    reject 'WPE requires a non-root account and the WebKit sandbox' setpriv --reuid=65534 --regid=65534 --clear-groups \
+      env WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1 "$b" --once --support-dir /tmp/override; \
     if "$b" --once --support-dir /tmp/root-check >/tmp/fail 2>&1; then exit 1; fi; grep 'WPE requires a non-root' /tmp/fail; \
-    ldd "$b" | grep -i libWPEWebKit; nm -D "$b" | grep 'w wpe_display_wayland_new'; \
-    nm -D "$(ldd "$b" | awk '/libWPEWebKit/ {print $3}')" | grep ' T wpe_display_wayland_new'; \
+    ldd "$b" > /tmp/wpe-ldd; grep 'libWPEWebKit' /tmp/wpe-ldd; \
+    if awk '{print $1}' /tmp/wpe-ldd | grep -Ei 'chrom(e|ium)|libcef|librune'; then echo 'alternate engine library in WPE release' >&2; exit 1; fi; \
+    for sym in webkit_network_session_new_ephemeral wpe_display_headless_new; do nm -D --undefined-only "$b" | grep -F " U $sym"; done; \
+    nm -D --undefined-only "$b" | grep -E ' w wpe_display_wayland_new'; \
+    nm -D "$(awk '/libWPEWebKit/ {print $3; exit}' /tmp/wpe-ldd)" | grep -E ' T wpe_display_wayland_new'; \
     target/release/crab-mcp --version; sha256sum "$b" target/release/crab-mcp; \
     cargo clean -p crab-browser-core --offline --profile dev; \
     if PKG_CONFIG_LIBDIR=/missing cargo check --locked --offline -j2 --features wpe -p crab-browser-core >/tmp/missing 2>&1; then exit 1; fi; \

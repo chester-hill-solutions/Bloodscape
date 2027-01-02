@@ -23,6 +23,10 @@ enum WaitKind {
 #[derive(Clone)]
 struct WaitState {
     item: SidebarItemID,
+    #[cfg(all(feature = "wpe", target_os = "linux"))]
+    generation: Option<u64>,
+    #[cfg(all(feature = "wpe", target_os = "linux"))]
+    call_id: String,
     kind: WaitKind,
     deadline: Instant,
     #[cfg(all(feature = "wpe", target_os = "linux"))]
@@ -79,6 +83,12 @@ impl HeadlessProvider {
         self.browser
             .pump()
             .map_err(|e| ProviderError::new("state_unavailable", e))?;
+        if self.stop_requested() {
+            return Err(ProviderError::new(
+                "session_ended",
+                "The operator stopped the service.",
+            ));
+        }
         if call.arguments.contains_key("frame_id") {
             return Err(ProviderError::new(
                 "state_unavailable",
@@ -272,6 +282,10 @@ impl HeadlessProvider {
         self.waits.insert(
             ticket,
             WaitState {
+                #[cfg(all(feature = "wpe", target_os = "linux"))]
+                generation: self.browser.settled_generation(&item),
+                #[cfg(all(feature = "wpe", target_os = "linux"))]
+                call_id: call.call_id.clone(),
                 item,
                 kind,
                 deadline: Instant::now() + Duration::from_millis(timeout),
@@ -501,6 +515,11 @@ impl HeadlessProvider {
 }
 
 impl BrowserProvider for HeadlessProvider {
+    #[cfg(all(feature = "wpe", target_os = "linux"))]
+    fn stop_requested(&self) -> bool {
+        crate::STOP.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     fn implemented_tools(&self) -> &[&str] {
         #[cfg(all(feature = "wpe", target_os = "linux"))]
         {
@@ -607,13 +626,43 @@ impl BrowserProvider for HeadlessProvider {
     }
 
     fn poll(&mut self, _call: &ProviderCall, ticket: u64) -> Option<ProviderResult> {
-        #[cfg(all(feature = "wpe", target_os = "linux"))]
-        if let Err(e) = self.authorize_wpe(_call) {
-            self.waits.remove(&ticket);
-            return Some(Err(e));
-        }
         let state = self.waits.get(&ticket).cloned()?;
-        self.wait_result(ticket, &state)
+        #[cfg(all(feature = "wpe", target_os = "linux"))]
+        {
+            if let Err(e) = self.authorize_wpe(_call) {
+                self.cancel(ticket);
+                return Some(Err(e));
+            }
+            // A selector or quiet interval cannot span document replacement,
+            // even when the URL and rendered text happen to be unchanged.
+            if state.call_id != _call.call_id
+                || (!matches!(state.kind, WaitKind::Navigation)
+                    && (state.generation.is_none()
+                        || state.generation != self.browser.settled_generation(&state.item)))
+            {
+                self.cancel(ticket);
+                return Some(Err(ProviderError::new(
+                    "state_unavailable",
+                    "Wait target changed.",
+                )));
+            }
+            if Instant::now() >= state.deadline && !matches!(state.kind, WaitKind::Navigation) {
+                self.cancel(ticket);
+                return Some(Ok(match &state.kind {
+                    WaitKind::Selector(selector) => self.tool("wait_for_selector", json!({"tab_id":state.item.as_str(),"selector":selector,"found":false,"timed_out":true})),
+                    _ => self.tool("wait_for_content_quiet", json!({"tab_id":state.item.as_str(),"settled":false,"timed_out":true})),
+                }));
+            }
+        }
+        let result = self.wait_result(ticket, &state)?;
+        #[cfg(all(feature = "wpe", target_os = "linux"))]
+        {
+            // GLib may have pumped a redirect during IPC.
+            if let Some(error) = self.sensitive_error(_call) {
+                return Some(Err(error));
+            }
+        }
+        Some(result)
     }
 
     fn cancel(&mut self, ticket: u64) {
