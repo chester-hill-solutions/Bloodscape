@@ -55,17 +55,35 @@ test "watch_page starts in an initialized MCP session, coalesces snapshots, noti
             let refused = mcp_handle_line(mut p, foreign, mut observer, "")
             assert refused.contains("no_such_watch")
 
-            let _ = p.engine.evaluate_value(tab, "document.querySelector('#save').textContent='Saved once'")?
-            std.sys.Clock.Test.advance(std.time.nanos(200000000))
-            let _ = mcp_background(mut p, mut writer, crab.state.CooperationFile {})
-            let _ = p.engine.evaluate_value(tab, "document.querySelector('#save').textContent='Saved final'")?
-            std.sys.Clock.Test.advance(std.time.nanos(200000000))
+            // A 50 ms native probe can miss a turn. Start measuring debounce
+            // from the observed change, not from the page edit.
+            for label in ["Saved once", "Saved final"] {
+                let _ = p.engine.evaluate_value(tab, "document.querySelector('#save').textContent='$label'")?
+                for _ in 0..4 {
+                    std.sys.Clock.Test.advance(std.time.nanos(75000000))
+                    assert mcp_background(mut p, mut writer, crab.state.CooperationFile {}).is_empty()
+                    let w = p.watches.get_view(watch_id) ?? fail std.NotFound {}
+                    if w.sample.projection.contains(label) { break }
+                }
+                let pending = watch_data(watch_id,p.watches.get_view(watch_id) ?? fail std.NotFound {})
+                assert pending.contains(label) && pending.contains("\"pending\":true") && pending.contains("\"version\":0")
+            }
+            // No notification before 150 ms. Only a fresh stable sample can
+            // settle the final edit, even if a previous poll had no reply.
+            std.sys.Clock.Test.advance(std.time.nanos(75000000))
             assert mcp_background(mut p, mut writer, crab.state.CooperationFile {}).is_empty()
-            std.sys.Clock.Test.advance(std.time.nanos(200000000))
-            let messages = mcp_background(mut p, mut writer, crab.state.CooperationFile {})
+            let messages: Vec<str> = []
+            for _ in 0..4 {
+                std.sys.Clock.Test.advance(std.time.nanos(75000000))
+                messages = mcp_background(mut p, mut writer, crab.state.CooperationFile {})
+                if !messages.is_empty() { break }
+            }
             assert messages.len() == 1
             assert messages[0].contains("notifications/crab/watch_changed")
             assert messages[0].contains(watch_id) && messages[0].contains("\"version\":1")
+            assert messages[0].contains("Saved final") && !messages[0].contains("Saved once")
+            std.sys.Clock.Test.advance(std.time.nanos(75000000))
+            assert mcp_background(mut p, mut writer, crab.state.CooperationFile {}).is_empty()
             // The event is session-private: draining another live session
             // cannot observe the writer's change notification.
             assert mcp_background(mut p, mut observer, crab.state.CooperationFile {}).is_empty()
