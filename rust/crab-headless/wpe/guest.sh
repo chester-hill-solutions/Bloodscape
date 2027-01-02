@@ -30,7 +30,10 @@ export LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe G_DEBUG=fatal-criticals
 # This VM has no GPU. Ask WebKit to paint tiles on the CPU instead of
 # allocating accelerated Skia buffers on an emulated GL driver.
 export WEBKIT_SKIA_ENABLE_CPU_RENDERING=1
-echo "RENDERER llvmpipe skia_cpu=$WEBKIT_SKIA_ENABLE_CPU_RENDERING"
+# Under TCG, llvmpipe's LLVM optimization passes delay the first frame of
+# scrollable pages. Favor shader compile time in this disposable VM.
+export GALLIVM_PERF=nopt
+echo "RENDERER $GALLIUM_DRIVER skia_cpu=$WEBKIT_SKIA_ENABLE_CPU_RENDERING gallivm_perf=$GALLIVM_PERF"
 ulimit -c 0
 test -x /extra/crab-headless
 test -x /extra/crab-mcp
