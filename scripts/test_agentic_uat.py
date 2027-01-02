@@ -1,6 +1,7 @@
 """Unit checks for the Agentic UAT runner; no app or socket needed."""
 
 import importlib.util
+import json
 import unittest
 from pathlib import Path
 
@@ -96,42 +97,69 @@ class ScenarioTests(unittest.TestCase):
         self.assertTrue(evidence["ok"])
         self.assertEqual(evidence["steps"][0]["attempts"], 3)
 
-    def test_a_scenario_can_select_a_tab_captured_from_the_last_reply(self):
-        seen = []
+    def test_wait_for_cannot_replay_an_action(self):
+        for step in ({"op": "new_tab"}, {"op": "state", "args": {"op": "new_tab"}}):
+            with self.subTest(step=step), self.assertRaises(ValueError):
+                step["wait_for"] = {"active_tab": {"from": "tabs.0.id"}}
+                uat.run({"steps": [{"op": "state"}, step]}, self.fail)
+
+    def test_state_wait_keeps_the_selected_id_across_reads(self):
+        calls = []
 
         def request(body):
-            seen.append(body)
-            if body["op"] == "state":
-                return {
-                    "ok": True,
-                    "tabs": [
-                        {"id": "si_1", "active": False},
-                        {"id": "si_2", "active": True},
-                    ],
-                }
-            return {
-                "ok": True,
-                "tabs": [
-                    {"id": "si_1", "active": True},
-                    {"id": "si_2", "active": False},
-                ],
-            }
+            calls.append(body["op"])
+            return {"tabs": [{"id": "a" if len(calls) == 1 else "b"}],
+                    "active_tab": "a" if len(calls) == 3 else "b"}
 
-        evidence = uat.run(
-            {
-                "steps": [
-                    {"op": "state"},
-                    {
-                        "op": "select_tab",
-                        "args": {"item": {"from": "tabs.0.id"}},
-                        "expect": {"tabs.0.active": True},
-                    },
-                ]
-            },
-            request,
-        )
-        self.assertTrue(evidence["ok"])
-        self.assertEqual(seen[1]["item"], "si_1")
+        scenario = {"steps": [
+            {"op": "new_tab"},
+            {"op": "state", "wait_for": {"active_tab": {"from": "tabs.0.id"}}},
+        ]}
+        result = uat.run(scenario, request, poll=0)
+        self.assertTrue(result["ok"])
+        self.assertEqual(calls, ["new_tab", "state", "state"])
+
+    def test_native_tab_scenario_checks_the_requested_id(self):
+        scenario = json.loads((SCRIPT.parent / "uat/tabs-select.json").read_text())
+        tabs = [{"id": "si_1"}, {"id": "si_2"}]
+        for wrong in (None, "si_1", "si_2"):
+            with self.subTest(wrong=wrong):
+                selected = []
+
+                def request(body):
+                    active = "si_2"
+                    if body["op"] == "select_tab":
+                        active = body["item"]
+                        selected.append(active)
+                        if active == wrong:
+                            active = "si_2" if active == "si_1" else "si_1"
+                    return {"ok": True, "tabs": tabs, "active_tab": active}
+
+                result = uat.run(scenario, request)
+                self.assertEqual(selected, ["si_1", "si_2"])
+                self.assertEqual(result["ok"], wrong is None)
+                for step in result["steps"][-2:]:
+                    self.assertEqual(step["ok"], step["payload"]["item"] != wrong)
+
+    def test_expectation_uses_prior_id_even_if_rows_change(self):
+        scenario = {"steps": [
+            {"op": "state"},
+            {"op": "state", "expect": {"active_tab": {"from": "tabs.0.id"}}},
+        ]}
+        replies = iter([{"tabs": [{"id": "a"}]}, {"tabs": [{"id": "b"}], "active_tab": "b"}])
+        result = uat.run(scenario, lambda _: next(replies))
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["steps"][1]["checks"][0]["expected"], "a")
+
+    def test_invalid_expected_capture_sends_no_command(self):
+        for source in ({}, {"id": None}, {"id": {"exists": True}}, {"id": []}):
+            scenario = {"steps": [
+                {"op": "state"},
+                {"op": "new_tab", "expect": {"active_tab": {"from": "tabs.0.id"}}},
+            ]}
+            result = uat.run(scenario, lambda _: {"tabs": [source]})
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["steps"][1]["attempts"], 0)
 
     def test_a_missing_capture_fails_the_step_with_evidence(self):
         evidence = uat.run(

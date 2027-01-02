@@ -3,7 +3,7 @@
   "steps": [
     {"op": "state", "expect": {"ok": true, "tabs": {"gte": 1}}},
     {"op": "new_tab", "expect": {"ok": true, "tabs": {"gte": 2}}},
-    {"op": "select_tab", "args": {"item": {"from": "tabs.0.id"}}, "expect": {"ok": true, "tabs.0.active": true}},
-    {"op": "select_tab", "args": {"item": {"from": "tabs.1.id"}}, "expect": {"ok": true, "tabs.1.active": true}}
+    {"op": "select_tab", "args": {"item": {"from": "tabs.0.id"}}, "expect": {"ok": true, "active_tab": {"from": "tabs.0.id"}}},
+    {"op": "select_tab", "args": {"item": {"from": "tabs.1.id"}}, "expect": {"ok": true, "active_tab": {"from": "tabs.1.id"}}}
   ]
 }

@@ -3,15 +3,15 @@
 
 A scenario is JSON: a name and a list of steps. Each step sends one
 shell-control op (the same payload scripts/shell-control.py sends) and checks
-the reply snapshot against an `expect` map. A `wait_for` map re-reads state
-until it passes or the step times out, so async work (a load, an agent call) is
-observed instead of guessed.
+the reply snapshot against an `expect` map. To wait for asynchronous work,
+add a separate `state` step with `wait_for`. Only state reads can repeat.
+Arguments, `expect` and `wait_for` can capture values from the previous reply.
 
   agentic-uat.py --support /tmp/x --scenario uat/shell-smoke.json --evidence out.json
 
 Matchers, by example:
 
-  "tabs.0.active": true                  exact value
+  "active_tab": {"from": "tabs.0.id"}   exact value captured from prior reply
   "notice": {"contains": "saved"}        substring (str, list or dict)
   "approvals": {"length": 1}             sized value has this length
   "agent_activity": {"exists": true}     present and not null
@@ -99,18 +99,27 @@ def check(snapshot, expect):
     return checks
 
 
+def resolve(values, observed, *, expectations=False):
+    """Bind references once, before sending the command or checking replies."""
+    result = {}
+    for key, value in values.items():
+        if isinstance(value, dict) and "from" in value:
+            path = value["from"]
+            if set(value) != {"from"} or not isinstance(path, str) or not path:
+                raise ValueError("invalid capture reference")
+            value = at(observed or {}, path)
+            if value is MISSING or value is None:
+                raise KeyError(path)
+            # A captured object must never introduce a matcher from a reply.
+            if expectations and isinstance(value, (dict, list)):
+                raise ValueError(f"expected a scalar at {path}")
+        result[key] = value
+    return result
+
+
 def payload(step, observed=None):
-    """Build the control payload; an arg of {"from": path} reads the last reply."""
-    body = {"op": step["op"]}
-    for key, value in step.get("args", {}).items():
-        if isinstance(value, dict) and set(value) == {"from"}:
-            source = at(observed or {}, value["from"])
-            if source is MISSING:
-                raise KeyError(value["from"])
-            body[key] = source
-        else:
-            body[key] = value
-    return body
+    """Build the control payload from the last reply."""
+    return {"op": step["op"], **resolve(step.get("args", {}), observed)}
 
 
 def validate(scenario):
@@ -122,10 +131,15 @@ def validate(scenario):
     for index, step in enumerate(steps):
         if not isinstance(step, dict) or not isinstance(step.get("op"), str):
             raise ValueError(f"step {index} needs an op")
+        args = step.get("args", {})
+        if not isinstance(args, dict) or "op" in args:
+            raise ValueError(f"step {index} args must be an object without op")
         if "expect" in step and not isinstance(step["expect"], dict):
             raise ValueError(f"step {index} expect must be an object")
         if "wait_for" in step and not isinstance(step["wait_for"], dict):
             raise ValueError(f"step {index} wait_for must be an object")
+        if step.get("wait_for") and step["op"] != "state":
+            raise ValueError(f"step {index}: put wait_for on a separate state step")
     return scenario
 
 
@@ -142,13 +156,20 @@ def run(scenario, request, timeout=10.0, poll=POLL_SECONDS):
     for step in scenario["steps"]:
         try:
             body = payload(step, observed)
-        except KeyError as error:
+            expect = resolve(step.get("expect", {}), observed, expectations=True)
+            wait_for = resolve(step.get("wait_for", {}), observed, expectations=True)
+        except (KeyError, ValueError) as error:
+            message = (
+                f"no value captured at {error.args[0]}"
+                if isinstance(error, KeyError)
+                else str(error)
+            )
             evidence["steps"].append(
                 {
                     "op": step["op"],
                     "payload": {"op": step["op"]},
                     "attempts": 0,
-                    "reply": {"ok": False, "error": f"no value captured at {error.args[0]}"},
+                    "reply": {"ok": False, "error": message},
                     "checks": [],
                     "ok": False,
                 }
@@ -163,15 +184,13 @@ def run(scenario, request, timeout=10.0, poll=POLL_SECONDS):
                 reply = request(body)
             except OSError as error:
                 reply = {"ok": False, "error": str(error)}
-            wait_checks = check(reply, step.get("wait_for", {}))
-            wait_done = not step.get("wait_for") or all(
-                item["ok"] for item in wait_checks
-            )
+            wait_checks = check(reply, wait_for)
+            wait_done = all(item["ok"] for item in wait_checks)
             if wait_done or time.monotonic() >= deadline:
                 break
             time.sleep(poll)
         observed = reply
-        checks = check(reply, step.get("expect", {})) + wait_checks
+        checks = check(reply, expect) + wait_checks
         ok = all(item["ok"] for item in checks)
         evidence["steps"].append(
             {

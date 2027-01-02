@@ -69,8 +69,17 @@ test "WebKit waits measure the requested state and return the last observed DOM 
         let args = "{\"tab_id\":\"$tab\""
         for state in ["settled", "domcontentloaded", "complete"] {
             let reply = frame_call(mut p, "wait_for_load_state", "$args,\"state\":\"$state\",\"timeout_ms\":1000}")?
-            assert reply.contains("\"met\":true") && reply.contains("\"timed_out\":false") && reply.contains("Hillside")
-            assert reply.contains("\"state\":\"settled\"") && reply.contains("\"observed_at\":")
+            let met = reply.contains("\"met\":true") && reply.contains("\"timed_out\":false")
+            let observed = reply.contains("\"state\":\"settled\"") && reply.contains("\"observed_at\":")
+            let requested = reply.contains("\"requested_state\":\"$state\"")
+            let titled = reply.contains("\"title\":\"Hillside\"")
+            if !met || !observed || !requested || !titled {
+                std.sys.Stdio.eprintln("Hillside fixture requested $state: $reply")
+            }
+            assert met
+            assert observed
+            assert requested
+            assert titled
         }
         assert frame_call(mut p, "get_tab", "$args}")?.contains("\"document_title\":\"Hillside\"")
         let settled = frame_call(mut p, "wait_for_navigation", "$args,\"timeout_ms\":300}")?
